@@ -130,14 +130,14 @@ fn fr_imp_006_a_date_to_json_lines() {
 }
 
 /// FR-IMP-006 acceptance case 3: a type Neo4j's header types lack (a
-/// `DURATION(DAY TO SECOND)`) exported to CSV has an `lpg:` column, and
+/// `DURATION`) exported to CSV has an `lpg:` column, and
 /// reads back with its type.
 #[test]
 fn fr_imp_006_a_non_neo4j_type_to_csv() {
-    let v = Value::DayToSecond(crate::types::DayToSecond::new(93_784, 500_000_000).unwrap());
+    let v = crate::types::duration::tests::dur(14, 1, 7_384, 500_000_000);
     let (text, back) = one_node(Format::Csv, &[("span", v.clone())]);
-    assert!(text.contains("span:lpg:DURATION(DAY TO SECOND)"), "{text}");
-    assert!(text.contains("P1DT2H3M4.5S"));
+    assert!(text.contains("span:lpg:DURATION"), "{text}");
+    assert!(text.contains("P1Y2M1DT2H3M4.5S"));
     assert_eq!(prop(&back, "span"), &v);
 }
 

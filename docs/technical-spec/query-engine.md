@@ -19,6 +19,7 @@ related:
   - **Parser.** A hand-written, case-insensitive lexer, a recursive-descent parser and a Pratt parser for expressions, producing a typed AST with source spans.
     - It follows the rules of `GQL.g4` clause by clause; each function names the rule it implements.
     - It parses the whole of `GQL.g4`. Constructs outside the supported feature set fail in the binder ([TS-20](#ts-20-binder-planner-and-execution)).
+    - It accepts one form that `GQL.g4` does not have: `temporalDurationType` without its qualifier, the type `DURATION` of a property that takes every duration ([TS-21](values-and-types.md#ts-21-values-and-types); user decision of 2026-12-22, rmp #451). The parser differential accepts a text of that form when the oracle accepts it with a qualifier.
   - **Keywords.** The reserved, pre-reserved and non-reserved words are those of `GQL.g4` (`GQL.g4:3276-3584`: 218, 39 and 47 words), generated from it with a drift test. Where the ISO BNF insert differs, `GQL.g4` is followed (NFR-VER-002); provisional (OQ-005):
     - `TRUE`, `FALSE`, `UNKNOWN` (BNF reserved words) are the token `BOOLEAN_LITERAL` (`GQL.g4:3111-3115`), and `IMPLIES` (BNF reserved) is a token for `IMPLIES` or `=>` (`GQL.g4:3050-3053`): none of the four can be a regular identifier, as in the BNF.
     - `WHITESPACE` (BNF pre-reserved) is a regular identifier.

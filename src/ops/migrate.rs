@@ -28,11 +28,21 @@
 //!
 //! **Format steps.** Each supported migration is one [`Step`]: the format it
 //! reads, the page check of that format, and the page conversion. This crate
-//! writes format version 2 and has no step: there is no migration from
-//! format version 1 (TS-28, FR-OPS-004; user decision of 2026-12-10), so a
-//! version-1 database fails with [`Error::MigrationPath`] naming no crate
-//! version, and nothing changes. Tests define the test-only format 0 and
-//! its step to the current format ([`Formats`]).
+//! writes format version 3 and migrates version 2. Version 3 changes one
+//! thing: a record holds a duration as its months, days, seconds and
+//! nanoseconds (rmp #451), where version 2 had a form for months and one
+//! for seconds. The decoder of version 3 reads those two forms too and the
+//! index keys are the same, so the step converts no page: a stored value
+//! keeps its components, and a day that version 2 stored as 86 400 seconds
+//! stays seconds, as in Neo4j, whose store migrations never change a value
+//! (user decision of 2026-12-22). The version number keeps a crate that
+//! knows only version 2 from opening records it cannot read.
+//!
+//! There is no migration from format version 1 (TS-28, FR-OPS-004; user
+//! decision of 2026-12-10), so a version-1 database fails with
+//! [`Error::MigrationPath`] naming no crate version, and nothing changes.
+//! Tests define the test-only format 0 and its step to the current format
+//! ([`Formats`]).
 
 use std::io;
 use std::path::Path;
@@ -92,11 +102,16 @@ impl Formats {
     }
 }
 
-/// The formats of this crate: version 2, written by this crate version,
-/// with no step from version 1.
+/// The formats of this crate: version 3, written by this crate version,
+/// with a step from version 2. No crate version is named for version 2:
+/// none migrates version 1 to it.
 pub(crate) const FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
-    steps: &[],
+    steps: &[Step {
+        from: 2,
+        verify: crate::storage::page::verify,
+        convert: |_, _| {},
+    }],
     crate_versions: &[(FORMAT_VERSION, env!("CARGO_PKG_VERSION"))],
 };
 
@@ -193,7 +208,9 @@ pub(crate) fn migrate_with(
     // Step 2.
     if !c.clean_shutdown {
         return Err(Error::NotCleanlyClosed {
-            crate_version: formats.crate_version(found).unwrap_or("that wrote it"),
+            crate_version: formats
+                .crate_version(found)
+                .unwrap_or("of the version that wrote it"),
         });
     }
     // Step 3. Files left by an interrupted migration, or of any other

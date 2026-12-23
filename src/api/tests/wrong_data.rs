@@ -195,10 +195,10 @@ lpg_test! {
             (r#"RETURN DATE({"year": 2021, "month": 2, "day": 29}) AS x"#, &[], "22G06"),
             (r#"RETURN DATE({"year": 2020, "month": 1, "day": 1, "hour": 1}) AS x"#, &[], "22G05"),
             (r#"RETURN DATE({"year": 2020, "foo": 1}) AS x"#, &[], "22G05"),
-            (r#"RETURN DURATION({"years": 1, "days": 1}) AS x"#, &[], "22G07"),
+            (r#"RETURN DURATION({"years": 1, "day": 1}) AS x"#, &[], "22G07"),
+            (r#"RETURN DURATION({"years": NULL}) AS x"#, &[], "22G07"),
             ("RETURN DATE '9999-12-31' + DURATION 'P1D' AS x", &[], "22008"),
             (r#"RETURN DURATION({"days": 9223372036854775807}) AS x"#, &[], "22015"),
-            ("RETURN DATE '2020-01-01' + DURATION 'PT1H' AS x", &[], "22G14"),
             (
                 "RETURN DURATION_BETWEEN(DATE '2020-01-01', LOCAL_TIME('10:00')) AS x",
                 &[],

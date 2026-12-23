@@ -43,7 +43,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
-use crate::types::{DayToSecond, Group, Value, limits, total_cmp};
+use crate::types::{Group, Value, limits, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
@@ -402,8 +402,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::LocalDateTime(_) => "LOCAL DATETIME",
         Value::ZonedTime(_) => "ZONED TIME",
         Value::ZonedDateTime(_) => "ZONED DATETIME",
-        Value::YearToMonth(_) => "DURATION(YEAR TO MONTH)",
-        Value::DayToSecond(_) => "DURATION(DAY TO SECOND)",
+        Value::Duration(_) => "DURATION",
         Value::String(_) => "STRING",
         Value::Bytes(_) => "BYTES",
         Value::List(_) => "LIST",
@@ -533,8 +532,9 @@ fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     }
     match (a, b) {
         (Value::Float(x), _) | (_, Value::Float(x)) if x.is_nan() => Some(None),
-        (Value::YearToMonth(_), Value::DayToSecond(_))
-        | (Value::DayToSecond(_), Value::YearToMonth(_)) => None,
+        // Two durations have no order, unless they are equal: a month has
+        // no fixed length (rmp #451).
+        (Value::Duration(x), Value::Duration(y)) => (x == y).then_some(Some(Ordering::Equal)),
         _ => match a.group() {
             Group::Number
             | Group::String
@@ -544,8 +544,7 @@ fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
             | Group::LocalTime
             | Group::LocalDateTime
             | Group::ZonedTime
-            | Group::ZonedDateTime
-            | Group::Duration => Some(Some(total_cmp(a, b))),
+            | Group::ZonedDateTime => Some(Some(total_cmp(a, b))),
             Group::List => match (a, b) {
                 (Value::List(x), Value::List(y)) => list_order(x, y),
                 _ => None,
@@ -560,6 +559,10 @@ pub(crate) fn compare(op: CmpOp, a: &Value, b: &Value) -> Value {
     let t = match op {
         CmpOp::Eq => equals(a, b),
         CmpOp::Ne => equals(a, b).map(|e| !e),
+        // UNKNOWN for equal durations too, as openCypher and Neo4j have it.
+        CmpOp::Lt | CmpOp::Gt if a.group() == Group::Duration && b.group() == Group::Duration => {
+            None
+        }
         _ => order(a, b).map(|o| {
             o.is_some_and(|o| match op {
                 CmpOp::Lt => o == Ordering::Less,
@@ -652,24 +655,12 @@ pub(crate) fn negate(v: &Value) -> Result<Value, Error> {
             .map(Value::Int)
             .ok_or_else(|| out_of_range("the negation of the INT64 minimum")),
         Value::Float(f) => Ok(Value::Float(-f)),
-        Value::YearToMonth(m) => m
-            .checked_neg()
-            .map(Value::YearToMonth)
-            .ok_or_else(|| Error::new(codes::C22015, "interval field overflow")),
-        Value::DayToSecond(d) => negate_d2s(*d).map(Value::DayToSecond),
+        Value::Duration(d) => functions::duration(d.checked_neg()),
         other => Err(invalid_type(&format!(
             "unary minus of {}",
             type_name(other)
         ))),
     }
-}
-
-/// The negation of a day-to-second duration.
-pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
-    d.seconds
-        .checked_neg()
-        .and_then(|s| DayToSecond::new(s, -i64::from(d.nanos)))
-        .ok_or_else(|| Error::new(codes::C22015, "interval field overflow"))
 }
 
 /// `a || b` of character strings (IW017; IL009: longer than 2³² − 1 bytes
@@ -897,11 +888,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Neg(x) => negate(&eval(x, row, env)?)?,
         Expr::Pos(x) => match eval(x, row, env)? {
-            v @ (Value::Null
-            | Value::Int(_)
-            | Value::Float(_)
-            | Value::YearToMonth(_)
-            | Value::DayToSecond(_)) => v,
+            v @ (Value::Null | Value::Int(_) | Value::Float(_) | Value::Duration(_)) => v,
             other => {
                 return Err(invalid_type(&format!(
                     "unary plus of {}",

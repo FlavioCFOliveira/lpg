@@ -1,7 +1,7 @@
 ---
 title: Operations
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-22
 related:
   - storage.md
   - transactions-and-recovery.md
@@ -112,7 +112,7 @@ related:
     | DATE, LOCAL TIME, ZONED TIME, LOCAL DATETIME, ZONED DATETIME, uniform | `date`, `localtime`, `time`, `localdatetime`, `datetime` column | tagged object | `attr.type="string"` + lpg type attribute |
     | point, uniform | `point` column; `lpg:POINT` column if any value has a NaN or infinite coordinate | tagged object | `attr.type="string"` + lpg type attribute |
     | list of one of the above, uniform | `<type>[]` column; `lpg:LIST<POINT>` column for a list of points if any element has a NaN or infinite coordinate | JSON array | `attr.type="string"` + lpg type attribute |
-    | any other type (both duration kinds, byte string, record, nested list, other numerics, node, edge, path) | `lpg:<type name>` column | tagged object | `attr.type="string"` + lpg type attribute |
+    | any other type (duration, byte string, record, nested list, other numerics, node, edge, path) | `lpg:<type name>` column | tagged object | `attr.type="string"` + lpg type attribute |
     | any value of a mixed property or column, or a string column that holds an empty string | `lpg:annotated` column; each value written as `<type name>:<lexical form>` | each value by its own row above | `attr.type="string"`, lpg type attribute on each `<data>` element |
 
     - A tagged object has exactly the two keys `"$lpg_type"`, the type name, and `"$value"`, a JSON string holding the lexical form. Every JSON object in a property or value position is read as a tagged object.
@@ -248,7 +248,10 @@ The database keeps every version that the snapshot of an open transaction may st
 - **Decision**:
   - **Version.** One `u32` format version, stored in each `CONTROL` slot and in page 0 of `data-<g>` ([TS-05](storage.md#ts-05-files-and-pages)). The `CONTROL` slot layout is the same in every format version, so any crate version can read it.
   - **At open.** An older version fails with "migration required". A newer version fails without writing anything.
-  - **Format version 2** is the current version (FR-OPS-004; user decision 2026-12-10, sprint 8 DECISION comment 89; design task T2, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)). It adds, under one version:
+  - **Format version 3** is the current version (rmp #451; user decision of 2026-12-22). It adds one record form, that of a duration with four components: tag 17, class 1, then the months, days and seconds as zigzag varints and the nanoseconds as a varint. The two forms of version 2, tag 16 class 0 (months) and tag 17 class 0 (seconds and nanoseconds), are read and no longer written ([TS-21](values-and-types.md#ts-21-values-and-types)). The index keys are unchanged: they always held the four components.
+    - **Migration from version 2** converts no page; it checks each page, copies it and writes the new version (steps 1 to 6). Every stored value keeps its components: a day that version 2 stored as 86 400 seconds stays seconds, since the record does not tell it from `PT24H`. Neo4j's store migrations do not change a value either.
+    - A native dump of format version 2 is imported; a backup of version 2 must be restored with the crate version that wrote it and then migrated, as for every older version.
+  - **Format version 2** was the format from sprint 8 on (FR-OPS-004; user decision 2026-12-10, sprint 8 DECISION comment 89; design task T2, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)). It adds, under one version:
     - version entries and tag bit 3 ([TS-06](storage.md#ts-06-graph-layout));
     - stamped base keys of at most 1 000 bytes and escaped catalog names ([TS-05](storage.md#ts-05-files-and-pages) Key size, [TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics));
     - the free-list trunk with `max_batch`, and the tail trunk and free page count in page 0 ([TS-05](storage.md#ts-05-files-and-pages) Free space);

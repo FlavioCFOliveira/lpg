@@ -1,7 +1,7 @@
 ---
 title: Bolt
 status: draft
-last-reviewed: 2026-10-02
+last-reviewed: 2026-12-22
 related:
   - interfaces.md
   - values-and-types.md
@@ -34,6 +34,7 @@ related:
   - **ROUTE.** A routing table with the application's advertised address in the `ROUTE`, `READ` and `WRITE` roles, `ttl` 300.
   - **Values.**
     - Nodes and relationships carry `element_id` as the identifier's decimal text and `id` as its integer ([TS-07](storage.md#ts-07-element-identifiers)).
+    - A duration is the structure `Duration` (tag byte `45`, four fields): months, days, seconds and nanoseconds, each an integer. They are the components of [TS-21](values-and-types.md#ts-21-values-and-types), so no duration is converted (D-SS).
     - Values are never converted with loss. A value without a PackStream representation is sent as `UnsupportedType` on 6.0 and later, and fails with an error on earlier versions.
   - **Client endpoint.** Connect and authenticate, auto-commit queries, explicit transactions, incremental `PULL`, and bookmarks. It never retries.
 - **Satisfies**: FR-BOLT-001 to FR-BOLT-021, BR-BOLT-001, ABS-001, FR-API-003, FR-API-008, FR-TX-004, BR-TX-001, NFR-VER-003, NFR-VER-005.

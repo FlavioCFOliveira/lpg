@@ -501,6 +501,7 @@ fn prop_type(t: &ast::ValueType) -> Result<PropType, Error> {
                 ast::TemporalKind::LocalTime => PropType::LocalTime,
                 ast::TemporalKind::DurationYearToMonth => PropType::YearToMonth,
                 ast::TemporalKind::DurationDayToSecond => PropType::DayToSecond,
+                ast::TemporalKind::Duration => PropType::Duration,
             }
         }
         V::AnyGraph { .. } | V::Graph { .. } => return Err(unsupported("GV60")),

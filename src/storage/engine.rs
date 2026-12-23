@@ -63,11 +63,12 @@ use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
 use crate::tx::status::{Reason, Status};
 
-/// The on-disk format version this crate reads and writes (TS-28). Format
-/// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
-/// version 1: open refuses version 1 with [`Error::MigrationRequired`]
-/// before it writes anything.
-pub(crate) const FORMAT_VERSION: u32 = 2;
+/// The on-disk format version this crate reads and writes (TS-28). Version
+/// 3 writes a duration as its four components (rmp #451); `migrate` takes
+/// a version-2 database to it. Version 2 (rmp #75) has no migration from
+/// version 1. Open refuses an older version with
+/// [`Error::MigrationRequired`] before it writes anything.
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";

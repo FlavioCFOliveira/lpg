@@ -50,6 +50,8 @@ pub(crate) mod asserting;
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
 #[cfg(test)]
+mod duration_tests;
+#[cfg(test)]
 mod element_cache_tests;
 #[cfg(test)]
 mod flight_tests;
@@ -222,7 +224,7 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
                 .sum::<usize>()
         }
         Value::Path(p) => 16 + 8 * p.len(),
-        Value::Point(_) => 32,
+        Value::Duration(_) | Value::Point(_) => 32,
         Value::ZonedDateTime(_) => 96,
         _ => 0,
     }

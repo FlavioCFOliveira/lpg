@@ -167,7 +167,7 @@ impl PropertyType {
             Value::LocalDateTime(_) => PropertyType::LocalDateTime,
             Value::ZonedTime(_) => PropertyType::ZonedTime,
             Value::ZonedDateTime(_) => PropertyType::ZonedDateTime,
-            Value::YearToMonth(_) | Value::DayToSecond(_) => PropertyType::Duration,
+            Value::Duration(_) => PropertyType::Duration,
             Value::Point(_) => PropertyType::Point,
             Value::Bytes(_) => PropertyType::Bytes,
             _ => return None,

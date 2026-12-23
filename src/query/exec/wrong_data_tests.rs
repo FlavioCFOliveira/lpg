@@ -9,9 +9,10 @@ use crate::storage::engine::Engine;
 use crate::sync::Arc;
 use crate::tx::Isolation;
 use crate::tx::tests::db;
+use crate::types::Value;
+use crate::types::duration::tests::dur;
 use crate::types::lexical::{NoContents, annotated};
 use crate::types::spatial::{Point, Srid};
-use crate::types::{DayToSecond, Value};
 
 fn params(v: Value) -> Params {
     Params::from([("p".to_string(), v)])
@@ -75,7 +76,7 @@ fn a_temporal_text_is_the_same_value_in_a_literal_and_in_a_function() {
                 ("LOCAL_DATETIME", "LOCAL DATETIME:"),
                 ("ZONED_DATETIME", "ZONED DATETIME:"),
             ],
-            _ => &[("DURATION", "DURATION(")],
+            _ => &[("DURATION", "DURATION:")],
         };
         for (f, kind) in functions {
             let expected = expected.clone().and_then(|v| {
@@ -178,8 +179,8 @@ fn a_condition_that_is_not_a_truth_value_is_refused() {
         (Value::string("true"), None),
         (Value::Bytes(Arc::from(&b"\x01"[..])), None),
         (Value::Date(jiff::civil::date(2020, 1, 1)), None),
-        (Value::YearToMonth(1), None),
-        (Value::DayToSecond(DayToSecond::new(1, 0).unwrap()), None),
+        (dur(1, 0, 0, 0), None),
+        (dur(0, 0, 1, 0), None),
         (
             Value::Point(Box::new(
                 Point::new(Srid::Cartesian2D, &[1.0, 2.0]).unwrap(),
@@ -666,23 +667,19 @@ fn a_local_and_a_zoned_time_have_no_difference() {
         "ZONED_DATETIME('2020-01-01T10:00+01:00')",
     );
     for (a, b) in [(lt, zt), (zt, lt), (ld, zd), (zd, ld)] {
-        for q in ["", " YEAR TO MONTH"] {
+        for q in ["", " YEAR TO MONTH", " DAY TO SECOND"] {
             let text = format!("DURATION_BETWEEN({a}, {b}){q}");
             assert_eq!(value(&e, &text), Err("22G14".into()), "{text}");
         }
     }
     for (a, b, want) in [
-        (lt, "LOCAL_TIME('12:30')", "P0DT2H30M0S"),
-        (zt, "ZONED_TIME('10:00+00:00')", "P0DT1H0M0S"),
-        ("ZONED_TIME('10:00+00:00')", zt, "-P0DT1H0M0S"),
-        (ld, "DATE('2020-01-01')", "-P0DT10H0M0S"),
+        (lt, "LOCAL_TIME('12:30')", "PT2H30M"),
+        (zt, "ZONED_TIME('10:00+00:00')", "PT1H"),
+        ("ZONED_TIME('10:00+00:00')", zt, "PT-1H"),
+        (ld, "DATE('2020-01-01')", "PT-10H"),
     ] {
         let text = format!("DURATION_BETWEEN({a}, {b})");
-        assert_eq!(
-            value(&e, &text),
-            Ok(format!("DURATION(DAY TO SECOND):{want}")),
-            "{text}"
-        );
+        assert_eq!(value(&e, &text), Ok(format!("DURATION:{want}")), "{text}");
     }
 }
 

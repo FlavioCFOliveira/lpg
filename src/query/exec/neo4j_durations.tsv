@@ -1,0 +1,814 @@
+# Durations as Neo4j 2026.09.0 (community, Cypher 25) computes them, for the test
+# in duration_tests.rs (rmp #451). Observed output of the released server, recorded on
+# 2026-12-22; no Neo4j code. An extract of 4 349 results: for each operation,
+# every operand and every shape of result at least once, every edge case.
+# Each line: a Cypher expression, a tab, its toString(), `!` for an error.
+duration('P1M') / 2	P15DT5H14M33S
+duration('P1M') * 2	P2M
+duration('P5M') / 2	P2M15DT5H14M33S
+duration('P5M') / 3	P1M20DT6H59M24S
+duration('P5M') * -2	P-10M
+duration('P1M1D') * 2.0	P2M2D
+duration('P1M1D') / 1	P1M1D
+duration('P1M1D') / -1	P-1M-1D
+duration('P7M3D') * -2	P-1Y-2M-6D
+duration('P7M3D') / 7	P1MT10H17M8.571428571S
+duration('-P1M') / 7	P-4DT-8H-21M-17.999999999S
+duration('-P1M') / 0.5	P-2M
+duration('-P1M') * 0.5	P-15DT-5H-14M-33S
+duration('P1M-1D') * 2	P2M-2D
+duration('P1M-1D') / 1	P1M-1D
+duration('-P5M') / 1.5	P-3M-10DT-3H-29M-42S
+duration('-P5M') * 1.5	P-7M-15DT-5H-14M-33S
+duration('P1D') * 3	P3D
+duration('P1D') / 7	PT3H25M42.857142857S
+duration('P1D') / 1	P1D
+duration('P1D') / -1	P-1D
+duration('PT1S') * 1.5	PT1.5S
+duration('PT1S') * 1	PT1S
+duration('PT1S') / -1	PT-1S
+duration('PT24H') * -2	PT-48H
+duration('PT24H') / 2.0	PT12H
+duration('PT24H') / 1	PT24H
+duration('PT24H') / -1	PT-24H
+duration('PT24H') * 1000	PT24000H
+duration('P1Y') * 2	P2Y
+duration('P1Y') / 1	P1Y
+duration('P1DT1H') * 2	P2DT2H
+duration('P1DT1H') / -1	P-1DT-1H
+duration('P1DT1H') * 1000	P1000DT1000H
+duration('P31D') / 7	P4DT10H17M8.571428571S
+duration('P31D') * -1	P-31D
+duration('P1Y2M3DT4H5M6.789S') * 2	P2Y4M6DT8H10M13.578S
+duration('P1Y2M3DT4H5M6.789S') / -2	P-7M-1DT-14H-2M-33.3945S
+duration('P1Y2M3DT4H5M6.789S') * -2	P-2Y-4M-6DT-8H-10M-13.578S
+duration('P1Y2M3DT4H5M6.789S') * 7	P8Y2M21DT28H35M47.523S
+duration('P1Y2M3DT4H5M6.789S') * 1000	P1166Y8M3000DT4085H13M9S
+duration('-PT0.5S') / 2	PT-0.25S
+duration('-PT0.5S') * 2	PT-1S
+duration('-PT0.5S') * 3	PT-1.5S
+duration('P0D') / -2	PT0S
+duration('P0D') * 7	PT0S
+duration('PT0.000000001S') * 2	PT0.000000002S
+duration('PT0.000000001S') / 1	PT0.000000001S
+duration('P100Y') * 2	P200Y
+duration('P100Y') / 1000	P1M6DT2H5M49.199999999S
+duration('P1M-31D') * -2	P-2M62D
+duration('P1M-31D') * 1.5	P1M-31DT-6H-45M-26.999999999S
+duration('P1M-31D') / -1	P-1M31D
+duration('P1M') / 0	!
+duration('P1M') * 0	PT0S
+duration('P1M') / 0.0	!
+duration('P1M') * 0.0	PT0S
+duration('P1M') / -0.0	!
+duration('P1M') * -0.0	PT0S
+duration('P1M') / null	null
+duration('P1M') * null	null
+duration('P1M') / 9223372036854775807	PT0S
+duration('P1M') * 9223372036854775807	!
+duration('P1M') / 1e300	PT0S
+duration('P1M') * 1e300	!
+duration('P1M') / 1e-300	!
+duration('P1M') * 1e-300	PT0S
+duration('P1D') / 0	!
+duration('P1D') * 0	PT0S
+duration('P1D') / 0.0	PT0S
+duration('P1D') * 0.0	PT0S
+duration('P1D') / -0.0	PT0S
+duration('P1D') * -0.0	PT0S
+duration('P1D') / null	null
+duration('P1D') * null	null
+duration('P1D') / 9223372036854775807	PT0S
+duration('P1D') * 9223372036854775807	!
+duration('P1D') / 1e300	PT0S
+duration('P1D') * 1e300	!
+duration('P1D') / 1e-300	!
+duration('P1D') * 1e-300	PT0S
+duration('PT1S') / 0	!
+duration('PT1S') * 0	PT0S
+duration('PT1S') / 0.0	PT0S
+duration('PT1S') * 0.0	PT0S
+duration('PT1S') / -0.0	PT0S
+duration('PT1S') * -0.0	PT0S
+duration('PT1S') / null	null
+duration('PT1S') * null	null
+duration('PT1S') / 9223372036854775807	PT0S
+duration('PT1S') * 9223372036854775807	PT2562047788015215H30M7S
+duration('PT1S') / 1e300	PT0S
+duration('PT1S') * 1e300	!
+duration('PT1S') / 1e-300	!
+duration('PT1S') * 1e-300	PT0S
+3 * duration('P1M2DT3S')	P3M6DT9S
+0.5 * duration('P1M2DT3S')	P16DT5H14M34.5S
+duration('P1M') / duration('P1D')	!
+duration('P1M') * duration('P1D')	!
+duration('P1M') + duration('P1M')	P2M
+duration('P1M') - duration('P1M')	PT0S
+duration('P1M') - duration('P1D')	P1M-1D
+duration('P1M') + duration('PT24H')	P1MT24H
+duration('P1M') - duration('PT24H')	P1MT-24H
+duration('P1M') - duration('P1M1D')	P-1D
+duration('P1M') + duration('-P1M')	PT0S
+duration('P1M') - duration('-P1M')	P2M
+duration('P1M') - duration('P1DT1H')	P1M-1DT-1H
+duration('P1M') + duration('PT0.5S')	P1MT0.5S
+duration('P1M') - duration('PT0.5S')	P1MT-0.5S
+duration('P1M') + duration('-PT0.7S')	P1MT-0.7S
+duration('P1M') - duration('-PT0.7S')	P1MT0.7S
+duration('P1D') + duration('P1M')	P1M1D
+duration('P1D') - duration('P1M')	P-1M1D
+duration('P1D') + duration('P1D')	P2D
+duration('P1D') + duration('PT24H')	P1DT24H
+duration('P1D') - duration('PT24H')	P1DT-24H
+duration('P1D') + duration('-P1M')	P-1M1D
+duration('P1D') - duration('-P1M')	P1M1D
+duration('P1D') - duration('P1DT1H')	PT-1H
+duration('P1D') + duration('PT0.5S')	P1DT0.5S
+duration('P1D') - duration('PT0.5S')	P1DT-0.5S
+duration('P1D') + duration('-PT0.7S')	P1DT-0.7S
+duration('P1D') - duration('-PT0.7S')	P1DT0.7S
+duration('PT24H') - duration('P1M')	P-1MT24H
+duration('PT24H') - duration('P1D')	P-1DT24H
+duration('PT24H') + duration('PT24H')	PT48H
+duration('PT24H') + duration('P1M1D')	P1M1DT24H
+duration('PT24H') - duration('P1M1D')	P-1M-1DT24H
+duration('PT24H') + duration('-P1M')	P-1MT24H
+duration('PT24H') - duration('-P1M')	P1MT24H
+duration('PT24H') - duration('P1DT1H')	P-1DT23H
+duration('PT24H') + duration('PT0.5S')	PT24H0.5S
+duration('PT24H') - duration('PT0.5S')	PT23H59M59.5S
+duration('PT24H') + duration('-PT0.7S')	PT23H59M59.3S
+duration('PT24H') - duration('-PT0.7S')	PT24H0.7S
+duration('PT24H') - duration('P1Y2M10DT2H30M')	P-1Y-2M-10DT21H30M
+duration('P1M1D') - duration('P1M')	P1D
+duration('P1M1D') - duration('PT24H')	P1M1DT-24H
+duration('P1M1D') + duration('P1M1D')	P2M2D
+duration('P1M1D') - duration('P1DT1H')	P1MT-1H
+duration('P1M1D') + duration('PT0.5S')	P1M1DT0.5S
+duration('P1M1D') - duration('PT0.5S')	P1M1DT-0.5S
+duration('P1M1D') + duration('-PT0.7S')	P1M1DT-0.7S
+duration('P1M1D') - duration('-PT0.7S')	P1M1DT0.7S
+duration('-P1M') - duration('P1M')	P-2M
+duration('-P1M') - duration('P1D')	P-1M-1D
+duration('-P1M') - duration('PT24H')	P-1MT-24H
+duration('-P1M') + duration('-P1M')	P-2M
+duration('-P1M') + duration('P1DT1H')	P-1M1DT1H
+duration('-P1M') - duration('P1DT1H')	P-1M-1DT-1H
+duration('-P1M') + duration('PT0.5S')	P-1MT0.5S
+duration('-P1M') - duration('PT0.5S')	P-1MT-0.5S
+duration('-P1M') + duration('-PT0.7S')	P-1MT-0.7S
+duration('P1DT1H') - duration('P1M')	P-1M1DT1H
+duration('P1DT1H') - duration('P1D')	PT1H
+duration('P1DT1H') - duration('PT24H')	P1DT-23H
+duration('P1DT1H') - duration('P1M1D')	P-1MT1H
+duration('P1DT1H') - duration('-P1M')	P1M1DT1H
+duration('P1DT1H') + duration('P1DT1H')	P2DT2H
+duration('P1DT1H') + duration('PT0.5S')	P1DT1H0.5S
+duration('P1DT1H') - duration('PT0.5S')	P1DT59M59.5S
+duration('PT0.5S') - duration('P1M')	P-1MT0.5S
+duration('PT0.5S') - duration('P1D')	P-1DT0.5S
+duration('PT0.5S') - duration('PT24H')	PT-23H-59M-59.5S
+duration('PT0.5S') - duration('P1M1D')	P-1M-1DT0.5S
+duration('PT0.5S') - duration('P1DT1H')	P-1DT-59M-59.5S
+duration('PT0.5S') + duration('PT0.5S')	PT1S
+duration('PT0.5S') + duration('P1Y2M10DT2H30M')	P1Y2M10DT2H30M0.5S
+duration('-PT0.7S') - duration('PT0.5S')	PT-1.2S
+duration('-PT0.7S') + duration('-PT0.7S')	PT-1.4S
+duration('-PT0.7S') - duration('P1Y2M10DT2H30M')	P-1Y-2M-10DT-2H-30M-0.7S
+duration('P1Y2M10DT2H30M') - duration('PT24H')	P1Y2M10DT-21H-30M
+duration('P1Y2M10DT2H30M') - duration('-PT0.7S')	P1Y2M10DT2H30M0.7S
+duration('P1Y2M10DT2H30M') + duration('P1Y2M10DT2H30M')	P2Y4M20DT5H
+duration('P1M') <= duration('P1M')	true
+duration('P1M') >= duration('P1M')	true
+duration('P1M') = duration('P0D')	false
+duration('PT24H') <= duration('P1M1D')	null
+duration('PT24H') = duration('PT86400S')	true
+duration('P30D') < duration('P1Y')	null
+duration('PT0S') = duration('P0D')	true
+duration('PT0S') > duration('P12M')	null
+duration('P0D') = duration('PT0S')	true
+duration('P12M') = duration('P1Y')	true
+duration('P1Y') = duration('P12M')	true
+duration('-P1D') <> duration('PT1H')	true
+duration('PT86400S') = duration('PT24H')	true
+duration('PT86400S') >= duration('PT60M')	null
+duration('P7D') = duration('P1W')	true
+duration('P1W') = duration('P7D')	true
+duration('PT60M') = duration('PT1H')	true
+duration('PT1H') = duration('PT60M')	true
+duration('P30DT10H29M46S') <> duration('P30DT10H29M46S')	false
+[duration('P1D')] = [duration('P2D')]	false
+[duration('P1D'), 1] = [duration('P1D'), 2]	false
+[duration('P1D')] < [duration('P2D')]	null
+[duration('P1D'), 1] < [duration('P1D'), 2]	true
+[duration('P1D')] <= [duration('P2D')]	null
+[duration('P1D'), 1] <= [duration('P1D'), 2]	true
+[duration('P1D')] > [duration('P2D')]	null
+[duration('P1D'), 1] > [duration('P1D'), 2]	false
+[duration('P1D')] >= [duration('P2D')]	null
+[duration('P1D'), 1] >= [duration('P1D'), 2]	false
+duration('P1M')	P1M
+duration('P14M')	P1Y2M
+duration('P1Y')	P1Y
+duration('P365D')	P365D
+duration('P1W')	P7D
+duration('PT24H')	PT24H
+duration('PT36H')	PT36H
+duration('P1DT24H')	P1DT24H
+duration('PT61M')	PT1H1M
+duration('PT3661S')	PT1H1M1S
+duration('-P1Y2M')	P-1Y-2M
+duration('P1Y-2M')	P10M
+duration('-P1DT2H')	P-1DT-2H
+duration('PT1.5S')	PT1.5S
+duration('-PT1.5S')	PT-1.5S
+duration('PT-0.5S')	PT-0.5S
+duration('PT1M-0.5S')	PT59.5S
+duration('PT-1M0.5S')	PT-59.5S
+duration('PT-1H')	PT-1H
+duration('PT-3600.25S')	PT-1H-0.25S
+duration('PT0S')	PT0S
+duration('P0M')	PT0S
+duration('P1M-1D')	P1M-1D
+duration('P-1M1D')	P-1M1D
+duration('PT0.1S')	PT0.1S
+duration('PT0.123456789S')	PT0.123456789S
+duration('PT-61.000000001S')	PT-1M-1.000000001S
+duration('P-13M')	P-1Y-1M
+duration('PT-60S')	PT-1M
+duration('PT-60.5S')	PT-1M-0.5S
+duration('PT-1H-0.000000001S')	PT-1H-0.000000001S
+duration('P')	!
+duration('PT')	!
+duration('')	!
+duration('p1d')	P1D
+duration('pt1h')	PT1H
+duration('P1.5Y')	P1Y6M
+duration('P0.75M')	P22DT19H51M49.5S
+duration('P1.5M')	P1M15DT5H14M33S
+duration('P2.5W')	P17DT12H
+duration('P1.5D')	P1DT12H
+duration('P5M1.5D')	P5M1DT12H
+duration('PT1.5H')	PT1H30M
+duration('PT0.75M')	PT45S
+duration('PT1.5M')	PT1M30S
+duration('PT1,5S')	PT1.5S
+duration('P1,5D')	P1DT12H
+duration('PT1.5H1M')	!
+duration('P1.5M1D')	!
+duration('P1Y1.5M')	P1Y1M15DT5H14M33S
+duration('PT1H0.5M')	PT1H30S
+duration('P1M1W1D')	P1M8D
+duration('P1D1W')	!
+duration('P+1D')	P1D
+duration('-P-1D')	P1D
+duration('+P1D')	P1D
+duration('P1DT')	!
+duration('P1S')	!
+duration('PT1D')	!
+duration('PT.5S')	!
+duration('PT1.S')	!
+duration('PT0.1234567891S')	!
+duration('P2012-02-02T14:37:21.545')	P2012Y2M2DT14H37M21.545S
+duration('P2012-02-02')	P2012Y2M2D
+duration('P20120202')	P2012Y2M2D
+duration('P20120202T143721')	P2012Y2M2DT14H37M21S
+duration('P0001-13-01')	!
+duration('P0001-01-32')	!
+duration('P2012-02-02T25:00')	!
+duration('P1Y1D')	P1Y1D
+duration('P1Y1M1DT1H1M1S')	P1Y1M1DT1H1M1S
+duration(' P1D')	!
+duration('P1D ')	!
+duration('P-1Y-1M')	P-1Y-1M
+duration('PT-1.5S')	PT-1.5S
+duration('P9223372036854775807D')	!
+duration('P106751991167300D')	P106751991167300D
+duration('P106751991167301D')	!
+duration('P3507324295523M')	P292277024626Y11M
+duration('P3507324295524M')	!
+duration('PT9223372036854775807S')	PT2562047788015215H30M7S
+duration('PT9223372036854775808S')	!
+duration('PT9223372036854775807.999999999S')	PT2562047788015215H30M7.999999999S
+duration('PT-9223372036854775808S')	PT-2562047788015215H-30M-8S
+duration('-PT-9223372036854775808S')	PT-2562047788015215H-30M-8S
+duration('PT9223372036854775807H')	!
+duration('PT2562047788015216H')	!
+duration('P1000000000000M106751991167300D')	!
+duration('PT153722867280912931M')	!
+duration('P292277024627Y')	!
+duration('P9223372036854775807Y')	!
+duration('P106751991167300DT23H')	!
+duration('PT4H-30M')	PT3H30M
+duration('P-0.5M')	P-15DT-5H-14M-33S
+duration('P-1.5D')	P-1DT-12H
+duration('-P1.5M')	P-1M-15DT-5H-14M-33S
+duration('-P1.5D')	P-1DT-12H
+duration('PT-1.5H')	PT-1H-30M
+duration('P1Y0.5D')	P1YT12H
+duration('PT0.0000000001S')	!
+duration('P1.0M')	P1M
+duration('P1.0D')	P1D
+duration({days: 1})	P1D
+duration({years: 1, months: 1, weeks: 1, days: 1, hours: 1, minutes: 1, seconds: 1, milliseconds: 1, microseconds: 1, nanoseconds: 1})	P1Y1M8DT1H1M1.001001001S
+duration({months: 0.75})	P22DT19H51M49.5S
+duration({months: 5, days: 1.5})	P5M1DT12H
+duration({days: 1.5})	P1DT12H
+duration({hours: 1.5})	PT1H30M
+duration({weeks: 2.5})	P17DT12H
+duration({years: 1.5, days: 1})	P1Y6M1D
+duration({seconds: 1.5, nanoseconds: 1})	PT1.500000001S
+duration({seconds: -1, nanoseconds: 1})	PT-0.999999999S
+duration({nanoseconds: -1})	PT-0.000000001S
+duration({})	!
+duration({days: null})	!
+duration({days: null, months: 1})	P1M
+duration({days: 'a'})	!
+duration({quarters: 1})	!
+duration({DAYS: 1})	P1D
+duration({days: 1, DAYS: 2})	P1D
+duration({years: 12, months: 5, days: 14, hours: 16, minutes: 12, seconds: 70})	P12Y5M14DT16H13M10S
+duration({hours: 9223372036854775807})	PT-1H
+duration({months: 9223372036854775807})	!
+duration({years: 9223372036854775807})	P-1Y
+duration({seconds: 1, milliseconds: 1500})	PT2.5S
+duration({milliseconds: 9223372036854775807})	PT-0.001S
+duration({minutes: 1.5, seconds: 1})	PT1M31S
+duration('P1Y5M10DT25H61M61.123456789S').weeks	1
+duration('-P1Y5M10DT25H61M61.123456789S').years	-1
+duration('-P1Y5M10DT25H61M61.123456789S').quarters	-5
+duration('-P1Y5M10DT25H61M61.123456789S').months	-17
+duration('-P1Y5M10DT25H61M61.123456789S').weeks	-1
+duration('-P1Y5M10DT25H61M61.123456789S').days	-10
+duration('-P1Y5M10DT25H61M61.123456789S').hours	-26
+duration('-P1Y5M10DT25H61M61.123456789S').minutes	-1562
+duration('-P1Y5M10DT25H61M61.123456789S').quartersOfYear	-1
+duration('-P1Y5M10DT25H61M61.123456789S').monthsOfQuarter	-2
+duration('-P1Y5M10DT25H61M61.123456789S').monthsOfYear	-5
+duration('-P1Y5M10DT25H61M61.123456789S').daysOfWeek	-3
+duration('-P1Y5M10DT25H61M61.123456789S').minutesOfHour	-2
+duration('PT-0.5S').seconds	-1
+duration('PT-0.5S').milliseconds	-500
+duration('PT-0.5S').microseconds	-500000
+duration('PT-0.5S').nanoseconds	-500000000
+duration('PT-0.5S').secondsOfMinute	-1
+duration('PT-0.5S').hour	!
+duration('P400M').days	0
+duration('PT9223372036854775807S').milliseconds	-1000
+duration('PT9223372036854775807S').years	0
+duration('P1M').quarters	0
+duration('P1M').months	1
+duration('P1M').hours	0
+duration('P1M').minutes	0
+duration('P1M').seconds	0
+duration('P1M').milliseconds	0
+duration('P1M').microseconds	0
+duration('P1M').nanoseconds	0
+duration('P1M').quartersOfYear	0
+duration('P1M').monthsOfQuarter	1
+duration('P1M').monthsOfYear	1
+duration('P1M').daysOfWeek	0
+duration('P1M').minutesOfHour	0
+duration('P1M').secondsOfMinute	0
+duration('P1M').millisecondsOfSecond	0
+duration('P1M').microsecondsOfSecond	0
+duration('P1M').nanosecondsOfSecond	0
+duration('P1M').day	!
+date('2020-01-31') - duration('P1M')	2019-12-31
+date('2020-01-31') + duration('PT24H')	2020-02-01
+date('2020-01-31') - duration('PT24H')	2020-01-30
+date('2020-01-31') + duration('P1M1D')	2020-03-01
+date('2020-01-31') - duration('P1M1D')	2019-12-30
+date('2020-01-31') + duration('P1M-1D')	2020-02-28
+date('2020-01-31') - duration('P1M-1D')	2020-01-01
+date('2020-01-31') + duration('P-1M1D')	2020-01-01
+date('2020-01-31') - duration('P-1M1D')	2020-02-28
+date('2020-01-31') + duration('PT25H')	2020-02-01
+date('2020-01-31') - duration('PT25H')	2020-01-30
+date('2020-01-31') + duration('PT36H')	2020-02-01
+date('2020-01-31') - duration('PT36H')	2020-01-30
+date('2020-01-31') + duration('P1DT24H')	2020-02-02
+date('2020-01-31') - duration('P1DT24H')	2020-01-29
+date('2020-01-31') + duration('PT0.7S')	2020-01-31
+date('2020-01-31') - duration('PT0.7S')	2020-01-31
+date('2020-01-31') + duration('-PT0.7S')	2020-01-31
+date('2020-01-31') - duration('-PT0.7S')	2020-01-31
+date('2020-01-31') + duration('PT-1H')	2020-01-31
+date('2020-01-31') - duration('PT-1H')	2020-01-31
+date('2020-01-31') + duration('P1Y1M1DT1H1M1.1S')	2021-03-01
+date('2020-01-31') - duration('P1Y1M1DT1H1M1.1S')	2018-12-30
+date('2020-01-31') + duration('P12M')	2021-01-31
+date('2020-01-31') - duration('P12M')	2019-01-31
+date('2020-01-31') + duration('P13M')	2021-02-28
+date('2020-01-31') - duration('P13M')	2018-12-31
+date('2020-01-31') + duration('P1M29DT3600S')	2020-03-29
+date('2020-01-31') - duration('P1M29DT3600S')	2019-12-02
+date('2020-01-31') + duration('PT23H59M59.999999999S')	2020-01-31
+date('2020-01-31') - duration('PT23H59M59.999999999S')	2020-01-31
+date('2020-01-31') + duration('PT-86400S')	2020-01-30
+date('2020-01-31') - duration('PT-86400S')	2020-02-01
+date('2020-01-31') + duration('PT-86400.5S')	2020-01-30
+date('2020-01-31') - duration('PT-86400.5S')	2020-02-01
+date('2020-01-31') + duration('PT-36H')	2020-01-30
+date('2020-01-31') - duration('PT-36H')	2020-02-01
+duration('P1M1D') + date('2020-01-31')	2020-03-01
+duration('P1M1D') - date('2020-01-31')	!
+date('2020-02-29') + duration('P1D')	2020-03-01
+date('2020-02-29') - duration('P1D')	2020-02-28
+duration('P1M1D') + date('2020-02-29')	2020-03-30
+duration('P1M1D') - date('2020-02-29')	!
+date('2020-03-31') + duration('P0D')	2020-03-31
+date('2020-03-31') - duration('P0D')	2020-03-31
+duration('P1M1D') + date('2020-03-31')	2020-05-01
+duration('P1M1D') - date('2020-03-31')	!
+date('0001-01-01') + duration('-P1M')	0000-12-01
+date('0001-01-01') - duration('-P1M')	0001-02-01
+duration('P1M1D') + date('0001-01-01')	0001-02-02
+duration('P1M1D') - date('0001-01-01')	!
+date('9999-12-31') + duration('-P1D')	9999-12-30
+date('9999-12-31') - duration('-P1D')	+10000-01-01
+duration('P1M1D') + date('9999-12-31')	+10000-02-01
+duration('P1M1D') - date('9999-12-31')	!
+localtime('23:00') + duration('P1M')	23:00:00
+localtime('23:00') - duration('P1M')	23:00:00
+localtime('23:00') + duration('PT24H')	23:00:00
+localtime('23:00') - duration('PT24H')	23:00:00
+localtime('23:00') + duration('P1M1D')	23:00:00
+localtime('23:00') - duration('P1M1D')	23:00:00
+localtime('23:00') + duration('P1M-1D')	23:00:00
+localtime('23:00') - duration('P1M-1D')	23:00:00
+localtime('23:00') + duration('P-1M1D')	23:00:00
+localtime('23:00') - duration('P-1M1D')	23:00:00
+localtime('23:00') + duration('-P1M')	23:00:00
+localtime('23:00') - duration('-P1M')	23:00:00
+localtime('23:00') + duration('-P1D')	23:00:00
+localtime('23:00') - duration('-P1D')	23:00:00
+localtime('23:00') + duration('PT25H')	00:00:00
+localtime('23:00') - duration('PT25H')	22:00:00
+localtime('23:00') + duration('PT36H')	11:00:00
+localtime('23:00') - duration('PT36H')	11:00:00
+localtime('23:00') + duration('P1DT24H')	23:00:00
+localtime('23:00') - duration('P1DT24H')	23:00:00
+localtime('23:00') + duration('PT0.7S')	23:00:00.7
+localtime('23:00') - duration('PT0.7S')	22:59:59.3
+localtime('23:00') + duration('-PT0.7S')	22:59:59.3
+localtime('23:00') - duration('-PT0.7S')	23:00:00.7
+localtime('23:00') + duration('PT-1H')	22:00:00
+localtime('23:00') - duration('PT-1H')	00:00:00
+localtime('23:00') + duration('P1Y1M1DT1H1M1.1S')	00:01:01.1
+localtime('23:00') - duration('P1Y1M1DT1H1M1.1S')	21:58:58.9
+localtime('23:00') + duration('P12M')	23:00:00
+localtime('23:00') - duration('P12M')	23:00:00
+localtime('23:00') + duration('P13M')	23:00:00
+localtime('23:00') - duration('P13M')	23:00:00
+localtime('23:00') + duration('P1M29DT3600S')	00:00:00
+localtime('23:00') - duration('P1M29DT3600S')	22:00:00
+localtime('23:00') + duration('PT23H59M59.999999999S')	22:59:59.999999999
+localtime('23:00') - duration('PT23H59M59.999999999S')	23:00:00.000000001
+localtime('23:00') + duration('PT-86400S')	23:00:00
+localtime('23:00') - duration('PT-86400S')	23:00:00
+localtime('23:00') + duration('PT-86400.5S')	22:59:59.5
+localtime('23:00') - duration('PT-86400.5S')	23:00:00.5
+localtime('23:00') + duration('PT-36H')	11:00:00
+localtime('23:00') - duration('PT-36H')	11:00:00
+localtime('23:00') + duration('P0D')	23:00:00
+localtime('23:00') - duration('P0D')	23:00:00
+duration('P1M1D') + localtime('23:00')	23:00:00
+duration('P1M1D') - localtime('23:00')	!
+localtime('00:00:00.5') + duration('P1D')	00:00:00.5
+localtime('00:00:00.5') - duration('P1D')	00:00:00.5
+duration('P1M1D') + localtime('00:00:00.5')	00:00:00.5
+duration('P1M1D') - localtime('00:00:00.5')	!
+time('23:00+01:00') + duration('P1M')	23:00:00+01:00
+time('23:00+01:00') - duration('P1M')	23:00:00+01:00
+time('23:00+01:00') + duration('PT24H')	23:00:00+01:00
+time('23:00+01:00') - duration('PT24H')	23:00:00+01:00
+time('23:00+01:00') + duration('P1M1D')	23:00:00+01:00
+time('23:00+01:00') - duration('P1M1D')	23:00:00+01:00
+time('23:00+01:00') + duration('P1M-1D')	23:00:00+01:00
+time('23:00+01:00') - duration('P1M-1D')	23:00:00+01:00
+time('23:00+01:00') + duration('P-1M1D')	23:00:00+01:00
+time('23:00+01:00') - duration('P-1M1D')	23:00:00+01:00
+time('23:00+01:00') + duration('-P1M')	23:00:00+01:00
+time('23:00+01:00') - duration('-P1M')	23:00:00+01:00
+time('23:00+01:00') + duration('-P1D')	23:00:00+01:00
+time('23:00+01:00') - duration('-P1D')	23:00:00+01:00
+time('23:00+01:00') + duration('PT25H')	00:00:00+01:00
+time('23:00+01:00') - duration('PT25H')	22:00:00+01:00
+time('23:00+01:00') + duration('PT36H')	11:00:00+01:00
+time('23:00+01:00') - duration('PT36H')	11:00:00+01:00
+time('23:00+01:00') + duration('P1DT24H')	23:00:00+01:00
+time('23:00+01:00') - duration('P1DT24H')	23:00:00+01:00
+time('23:00+01:00') + duration('PT0.7S')	23:00:00.7+01:00
+time('23:00+01:00') - duration('PT0.7S')	22:59:59.3+01:00
+time('23:00+01:00') + duration('-PT0.7S')	22:59:59.3+01:00
+time('23:00+01:00') - duration('-PT0.7S')	23:00:00.7+01:00
+time('23:00+01:00') + duration('PT-1H')	22:00:00+01:00
+time('23:00+01:00') - duration('PT-1H')	00:00:00+01:00
+time('23:00+01:00') + duration('P1Y1M1DT1H1M1.1S')	00:01:01.1+01:00
+time('23:00+01:00') - duration('P1Y1M1DT1H1M1.1S')	21:58:58.9+01:00
+time('23:00+01:00') + duration('P12M')	23:00:00+01:00
+time('23:00+01:00') - duration('P12M')	23:00:00+01:00
+time('23:00+01:00') + duration('P13M')	23:00:00+01:00
+time('23:00+01:00') - duration('P13M')	23:00:00+01:00
+time('23:00+01:00') + duration('P1M29DT3600S')	00:00:00+01:00
+time('23:00+01:00') - duration('P1M29DT3600S')	22:00:00+01:00
+time('23:00+01:00') + duration('PT23H59M59.999999999S')	22:59:59.999999999+01:00
+time('23:00+01:00') - duration('PT23H59M59.999999999S')	23:00:00.000000001+01:00
+time('23:00+01:00') + duration('PT-86400S')	23:00:00+01:00
+time('23:00+01:00') - duration('PT-86400S')	23:00:00+01:00
+time('23:00+01:00') + duration('PT-86400.5S')	22:59:59.5+01:00
+time('23:00+01:00') - duration('PT-86400.5S')	23:00:00.5+01:00
+time('23:00+01:00') + duration('PT-36H')	11:00:00+01:00
+time('23:00+01:00') - duration('PT-36H')	11:00:00+01:00
+time('23:00+01:00') + duration('P0D')	23:00:00+01:00
+time('23:00+01:00') - duration('P0D')	23:00:00+01:00
+duration('P1M1D') + time('23:00+01:00')	23:00:00+01:00
+duration('P1M1D') - time('23:00+01:00')	!
+time('00:30-05:00') + duration('P1D')	00:30:00-05:00
+time('00:30-05:00') - duration('P1D')	00:30:00-05:00
+duration('P1M1D') + time('00:30-05:00')	00:30:00-05:00
+duration('P1M1D') - time('00:30-05:00')	!
+localdatetime('2020-01-31T23:00') + duration('P1M')	2020-02-29T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P1M')	2019-12-31T23:00:00
+localdatetime('2020-01-31T23:00') + duration('PT24H')	2020-02-01T23:00:00
+localdatetime('2020-01-31T23:00') - duration('PT24H')	2020-01-30T23:00:00
+localdatetime('2020-01-31T23:00') + duration('P1M1D')	2020-03-01T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P1M1D')	2019-12-30T23:00:00
+localdatetime('2020-01-31T23:00') + duration('P1M-1D')	2020-02-28T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P1M-1D')	2020-01-01T23:00:00
+localdatetime('2020-01-31T23:00') + duration('P-1M1D')	2020-01-01T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P-1M1D')	2020-02-28T23:00:00
+localdatetime('2020-01-31T23:00') + duration('-P1M')	2019-12-31T23:00:00
+localdatetime('2020-01-31T23:00') - duration('-P1M')	2020-02-29T23:00:00
+localdatetime('2020-01-31T23:00') + duration('-P1D')	2020-01-30T23:00:00
+localdatetime('2020-01-31T23:00') - duration('-P1D')	2020-02-01T23:00:00
+localdatetime('2020-01-31T23:00') + duration('PT25H')	2020-02-02T00:00:00
+localdatetime('2020-01-31T23:00') - duration('PT25H')	2020-01-30T22:00:00
+localdatetime('2020-01-31T23:00') + duration('PT36H')	2020-02-02T11:00:00
+localdatetime('2020-01-31T23:00') - duration('PT36H')	2020-01-30T11:00:00
+localdatetime('2020-01-31T23:00') + duration('P1DT24H')	2020-02-02T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P1DT24H')	2020-01-29T23:00:00
+localdatetime('2020-01-31T23:00') + duration('PT0.7S')	2020-01-31T23:00:00.7
+localdatetime('2020-01-31T23:00') - duration('PT0.7S')	2020-01-31T22:59:59.3
+localdatetime('2020-01-31T23:00') + duration('-PT0.7S')	2020-01-31T22:59:59.3
+localdatetime('2020-01-31T23:00') - duration('-PT0.7S')	2020-01-31T23:00:00.7
+localdatetime('2020-01-31T23:00') + duration('PT-1H')	2020-01-31T22:00:00
+localdatetime('2020-01-31T23:00') - duration('PT-1H')	2020-02-01T00:00:00
+localdatetime('2020-01-31T23:00') + duration('P1Y1M1DT1H1M1.1S')	2021-03-02T00:01:01.1
+localdatetime('2020-01-31T23:00') - duration('P1Y1M1DT1H1M1.1S')	2018-12-30T21:58:58.9
+localdatetime('2020-01-31T23:00') + duration('P12M')	2021-01-31T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P12M')	2019-01-31T23:00:00
+localdatetime('2020-01-31T23:00') + duration('P13M')	2021-02-28T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P13M')	2018-12-31T23:00:00
+localdatetime('2020-01-31T23:00') + duration('P1M29DT3600S')	2020-03-30T00:00:00
+localdatetime('2020-01-31T23:00') - duration('P1M29DT3600S')	2019-12-02T22:00:00
+localdatetime('2020-01-31T23:00') + duration('PT23H59M59.999999999S')	2020-02-01T22:59:59.999999999
+localdatetime('2020-01-31T23:00') - duration('PT23H59M59.999999999S')	2020-01-30T23:00:00.000000001
+localdatetime('2020-01-31T23:00') + duration('PT-86400S')	2020-01-30T23:00:00
+localdatetime('2020-01-31T23:00') - duration('PT-86400S')	2020-02-01T23:00:00
+localdatetime('2020-01-31T23:00') + duration('PT-86400.5S')	2020-01-30T22:59:59.5
+localdatetime('2020-01-31T23:00') - duration('PT-86400.5S')	2020-02-01T23:00:00.5
+localdatetime('2020-01-31T23:00') + duration('PT-36H')	2020-01-30T11:00:00
+localdatetime('2020-01-31T23:00') - duration('PT-36H')	2020-02-02T11:00:00
+localdatetime('2020-01-31T23:00') + duration('P0D')	2020-01-31T23:00:00
+localdatetime('2020-01-31T23:00') - duration('P0D')	2020-01-31T23:00:00
+duration('P1M1D') + localdatetime('2020-01-31T23:00')	2020-03-01T23:00:00
+duration('P1M1D') - localdatetime('2020-01-31T23:00')	!
+localdatetime('2020-02-29T00:00:00.5') + duration('P1D')	2020-03-01T00:00:00.5
+localdatetime('2020-02-29T00:00:00.5') - duration('P1D')	2020-02-28T00:00:00.5
+duration('P1M1D') + localdatetime('2020-02-29T00:00:00.5')	2020-03-30T00:00:00.5
+duration('P1M1D') - localdatetime('2020-02-29T00:00:00.5')	!
+datetime('2020-01-31T23:00Z') + duration('P1M')	2020-02-29T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P1M')	2019-12-31T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('P1M1D')	2020-03-01T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P1M1D')	2019-12-30T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('P1M-1D')	2020-02-28T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P1M-1D')	2020-01-01T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('P-1M1D')	2020-01-01T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P-1M1D')	2020-02-28T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('PT25H')	2020-02-02T00:00:00Z
+datetime('2020-01-31T23:00Z') - duration('PT25H')	2020-01-30T22:00:00Z
+datetime('2020-01-31T23:00Z') + duration('PT36H')	2020-02-02T11:00:00Z
+datetime('2020-01-31T23:00Z') - duration('PT36H')	2020-01-30T11:00:00Z
+datetime('2020-01-31T23:00Z') + duration('P1DT24H')	2020-02-02T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P1DT24H')	2020-01-29T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('PT0.7S')	2020-01-31T23:00:00.7Z
+datetime('2020-01-31T23:00Z') - duration('PT0.7S')	2020-01-31T22:59:59.3Z
+datetime('2020-01-31T23:00Z') + duration('-PT0.7S')	2020-01-31T22:59:59.3Z
+datetime('2020-01-31T23:00Z') - duration('-PT0.7S')	2020-01-31T23:00:00.7Z
+datetime('2020-01-31T23:00Z') + duration('PT-1H')	2020-01-31T22:00:00Z
+datetime('2020-01-31T23:00Z') - duration('PT-1H')	2020-02-01T00:00:00Z
+datetime('2020-01-31T23:00Z') + duration('P1Y1M1DT1H1M1.1S')	2021-03-02T00:01:01.1Z
+datetime('2020-01-31T23:00Z') - duration('P1Y1M1DT1H1M1.1S')	2018-12-30T21:58:58.9Z
+datetime('2020-01-31T23:00Z') + duration('P1M29DT3600S')	2020-03-30T00:00:00Z
+datetime('2020-01-31T23:00Z') - duration('P1M29DT3600S')	2019-12-02T22:00:00Z
+datetime('2020-01-31T23:00Z') + duration('PT23H59M59.999999999S')	2020-02-01T22:59:59.999999999Z
+datetime('2020-01-31T23:00Z') - duration('PT23H59M59.999999999S')	2020-01-30T23:00:00.000000001Z
+datetime('2020-01-31T23:00Z') + duration('PT-86400S')	2020-01-30T23:00:00Z
+datetime('2020-01-31T23:00Z') - duration('PT-86400S')	2020-02-01T23:00:00Z
+datetime('2020-01-31T23:00Z') + duration('PT-86400.5S')	2020-01-30T22:59:59.5Z
+datetime('2020-01-31T23:00Z') - duration('PT-86400.5S')	2020-02-01T23:00:00.5Z
+datetime('2020-01-31T23:00Z') + duration('PT-36H')	2020-01-30T11:00:00Z
+datetime('2020-01-31T23:00Z') - duration('PT-36H')	2020-02-02T11:00:00Z
+duration('P1M1D') + datetime('2020-01-31T23:00Z')	2020-03-01T23:00:00Z
+duration('P1M1D') - datetime('2020-01-31T23:00Z')	!
+datetime('2020-03-28T02:30[Europe/Berlin]') + duration('P1D')	2020-03-29T03:30:00+02:00[Europe/Berlin]
+datetime('2020-03-28T02:30[Europe/Berlin]') - duration('P1D')	2020-03-27T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-03-28T02:30[Europe/Berlin]')	2020-04-29T02:30:00+02:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-03-28T02:30[Europe/Berlin]')	!
+datetime('2020-02-29T02:30[Europe/Berlin]') + duration('P0D')	2020-02-29T02:30:00+01:00[Europe/Berlin]
+datetime('2020-02-29T02:30[Europe/Berlin]') - duration('P0D')	2020-02-29T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-02-29T02:30[Europe/Berlin]')	2020-03-30T03:30:00+02:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-02-29T02:30[Europe/Berlin]')	!
+datetime('2020-10-24T02:30[Europe/Berlin]') + duration('-P1M')	2020-09-24T02:30:00+02:00[Europe/Berlin]
+datetime('2020-10-24T02:30[Europe/Berlin]') - duration('-P1M')	2020-11-24T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-10-24T02:30[Europe/Berlin]')	2020-11-25T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-10-24T02:30[Europe/Berlin]')	!
+datetime('2020-10-26T02:30[Europe/Berlin]') + duration('-P1D')	2020-10-25T02:30:00+01:00[Europe/Berlin]
+datetime('2020-10-26T02:30[Europe/Berlin]') - duration('-P1D')	2020-10-27T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-10-26T02:30[Europe/Berlin]')	2020-11-27T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-10-26T02:30[Europe/Berlin]')	!
+datetime('2020-10-25T02:30+01:00[Europe/Berlin]') + duration('P13M')	2021-11-25T02:30:00+01:00[Europe/Berlin]
+datetime('2020-10-25T02:30+01:00[Europe/Berlin]') - duration('P13M')	2019-09-25T02:30:00+02:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-10-25T02:30+01:00[Europe/Berlin]')	2020-11-26T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-10-25T02:30+01:00[Europe/Berlin]')	!
+datetime('2020-10-25T02:30+02:00[Europe/Berlin]') + duration('PT24H')	2020-10-26T01:30:00+01:00[Europe/Berlin]
+datetime('2020-10-25T02:30+02:00[Europe/Berlin]') - duration('PT24H')	2020-10-24T02:30:00+02:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-10-25T02:30+02:00[Europe/Berlin]')	2020-11-26T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-10-25T02:30+02:00[Europe/Berlin]')	!
+datetime('2020-03-30T02:30[Europe/Berlin]') + duration('P12M')	2021-03-30T02:30:00+02:00[Europe/Berlin]
+datetime('2020-03-30T02:30[Europe/Berlin]') - duration('P12M')	2019-03-30T02:30:00+01:00[Europe/Berlin]
+duration('P1M1D') + datetime('2020-03-30T02:30[Europe/Berlin]')	2020-05-01T02:30:00+02:00[Europe/Berlin]
+duration('P1M1D') - datetime('2020-03-30T02:30[Europe/Berlin]')	!
+date('2020-01-31') + duration('P5M') / 2	2020-04-15
+date('2020-01-31') + duration('P1M') + duration('P1M')	2020-03-29
+date('2020-01-01') + duration({months: 100000, days: -3000000})	2139-08-11
+date('2020-01-01') + duration('P3507324295523M')	!
+localtime('23:00') + duration('PT9223372036854775807S')	14:30:07
+datetime('2020-02-29T02:30[Europe/Berlin]') + duration('P1M0DT1H')	2020-03-29T04:30:00+02:00[Europe/Berlin]
+duration.between(date('2020-01-31'), date('2020-01-31'))	PT0S
+duration.between(date('2020-01-31'), localdatetime('2020-03-01T01:30:00.25'))	P1M1DT1H30M0.25S
+duration.between(date('2020-01-31'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	P8M25DT3H30M
+duration.between(date('2020-03-01'), localdatetime('2020-01-31T23:00'))	P-1MT-1H
+duration.between(date('2020-03-01'), localtime('23:00'))	PT23H
+duration.between(date('2021-02-28'), localdatetime('2020-03-01T01:30:00.25'))	P-11M-26DT-22H-29M-59.75S
+duration.between(date('2021-02-28'), time('01:30:00.75-05:00'))	PT1H30M0.75S
+duration.between(localdatetime('2020-01-31T23:00'), localdatetime('2020-03-01T01:30:00.25'))	P29DT2H30M0.25S
+duration.between(localdatetime('2020-01-31T23:00'), localtime('23:00'))	PT0S
+duration.between(localdatetime('2020-03-01T01:30:00.25'), datetime('2020-01-31T23:00Z'))	P-1MT-2H-30M-0.25S
+duration.between(localdatetime('2020-03-01T01:30:00.25'), time('01:30:00.75-05:00'))	PT0.5S
+duration.between(datetime('2020-01-31T23:00Z'), date('2021-02-28'))	P1Y27DT1H
+duration.between(datetime('2020-01-31T23:00Z'), localtime('23:00'))	PT0S
+duration.between(datetime('2020-01-31T23:00Z'), time('23:00+01:00'))	PT-1H
+duration.between(datetime('2020-03-30T02:30[Europe/Berlin]'), localdatetime('2020-03-01T01:30:00.25'))	P-29DT-59M-59.75S
+duration.between(localtime('23:00'), date('2020-03-01'))	PT-23H
+duration.between(localtime('23:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.between(localtime('23:00'), localtime('23:00'))	PT0S
+duration.between(localtime('01:30:00.25'), datetime('2020-03-30T02:30[Europe/Berlin]'))	PT59M59.75S
+duration.between(time('23:00+01:00'), date('2020-01-31'))	PT-23H
+duration.between(time('23:00+01:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.between(time('23:00+01:00'), datetime('2020-01-31T23:00Z'))	PT1H
+duration.between(time('23:00+01:00'), localtime('01:30:00.25'))	PT-21H-29M-59.75S
+duration.between(time('01:30:00.75-05:00'), time('23:00+01:00'))	PT15H29M59.25S
+duration.inMonths(date('2020-01-31'), date('2020-01-31'))	PT0S
+duration.inMonths(date('2020-01-31'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inMonths(date('2020-01-31'), localtime('23:00'))	PT0S
+duration.inMonths(date('2020-03-01'), datetime('2020-01-31T23:00Z'))	P-1M
+duration.inMonths(date('2021-02-28'), time('23:00+01:00'))	PT0S
+duration.inMonths(localdatetime('2020-01-31T23:00'), date('2020-01-31'))	PT0S
+duration.inMonths(localdatetime('2020-01-31T23:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inMonths(localdatetime('2020-01-31T23:00'), localtime('23:00'))	PT0S
+duration.inMonths(localdatetime('2020-01-31T23:00'), time('23:00+01:00'))	PT0S
+duration.inMonths(localdatetime('2020-03-01T01:30:00.25'), datetime('2020-03-30T02:30[Europe/Berlin]'))	PT0S
+duration.inMonths(datetime('2020-01-31T23:00Z'), date('2021-02-28'))	P1Y
+duration.inMonths(datetime('2020-01-31T23:00Z'), time('23:00+01:00'))	PT0S
+duration.inMonths(datetime('2020-03-30T02:30[Europe/Berlin]'), localdatetime('2020-03-01T01:30:00.25'))	PT0S
+duration.inMonths(datetime('2020-10-25T02:30+01:00[Europe/Berlin]'), localtime('23:00'))	PT0S
+duration.inMonths(localtime('23:00'), date('2020-01-31'))	PT0S
+duration.inMonths(localtime('23:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inMonths(localtime('23:00'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	PT0S
+duration.inMonths(localtime('23:00'), localtime('23:00'))	!
+duration.inMonths(localtime('01:30:00.25'), time('01:30:00.75-05:00'))	!
+duration.inMonths(time('23:00+01:00'), date('2020-03-01'))	PT0S
+duration.inMonths(time('23:00+01:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inMonths(time('23:00+01:00'), datetime('2020-01-31T23:00Z'))	PT0S
+duration.inMonths(time('23:00+01:00'), time('23:00+01:00'))	!
+duration.inMonths(time('01:30:00.75-05:00'), localtime('01:30:00.25'))	!
+duration.inSeconds(date('2020-01-31'), date('2020-01-31'))	PT0S
+duration.inSeconds(date('2020-01-31'), localdatetime('2020-01-31T23:00'))	PT23H
+duration.inSeconds(date('2020-01-31'), datetime('2020-03-30T02:30[Europe/Berlin]'))	PT1417H30M
+duration.inSeconds(date('2020-03-01'), localtime('23:00'))	PT23H
+duration.inSeconds(date('2021-02-28'), time('01:30:00.75-05:00'))	PT1H30M0.75S
+duration.inSeconds(localdatetime('2020-01-31T23:00'), date('2020-01-31'))	PT-23H
+duration.inSeconds(localdatetime('2020-01-31T23:00'), localdatetime('2020-03-01T01:30:00.25'))	PT698H30M0.25S
+duration.inSeconds(localdatetime('2020-01-31T23:00'), localtime('23:00'))	PT0S
+duration.inSeconds(localdatetime('2020-03-01T01:30:00.25'), datetime('2020-01-31T23:00Z'))	PT-698H-30M-0.25S
+duration.inSeconds(localdatetime('2020-03-01T01:30:00.25'), time('01:30:00.75-05:00'))	PT0.5S
+duration.inSeconds(datetime('2020-01-31T23:00Z'), date('2021-02-28'))	PT9433H
+duration.inSeconds(datetime('2020-01-31T23:00Z'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inSeconds(datetime('2020-03-30T02:30[Europe/Berlin]'), localtime('23:00'))	PT20H30M
+duration.inSeconds(datetime('2020-10-25T02:30+01:00[Europe/Berlin]'), time('23:00+01:00'))	PT20H30M
+duration.inSeconds(localtime('23:00'), date('2020-03-01'))	PT-23H
+duration.inSeconds(localtime('23:00'), localdatetime('2020-01-31T23:00'))	PT0S
+duration.inSeconds(localtime('23:00'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	PT-20H-30M
+duration.inSeconds(localtime('23:00'), localtime('23:00'))	PT0S
+duration.inSeconds(localtime('01:30:00.25'), time('23:00+01:00'))	PT21H29M59.75S
+duration.inSeconds(time('23:00+01:00'), date('2020-01-31'))	PT-23H
+duration.inSeconds(time('23:00+01:00'), datetime('2020-01-31T23:00Z'))	PT1H
+duration.inSeconds(time('23:00+01:00'), localtime('01:30:00.25'))	PT-21H-29M-59.75S
+duration.inSeconds(time('23:00+01:00'), time('23:00+01:00'))	PT0S
+duration.inSeconds(time('01:30:00.75-05:00'), localdatetime('2020-01-31T23:00'))	PT21H29M59.25S
+duration.between(null, date('2020-01-01'))	null
+duration_between(date('2020-01-01'), date('2020-01-02'))	P1D
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s WITH s ORDER BY duration(s) RETURN toString(duration(s))	P-1D PT0S PT0S PT23H59M59.9S PT24H PT24H P1D P2D P1M-1D PT720H P29DT24H P30D PT730H29M6S P30DT10H29M6S P1M P31D P1M1D P365D P1Y P1Y
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s WITH s ORDER BY duration(s) DESC RETURN toString(duration(s))	P1Y P1Y P365D P1M1D P31D P1M P30DT10H29M6S PT730H29M6S P30D P29DT24H PT720H P1M-1D P2D P1D PT24H PT24H PT23H59M59.9S PT0S PT0S P-1D
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s RETURN toString(min(duration(s)))	P-1D
+UNWIND ['P1M','P2M'] AS s RETURN toString(min(duration(s)))	P1M
+UNWIND ['P1D','P2D','P2D'] AS s RETURN toString(min(duration(s)))	P1D
+UNWIND ['PT1S','PT2S'] AS s RETURN toString(min(duration(s)))	PT1S
+UNWIND ['PT36H','PT60H'] AS s RETURN toString(min(duration(s)))	PT36H
+UNWIND ['-P1M','-P2M'] AS s RETURN toString(min(duration(s)))	P-2M
+UNWIND ['-PT36H','-PT60H'] AS s RETURN toString(min(duration(s)))	PT-60H
+UNWIND ['P1M','P1M','P2M'] AS s RETURN toString(min(duration(s)))	P1M
+UNWIND ['PT0.1S','PT0.2S','PT0.4S'] AS s RETURN toString(min(duration(s)))	PT0.1S
+UNWIND ['P1M10DT5H','P2M3DT7H','P7D'] AS s RETURN toString(min(duration(s)))	P7D
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s RETURN toString(max(duration(s)))	P1Y
+UNWIND ['P1M','P2M'] AS s RETURN toString(max(duration(s)))	P2M
+UNWIND ['P1D','P2D','P2D'] AS s RETURN toString(max(duration(s)))	P2D
+UNWIND ['PT1S','PT2S'] AS s RETURN toString(max(duration(s)))	PT2S
+UNWIND ['PT36H','PT60H'] AS s RETURN toString(max(duration(s)))	PT60H
+UNWIND ['-P1M','-P2M'] AS s RETURN toString(max(duration(s)))	P-1M
+UNWIND ['-PT36H','-PT60H'] AS s RETURN toString(max(duration(s)))	PT-36H
+UNWIND ['P1M','P1M','P2M'] AS s RETURN toString(max(duration(s)))	P2M
+UNWIND ['PT0.1S','PT0.2S','PT0.4S'] AS s RETURN toString(max(duration(s)))	PT0.4S
+UNWIND ['P1M10DT5H','P2M3DT7H','P7D'] AS s RETURN toString(max(duration(s)))	P2M3DT7H
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s RETURN toString(sum(duration(s)))	P2Y3M487DT1556H58M11.9S
+UNWIND ['P1M','P2M'] AS s RETURN toString(sum(duration(s)))	P3M
+UNWIND ['P1D','P2D','P2D'] AS s RETURN toString(sum(duration(s)))	P5D
+UNWIND ['PT1S','PT2S'] AS s RETURN toString(sum(duration(s)))	PT3S
+UNWIND ['P1M','P1D'] AS s RETURN toString(sum(duration(s)))	P1M1D
+UNWIND ['PT36H','PT60H'] AS s RETURN toString(sum(duration(s)))	PT96H
+UNWIND ['-P1M','-P2M'] AS s RETURN toString(sum(duration(s)))	P-3M
+UNWIND ['-PT36H','-PT60H'] AS s RETURN toString(sum(duration(s)))	PT-96H
+UNWIND ['P1M','P1M','P2M'] AS s RETURN toString(sum(duration(s)))	P4M
+UNWIND ['PT0.1S','PT0.2S','PT0.4S'] AS s RETURN toString(sum(duration(s)))	PT0.7S
+UNWIND ['P1M10DT5H','P2M3DT7H','P7D'] AS s RETURN toString(sum(duration(s)))	P3M20DT12H
+UNWIND ['P1M','P1D','P2D','PT24H','P30D','P1M1D','PT0S','P0M','-P1D','P30DT37746S','PT2629746S','PT720H','P29DT24H','PT23H59M59.9S','P31D','P1Y','P365D','P12M','P1M-1D','PT86400S'] AS s RETURN toString(avg(duration(s)))	P1M38DT5H55M5.695S
+UNWIND ['P1M','P2M'] AS s RETURN toString(avg(duration(s)))	P1M15DT5H14M33S
+UNWIND ['P1D','P2D','P2D'] AS s RETURN toString(avg(duration(s)))	P1DT16H
+UNWIND ['PT1S','PT2S'] AS s RETURN toString(avg(duration(s)))	PT1.5S
+UNWIND ['P1M','P1D'] AS s RETURN toString(avg(duration(s)))	P15DT17H14M33S
+UNWIND ['PT36H','PT60H'] AS s RETURN toString(avg(duration(s)))	P2D
+UNWIND ['-P1M','-P2M'] AS s RETURN toString(avg(duration(s)))	P-1M-15DT-5H-14M-33S
+UNWIND ['-PT36H','-PT60H'] AS s RETURN toString(avg(duration(s)))	PT-48H
+UNWIND ['P1M','P1M','P2M'] AS s RETURN toString(avg(duration(s)))	P1M10DT3H29M41.999999999S
+UNWIND ['PT0.1S','PT0.2S','PT0.4S'] AS s RETURN toString(avg(duration(s)))	PT0.233333333S
+UNWIND ['P1M10DT5H','P2M3DT7H','P7D'] AS s RETURN toString(avg(duration(s)))	P1M6DT20H
+UNWIND ['P106751991167300D','P1D'] AS s RETURN toString(sum(duration(s)))	!
+duration_between(localtime('10:00'), time('10:00+01:00'))	PT0S
+duration_between(date('2020-01-31'), localtime('10:00'))	PT10H
+duration.between(date('2020-12-31'), date('2020-01-01'))	P-11M-30D
+duration.between(date('2020-01-01'), localdatetime('2020-02-29T12:00'))	P1M28DT12H
+duration.between(localdatetime('2020-02-29T12:00'), date('2020-01-01'))	P-1M-28DT-12H
+duration.between(date('2020-01-31'), date('2020-12-31'))	P11M
+duration.between(date('2019-02-28'), date('2020-02-29'))	P1Y1D
+duration.between(date('2020-02-29'), date('2019-02-28'))	P-1Y
+duration.between(datetime('2020-03-28T02:30[Europe/Berlin]'), datetime('2020-03-29T03:30[Europe/Berlin]'))	P1D
+duration.between(datetime('2020-03-29T03:30[Europe/Berlin]'), datetime('2020-03-28T02:30[Europe/Berlin]'))	P-1DT-1H
+duration.inMonths(datetime('2020-03-28T02:30[Europe/Berlin]'), datetime('2020-03-29T03:30[Europe/Berlin]'))	PT0S
+duration.inMonths(datetime('2020-03-29T03:30[Europe/Berlin]'), datetime('2020-03-28T02:30[Europe/Berlin]'))	PT0S
+duration.inSeconds(datetime('2020-03-28T02:30[Europe/Berlin]'), datetime('2020-03-29T03:30[Europe/Berlin]'))	PT24H
+duration.inSeconds(datetime('2020-03-29T03:30[Europe/Berlin]'), datetime('2020-03-28T02:30[Europe/Berlin]'))	PT-24H
+duration.between(datetime('2020-02-29T02:30[Europe/Berlin]'), datetime('2020-03-30T02:30[Europe/Berlin]'))	P1MT23H
+duration.between(datetime('2020-03-30T02:30[Europe/Berlin]'), datetime('2020-02-29T02:30[Europe/Berlin]'))	P-1M
+duration.inMonths(datetime('2020-02-29T02:30[Europe/Berlin]'), datetime('2020-03-30T02:30[Europe/Berlin]'))	P1M
+duration.inMonths(datetime('2020-03-30T02:30[Europe/Berlin]'), datetime('2020-02-29T02:30[Europe/Berlin]'))	P-1M
+duration.inSeconds(datetime('2020-02-29T02:30[Europe/Berlin]'), datetime('2020-03-30T02:30[Europe/Berlin]'))	PT719H
+duration.inSeconds(datetime('2020-03-30T02:30[Europe/Berlin]'), datetime('2020-02-29T02:30[Europe/Berlin]'))	PT-719H
+duration.between(datetime('2020-10-24T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	P1DT1H
+duration.between(datetime('2020-10-25T02:30+01:00[Europe/Berlin]'), datetime('2020-10-24T02:30[Europe/Berlin]'))	P-1D
+duration.inMonths(datetime('2020-10-24T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	PT0S
+duration.inMonths(datetime('2020-10-25T02:30+01:00[Europe/Berlin]'), datetime('2020-10-24T02:30[Europe/Berlin]'))	PT0S
+duration.inSeconds(datetime('2020-10-24T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+01:00[Europe/Berlin]'))	PT25H
+duration.inSeconds(datetime('2020-10-25T02:30+01:00[Europe/Berlin]'), datetime('2020-10-24T02:30[Europe/Berlin]'))	PT-25H
+duration.between(datetime('2020-10-26T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+02:00[Europe/Berlin]'))	P-1DT-1H
+duration.between(datetime('2020-10-25T02:30+02:00[Europe/Berlin]'), datetime('2020-10-26T02:30[Europe/Berlin]'))	P1D
+duration.inMonths(datetime('2020-10-26T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+02:00[Europe/Berlin]'))	PT0S
+duration.inMonths(datetime('2020-10-25T02:30+02:00[Europe/Berlin]'), datetime('2020-10-26T02:30[Europe/Berlin]'))	PT0S
+duration.inSeconds(datetime('2020-10-26T02:30[Europe/Berlin]'), datetime('2020-10-25T02:30+02:00[Europe/Berlin]'))	PT-25H
+duration.inSeconds(datetime('2020-10-25T02:30+02:00[Europe/Berlin]'), datetime('2020-10-26T02:30[Europe/Berlin]'))	PT25H
+duration.between(datetime('2020-01-31T23:30-05:00'), datetime('2020-03-01T00:30+05:00'))	P28DT15H
+duration.between(datetime('2020-03-01T00:30+05:00'), datetime('2020-01-31T23:30-05:00'))	P-28DT-15H
+duration.inMonths(datetime('2020-01-31T23:30-05:00'), datetime('2020-03-01T00:30+05:00'))	PT0S
+duration.inMonths(datetime('2020-03-01T00:30+05:00'), datetime('2020-01-31T23:30-05:00'))	PT0S
+duration.inSeconds(datetime('2020-01-31T23:30-05:00'), datetime('2020-03-01T00:30+05:00'))	PT687H
+duration.inSeconds(datetime('2020-03-01T00:30+05:00'), datetime('2020-01-31T23:30-05:00'))	PT-687H
+duration('-P1D') / 0.0	PT0S
+duration('-P1D') / -0.0	PT0S
+duration('P1M1DT1S') / 0.0	!
+duration('P1M1DT1S') / -0.0	!
+duration('PT0S') / 0.0	PT0S
+duration('PT0S') / -0.0	PT0S
+duration({weeks: 9223372036854775807})	!
+duration({hours: 1e300})	!

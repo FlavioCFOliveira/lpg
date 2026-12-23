@@ -8,9 +8,10 @@ use jiff::{Timestamp, Zoned};
 use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
+use super::duration::tests::dur;
 use super::spatial::{self, Point, Srid, distance};
 use super::{
-    DayToSecond, Value, ZonedDateTime, ZonedTime, key, lexical, record, temporal, total_cmp,
+    IsoDuration, Value, ZonedDateTime, ZonedTime, key, lexical, record, temporal, total_cmp,
 };
 use crate::sync::Arc;
 use crate::test_support::r#gen::values::random_value;
@@ -66,9 +67,9 @@ pub(crate) fn every_type() -> Vec<Value> {
         zoned("2026-01-01T00:00:00+00:00[Europe/Lisbon]"),
         offset_zoned("2026-01-01T00:00:00", 5 * 3600 + 45 * 60),
         offset_zoned("2026-01-01T00:00:00", 0),
-        Value::YearToMonth(-27),
-        Value::DayToSecond(DayToSecond::new(3 * 86_400 + 5, 500).unwrap()),
-        Value::DayToSecond(DayToSecond::new(-1, 999_999_999).unwrap()),
+        dur(-27, 0, 0, 0),
+        dur(0, 0, 3 * 86_400 + 5, 500),
+        dur(0, 0, -1, 999_999_999),
         Value::string(""),
         Value::string("ação 🚀\0x"),
         Value::Bytes(Arc::from(&b"\0\xff\0"[..])),
@@ -440,7 +441,7 @@ fn the_order_has_the_approved_fixed_points() {
             offset: 0,
         }),
         Value::LocalTime(Time::midnight()),
-        Value::YearToMonth(0),
+        dur(0, 0, 0, 0),
         Value::string(""),
         Value::Bytes(Arc::from(&[][..])),
         Value::Bool(false),
@@ -502,20 +503,8 @@ fn the_order_has_the_approved_fixed_points() {
         "offset-only before named"
     );
     // Durations by average length: 1 month (2 629 746 s) is above 30 days.
-    assert_eq!(
-        c(
-            &Value::YearToMonth(1),
-            &Value::DayToSecond(DayToSecond::new(30 * 86_400, 0).unwrap())
-        ),
-        Greater
-    );
-    assert_eq!(
-        c(
-            &Value::YearToMonth(1),
-            &Value::DayToSecond(DayToSecond::new(2_629_746, 0).unwrap())
-        ),
-        Greater
-    );
+    assert_eq!(c(&dur(1, 0, 0, 0), &dur(0, 0, 30 * 86_400, 0)), Greater);
+    assert_eq!(c(&dur(1, 0, 0, 0), &dur(0, 0, 2_629_746, 0)), Greater);
 }
 
 /// TS-21 normalises zone names through the IANA links before ordering:
@@ -793,15 +782,11 @@ fn lexical_forms_round_trip() {
             zoned("2026-07-01T12:00:00+00:00[UTC]"),
             "2026-07-01T12:00:00+00:00[UTC]",
         ),
-        (Value::YearToMonth(-27), "-P2Y3M"),
-        (
-            Value::DayToSecond(DayToSecond::new(90_061, 500_000_000).unwrap()),
-            "P1DT1H1M1.5S",
-        ),
-        (
-            Value::DayToSecond(DayToSecond::new(-1, 0).unwrap()),
-            "-P0DT0H0M1S",
-        ),
+        (dur(-27, 0, 0, 0), "P-2Y-3M"),
+        (dur(0, 0, 0, 0), "PT0S"),
+        (dur(1, -1, 0, 5), "P1M-1DT0.000000005S"),
+        (dur(0, 0, 90_061, 500_000_000), "PT25H1M1.5S"),
+        (dur(0, 0, -1, 0), "PT-1S"),
     ];
     for (v, text) in cases {
         assert_eq!(temporal::format(&v).as_deref(), Some(text));
@@ -872,7 +857,6 @@ fn extreme_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
         0,
         19_800,
     ];
-    let nanos = [0, 1, 999_999_999, 1_000_000_000, u32::MAX];
     let pick = |rng: &mut ChaCha8Rng, n: usize| rng.random_range(0..n);
     match rng.random_range(0..9) {
         0 => Value::Int(ints[pick(rng, ints.len())]),
@@ -886,11 +870,11 @@ fn extreme_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
             let off = Offset::from_seconds([-93_599, 93_599, 0][pick(rng, 3)]).unwrap();
             Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(s, off)))
         }
-        4 => Value::YearToMonth(ints[pick(rng, ints.len())]),
-        5 => Value::DayToSecond(DayToSecond {
-            seconds: ints[pick(rng, ints.len())],
-            nanos: nanos[pick(rng, nanos.len())],
-        }),
+        4 | 5 => {
+            let n = [0, 1, 999_999_999][pick(rng, 3)];
+            let mut int = || ints[pick(rng, ints.len())];
+            dur(int(), int(), int(), n)
+        }
         6 => {
             let srid = [Srid::Cartesian2D, Srid::Wgs84_3D][pick(rng, 2)];
             let c: Vec<f64> = (0..srid.dims())
@@ -909,11 +893,10 @@ fn extreme_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
 }
 
 /// Whether `v` is inside the record domain: zoned-time offsets within
-/// ±93 599 s and day-to-second nanoseconds in `0..1e9`.
+/// ±93 599 s.
 fn in_domain(v: &Value) -> bool {
     match v {
         Value::ZonedTime(z) => z.offset.unsigned_abs() <= 93_599,
-        Value::DayToSecond(d) => d.nanos < 1_000_000_000,
         Value::List(items) => items.iter().all(in_domain),
         _ => true,
     }
@@ -983,47 +966,26 @@ fn an_out_of_range_parsed_offset_is_rejected() {
     assert_eq!(temporal::parse(&dt, "2026-01-01T00:00:00+99:00"), None);
 }
 
-/// Duration construction and parsing report overflow instead of wrapping
-/// or panicking (audit L2).
+/// Reading a duration reports overflow instead of wrapping or panicking
+/// (audit L2). The limits are tested in `src/types/duration/tests.rs`.
 #[test]
 fn duration_overflow_is_rejected() {
-    assert_eq!(DayToSecond::new(i64::MIN, -1), None);
-    assert_eq!(
-        DayToSecond::new(i64::MIN, 0),
-        Some(DayToSecond {
-            seconds: i64::MIN,
-            nanos: 0
-        })
-    );
-    assert_eq!(
-        DayToSecond::new(i64::MAX, 999_999_999),
-        Some(DayToSecond {
-            seconds: i64::MAX,
-            nanos: 999_999_999
-        })
-    );
-    assert_eq!(DayToSecond::new(i64::MAX, 1_000_000_000), None);
-    let ds = Value::DayToSecond(DayToSecond::new(0, 0).unwrap());
-    let ym = Value::YearToMonth(0);
     for text in [
-        "P106751991167301DT0H0M0S",
-        "P0DT2562047788015216H0M0S",
-        "P0DT0H153722867280912931M0S",
-        "P0DT0H1M9223372036854775807S",
+        "P106751991167301D",
+        "PT2562047788015216H",
+        "PT153722867280912931M",
+        "PT1M9223372036854775807S",
         "-P-106751991167300DT-15H-30M-8S",
+        "P768614336404564651Y",
+        "P9223372036854775808D",
+        "P1000000000000000000000.5D",
     ] {
-        assert_eq!(temporal::parse(&ds, text), None, "{text}");
+        assert_eq!(IsoDuration::parse(text), None, "{text}");
     }
     assert_eq!(
-        temporal::parse(&ds, "P0DT0H0M9223372036854775807.999999999S"),
-        Some(Value::DayToSecond(DayToSecond {
-            seconds: i64::MAX,
-            nanos: 999_999_999
-        }))
+        IsoDuration::parse("P0DT0H0M9223372036854775807.999999999S"),
+        IsoDuration::new(0, 0, i64::MAX, 999_999_999)
     );
-    for text in ["P768614336404564651Y0M", "-P-768614336404564650Y-8M"] {
-        assert_eq!(temporal::parse(&ym, text), None, "{text}");
-    }
 }
 
 /// Whether `a` and `b` are the same value bit for bit: floats and point
@@ -1179,8 +1141,9 @@ lpg_test! {
                     Value::Node(n),
                     Value::Edge(n),
                     Value::Path(vec![n, 0, n].into()),
-                    Value::YearToMonth(n as i64),
-                    Value::DayToSecond(DayToSecond { seconds: n as i64, nanos: 999_999_999 }),
+                    dur(n as i64, 0, 0, 0),
+                    dur(0, n as i64, 0, 0),
+                    dur(0, 0, n as i64, 999_999_999),
                 ]);
             }
         }
@@ -1217,7 +1180,7 @@ lpg_test! {
         let refused = Value::List(
             vec![
                 Value::Int(1),
-                Value::DayToSecond(DayToSecond { seconds: 0, nanos: u32::MAX }),
+                Value::ZonedTime(ZonedTime { time: Time::MIN, offset: i32::MAX }),
             ]
             .into(),
         );
@@ -1594,74 +1557,55 @@ pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
     ("DATETIME", "2016-12-31T23:59:60Z", None),
     ("DATETIME", "2020-01-01T24:00", None),
     // The sign of a component is the sign of its fraction.
-    (
-        "DURATION",
-        "P1DT2H3M-4.5S",
-        Some("DURATION(DAY TO SECOND):P1DT2H2M55.5S"),
-    ),
-    (
-        "DURATION",
-        "P1DT2H3M-0.5S",
-        Some("DURATION(DAY TO SECOND):P1DT2H2M59.5S"),
-    ),
+    ("DURATION", "P1DT2H3M-4.5S", Some("DURATION:P1DT2H2M55.5S")),
+    ("DURATION", "P1DT2H3M-0.5S", Some("DURATION:P1DT2H2M59.5S")),
     (
         "DURATION",
         "-P1DT2H3M-4.5S",
-        Some("DURATION(DAY TO SECOND):-P1DT2H2M55.5S"),
+        Some("DURATION:P-1DT-2H-2M-55.5S"),
     ),
-    (
-        "DURATION",
-        "PT-0.5S",
-        Some("DURATION(DAY TO SECOND):-P0DT0H0M0.5S"),
-    ),
-    (
-        "DURATION",
-        "PT-1.5H",
-        Some("DURATION(DAY TO SECOND):-P0DT1H30M0S"),
-    ),
-    (
-        "DURATION",
-        "P1DT-2H3M4S",
-        Some("DURATION(DAY TO SECOND):P0DT22H3M4S"),
-    ),
+    ("DURATION", "PT-0.5S", Some("DURATION:PT-0.5S")),
+    ("DURATION", "PT-1.5H", Some("DURATION:PT-1H-30M")),
+    ("DURATION", "P1DT-2H3M4S", Some("DURATION:P1DT-1H-56M-56S")),
     ("DURATION", "P1DT2H3M4.-5S", None),
     ("DURATION", "P1DT2H3M4.+5S", None),
-    ("DURATION", "P1Y+2M", None),
-    ("DURATION", "PT+1S", None),
-    ("DURATION", "P1Y-12M", Some("DURATION(YEAR TO MONTH):P0Y0M")),
-    ("DURATION", "P1Y", Some("DURATION(YEAR TO MONTH):P1Y0M")),
-    ("DURATION", "P14M", Some("DURATION(YEAR TO MONTH):P1Y2M")),
+    ("DURATION", "P1Y+2M", Some("DURATION:P1Y2M")),
+    ("DURATION", "PT+1S", Some("DURATION:PT1S")),
+    ("DURATION", "P1Y-12M", Some("DURATION:PT0S")),
+    ("DURATION", "P1Y", Some("DURATION:P1Y")),
+    ("DURATION", "P14M", Some("DURATION:P1Y2M")),
+    ("DURATION", "P0Y0MT1S", Some("DURATION:PT1S")),
+    ("DURATION", "P1YT0S", Some("DURATION:P1Y")),
+    ("DURATION", "P1W", Some("DURATION:P7D")),
+    ("DURATION", "PT36H", Some("DURATION:PT36H")),
+    ("DURATION", "PT1,5M", Some("DURATION:PT1M30S")),
+    ("DURATION", "+PT1S", Some("DURATION:PT1S")),
+    ("DURATION", "P1Y1D", Some("DURATION:P1Y1D")),
+    ("DURATION", "P1M1.5D", Some("DURATION:P1M1DT12H")),
     (
         "DURATION",
-        "P0Y0MT1S",
-        Some("DURATION(DAY TO SECOND):P0DT0H0M1S"),
+        "P1Y2M3W4DT5H6M7.000000008S",
+        Some("DURATION:P1Y2M25DT5H6M7.000000008S"),
     ),
-    ("DURATION", "P1YT0S", Some("DURATION(YEAR TO MONTH):P1Y0M")),
-    (
-        "DURATION",
-        "P1W",
-        Some("DURATION(DAY TO SECOND):P7DT0H0M0S"),
-    ),
-    (
-        "DURATION",
-        "PT36H",
-        Some("DURATION(DAY TO SECOND):P1DT12H0M0S"),
-    ),
-    (
-        "DURATION",
-        "PT1,5M",
-        Some("DURATION(DAY TO SECOND):P0DT0H1M30S"),
-    ),
-    (
-        "DURATION",
-        "+PT1S",
-        Some("DURATION(DAY TO SECOND):P0DT0H0M1S"),
-    ),
-    ("DURATION", "P1Y1D", None),
     ("DURATION", "PT1.5H1M", None),
-    ("DURATION", "P1.5D", None),
+    ("DURATION", "P1.5DT1H", None),
+    ("DURATION", "P1.5D", Some("DURATION:P1DT12H")),
+    ("DURATION", "PT1.0000000001S", None),
+    (
+        "DURATION",
+        "P2012-02-02T14:37:21.545",
+        Some("DURATION:P2012Y2M2DT14H37M21.545S"),
+    ),
+    (
+        "DURATION",
+        "-P20120202T1437",
+        Some("DURATION:P-2012Y-2M-2DT-14H-37M"),
+    ),
+    ("DURATION", "P2012-13-02", None),
+    ("DURATION", "P2012-02-02T14:37.5", None),
     ("DURATION", "PT1S1M", None),
     ("DURATION", "PT1S1S", None),
+    ("DURATION", "P1M1Y", None),
     ("DURATION", "P1DT", None),
     ("DURATION", "P", None),
     ("DURATION", "PT", None),
@@ -1686,7 +1630,7 @@ pub(crate) fn stated_types(literal: &str) -> &'static [&'static str] {
         "DATE" => &["DATE"],
         "TIME" => &["LOCAL TIME", "ZONED TIME"],
         "DATETIME" => &["LOCAL DATETIME", "ZONED DATETIME"],
-        _ => &["DURATION(YEAR TO MONTH)", "DURATION(DAY TO SECOND)"],
+        _ => &["DURATION"],
     }
 }
 
@@ -1880,65 +1824,121 @@ mod stated {
         })
     }
 
+    /// The date form of a duration, `P<date>[T<time>]`.
+    fn dated(day: &str, time: Option<&str>) -> Option<[i64; 4]> {
+        if !matches!(shape(day).as_str(), "0000-00-00" | "00000000") {
+            return None;
+        }
+        let d = numbers(day, &[4, 2, 2]);
+        let mut t = vec![0; 3];
+        let mut nanos = 0;
+        if let Some(time) = time {
+            let (clock, fraction) = match time.split_once(['.', ',']) {
+                None => (time, None),
+                Some((c, f)) => (c, Some(f)),
+            };
+            let widths = match shape(clock).as_str() {
+                "00" => 1,
+                "00:00" | "0000" => 2,
+                "00:00:00" | "000000" => 3,
+                _ => return None,
+            };
+            t = numbers(clock, &[2, 2, 2][..widths]);
+            t.resize(3, 0);
+            if let Some(f) = fraction {
+                let digits = (1..=9).contains(&f.len()) && shape(f).bytes().all(|b| b == b'0');
+                if widths < 3 || !digits {
+                    return None;
+                }
+                nanos = format!("{f:0<9}").parse().unwrap();
+            }
+        }
+        let ok = d[1] <= 12 && d[2] <= 31 && t[0] <= 24 && t[1] <= 60 && t[2] <= 60;
+        ok.then_some([
+            d[0] * 12 + d[1],
+            d[2],
+            t[0] * 3600 + t[1] * 60 + t[2],
+            nanos,
+        ])
+    }
+
     fn duration(text: &str) -> Option<Value> {
         let sign = if text.starts_with('-') { -1 } else { 1 };
         let body = text.strip_prefix(['+', '-']).unwrap_or(text);
         let body = body.strip_prefix(['P', 'p'])?.to_ascii_uppercase();
         let (day, time) = match body.split_once('T') {
             Some((_, "")) => return None,
-            Some((d, t)) => (d, t),
-            None => (&*body, ""),
+            Some((d, t)) => (d, Some(t)),
+            None => (&*body, None),
         };
-        let (mut months, mut nanos) = (None, None);
-        for (part, letters) in [(day, "YMWD"), (time, "HMS")] {
+        let signed = |[m, d, s, n]: [i64; 4]| {
+            let [m, d, s, n] = [m, d, s, n].map(|x| x.checked_mul(sign));
+            Some(IsoDuration::new(m?, d?, s?, n?)?.into())
+        };
+        if let Some(parts) = dated(day, time) {
+            return signed(parts);
+        }
+        let mut sums = [0i64; 4];
+        let mut fraction = None;
+        let mut any = false;
+        for (part, letters) in [(day, "YMWD"), (time.unwrap_or(""), "HMS")] {
             let mut left = letters;
-            let mut tokens = part
-                .split_inclusive(|c: char| c.is_ascii_alphabetic())
-                .peekable();
-            while let Some(t) = tokens.next() {
-                let (number, letter) = t.split_at_checked(t.len() - 1)?;
-                left = &left[left.find(letter)? + 1..];
-                let fraction = letters == "HMS" && tokens.peek().is_none();
-                let (whole, part) = match number.split_once(['.', ',']) {
-                    None => (number, "0"),
-                    Some((w, f)) if fraction => (w, f),
-                    Some(_) => return None,
-                };
-                let digits = whole.strip_prefix('-').unwrap_or(whole);
-                let all = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-                if !all(digits) || !all(part) || part.len() > 9 {
+            for t in part.split_inclusive(|c: char| c.is_ascii_alphabetic()) {
+                if fraction.is_some() {
                     return None;
                 }
-                let n = format!("{digits}{part:0<9}").parse::<i128>().ok()?;
-                let n = if whole.starts_with('-') { -n } else { n };
-                let (sum, size) = match (letters, letter) {
-                    ("YMWD", "Y") => (&mut months, 12),
-                    ("YMWD", "M") => (&mut months, 1),
-                    (_, "W") => (&mut nanos, 604_800),
-                    (_, "D") => (&mut nanos, 86_400),
-                    (_, "H") => (&mut nanos, 3600),
-                    (_, "M") => (&mut nanos, 60),
-                    _ => (&mut nanos, 1),
+                any = true;
+                let (number, letter) = t.split_at_checked(t.len() - 1)?;
+                left = &left[left.find(letter)? + 1..];
+                let (whole, part) = match number.split_once(['.', ',']) {
+                    None => (number, None),
+                    Some((w, f)) => (w, Some(f)),
                 };
-                *sum = Some(sum.unwrap_or(0) + n.checked_mul(size)?);
+                let digits = whole.strip_prefix(['-', '+']).unwrap_or(whole);
+                let all = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                if !all(digits) || !part.is_none_or(all) {
+                    return None;
+                }
+                let (sum, size) = match (letters, letter) {
+                    ("YMWD", "Y") => (0, 12),
+                    ("YMWD", "M") => (0, 1),
+                    (_, "W") => (1, 7),
+                    (_, "D") => (1, 1),
+                    (_, "H") => (2, 3600),
+                    (_, "M") => (2, 60),
+                    _ => (2, 1),
+                };
+                match part {
+                    Some(f) if letter == "S" => {
+                        if f.len() > 9 {
+                            return None;
+                        }
+                        let n: i64 = format!("{f:0<9}").parse().unwrap();
+                        sums[3] = if whole.starts_with('-') { -n } else { n };
+                        fraction = Some((3, 0.0));
+                    }
+                    Some(f) => {
+                        let n: f64 = format!("{whole}.{f}").parse().unwrap();
+                        fraction = Some((sum, n * f64::from(size)));
+                        continue;
+                    }
+                    None => {}
+                }
+                let n = whole.parse::<i64>().ok()?.checked_mul(i64::from(size))?;
+                sums[sum] = sums[sum].checked_add(n)?;
             }
         }
-        let ym = |m: i128| {
-            i64::try_from(sign * m / 1_000_000_000)
-                .ok()
-                .map(Value::YearToMonth)
-        };
-        match (months, nanos) {
-            (None, None) => None,
-            (Some(m), None) => ym(m),
-            (Some(m), Some(0)) if m != 0 => ym(m),
-            (Some(m), Some(_)) if m != 0 => None,
-            (_, Some(n)) => {
-                let n: i128 = sign * n;
-                let seconds = i64::try_from(n.div_euclid(1_000_000_000)).ok()?;
-                let nanos = n.rem_euclid(1_000_000_000) as u32;
-                Some(Value::DayToSecond(DayToSecond { seconds, nanos }))
+        match fraction {
+            _ if !any => None,
+            Some((sum @ 0..3, part)) => {
+                // The carry of the fraction is the one of the crate, which
+                // the results of Neo4j test.
+                let mut parts = sums.map(|n| n as f64);
+                parts[sum] += part;
+                let d = IsoDuration::from_floats(parts)?;
+                signed([d.months(), d.days(), d.seconds(), d.nanos().into()])
             }
+            _ => signed(sums),
         }
     }
 
@@ -1962,7 +1962,7 @@ lpg_test! {
         let mut rng = ctx.stream("texts");
         const CHARS: &[u8] = b"0123456789012345678901234567890123456789+-+-::..,TtZz PpYMWDHS[]/a\0";
         let types = ["DATE", "LOCAL TIME", "ZONED TIME", "LOCAL DATETIME", "ZONED DATETIME",
-            "DURATION(YEAR TO MONTH)", "DURATION(DAY TO SECOND)"];
+            "DURATION"];
         let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
             (Some(a), Some(b)) => bits_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),

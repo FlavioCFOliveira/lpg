@@ -31,7 +31,7 @@ use crate::tx::lock::LockTable;
 use crate::tx::status::{Reason, Status};
 use crate::tx::{Isolation, Transaction};
 use crate::types::limits::Given;
-use crate::types::{DayToSecond, Value, ZonedDateTime};
+use crate::types::{IsoDuration, Value, ZonedDateTime};
 
 /// The default timeout of [`Database::close`]: 10 seconds, Neo4j's
 /// `db.shutdown_transaction_end_timeout` (FR-DB-008).
@@ -1639,11 +1639,13 @@ impl TxShared {
     /// The `show_transactions` row (FR-PROC-004).
     fn row(&self) -> Vec<Value> {
         let elapsed = self.started.elapsed();
-        let since = DayToSecond::new(
+        let since = IsoDuration::new(
+            0,
+            0,
             i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
             i64::from(elapsed.subsec_nanos()),
         )
-        .map_or(Value::Null, Value::DayToSecond);
+        .map_or(Value::Null, Value::from);
         let start = Value::ZonedDateTime(Box::new(ZonedDateTime::new(
             self.start_ts.to_zoned(jiff::tz::TimeZone::UTC),
         )));

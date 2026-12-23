@@ -28,7 +28,7 @@
 //!   proper prefix sorts first; **records**: the field count, the sorted
 //!   names, then the values in name order (Neo4j `MapValue`).
 
-use super::{Group, Value, duration_parts, nanos_of_day, sorted_fields, temporal};
+use super::{Group, Value, nanos_of_day, sorted_fields, temporal};
 
 /// The group byte.
 fn group_byte(g: Group) -> u8 {
@@ -179,8 +179,8 @@ pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) {
                 }
             }
         }
-        Value::YearToMonth(_) | Value::DayToSecond(_) => {
-            let (avg, nanos, months, days, seconds) = duration_parts(v).expect("a duration");
+        Value::Duration(d) => {
+            let (avg, nanos, months, days, seconds) = d.order_parts();
             put_i128(out, avg);
             out.extend_from_slice(&nanos.to_be_bytes());
             put_i64(out, months);

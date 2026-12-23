@@ -273,62 +273,6 @@ impl Parser<'_> {
     }
 }
 
-/// The months and nanoseconds of the ISO 8601 duration `text`, as the
-/// openCypher TCK writes them: `P[nY][nM][nW][nD][T[nH][nM][n[.f]S]]`, with
-/// an optional leading minus sign.
-fn duration(text: &str) -> Option<(i128, i128)> {
-    let (neg, body) = text.strip_prefix('-').map_or((false, text), |b| (true, b));
-    let body = body.strip_prefix('P')?;
-    let (date, time) = body.split_once('T').unwrap_or((body, ""));
-    let (mut months, mut nanos) = (0i128, 0i128);
-    let mut number = String::new();
-    for c in date.chars() {
-        match c {
-            '0'..='9' => number.push(c),
-            'Y' | 'M' | 'W' | 'D' => {
-                let n: i128 = std::mem::take(&mut number).parse().ok()?;
-                match c {
-                    'Y' => months += n * 12,
-                    'M' => months += n,
-                    'W' => nanos += n * 7 * 86_400_000_000_000,
-                    _ => nanos += n * 86_400_000_000_000,
-                }
-            }
-            _ => return None,
-        }
-    }
-    for c in time.chars() {
-        match c {
-            '0'..='9' | '.' => number.push(c),
-            'H' | 'M' | 'S' => {
-                let n = std::mem::take(&mut number);
-                let (whole, frac) = n.split_once('.').unwrap_or((&n, ""));
-                let whole: i128 = whole.parse().ok()?;
-                // Only seconds carry a fraction, of at most nine digits.
-                let frac: i128 = match (frac.is_empty(), c) {
-                    (true, _) => 0,
-                    (false, 'S') if frac.len() <= 9 => format!("{frac:0<9}").parse().ok()?,
-                    _ => return None,
-                };
-                nanos += match c {
-                    'H' => whole * 3_600_000_000_000,
-                    'M' => whole * 60_000_000_000,
-                    _ => whole * 1_000_000_000 + frac,
-                };
-            }
-            _ => return None,
-        }
-    }
-    if !number.is_empty() {
-        return None;
-    }
-    Some(if neg {
-        (-months, -nanos)
-    } else {
-        (months, nanos)
-    })
-}
-
 /// Whether `actual` equals `expected`. `element` gives the labels and
 /// properties of a node or edge identifier.
 pub(super) fn equals(
@@ -342,10 +286,9 @@ pub(super) fn equals(
         (Expected::Int(a), Value::Int(b)) => a == b,
         (Expected::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
         (Expected::String(a), Value::String(b)) => a.as_str() == &**b,
-        (Expected::String(a), Value::YearToMonth(m)) => duration(a) == Some((i128::from(*m), 0)),
-        (Expected::String(a), Value::DayToSecond(d)) => {
-            let nanos = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
-            duration(a) == Some((0, nanos))
+        // The TCK writes a duration in lpg's lexical form.
+        (Expected::String(a), Value::Duration(_)) => {
+            temporal::format(actual).as_deref() == Some(a.as_str())
         }
         (Expected::String(a), v) => temporal::parse(v, a).is_some_and(|e| &e == v),
         (Expected::List(a), Value::List(b)) => {
