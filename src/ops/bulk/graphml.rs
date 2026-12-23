@@ -71,7 +71,7 @@
 //! invalid record, as is an element with two values of one property. A
 //! document that nests a graph, or holds a hyperedge, a port, markup inside
 //! a `<data>` or two keys of one identifier, or that ends early, fails the
-//! import.
+//! import, as does one whose root is no `graphml` element.
 //!
 //! The file is read twice, nodes first, then edges: GraphML allows an edge
 //! before its nodes, and NetworkX reads every node before any edge
@@ -572,6 +572,8 @@ struct Element {
     id: Option<String>,
     source: Option<String>,
     target: Option<String>,
+    /// The `labels` attribute of a node.
+    labels: Option<String>,
     /// `(key id, lpg type attribute, text)` of each `<data>`.
     data: Vec<(String, Option<String>, String)>,
     /// Why the element is an invalid record, found at its start.
@@ -610,6 +612,14 @@ enum Inside {
 fn malformed(e: impl std::fmt::Display) -> Error {
     let _ = e;
     super::invalid_input("a malformed GraphML document")
+}
+
+/// The error of file `name`, whose root element is not that of a GraphML
+/// document: no element in it would be read (rmp #459).
+fn not_graphml(name: &str) -> Error {
+    super::invalid_input(&format!(
+        "the root element of {name:?} is not graphml in the namespace {GRAPHML_NS} or in none"
+    ))
 }
 
 /// The error of a failed `quick_xml` read: 50N00 for an I/O failure of
@@ -669,6 +679,7 @@ fn edge_fault(attribute: Option<&str>, by_default: bool) -> Option<&'static str>
 
 fn parse_document(
     r: impl BufRead,
+    name: &str,
     pool: Option<&Pool>,
     check: Check<'_>,
     on: &mut ElementFn<'_>,
@@ -679,6 +690,8 @@ fn parse_document(
     let mut keys = Keys::default();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
+    // Whether the root element was read.
+    let mut root = false;
     // The graph's `edgedefault`. A graph without the attribute says nothing
     // of undirected edges.
     let mut edges_directed = true;
@@ -702,11 +715,16 @@ fn parse_document(
         match ev {
             Event::Eof => {
                 return match inside {
+                    Inside::Nothing if !root => Err(not_graphml(name)),
                     Inside::Nothing if open.is_empty() => Ok(()),
                     _ => Err(malformed("unexpected end")),
                 };
             }
             Event::Start(e) => {
+                if !root && !(in_graphml && e.local_name().as_ref() == "graphml") {
+                    return Err(not_graphml(name));
+                }
+                root = true;
                 let m = reader.get_mut();
                 if e.len() > SMALL_TEXT {
                     // An attribute's entry in the table below.
@@ -775,6 +793,7 @@ fn parse_document(
                             id: get("id"),
                             source: get("source"),
                             target: get("target"),
+                            labels: get("labels").filter(|l| !edge && !l.trim().is_empty()),
                             data: Vec::new(),
                             fault,
                         })
@@ -960,7 +979,8 @@ fn read_labels(lpg: Option<&str>, text: &str) -> Result<Vec<String>, Error> {
 
 /// The type and properties of element `el` under `keys`: the special keys
 /// `labels` (nodes) and `label` (edges), the other keys by name, and each
-/// key's default for an element without that data. A value of the element
+/// key's default for an element without that data. The labels of a node are
+/// also those of its `labels` attribute. A value of the element
 /// stays before the default of another key of the same name.
 ///
 /// # Errors
@@ -995,6 +1015,12 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
         }
     }
     let given = named;
+    // APOC writes the labels in this attribute and in the data, and reads
+    // both (rmp #459).
+    if let Some(text) = &el.labels {
+        let more = read_labels(None, text)?;
+        labels.get_or_insert_default().extend(more);
+    }
     let mut defaulted: HashSet<&str> = HashSet::new();
     for (i, (id, k, text)) in keys.defaulted(el).enumerate() {
         if i % CHECK_EVERY == CHECK_EVERY - 1 {
@@ -1003,7 +1029,7 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
         if special(id) {
             if el.edge {
                 ty = Some(text.to_owned());
-            } else {
+            } else if labels.is_none() {
                 labels = Some(read_labels(None, text)?);
             }
         } else if !given.contains(&*k.name) {
@@ -1107,7 +1133,7 @@ impl Source for Input<'_> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
         let check = self.check;
-        parse_document(r, Some(self.pool), check, &mut |keys, el| {
+        parse_document(r, &name, Some(self.pool), check, &mut |keys, el| {
             if el.edge {
                 return Ok(());
             }
@@ -1121,7 +1147,7 @@ impl Source for Input<'_> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
         let check = self.check;
-        parse_document(r, Some(self.pool), check, &mut |keys, el| {
+        parse_document(r, &name, Some(self.pool), check, &mut |keys, el| {
             if !el.edge {
                 return Ok(());
             }
@@ -1138,7 +1164,7 @@ impl Source for Input<'_> {
 pub(crate) fn read_all(data: &[u8]) -> u64 {
     let name: Arc<str> = Arc::from("fuzz");
     let mut n = 0u64;
-    let _ = parse_document(data, None, &|| Ok(()), &mut |keys, el| {
+    let _ = parse_document(data, &name, None, &|| Ok(()), &mut |keys, el| {
         let ok = if el.edge {
             edge_record(&name, keys, &el, &|| Ok(())).is_ok()
         } else {

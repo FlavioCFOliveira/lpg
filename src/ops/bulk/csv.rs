@@ -17,7 +17,9 @@
 //! `date`, `localtime`, `time`, `localdatetime`, `datetime`, `point`, and
 //! `<type>[]`); any other uniform type is `lpg:<type name>`; a mixed
 //! property, or a string property that holds an empty string, is
-//! `lpg:annotated`, each value written `<type name>:<lexical form>`. A
+//! `lpg:annotated`, each value written `<type name>:<lexical form>`: the
+//! `csv` crate writes an empty string without quotes, as it does an absent
+//! property. A
 //! property name that holds `:`, or is empty, fails the export with 22N11.
 //!
 //! **Header grammar** on import: `<name>:lpg:<type name>` and
@@ -32,8 +34,13 @@
 //! `long`, `float` as `double` (TS-26; Neo4j's `DataFactories` and
 //! `Extractors` were studied, GPL, nothing copied). Neo4j input (TS-26
 //! item A): id spaces, `:IGNORE`, a one-byte delimiter and array
-//! delimiter, and labels or an edge type per file. A named `:ID` column
+//! delimiter, and labels or an edge type per file. The only options are
+//! those of a point column ([`options`]). A named `:ID` column
 //! connects edges only: input identifiers are not stored (FR-IMP-005).
+//!
+//! **Quotes** on import ([`Records`], [`Values`]; rmp #459): `""` is an
+//! empty string and an empty field without quotes an absent value; a quote
+//! that is not closed, or text after a closing quote, is no field.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -282,13 +289,16 @@ pub(crate) fn write_rows(
         (engine.core().accountant.cap() / 64).clamp(crate::storage::sort::MIN_MEMORY, 16 << 20);
     let mut spool = engine.sorter(memory)?;
     let mut contents = ContentsMap::default();
+    let mut null = false;
     let mut n = 0u64;
     while let Some(row) = rows.next_row(&mut contents)? {
         // Each cell: its value, and its lexical form when it holds nodes
         // or edges, rendered now with their contents.
         let mut cells = Vec::with_capacity(row.len() * 2);
         for (i, v) in row.iter().enumerate() {
-            if *v != Value::Null {
+            if *v == Value::Null {
+                null = true;
+            } else {
                 seen[i].add(v);
             }
             cells.push((2 * i as u64, v.clone()));
@@ -305,7 +315,12 @@ pub(crate) fn write_rows(
         n += 1;
         contents = ContentsMap::default();
     }
-    let kinds: Vec<Kind> = seen.iter().map(kind_of).collect();
+    let mut kinds: Vec<Kind> = seen.iter().map(kind_of).collect();
+    // An empty field that is a whole record is written `""`, since an empty
+    // line is no record: a null must not read as an empty string (rmp #459).
+    if null && let [kind @ Kind::Neo4j(TypeName::String, false)] = &mut kinds[..] {
+        *kind = Kind::Annotated;
+    }
     let mut cw = writer(w);
     let head = columns
         .iter()
@@ -373,31 +388,59 @@ enum Field {
     Property {
         name: String,
         ty: ColType,
-        /// The header's `{options}`: a point's `srid` or `crs`.
+        /// The header's `{options}`, of a point ([`options`]).
         options: Vec<(String, String)>,
     },
 }
 
-/// The options of `{k: v, …}`, as APOC's `KEY_VALUE_PATTERN` reads them
-/// (`CsvLoaderConstants.java:31-32`).
-fn options(text: &str) -> Vec<(String, String)> {
-    text.split(',')
-        .filter_map(|kv| {
-            let (k, v) = kv.split_once(':')?;
-            let (k, v) = (k.trim(), v.trim());
-            (!k.is_empty() && !v.is_empty()).then(|| (k.to_owned(), v.to_owned()))
-        })
-        .collect()
+/// The keys of a point map, in a value and in a header's options.
+const POINT_KEYS: [&str; 8] = [
+    "x",
+    "y",
+    "z",
+    "longitude",
+    "latitude",
+    "height",
+    "srid",
+    "crs",
+];
+
+/// The options of `{k: v, …}` of a point column, whose keys are
+/// [`POINT_KEYS`] in any case: the values without their quotes.
+///
+/// # Errors
+///
+/// What is wrong with them: an option that lpg does not read would change
+/// what the column means without notice (rmp #459).
+fn options(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for option in text.split(',') {
+        let (k, v) = option
+            .split_once(':')
+            .map(|(k, v)| (k.trim(), v.trim().trim_matches(['\'', '"'])))
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+            .ok_or("a column option that is not `name: value`")?;
+        let key = k.to_ascii_lowercase();
+        if !POINT_KEYS.contains(&&*key) {
+            // A key may be as long as the header.
+            let k: String = k.chars().take(64).collect();
+            return Err(format!("the unknown column option {k:?}"));
+        }
+        if out.iter().any(|(o, _)| *o == key) {
+            return Err(format!("the column option {key:?} twice"));
+        }
+        out.push((key, v.to_owned()));
+    }
+    Ok(out)
 }
 
 /// Parses header field `raw` (module documentation).
 ///
 /// # Errors
 ///
-/// 22N05 for a malformed field (TS-26: a malformed header fails the
-/// import).
-fn parse_field(raw: &str) -> Result<Field, Error> {
-    let bad = || invalid_input("a malformed CSV header field");
+/// Why the field is malformed.
+fn parse_field(raw: &str) -> Result<Field, String> {
+    let bad = || "a malformed field".to_owned();
     if let Some(i) = raw.find(":lpg:") {
         let name = &raw[..i];
         let t = &raw[i + 5..];
@@ -438,8 +481,12 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
     let mut opts = Vec::new();
     if rest.starts_with('{') {
         let close = rest.rfind('}').ok_or_else(bad)?;
-        opts = options(&rest[1..close]);
+        opts = options(&rest[1..close])?;
         rest = &rest[close + 1..];
+        // Neo4j's `id-type` and `timezone` belong to other columns.
+        if !ty.is_some_and(|t| t.eq_ignore_ascii_case("point")) {
+            return Err("an option of a column that is not a point".to_owned());
+        }
     }
     let mut space = String::new();
     if let Some(r) = rest.strip_prefix('(') {
@@ -463,7 +510,7 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
     let special = |f: Field| {
         if array { Err(bad()) } else { Ok(f) }
     };
-    let neo4j = |t: TypeName| -> Result<Field, Error> {
+    let neo4j = |t: TypeName| -> Result<Field, String> {
         if !space.is_empty() {
             return Err(bad());
         }
@@ -502,15 +549,7 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
 /// Cartesian and geographic names together (rmp #439).
 fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
     let body = text.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut m: BTreeMap<String, String> = header
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.to_ascii_lowercase(),
-                v.trim_matches(['\'', '"']).to_owned(),
-            )
-        })
-        .collect();
+    let mut m: BTreeMap<String, String> = header.iter().cloned().collect();
     let mut given: Vec<String> = Vec::new();
     for part in body.split(',') {
         let (k, v) = part.split_once(':')?;
@@ -518,11 +557,7 @@ fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
             k.trim().to_ascii_lowercase(),
             v.trim().trim_matches(['\'', '"']),
         );
-        let known = matches!(
-            k.as_str(),
-            "x" | "y" | "z" | "longitude" | "latitude" | "height" | "srid" | "crs"
-        );
-        if !known || v.is_empty() || given.contains(&k) {
+        if !POINT_KEYS.contains(&&*k) || v.is_empty() || given.contains(&k) {
             return None;
         }
         m.insert(k.clone(), v.to_owned());
@@ -621,7 +656,7 @@ fn neo4j_value(t: &TypeName, text: &str, options: &[(String, String)]) -> Result
     })
 }
 
-/// The value of a non-empty field `text` of a property column.
+/// The value of field `text` of a property column.
 fn property_value(
     ty: &ColType,
     text: &str,
@@ -682,80 +717,175 @@ impl<'s> Input<'s> {
     }
 }
 
+/// The fields of a record: the text of each, or `None` for an empty field
+/// without quotes, which is an absent value. `""` is an empty text, as in
+/// Neo4j (rmp #459).
+pub(crate) type Values = Vec<Option<String>>;
+
 /// Reads the CSV text of `r`, named `name`, with `delimiter`: its header,
 /// then calls `f` with each record's line and fields, or an invalid record
-/// for a record that is not UTF-8 or has the wrong number of fields.
+/// ([`Records`]).
 ///
 /// # Errors
 ///
-/// 22N05 for a malformed or missing header; I/O errors; those of `f`.
+/// 22N05 for a malformed or missing header, and for a quote that is not
+/// closed; I/O errors; those of `f`.
+#[cfg(any(test, fuzzing))]
 pub(crate) fn read_file(
     r: impl std::io::Read,
     name: &Arc<str>,
     delimiter: u8,
     f: &mut RecordFn<'_>,
 ) -> Result<(), Error> {
-    let (mut rd, fields) = open_csv(r, delimiter)?;
-    let mut rec = ::csv::ByteRecord::new();
-    loop {
-        if !rd.read_byte_record(&mut rec).map_err(csv_error)? {
-            return Ok(());
-        }
-        let line = rec.position().map_or(0, ::csv::Position::line);
-        let item = record_values(&rec, fields.len(), name, line);
-        f(&fields, line, item)?;
+    let mut chunks = Chunks::new(r, delimiter, None);
+    let head = chunks.next()?;
+    let fields = header(head.as_ref().map_or(&[], |c| &c.bytes), name, delimiter)?;
+    while let Some(c) = chunks.next()? {
+        c.each(name, delimiter, fields.len(), |line, item| {
+            f(&fields, line, item)
+        })?;
     }
+    Ok(())
 }
 
-/// A CSV reader of `r` with `delimiter`, past its header, and the header.
+/// The error of file `name`, whose text cannot be read past `line`.
+fn file_error(name: &str, line: u64, why: &str) -> Error {
+    invalid_input(&format!("line {line} of the CSV file {name:?}: {why}"))
+}
+
+/// The header in `text`, the first chunk of file `name`.
 ///
 /// # Errors
 ///
-/// 22N05 for a malformed or missing header; I/O errors.
-fn open_csv<R: std::io::Read>(
-    r: R,
-    delimiter: u8,
-) -> Result<(::csv::Reader<R>, Vec<Field_>), Error> {
-    let mut rd = csv_reader(r, delimiter);
-    let mut rec = ::csv::ByteRecord::new();
-    let more = rd.read_byte_record(&mut rec).map_err(csv_error)?;
-    if !more {
-        return Err(invalid_input("a CSV file without a header"));
-    }
-    let mut fields = Vec::with_capacity(rec.len());
-    for raw in rec.iter() {
-        let raw = std::str::from_utf8(raw)
-            .map_err(|_| invalid_input("a CSV header that is not UTF-8"))?;
-        fields.push(Field_(parse_field(raw)?));
-    }
-    Ok((rd, fields))
+/// 22N05 for a malformed or missing header.
+fn header(text: &[u8], name: &str, delimiter: u8) -> Result<Vec<Field_>, Error> {
+    let text = text.strip_prefix(BOM).unwrap_or(text);
+    let mut records = Records::new(text, 0, delimiter);
+    let (line, item) = records
+        .next(usize::MAX)
+        .ok_or_else(|| file_error(name, 1, "a file without a header"))?;
+    let bad = |why: &str| file_error(name, line, &format!("in the header, {why}"));
+    item.map_err(bad)?
+        .into_iter()
+        .map(|raw| parse_field(&raw.unwrap_or_default()).map(Field_))
+        .collect::<Result<_, _>>()
+        .map_err(|why| bad(&why))
 }
 
-/// The fields of record `rec` on `line` of file `name`, whose header has
-/// `width` fields, or an invalid record for a wrong field count or a field
-/// that is not UTF-8.
-fn record_values(
-    rec: &::csv::ByteRecord,
-    width: usize,
-    name: &Arc<str>,
-    line: u64,
-) -> Result<Vec<String>, Invalid> {
-    let bad = |why: &str| {
-        Err(Invalid::new(
-            name,
-            Pos::Line(line),
-            None,
-            codes::C22N05,
-            &format!("input failed validation: {why}"),
-        ))
-    };
-    if rec.len() != width {
-        return bad("a CSV record whose field count differs from its header");
+/// Why a record with an opening quote and no closing one is invalid.
+const UNCLOSED: &str = "a quote that is not closed";
+
+/// The records of CSV text that starts between two records: fields
+/// separated by the delimiter, records by `\n`, `\r` or `\r\n`, and quotes
+/// as in RFC 4180. The `csv` crate reads the same records and fields, but
+/// does not tell `""` from an empty field, and takes a quote that is not
+/// closed and text after a closing one as they come (csv 1.4.0; rmp #459).
+/// Neo4j's import refuses both (measured on 2026.09.0).
+struct Records<'b> {
+    text: &'b [u8],
+    delimiter: u8,
+    at: usize,
+    /// Line breaks of the file before `at`.
+    lines: u64,
+    /// The last record ended with the text, inside quotes.
+    unclosed: bool,
+}
+
+impl<'b> Records<'b> {
+    /// The records of `text`, which has `lines` line breaks before it.
+    fn new(text: &'b [u8], lines: u64, delimiter: u8) -> Records<'b> {
+        Records {
+            text,
+            delimiter,
+            at: 0,
+            lines,
+            unclosed: false,
+        }
     }
-    rec.iter()
-        .map(|b| std::str::from_utf8(b).map(str::to_owned))
-        .collect::<Result<Vec<_>, _>>()
-        .or_else(|_| bad("a CSV record that is not UTF-8"))
+
+    /// The next record: its line, and its fields or why it is invalid.
+    /// `width` is the number of fields it must have, `usize::MAX` for any.
+    fn next(&mut self, width: usize) -> Option<(u64, Result<Values, &'static str>)> {
+        // An empty line is no record.
+        while let Some(b @ (b'\n' | b'\r')) = self.text.get(self.at) {
+            self.lines += u64::from(*b == b'\n');
+            self.at += 1;
+        }
+        if self.at == self.text.len() {
+            return None;
+        }
+        let (start, line) = (self.at, self.lines + 1);
+        let mut values = Values::with_capacity(width.min(64));
+        let (mut count, mut utf8, mut fault) = (0, true, None);
+        loop {
+            let (text, quoted, why) = self.field();
+            fault = fault.or(why);
+            count += 1;
+            // More fields than the header has take no memory.
+            if count <= width {
+                match String::from_utf8(text) {
+                    Ok(t) => values.push((quoted || !t.is_empty()).then_some(t)),
+                    Err(_) => utf8 = false,
+                }
+            }
+            let end = self.text.get(self.at).copied();
+            self.at += usize::from(end.is_some());
+            if end != Some(self.delimiter) {
+                break;
+            }
+        }
+        self.lines += breaks(&self.text[start..self.at]);
+        let fault = match fault {
+            Some(why) => Some(why),
+            None if width != usize::MAX && count != width => {
+                Some("a CSV record whose field count differs from its header")
+            }
+            None if !utf8 => Some("a CSV record that is not UTF-8"),
+            None => None,
+        };
+        Some((line, fault.map_or(Ok(values), Err)))
+    }
+
+    /// The text of the field at `at`, whether it is quoted, and what is
+    /// wrong with it; `at` is then at the delimiter or line break after it,
+    /// or at the end.
+    fn field(&mut self) -> (Vec<u8>, bool, Option<&'static str>) {
+        let mut out = Vec::new();
+        let quoted = self.text.get(self.at) == Some(&b'"');
+        if quoted {
+            loop {
+                self.at += 1;
+                let rest = &self.text[self.at..];
+                let Some(n) = rest.iter().position(|b| *b == b'"') else {
+                    out.extend_from_slice(rest);
+                    self.at = self.text.len();
+                    self.unclosed = true;
+                    return (out, true, Some(UNCLOSED));
+                };
+                out.extend_from_slice(&rest[..n]);
+                self.at += n + 1;
+                // Two quotes are one of the text.
+                if self.text.get(self.at) != Some(&b'"') {
+                    break;
+                }
+                out.push(b'"');
+            }
+        }
+        let rest = &self.text[self.at..];
+        let n = rest
+            .iter()
+            .position(|b| matches!(b, b'\n' | b'\r') || *b == self.delimiter)
+            .unwrap_or(rest.len());
+        out.extend_from_slice(&rest[..n]);
+        self.at += n;
+        let fault = (quoted && n > 0).then_some("text after a closing quote");
+        (out, quoted, fault)
+    }
+}
+
+/// The line breaks in `b`.
+fn breaks(b: &[u8]) -> u64 {
+    b.iter().filter(|b| **b == b'\n').count() as u64
 }
 
 /// Raw bytes of the records of one chunk of a parallel read, at most
@@ -784,8 +914,7 @@ fn window_memory(engine: &Engine) -> u64 {
     engine.core().accountant.cap() / 16
 }
 
-/// The UTF-8 byte order mark, which a CSV reader strips from the start of
-/// its input.
+/// The UTF-8 byte order mark, which is no part of the header.
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 /// A state of [`Split`]: the states of `csv-core`'s reader (`NfaState`,
@@ -809,12 +938,12 @@ enum St {
     QuoteQuote,
 }
 
-/// Finds where records end in CSV bytes read in order, as `csv-core`
+/// Finds where records end in CSV bytes read in order, as [`Records`]
 /// reads them (rmp #216): a record ends at a line break outside quotes,
 /// and only a quote that starts a field opens quotes. After the end of a
-/// record, a fresh reader of the following bytes reads exactly the
-/// records, fields and line numbers a reader of the whole input reads from
-/// there, so the bytes between two ends can be read on any thread.
+/// record, [`Records`] reads from the following bytes exactly the records
+/// it reads there from the whole input, so the bytes between two ends can
+/// be read on any thread.
 ///
 /// Polars splits a CSV file at line breaks outside quotes by the parity
 /// of the quotes before them (R-POLARS @ `8aad316`
@@ -887,6 +1016,37 @@ struct Chunk<'p> {
     _held: RecordMemory<'p>,
 }
 
+impl Chunk<'_> {
+    /// Hands each record of the chunk, of file `name`, to `f`: its line, and
+    /// its fields or an invalid record. A record has `width` fields.
+    ///
+    /// # Errors
+    ///
+    /// Those of `f`; 22N05 after a record whose quote is not closed, whatever
+    /// `f` returned for it: it holds the rest of the file, whose records are
+    /// not known.
+    fn each(
+        &self,
+        name: &Arc<str>,
+        delimiter: u8,
+        width: usize,
+        mut f: impl FnMut(u64, Result<Values, Invalid>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut records = Records::new(&self.bytes, self.lines_before, delimiter);
+        while let Some((line, item)) = records.next(width) {
+            let item = item.map_err(|why| {
+                let reason = format!("input failed validation: {why}");
+                Invalid::new(name, Pos::Line(line), None, codes::C22N05, &reason)
+            });
+            f(line, item)?;
+            if records.unclosed {
+                return Err(file_error(name, line, UNCLOSED));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The bytes that separate the items of a header's list columns: the array
 /// delimiter of an array or `:LABEL` column, and `,` of an `lpg:` column.
 #[derive(Debug, Clone, Copy, Default)]
@@ -933,13 +1093,13 @@ impl Separators {
 /// Cuts the CSV text of `r` into chunks of whole records ([`Split`]):
 /// the header first, then chunks of at most [`BATCH_RECORDS`] records
 /// that end at the first record end at or after [`BATCH_BYTES`] bytes.
-/// A chunk never starts with a byte order mark, which a fresh reader
-/// would strip. A record longer than a chunk makes a chunk of its own.
+/// A record longer than a chunk makes a chunk of its own.
 /// The memory of a long record is charged as its text grows, then when its
 /// chunk is cut, before it is parsed ([`RecordMemory`]; rmp #387).
 struct Chunks<'p, R> {
     r: R,
-    pool: &'p Pool,
+    /// `None` for a reader without a database.
+    pool: Option<&'p Pool>,
     grow: RecordMemory<'p>,
     separators: Separators,
     split: Split,
@@ -958,11 +1118,11 @@ struct Chunks<'p, R> {
 }
 
 impl<'p, R: std::io::Read> Chunks<'p, R> {
-    fn new(r: R, delimiter: u8, pool: &'p Pool) -> Chunks<'p, R> {
+    fn new(r: R, delimiter: u8, pool: Option<&'p Pool>) -> Chunks<'p, R> {
         Chunks {
             r,
             pool,
-            grow: RecordMemory::new(Some(pool)),
+            grow: RecordMemory::new(pool),
             separators: Separators::default(),
             split: Split::new(delimiter),
             buf: Vec::new(),
@@ -1002,8 +1162,7 @@ impl<'p, R: std::io::Read> Chunks<'p, R> {
 
     /// Scans the unscanned bytes of `buf`.
     fn scan(&mut self) {
-        // The byte order mark at the start of the file is stripped by the
-        // reader of the header, as by a reader of the whole file.
+        // A byte order mark at the start of the file is no text.
         if self.header && self.scanned == 0 {
             if self.buf.len() < BOM.len() && !self.eof {
                 return;
@@ -1026,22 +1185,14 @@ impl<'p, R: std::io::Read> Chunks<'p, R> {
     /// The end of the chunk to cut, if one can be cut now, with the
     /// records and line breaks before it: the header's end, else the
     /// first record end at or after [`BATCH_BYTES`] or at
-    /// [`BATCH_RECORDS`] records whose next bytes are known not to be a
-    /// byte order mark; at the end of the input, all of it.
+    /// [`BATCH_RECORDS`] records; at the end of the input, all of it.
     fn cut(&self) -> Option<(usize, usize, u64)> {
-        for &(at, records, lines) in &self.ends {
-            if !(self.header || at >= BATCH_BYTES || records >= BATCH_RECORDS) {
-                continue;
-            }
-            let next = &self.buf[at..];
-            if next.len() < BOM.len() && !self.eof {
-                return None;
-            }
-            if !next.starts_with(BOM) {
-                return Some((at, records, lines));
-            }
-        }
-        (self.eof && !self.buf.is_empty()).then_some((self.buf.len(), self.records, self.lines))
+        let all = (self.buf.len(), self.records, self.lines);
+        self.ends
+            .iter()
+            .find(|(at, records, _)| self.header || *at >= BATCH_BYTES || *records >= BATCH_RECORDS)
+            .copied()
+            .or_else(|| (self.eof && !self.buf.is_empty()).then_some(all))
     }
 
     /// The next chunk; `None` at the end of the input.
@@ -1061,8 +1212,7 @@ impl<'p, R: std::io::Read> Chunks<'p, R> {
                 }
                 // What the window of a parallel read does not hold: the
                 // copies of a record longer than a chunk, and list items.
-                let mut held =
-                    std::mem::replace(&mut self.grow, RecordMemory::new(Some(self.pool)));
+                let mut held = std::mem::replace(&mut self.grow, RecordMemory::new(self.pool));
                 held.need(
                     TEXT_COPIES * bytes.len().saturating_sub(BATCH_BYTES) as u64
                         + ITEM * self.separators.count(&bytes),
@@ -1092,58 +1242,15 @@ impl<'p, R: std::io::Read> Chunks<'p, R> {
     }
 }
 
-/// The records of `chunk` read by a fresh reader, each with its line in
-/// the file, through `f`.
-fn chunk_records(
-    chunk: &Chunk<'_>,
-    delimiter: u8,
-    rec: &mut ::csv::ByteRecord,
-    mut f: impl FnMut(&::csv::ByteRecord, u64),
-) {
-    let mut rd = csv_reader(&chunk.bytes[..], delimiter);
-    // Reading a byte slice cannot fail.
-    while rd.read_byte_record(rec).unwrap_or(false) {
-        let line = chunk.lines_before + rec.position().map_or(0, ::csv::Position::line);
-        f(rec, line);
-    }
-}
-
-/// The records of `r` past its header `fields`, as [`read_file`] reads
-/// them, converted by `convert` and handed to `f`; the header is checked
-/// by `check` before the first record.
-///
-/// # Errors
-///
-/// I/O errors; those of `check` and `f`.
-fn read_serial<T>(
-    r: impl std::io::Read,
-    name: &Arc<str>,
-    delimiter: u8,
-    check: fn(&[Field_]) -> Result<(), Error>,
-    convert: &impl Fn(&[Field_], u64, Vec<String>) -> Result<T, Invalid>,
-    f: &mut Sink<'_, T>,
-) -> Result<(), Error> {
-    let mut checked = false;
-    read_file(r, name, delimiter, &mut |fields, line, item| {
-        if !checked {
-            check(fields)?;
-            checked = true;
-        }
-        give(f, item.and_then(|values| convert(fields, line, values)))
-    })
-}
-
 /// [`read_file`] with the records tokenized and converted by `convert` on
 /// `workers` threads and handed to `f` in file order
 /// ([`super::par::ordered`]). One thread cuts the input into chunks of
 /// whole records ([`Chunks`]), so the thread that calls `f` neither reads
-/// nor tokenizes; each chunk is read by a fresh CSV reader, whose records
-/// and line numbers are those a reader of the whole file gives
-/// ([`Split`]), and its records are dropped on the workers after `f` has
-/// seen them. With one worker, or a cap that holds no window of chunks,
-/// the calling thread does all of it, one chunk at a time. The header is
-/// checked by `check` before the first record,
-/// as the serial reader checks it. Each record in flight is charged twice
+/// nor tokenizes; the records and line numbers of a chunk are those of the
+/// whole file ([`Split`]), and its records are dropped on the workers after
+/// `f` has seen them. With one worker, or a cap that holds no window of
+/// chunks, the calling thread does all of it, one chunk at a time. The
+/// header is checked by `check` before the first record. Each record in flight is charged twice
 /// its raw bytes (the text and the strings copied from it), `per_record`
 /// bytes for the names and labels its conversion copies, and the
 /// overheads above; at most [`window_memory`] is held, reserved when the
@@ -1162,55 +1269,26 @@ fn read_parallel<T: Send>(
     engine: &Engine,
     check: fn(&[Field_]) -> Result<(), Error>,
     per_record: impl Fn(&[Field_]) -> u64,
-    convert: impl Fn(&[Field_], u64, Vec<String>) -> Result<T, Invalid> + Sync,
+    convert: impl Fn(&[Field_], u64, Values) -> Result<T, Invalid> + Sync,
     f: &mut Sink<'_, T>,
 ) -> Result<(), Error> {
-    if matches!(delimiter, b'"' | b'\r' | b'\n') {
-        // `Split` follows the reader's states for a delimiter that is
-        // none of the quote and the line breaks.
-        return read_serial(r, name, delimiter, check, &convert, f);
-    }
     let pool = &engine.core().pool;
-    let mut chunks = Chunks::new(r, delimiter, pool);
-    // The first chunk holds the header, and more records only when the
-    // bytes after the header start with a byte order mark.
+    let mut chunks = Chunks::new(r, delimiter, Some(pool));
     let head = chunks.next()?;
     let text = head.as_ref().map_or(&[][..], |c| &c.bytes[..]);
     // The header stays while the file is read, and a record copies the
     // names in it.
     let commas = text.iter().filter(|b| **b == delimiter).count() as u64;
-    let header = TEXT_COPIES * text.len() as u64 + HEADER_FIELD * commas;
+    let held = TEXT_COPIES * text.len() as u64 + HEADER_FIELD * commas;
     let mut kept = RecordMemory::new(Some(pool));
-    kept.need(header)?;
-    let (mut hd, fields) = open_csv(text, delimiter)?;
+    kept.need(held)?;
+    let fields = header(text, name, delimiter)?;
     let extra = per_record(&fields) + RECORD_OVERHEAD + FIELD_OVERHEAD * fields.len() as u64;
-    kept.need(header + extra)?;
+    kept.need(held + extra)?;
     chunks.separators = Separators::of(&fields, array);
     let width = fields.len();
+    let fields = &fields;
     let mut checked = false;
-    let mut rec = ::csv::ByteRecord::new();
-    let mut serial = |rd: &mut ::csv::Reader<&[u8]>,
-                      lines_before: u64,
-                      checked: &mut bool,
-                      f: &mut Sink<'_, T>|
-     -> Result<(), Error> {
-        // Reading a byte slice cannot fail.
-        while rd.read_byte_record(&mut rec).unwrap_or(false) {
-            if !*checked {
-                check(&fields)?;
-                *checked = true;
-            }
-            let line = lines_before + rec.position().map_or(0, ::csv::Position::line);
-            let values = record_values(&rec, width, name, line);
-            if rec.as_slice().len() > 2 * BATCH_BYTES {
-                // A long record's fields are not held beside its values.
-                rec = ::csv::ByteRecord::new();
-            }
-            give(f, values.and_then(|v| convert(&fields, line, v)))?;
-        }
-        Ok(())
-    };
-    serial(&mut hd, 0, &mut checked, f)?;
     let chunk_charge = 2 * BATCH_BYTES as u64 + extra * BATCH_RECORDS as u64;
     // In flight: the window of chunks, one waiting to be taken and one the
     // splitter is cutting.
@@ -1230,17 +1308,16 @@ fn read_parallel<T: Send>(
         // One worker, or a cap that holds no window of chunks: the chunks
         // are read on this thread, one at a time.
         while let Some(c) = chunks.next()? {
-            serial(
-                &mut csv_reader(&c.bytes[..], delimiter),
-                c.lines_before,
-                &mut checked,
-                f,
-            )?;
+            c.each(name, delimiter, width, |line, item| {
+                if !checked {
+                    check(fields)?;
+                    checked = true;
+                }
+                give(f, item.and_then(|values| convert(fields, line, values)))
+            })?;
         }
         return Ok(());
     };
-    drop(serial);
-    let fields = &fields;
     std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Chunk<'_>, Error>>(1);
         let cutter = s.spawn(move || {
@@ -1264,18 +1341,15 @@ fn read_parallel<T: Send>(
             window,
             || rx.recv().ok().transpose(),
             |c: Chunk<'_>| {
-                let mut rec = ::csv::ByteRecord::new();
                 let mut items: Vec<Result<T, Option<Invalid>>> = Vec::new();
-                chunk_records(&c, delimiter, &mut rec, |rec, line| {
-                    items.push(
-                        record_values(rec, width, name, line)
-                            .and_then(|values| convert(fields, line, values))
-                            .map_err(Some),
-                    );
+                let end = c.each(name, delimiter, width, |line, item| {
+                    let item = item.and_then(|values| convert(fields, line, values));
+                    items.push(item.map_err(Some));
+                    Ok(())
                 });
-                (items, c)
+                (items, end, c)
             },
-            |(items, _)| {
+            |(items, end, _)| {
                 for item in items.iter_mut() {
                     if !checked {
                         check(fields)?;
@@ -1286,7 +1360,7 @@ fn read_parallel<T: Send>(
                         Err(inv) => f(Err(inv.take().expect("each invalid record is given once")))?,
                     }
                 }
-                Ok(())
+                std::mem::replace(end, Ok(()))
             },
         );
         // The cutter ends once the receiver is gone; its panic is resumed,
@@ -1299,25 +1373,11 @@ fn read_parallel<T: Send>(
     })
 }
 
-/// A CSV reader of `r` with `delimiter`, every record a record (the
-/// header is read as one).
-fn csv_reader<R: std::io::Read>(r: R, delimiter: u8) -> ::csv::Reader<R> {
-    let mut rd = ::csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .flexible(true)
-        .from_reader(r);
-    // With headers of its own, the reader gives the first record as any
-    // other. Without them it keeps two copies of that record, each with
-    // the spare capacity of its buffer, until the reader ends (csv 1.4.0
-    // `Reader::read_byte_record`, `set_headers_impl`; rmp #387).
-    rd.set_byte_headers(::csv::ByteRecord::new());
-    rd
-}
-
 /// The callback of [`read_file`]: the header, a record's line, and its
 /// fields or an invalid record.
+#[cfg(any(test, fuzzing))]
 pub(crate) type RecordFn<'a> =
-    dyn FnMut(&[Field_], u64, Result<Vec<String>, Invalid>) -> Result<(), Error> + 'a;
+    dyn FnMut(&[Field_], u64, Result<Values, Invalid>) -> Result<(), Error> + 'a;
 
 /// A parsed header field, opaque outside this module.
 #[derive(Debug, Clone, PartialEq)]
@@ -1329,17 +1389,21 @@ impl Input<'_> {
     }
 }
 
-/// The properties of a record's `values` under header `fields`.
+/// The properties of a record's `values` under header `fields`. An empty
+/// text is a string in a `string` column, and absent in any other, as in
+/// Neo4j (rmp #459); no lexical form of an `lpg:` column is empty.
 fn props(
     fields: &[Field_],
-    values: &[String],
+    values: &[Option<String>],
     adelim: char,
 ) -> Result<Vec<(String, Value)>, Error> {
     let mut out: Vec<(String, Value)> = Vec::new();
     for (f, v) in fields.iter().zip(values) {
-        if let Field::Property { name, ty, options } = &f.0
-            && !v.is_empty()
-        {
+        if let (Field::Property { name, ty, options }, Some(v)) = (&f.0, v) {
+            let strings = matches!(ty, ColType::Neo4j(TypeName::String, false));
+            if v.is_empty() && !strings {
+                continue;
+            }
             let value = property_value(ty, v, options, adelim)?;
             // `check_header` refuses a name that appears twice.
             out.push((name.clone(), value));
@@ -1417,7 +1481,7 @@ pub(crate) fn node_record(
     name: &Arc<str>,
     fields: &[Field_],
     line: u64,
-    values: &[String],
+    values: &[Option<String>],
     o: Opts,
 ) -> Result<NodeIn, Invalid> {
     let mut id = None;
@@ -1431,10 +1495,13 @@ pub(crate) fn node_record(
         error: Box::new(e),
     };
     for (f, v) in fields.iter().zip(values) {
+        let text = v.as_deref().unwrap_or_default();
         match &f.0 {
             Field::Id(s, prop) => {
                 space.clone_from(s);
-                if !v.is_empty() {
+                // No integer is written as an empty text.
+                let strings = o.ids == super::IdType::String;
+                if let Some(v) = v.as_ref().filter(|v| strings || !v.is_empty()) {
                     let (key, value) =
                         id_value(v, o.ids).map_err(|e| invalid(Some(v.clone()), e))?;
                     id = Some(key);
@@ -1443,11 +1510,11 @@ pub(crate) fn node_record(
                     }
                 }
             }
-            Field::Label(false) if !v.is_empty() => {
-                labels.extend(v.split(o.array).map(str::to_owned));
+            Field::Label(false) if !text.is_empty() => {
+                labels.extend(text.split(o.array).map(str::to_owned));
             }
-            Field::Label(true) if !v.is_empty() => {
-                labels.extend(super::export::parse_labels(v).map_err(|e| invalid(None, e))?);
+            Field::Label(true) if !text.is_empty() => {
+                labels.extend(super::export::parse_labels(text).map_err(|e| invalid(None, e))?);
             }
             _ => {}
         }
@@ -1472,7 +1539,7 @@ pub(crate) fn edge_record(
     name: &Arc<str>,
     fields: &[Field_],
     line: u64,
-    values: &[String],
+    values: &[Option<String>],
     o: Opts,
 ) -> Result<EdgeIn, Invalid> {
     let invalid = |e: Error| Invalid {
@@ -1481,14 +1548,21 @@ pub(crate) fn edge_record(
         id: None,
         error: Box::new(e),
     };
+    // An absent identifier is not that of the node whose identifier is "".
+    let id = |space: &String, v: &Option<String>| match v {
+        Some(v) => Ok((space.clone(), id_value(v, o.ids).map_err(invalid)?.0)),
+        None => Err(invalid(invalid_input(
+            "an edge without start or end identifier",
+        ))),
+    };
     let mut start = (String::new(), String::new());
     let mut end = (String::new(), String::new());
     let mut ty = file.edge_type.clone();
     for (f, v) in fields.iter().zip(values) {
         match &f.0 {
-            Field::StartId(s) => start = (s.clone(), id_value(v, o.ids).map_err(invalid)?.0),
-            Field::EndId(s) => end = (s.clone(), id_value(v, o.ids).map_err(invalid)?.0),
-            Field::Type if !v.is_empty() => ty = Some(v.clone()),
+            Field::StartId(s) => start = id(s, v)?,
+            Field::EndId(s) => end = id(s, v)?,
+            Field::Type if v.is_some() => ty.clone_from(v),
             _ => {}
         }
     }
@@ -1607,10 +1681,10 @@ pub(crate) fn read_all(data: &[u8]) -> u64 {
 
 /// A record read in a test: its line and fields, or its invalid record.
 #[cfg(test)]
-type TestItem = (u64, Result<Vec<String>, String>);
+type TestItem = (u64, Result<Values, String>);
 
 #[cfg(test)]
-fn test_item(item: Result<&(u64, Vec<String>), Invalid>) -> TestItem {
+fn test_item(item: Result<&(u64, Values), Invalid>) -> TestItem {
     match item {
         Ok((line, values)) => (*line, Ok(values.clone())),
         Err(inv) => {
@@ -1623,25 +1697,28 @@ fn test_item(item: Result<&(u64, Vec<String>), Invalid>) -> TestItem {
     }
 }
 
-/// Reads `data` with the serial reader, every record to `out`.
+/// Reads the whole of `data` as one chunk, every record to `out`.
 #[cfg(test)]
-pub(crate) fn read_file_for_tests(
+pub(crate) fn read_whole_for_tests(
     data: &[u8],
-    out: &mut dyn FnMut(u64, Result<Vec<String>, String>),
+    out: &mut dyn FnMut(u64, Result<Values, String>),
 ) -> Result<(), Error> {
     let name: Arc<str> = Arc::from("t");
-    read_serial(
-        data,
-        &name,
-        b',',
-        |_| Ok(()),
-        &|_, line, values| Ok((line, values)),
-        &mut |item| {
-            let (l, v) = test_item(item);
-            out(l, v);
-            Ok(())
-        },
-    )
+    let start = if data.starts_with(BOM) { BOM.len() } else { 0 };
+    let mut records = Records::new(&data[start..], 0, b',');
+    records.next(usize::MAX);
+    let at = start + records.at;
+    let fields = header(&data[..at], &name, b',')?;
+    let rest = Chunk {
+        bytes: data[at..].to_vec(),
+        lines_before: records.lines,
+        _held: RecordMemory::new(None),
+    };
+    rest.each(&name, b',', fields.len(), |line, item| {
+        let (l, v) = test_item(item.map(|v| (line, v)).as_ref().map_err(Clone::clone));
+        out(l, v);
+        Ok(())
+    })
 }
 
 /// Reads `data` with the parallel reader on `workers` workers, every
@@ -1651,7 +1728,7 @@ pub(crate) fn read_parallel_for_tests(
     engine: &Engine,
     data: &[u8],
     workers: usize,
-    out: &mut dyn FnMut(u64, Result<Vec<String>, String>),
+    out: &mut dyn FnMut(u64, Result<Values, String>),
 ) -> Result<(), Error> {
     let name: Arc<str> = Arc::from("t");
     read_parallel(

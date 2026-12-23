@@ -523,6 +523,11 @@ pub(crate) fn node_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         error: Box::new(e),
     };
     check_keys(m, &["type", "id", "labels", "properties"]).map_err(bad)?;
+    // An edge could not name the node (rmp #459).
+    if id.is_none() && m.contains_key("id") {
+        let why = "a node identifier that is not a string or a number";
+        return Err(bad(super::invalid_input(why)));
+    }
     let labels = match m.get("labels") {
         None => Vec::new(),
         Some(Json::Array(a)) => a
