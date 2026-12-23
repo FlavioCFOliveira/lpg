@@ -862,12 +862,13 @@ lpg_test! {
                     (q, ok)
                 }
                 2 => (format!("MATCH (n {{k: {i}}}) SET n.x = {step}"), true),
+                // Some edges always stay, so that label changes meet them.
                 3 => match edges.keys().next().copied() {
-                    Some(id) => {
+                    Some(id) if edges.len() > 3 => {
                         edges.remove(&id);
                         (format!("MATCH ()-[r {{e: {id}}}]->() DELETE r"), true)
                     }
-                    None => continue,
+                    _ => continue,
                 },
                 n => {
                     let add = n == 4;
