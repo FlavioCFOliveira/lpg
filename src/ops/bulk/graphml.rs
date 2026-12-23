@@ -82,6 +82,7 @@
 //! that `<default>`s stand for are bounded by the text read
 //! ([`MAX_EXPANSION`]; rmp #399).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -115,7 +116,7 @@ pub(crate) fn xml_excluded(c: char) -> bool {
 }
 
 /// `s` escaped for XML text content: `&`, `<`, `>`, `'`, `"` and `\r`.
-fn text(s: &str) -> std::borrow::Cow<'_, str> {
+fn text(s: &str) -> Cow<'_, str> {
     quick_xml::escape::escape(s)
 }
 
@@ -679,6 +680,9 @@ fn edge_fault(attribute: Option<&str>, by_default: bool) -> Option<&'static str>
     }
 }
 
+/// Why an element with an undeclared prefix is refused.
+const UNDECLARED: &str = "a namespace prefix that is not declared";
+
 fn parse_document(
     r: impl BufRead,
     name: &str,
@@ -694,6 +698,8 @@ fn parse_document(
     let mut ordinal = 0u64;
     // Whether the root element was read.
     let mut root = false;
+    // The open elements that are not read, one inside the other.
+    let mut passed = 0u64;
     // The graph's `edgedefault`. A graph without the attribute says nothing
     // of undirected edges.
     let mut edges_directed = true;
@@ -712,7 +718,7 @@ fn parse_document(
             .read_resolved_event_into(&mut buf)
             .map_err(xml_error)?;
         let in_graphml = graphml(&ns);
-        let undeclared = matches!(ns, ResolveResult::Unknown(_));
+        let mut undeclared = matches!(ns, ResolveResult::Unknown(_));
         // It borrows the reader.
         drop(ns);
         match ev {
@@ -741,25 +747,57 @@ fn parse_document(
                 m.mem.keep(tag);
                 let local = e.local_name();
                 let local = local.as_ref();
-                let mut attrs: HashMap<(bool, String), String> = HashMap::new();
-                let mut label = None;
+                // GraphML's own attributes, which have no prefix, and lpg's
+                // type attribute (Namespaces in XML 1.0 §6.2). `y:id` is
+                // another tool's (rmp #461).
+                let mut attrs: HashMap<String, String> = HashMap::new();
+                let mut lpg = None;
                 for a in e.attributes() {
                     let a = a.map_err(malformed)?;
-                    let (ans, an) = reader.resolver().resolve_attribute(a.key);
-                    let lpg = matches!(&ans, ResolveResult::Bound(n) if n.as_ref() == LPG_NS);
                     let v = a
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(xml_error)?
                         .into_owned();
-                    // `yfiles:label` is another attribute.
-                    if a.key.as_ref() == "label" {
-                        label = Some(v.clone());
+                    match reader.resolver().resolve_attribute(a.key) {
+                        (ResolveResult::Unbound, an) => {
+                            attrs.insert(an.as_ref().to_owned(), v);
+                        }
+                        (ResolveResult::Bound(n), an)
+                            if n.as_ref() == LPG_NS && an.as_ref() == "type" =>
+                        {
+                            // Two prefixes of one namespace.
+                            if lpg.replace(v).is_some() {
+                                return Err(malformed("an attribute twice"));
+                            }
+                        }
+                        (ResolveResult::Bound(_), _) => {}
+                        (ResolveResult::Unknown(_), _) => undeclared = true,
                     }
-                    attrs.insert((lpg, an.as_ref().to_owned()), v);
                 }
-                let get = |k: &str| attrs.get(&(false, k.to_owned())).cloned();
-                let lpg = attrs.get(&(true, "type".to_owned())).cloned();
+                let get = |k: &str| attrs.get(k).cloned();
+                let element = in_graphml && matches!(local, "node" | "edge") && passed == 0;
                 inside = match (inside, in_graphml, local) {
+                    (Inside::Data(..) | Inside::Default(..), _, _) => {
+                        return Err(super::invalid_input(
+                            "a GraphML data or default element with markup",
+                        ));
+                    }
+                    // No reader can tell what it is (rmp #460, #461).
+                    (Inside::Element(mut el), _, _) if undeclared => {
+                        el.fault.get_or_insert(UNDECLARED);
+                        passed += 1;
+                        Inside::Element(el)
+                    }
+                    _ if undeclared && !element => {
+                        return Err(super::invalid_input(UNDECLARED));
+                    }
+                    // A description, or an element of another namespace,
+                    // which is another tool's extension: neither is read,
+                    // nor what it holds.
+                    (other, _, _) if passed > 0 || !in_graphml || local == "desc" => {
+                        passed += 1;
+                        other
+                    }
                     (Inside::Nothing, true, "key") => {
                         let id = get("id").ok_or_else(|| malformed("key without id"))?;
                         let name = get("attr.name").ok_or_else(|| malformed("key without name"))?;
@@ -786,11 +824,20 @@ fn parse_document(
                             },
                         )
                     }
-                    (Inside::Key(id, k), true, "default") => Inside::Default(id, k, String::new()),
+                    (Inside::Key(id, k), true, "default") if k.default.is_none() => {
+                        Inside::Default(id, k, String::new())
+                    }
+                    (Inside::Key(..), true, _) => {
+                        return Err(super::invalid_input(
+                            "a GraphML key with two defaults or another element",
+                        ));
+                    }
                     (Inside::Nothing, true, "node" | "edge") => {
                         ordinal += 1;
                         let edge = local == "edge";
-                        let fault = if edge {
+                        let fault = if undeclared {
+                            Some(UNDECLARED)
+                        } else if edge {
                             edge_fault(get("directed").as_deref(), edges_directed)
                         } else {
                             None
@@ -802,7 +849,7 @@ fn parse_document(
                             source: get("source"),
                             target: get("target"),
                             labels: get("labels").filter(|l| !edge && !l.trim().is_empty()),
-                            label: label.filter(|_| edge),
+                            label: get("label").filter(|_| edge),
                             data: Vec::new(),
                             fault,
                         })
@@ -819,18 +866,10 @@ fn parse_document(
                         };
                         Inside::Nothing
                     }
-                    // No reader can tell what it is (rmp #460). An element of
-                    // a declared namespace is another tool's extension.
-                    (Inside::Element(mut el), _, _) if undeclared => {
-                        el.fault.get_or_insert(
-                            "an element whose namespace prefix is not declared in a node or edge",
-                        );
-                        Inside::Element(el)
-                    }
                     // What lpg cannot hold is refused, not dropped (rmp
                     // #458): the reader would take the data of an element
                     // inside another as the data of the outer one.
-                    (Inside::Element(_), true, l) if l != "desc" => {
+                    (Inside::Element(_), _, _) => {
                         return Err(super::invalid_input(
                             "a GraphML node or edge with a nested graph, a port or another element",
                         ));
@@ -838,13 +877,7 @@ fn parse_document(
                     (Inside::Nothing, true, "hyperedge") => {
                         return Err(super::invalid_input("a GraphML hyperedge"));
                     }
-                    (Inside::Data(..) | Inside::Default(..), _, _) => {
-                        return Err(super::invalid_input(
-                            "a GraphML data or default element with markup",
-                        ));
-                    }
-                    // Any other element (the document, descriptions, yFiles
-                    // extensions) is passed through.
+                    // The document, and any other element, is passed through.
                     (other, _, _) => other,
                 };
             }
@@ -869,6 +902,10 @@ fn parse_document(
                 m.mem.release(open.pop().unwrap_or(0));
                 let local = e.local_name();
                 inside = match (inside, local.as_ref()) {
+                    (other, _) if passed > 0 => {
+                        passed -= 1;
+                        other
+                    }
                     (Inside::Key(id, k), "key") => {
                         // The key stays, and each element may copy its name
                         // and default.
@@ -1033,10 +1070,22 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
     }
     let given = named;
     // APOC writes the labels in this attribute and in the data, and reads
-    // both (rmp #459).
-    if let Some(text) = &el.labels {
-        let more = read_labels(None, text)?;
-        labels.get_or_insert_default().extend(more);
+    // both (rmp #459). Most often the two are one text.
+    let data = el.data.iter().find(|(id, ..)| special(id));
+    if let Some(text) = &el.labels
+        && !data.is_some_and(|(_, lpg, d)| lpg.is_none() && attribute_is(text, d))
+    {
+        let mut more = read_labels(None, text)?;
+        let own = labels.get_or_insert_default();
+        // The label of the data as the attribute has it is that label (rmp
+        // #461).
+        let written: HashSet<Cow<'_, str>> = own
+            .iter()
+            .flat_map(|l| [Cow::Borrowed(&**l), in_attribute(l)])
+            .collect();
+        more.retain(|l| !written.contains(&**l));
+        drop(written);
+        own.extend(more);
     }
     let mut defaulted: HashSet<&str> = HashSet::new();
     for (i, (id, k, text)) in keys.defaulted(el).enumerate() {
@@ -1086,12 +1135,21 @@ fn node_record(
     })
 }
 
-/// Whether the `label` attribute `a` of an edge says its type `ty`. APOC
-/// writes both (rmp #460), a tab or line break of the type as it is, which
-/// an XML reader gives as a space in an attribute (XML 1.0 §3.3.3).
-fn same_type(a: &str, ty: &str) -> bool {
-    let spaced = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    a == ty || spaced(a) == spaced(ty)
+/// `s` as an XML reader gives it from an attribute that holds it as it is:
+/// a tab or line break is a space (XML 1.0 §3.3.3). APOC writes a label and
+/// an edge type so.
+fn in_attribute(s: &str) -> Cow<'_, str> {
+    if s.contains(['\t', '\n', '\r']) {
+        s.replace(['\t', '\n', '\r'], " ").into()
+    } else {
+        s.into()
+    }
+}
+
+/// Whether the value `a` of an attribute says the text `data` (rmp #460,
+/// #461).
+fn attribute_is(a: &str, data: &str) -> bool {
+    a == data || a == in_attribute(data)
 }
 
 /// The edge record of element `el` of file `name`.
@@ -1119,7 +1177,7 @@ fn edge_record(
     let Some(ty) = ty else {
         return Err(invalid(super::invalid_input("an edge without a type")));
     };
-    if el.label.as_ref().is_some_and(|l| !same_type(l, &ty)) {
+    if el.label.as_ref().is_some_and(|l| !attribute_is(l, &ty)) {
         return Err(invalid(super::invalid_input(
             "an edge whose label attribute is not its label data",
         )));
