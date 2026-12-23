@@ -41,11 +41,27 @@ pub(crate) struct Mem<'r> {
     pub(crate) tx: &'r mut Transaction,
     pub(crate) st: &'r mut State,
     held: Held,
-    /// Whether the run may take memory from the free part of the cap
-    /// ([`Mem::free_share`]).
-    free: bool,
-    /// Set once memory was taken from the free part of the cap.
+    share: Share,
+}
+
+/// A run's use of the free part of the cap ([`Mem::free_share`]), kept
+/// between the steps of the bench API (`crate::bench`).
+#[derive(Debug, Clone)]
+pub(crate) struct Share {
+    /// Whether the run may take memory from it.
+    on: bool,
+    /// Set once memory was taken from it, by the caches of a projection
+    /// too, which share the flag as long as they live.
     took: Arc<AtomicBool>,
+}
+
+impl Default for Share {
+    fn default() -> Share {
+        Share {
+            on: true,
+            took: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl<'r> Mem<'r> {
@@ -55,22 +71,32 @@ impl<'r> Mem<'r> {
             tx,
             st,
             held: Held::default(),
-            free: true,
-            took: Arc::new(AtomicBool::new(false)),
+            share: Share::default(),
         }
     }
 
-    /// A run's memory that continues reservation `held` of an earlier
-    /// step of the same run (the bench API's compute step, `crate::bench`).
+    /// A run's memory that continues reservation `held` and the use `share`
+    /// of the free part of an earlier step of the same run (the bench API's
+    /// compute step, `crate::bench`).
     #[cfg(feature = "bench")]
-    pub(crate) fn with_held(tx: &'r mut Transaction, st: &'r mut State, held: Held) -> Mem<'r> {
+    pub(crate) fn resume(
+        tx: &'r mut Transaction,
+        st: &'r mut State,
+        held: Held,
+        share: Share,
+    ) -> Mem<'r> {
         Mem {
             tx,
             st,
             held,
-            free: true,
-            took: Arc::new(AtomicBool::new(false)),
+            share,
         }
+    }
+
+    /// The run's use of the free part, for its next step ([`Mem::resume`]).
+    #[cfg(feature = "bench")]
+    pub(crate) fn share(&self) -> Share {
+        self.share.clone()
     }
 
     /// The bytes the run's reservation holds for its arrays now.
@@ -205,18 +231,41 @@ impl<'r> Mem<'r> {
         }
     }
 
-    /// Whether memory was taken from the free part of the cap since the
-    /// run started ([`Mem::free_share`]).
-    pub(crate) fn took_free(&self) -> bool {
-        self.took.load(Ordering::Relaxed)
+    /// Whether a run that failed with `err` runs again on disk: it held
+    /// memory of the free part of the cap (its arrays, caches or sorts; rmp
+    /// #240 round 2) and then found too little for the rest of its build or
+    /// its computation, and memory held in arrays cannot be given back.
+    pub(crate) fn retries(&self, err: &Error) -> bool {
+        matches!(err.code(), "51N72" | "51N73")
+            && self.share.on
+            && self.share.took.load(Ordering::Relaxed)
+    }
+
+    /// Runs `attempt`, and once more on disk if it fails as
+    /// [`Mem::retries`] says.
+    ///
+    /// # Errors
+    ///
+    /// Those of the last run of `attempt`.
+    pub(crate) fn or_on_disk<T>(
+        &mut self,
+        attempt: impl Fn(&mut Mem<'r>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match attempt(self) {
+            Err(err) if self.retries(&err) => {
+                self.no_free();
+                attempt(self)
+            }
+            r => r,
+        }
     }
 
     /// Takes no memory from the free part of the cap from now on, and
     /// releases the run's reservation: the run on disk exactly as before
     /// rmp #240 round 2, after an attempt that held memory failed for want
-    /// of it and dropped everything it held ([`super::invoke`]).
+    /// of it and dropped everything it held ([`Mem::or_on_disk`]).
     pub(crate) fn no_free(&mut self) {
-        self.free = false;
+        self.share.on = false;
         // The failed attempt's arrays and state are gone.
         self.held.release();
     }
@@ -228,7 +277,7 @@ impl<'r> Mem<'r> {
         let a = core.accountant.clone();
         #[allow(unused_mut)]
         let mut keep = a.cap() / FREE_KEPT;
-        if !self.free {
+        if !self.share.on {
             keep = u64::MAX;
         }
         #[cfg(test)]
@@ -253,7 +302,7 @@ impl<'r> Mem<'r> {
             state: AtomicU64::new(0),
             most,
             taken: AtomicU64::new(0),
-            took: self.took.clone(),
+            took: self.share.took.clone(),
             tx: TxLimit::of(self.tx),
         })
     }
@@ -347,7 +396,7 @@ pub(crate) struct FreeShare {
     most: u64,
     /// Bytes taken now.
     taken: AtomicU64,
-    /// The run's flag of memory taken ([`Mem::took_free`]).
+    /// The run's flag of memory taken ([`Share`]).
     took: Arc<AtomicBool>,
     tx: TxLimit,
 }

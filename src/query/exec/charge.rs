@@ -33,6 +33,10 @@
 //! * **Spilled rows.** A row read back from a spill file, or from a spool, is
 //!   charged for what its values take decoded, before they are
 //!   ([`Cx::decode_row`]).
+//! * **Encoding buffers.** The buffer a row or a key is encoded into gets
+//!   its exact size, counted by the encoder without writing and charged first
+//!   ([`Cx::encode`], [`Cx::room`]; rmp #433). An operator frees a large one
+//!   before its charge ends.
 //! * **Statement values.** The value of an uncorrelated value query is kept
 //!   for the statement, and so is its charge ([`Cx::keep`]).
 //! * **Status.** The bytes built, encoded, compared and read count towards
@@ -45,9 +49,10 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
-use super::ops::corrupt;
-use super::{BATCH, Batch, Cx, Held, Operator, row_bytes};
+use super::ops::{corrupt, fresh, too_large};
+use super::{BATCH, Batch, Cx, Held, Operator};
 use crate::error::Error;
+use crate::storage::btree::node::varint_len;
 use crate::storage::error::Error as StorageError;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +63,7 @@ use crate::types::record::{self, Built};
 /// row are not charged (TS-08, "Outside the cap").
 pub(crate) const SMALL: u64 = 4096;
 
-/// The bytes above which the encoding buffer of a row or a key is charged.
+/// The bytes from which the encoding buffer of a row or a key is charged.
 pub(crate) const SCRATCH: u64 = 64 * 1024;
 
 /// The bytes walked or built between two status checks (TS-20 Limits and
@@ -205,6 +210,11 @@ pub(crate) fn shallow_bytes(v: &Value) -> u64 {
     }) as u64
 }
 
+/// The bytes [`record::encode_row`] writes for `row`.
+pub(super) fn row_size(row: &[Value]) -> u64 {
+    varint_len(row.len() as u64) as u64 + row.iter().map(record::value_size).sum::<u64>()
+}
+
 impl super::State {
     /// Counts `bytes` that the statement is about to walk, and checks its
     /// status each time they pass [`CHECK_BYTES`]:
@@ -314,14 +324,68 @@ impl Cx<'_> {
         Ok(Some(c))
     }
 
-    /// Charges the buffers that `row` will be encoded into, when they are
-    /// large; the operator forgets them after the row ([`Cx::forget`]).
+    /// Encodes `row` into `buf`, which gets the exact size of the encoding,
+    /// charged first when it is large ([`Cx::room`]).
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses; an invalid argument for a row
+    /// that the row codec cannot encode.
+    pub(super) fn encode(&mut self, row: &[Value], buf: &mut Vec<u8>) -> Result<(), Error> {
+        self.room(buf, row_size(row))?;
+        record::encode_row(row, buf).map_err(too_large)
+    }
+
+    /// Empties `buf` and gives it room for `bytes` bytes, charged first when
+    /// they are [`SCRATCH`] or more. The operator frees the buffer
+    /// ([`fresh`]) before it ends the charge ([`Cx::forget`]).
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn room(&mut self, buf: &mut Vec<u8>, bytes: u64) -> Result<(), Error> {
+        fresh(buf);
+        self.exact(bytes)?;
+        let n = bytes as usize;
+        // A small one is a power of two: rows that grow little by little do
+        // not move it each time, and it stays within `SCRATCH`.
+        buf.reserve_exact(if bytes < SCRATCH {
+            n.next_power_of_two()
+        } else {
+            n
+        });
+        Ok(())
+    }
+
+    /// Charges a buffer allocated at `bytes` bytes, when it is large.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn exact(&mut self, bytes: u64) -> Result<(), Error> {
+        if bytes < SCRATCH {
+            self.walked(bytes)
+        } else {
+            self.build(bytes)
+        }
+    }
+
+    /// Charges a buffer that the operator lets grow while it encodes `row`
+    /// into it, when it is large.
     ///
     /// # Errors
     ///
     /// 51N72 or 51N73 when the memory refuses.
     pub(super) fn scratch(&mut self, row: &[Value]) -> Result<(), Error> {
-        let bytes = row_bytes(row);
+        self.growing(row_size(row))
+    }
+
+    /// Charges a buffer that grows to `bytes` bytes, when it is large.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn growing(&mut self, bytes: u64) -> Result<(), Error> {
         self.walked(bytes)?;
         if bytes < SCRATCH {
             return Ok(());
