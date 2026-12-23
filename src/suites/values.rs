@@ -1047,7 +1047,11 @@ lpg_test! {
     /// Labels, edge types, property and graph names come out as they went
     /// in, or the way that cannot carry them refuses them.
     async fn every_name_comes_out_as_it_went_in(ctx) {
-        let n = budget(ctx, 10);
+        // Four times more when nightly, not thirty: each import takes a run of
+        // pages at the end of the data file (TS-05 Build pages), and the
+        // files may be in memory.
+        let n = ctx.at_least(10);
+        let n = if ctx.config.nightly { n * 4 } else { n };
         let mut rng = ctx.stream("names");
         let mut names = edge_names();
         for _ in 0..n {
@@ -1055,11 +1059,12 @@ lpg_test! {
             names.push(name_of(&mut rng, class));
         }
         names.retain(|n| n != "uid");
-        // The dump of a database with a graph per name needs more than the
-        // smallest caps to be imported.
-        ctx.env().suppress(Suppress::CapBelow(64 << 20));
         names.sort();
         names.dedup();
+        // The import of a dump creates every graph in one commit, whose
+        // pages it reserves: here a graph per name.
+        let floor = (64 << 20).max(names.len() as u64 * (256 << 10));
+        ctx.env().suppress(Suppress::CapBelow(floor));
         let (db, s) = new_database(ctx).await;
         let mut wrong = Wrong::default();
         let mut want = ModelGraph::default();

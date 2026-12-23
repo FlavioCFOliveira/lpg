@@ -27,8 +27,10 @@ use rand::rngs::ChaCha8Rng;
 
 use crate::api::ConstraintKind;
 use crate::catalog::stats::{Delta, StatKey};
-use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
-use crate::index::{SchemaKind, State, element_of_key, prefix_of};
+use crate::catalog::{
+    CATALOG_TREE, DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, ROOT, TokenKind, name_key, reverse_key,
+};
+use crate::index::{SchemaDef, SchemaKind, State, element_of_key, prefix_of, schema_key};
 use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::Engine;
 use crate::storage::fault::Crash;
@@ -450,6 +452,18 @@ async fn agree(db: &Database, what: &str) -> usize {
     used
 }
 
+/// Waits until every index is built and its count is published, which
+/// follows its state.
+fn online(e: &Engine) {
+    wait_until("the indexes are ONLINE", || {
+        let schema = e.core().catalog.schema();
+        schema.values().all(|d| d.state == State::Online)
+    });
+    // The commit that sets the state publishes the count under the commit
+    // latch.
+    drop(e.store().lock());
+}
+
 /// One database: random work of several writers, perhaps a crash, then the
 /// comparison; twice, the second time on the recovered files.
 fn churn(ctx: &mut TestContext, round: usize) -> (usize, usize) {
@@ -509,19 +523,16 @@ fn churn(ctx: &mut TestContext, round: usize) -> (usize, usize) {
             storage.crash(mode).expect("crash");
             storage.clear_faults();
         } else {
+            // A build that ends between two reads of the comparison would
+            // look like a missing count.
+            online(&old.engine_handle());
             used += rt.block_on(agree(&old, &what));
             rt.block_on(old.close()).expect("close");
         }
         let e = Engine::open_tuned(dir.path(), storage.clone(), CAP, sink(), tuning)
             .unwrap_or_else(|e| panic!("{what}: open: {e}"));
         // An index that was being built goes on after the open.
-        let core = e.core();
-        wait_until("the indexes are ONLINE", || {
-            core.catalog
-                .schema()
-                .values()
-                .all(|d| d.state == State::Online)
-        });
+        online(&e);
         db = Arc::new(Database::wrap(e, options()));
         used += rt.block_on(agree(&db, &format!("{what}, opened again")));
     }
@@ -799,6 +810,129 @@ fn plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static s
         writes.push(put(t, &[prefix_of(&theirs.0), nk].concat(), &mine.1));
     }
     out.push(("two nodes with one unique value".into(), writes, ""));
+    out.extend(catalog_plants(e, rng));
+    out
+}
+
+/// The inconsistencies of the catalog tree (rmp #490).
+fn catalog_plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static str)> {
+    let t = e
+        .store()
+        .tree(CATALOG_TREE)
+        .expect("a tree")
+        .expect("the catalog tree");
+    let all = entries(e, t);
+    let mut out: Vec<(String, Vec<Put>, &'static str)> = Vec::new();
+    // Objects: kind (1), identifier (8) in the value of the name entry;
+    // parent (8), name in that of the reverse entry.
+    let of = |kind: u8| all.iter().filter(move |x| x.0[0] == kind);
+    for (k, v) in of(1) {
+        let name = String::from_utf8_lossy(&k[9..k.len() - 2]).into_owned();
+        let mut other = v.clone();
+        other[1 + rng.random_range(0..8)] ^= 1 << rng.random_range(0..8);
+        let what = format!("object {name}: another identifier in its name entry");
+        out.push((what, vec![put(t, k, &other)], ""));
+        for (what, at) in [("parent", 8), ("name", 9)] {
+            let mut other = k.clone();
+            other[at] ^= 1;
+            let what = format!("object {name}: another {what} in its name entry");
+            out.push((what, vec![remove(t, k), put(t, &other, v)], ""));
+        }
+    }
+    for (k, v) in of(2) {
+        let id = k[8];
+        let what = format!("object {id}: no reverse entry");
+        out.push((what, vec![remove(t, k)], "reverse"));
+        for (what, at) in [("parent", 0), ("name", 8)] {
+            let mut other = v.clone();
+            other[at] ^= 1;
+            let what = format!("object {id}: another {what} in its reverse entry");
+            out.push((what, vec![put(t, k, &other)], "reverse"));
+        }
+    }
+    let next = e.core().ids.current().next_catalog_id;
+    let object = |parent: u64, id: u64| {
+        let mut v = vec![Kind::Schema as u8];
+        v.extend_from_slice(&id.to_le_bytes());
+        v.extend_from_slice(b"\x01o");
+        let mut r = parent.to_le_bytes().to_vec();
+        r.extend_from_slice(b"new");
+        vec![
+            put(t, &name_key(parent, "new"), &v),
+            put(t, &reverse_key(id), &r),
+        ]
+    };
+    out.push((
+        "an object with an identifier not given out yet".into(),
+        object(ROOT, next),
+        "next identifier",
+    ));
+    out.push((
+        "a schema in a graph".into(),
+        object(DEFAULT_GRAPH_ID, next),
+        "cannot lie in",
+    ));
+    // Tokens: one entry of a random token.
+    for (kind, name) in [(3, "name"), (4, "identifier")] {
+        let of: Vec<_> = of(kind).collect();
+        let (k, v) = of[rng.random_range(0..of.len())];
+        out.push((
+            format!("a token without its {name} entry"),
+            vec![remove(t, k)],
+            "",
+        ));
+        let mut other = v.clone();
+        let at = if kind == 3 { 0 } else { v.len() - 1 };
+        other[at] ^= 1;
+        out.push((
+            format!("a token with another value in its {name} entry"),
+            vec![put(t, k, &other)],
+            "token",
+        ));
+    }
+    // Definitions.
+    let defs: Vec<_> = e.core().catalog.schema().values().cloned().collect();
+    for d in defs {
+        let key = schema_key(d.graph, d.id);
+        let mut change = |what: &str, to: SchemaDef, word| {
+            let what = format!("definition {} {:?}: {what}", d.id, d.kind);
+            out.push((what, vec![put(t, &key, &to.encode())], word));
+        };
+        change(
+            "another link",
+            SchemaDef {
+                link: d.link ^ 1,
+                ..d.clone()
+            },
+            "link",
+        );
+        if d.tree != 0 {
+            change(
+                "the tree of a graph",
+                SchemaDef {
+                    tree: CATALOG_TREE,
+                    ..d.clone()
+                },
+                "also that of",
+            );
+        }
+        if let Some(&p) = d.props.first() {
+            change(
+                "the token of a key",
+                SchemaDef {
+                    token: p,
+                    ..d.clone()
+                },
+                "names",
+            );
+        }
+        let moved = vec![
+            remove(t, &key),
+            put(t, &schema_key(DEFAULT_SCHEMA_ID, d.id), &d.encode()),
+        ];
+        let what = format!("definition {} {:?}: a schema as its graph", d.id, d.kind);
+        out.push((what, moved, "its graph"));
+    }
     out
 }
 
@@ -814,6 +948,9 @@ fn apply(e: &Engine, puts: &[Put]) {
         .collect();
     e.commit(&w, Ids::default())
         .expect("write below the transaction layer");
+    if puts.iter().any(|p| p.tree.id() == CATALOG_TREE) {
+        crate::catalog::reload(e.core()).expect("read the catalog again");
+    }
 }
 
 lpg_test! {

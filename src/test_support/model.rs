@@ -523,6 +523,10 @@ impl DbState {
                     return format!("<unknown object {id}>");
                 };
                 parts.push(o.2.clone());
+                // Damage can make an object its own ancestor.
+                if parts.len() > objects.len() {
+                    return format!("<cycle of parents at {id}>");
+                }
                 at = o.1;
             }
             parts.reverse();
