@@ -104,7 +104,7 @@ pub(crate) fn check_with(
         },
         _ => judge(s, &want, &got, 1.0),
     };
-    let _ = rt.block_on(tx.rollback());
+    rt.block_on(tx.rollback()).unwrap();
     if inside {
         rt.block_on(lpg.number());
     }

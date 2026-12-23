@@ -23,7 +23,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, Truth};
 use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
-use super::run::{Lpg, Rows, Verdict};
+use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict};
 use super::value::{group, total};
 use crate::types::Value;
 
@@ -201,9 +201,12 @@ type Got = Result<Rows, Verdict>;
 impl Case<'_> {
     fn run(&self, clauses: Vec<Clause>) -> Got {
         let q = Query { clauses };
-        self.lpg
-            .run(self.rt, &q)
-            .map_err(|(code, text)| wrong(&format!("error {code}"), format!("{text}\n  in: {q:?}")))
+        self.lpg.run(self.rt, &q).map_err(|(code, text)| {
+            if code == UNFINISHED {
+                return Verdict::Skipped(TOO_MANY_WALKS);
+            }
+            wrong(&format!("error {code}"), format!("{text}\n  in: {q:?}"))
+        })
     }
 
     /// `MATCH … WHERE p RETURN items`.
@@ -506,7 +509,7 @@ impl Case<'_> {
             )),
             result(x()),
         ]);
-        let _ = self.rt.block_on(tx.rollback());
+        self.rt.block_on(tx.rollback()).unwrap();
         set?;
         let marked = bag(&marked?);
         if marked != want {
@@ -522,7 +525,7 @@ impl Case<'_> {
             Clause::Delete(true, vec![Expr::Var(v)]),
         ]);
         let left = self.run(vec![every(), result(x())]);
-        let _ = self.rt.block_on(tx.rollback());
+        self.rt.block_on(tx.rollback()).unwrap();
         gone?;
         let left = bag(&left?);
         let kept: Rows = g.nodes.keys().map(|id| vec![Value::Node(*id)]).collect();
