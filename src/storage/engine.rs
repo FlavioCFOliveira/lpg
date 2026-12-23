@@ -955,7 +955,7 @@ impl Engine {
             crate::tx::commit::reapply(&core, l)?;
         }
         // Step 7: the catalog and the statistics.
-        catalog::open(&core, replay)?;
+        catalog::open(&core, replay, c.commit_ts)?;
         // Step 8.
         if rec.empty_log {
             core.wal.create_first(rec.wal_end)?;
