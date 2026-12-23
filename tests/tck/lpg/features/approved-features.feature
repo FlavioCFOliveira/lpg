@@ -236,8 +236,10 @@ Feature: Approved optional features without TCK coverage
     Then the result should be, in order:
       | v | name |
       | 2 | null |
+    # Neo4j 2026.09.0 reports 2 properties set: one set, one removed.
     And the side effects should be:
       | +properties | 1 |
+      | -properties | 1 |
 
   @GD01
   Scenario: [12] A returned node has its labels and properties

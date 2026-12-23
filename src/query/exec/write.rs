@@ -335,13 +335,16 @@ fn apply(
                         // property set (openCypher TCK `Set1.feature`
                         // [8]: no side effects).
                         if let Some(c) = changes.of(cx, g, &row[*s])? {
-                            if v.is_null() {
-                                c.props.remove(&key);
+                            // A NULL removes the property: an absent one
+                            // changes nothing and is not counted.
+                            let counted = if v.is_null() {
+                                c.props.remove(&key).is_some()
                             } else {
                                 c.props.insert(key, v);
-                            }
+                                true
+                            };
                             c.dirty = true;
-                            cx.st.counters.properties_set += 1;
+                            cx.st.counters.properties_set += u64::from(counted);
                         }
                     }
                     SetItem::All(_, ps) => {
@@ -349,13 +352,14 @@ fn apply(
                             changes.write(cx, g)?;
                         }
                         let props = eval_props(cx, ps, &row)?;
-                        let n = props.len() as u64;
                         once(&mut assigned, &row[*s], None)?;
                         // As above (`Set4.feature` [5]).
                         if let Some(c) = changes.of(cx, g, &row[*s])? {
-                            c.props = props.into_iter().collect();
+                            // Those it sets and those it drops.
+                            let old = std::mem::replace(&mut c.props, props.into_iter().collect());
+                            let dropped = old.keys().filter(|k| !c.props.contains_key(k)).count();
                             c.dirty = true;
-                            cx.st.counters.properties_set += n;
+                            cx.st.counters.properties_set += (c.props.len() + dropped) as u64;
                         }
                     }
                     SetItem::Label(_, l) => {
@@ -388,7 +392,9 @@ fn apply(
                         if let Some(c) = changes.of(cx, g, &row[*s])?
                             && let Some(key) = k.token
                         {
-                            c.props.remove(&key);
+                            if c.props.remove(&key).is_some() {
+                                cx.st.counters.properties_set += 1;
+                            }
                             c.dirty = true;
                         }
                     }
