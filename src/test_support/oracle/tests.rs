@@ -43,6 +43,13 @@ pub(super) fn report(
     format!("{why}\n{}", describe(&g, &s))
 }
 
+/// The rounds of an oracle: about `n`, or 50 times as many in the nightly
+/// profile.
+fn rounds(ctx: &mut TestContext, n: usize) -> usize {
+    let n = if ctx.config.nightly { 50 * n } else { n };
+    ctx.at_least(n)
+}
+
 /// `LPG_ORACLE_KEEP=n`: go on after a difference, up to `n`, and print all.
 fn keep_going() -> usize {
     std::env::var("LPG_ORACLE_KEEP").map_or(1, |n| n.parse().unwrap())
@@ -108,7 +115,7 @@ lpg_test! {
     /// lpg returns what the reference evaluator returns, and leaves the
     /// graph it leaves (rmp #467).
     fn the_answers_are_those_of_the_reference(ctx) {
-        let graphs = ctx.at_least(6);
+        let graphs = rounds(ctx, 6);
         against_reference(ctx, graphs, 40);
     }
 }
@@ -124,7 +131,7 @@ fn over_graphs(
     ctx: &mut TestContext,
     graphs: usize,
     statements: usize,
-    draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng) -> Statement,
+    draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng, &Graph) -> Statement,
     kinds: usize,
     prepare: &dyn Fn(&tokio::runtime::Runtime, &Lpg),
     judge: Judge<'_>,
@@ -142,7 +149,7 @@ fn over_graphs(
         let g = graph(ctx.rng());
         lpg.load(&rt, &g);
         for _ in 0..statements {
-            let s = draw(ctx.rng());
+            let s = draw(ctx.rng(), &g);
             let pick = pick(ctx.rng());
             for kind in 0..kinds {
                 let v = judge(&rt, &mut lpg, &g, &s, kind, pick);
@@ -180,8 +187,8 @@ fn over_graphs(
 lpg_test! {
     /// The answers of lpg keep every relation of [`RELATIONS`] (rmp #467).
     fn the_answers_keep_the_metamorphic_relations(ctx) {
-        let graphs = ctx.at_least(4);
-        over_graphs(ctx, graphs, 12, &subject, RELATIONS.len(), &|_, _| {}, &|rt, lpg, g, s, k, pick| {
+        let graphs = rounds(ctx, 4);
+        over_graphs(ctx, graphs, 12, &|rng, _| subject(rng), RELATIONS.len(), &|_, _| {}, &|rt, lpg, g, s, k, pick| {
             holds(rt, lpg, g, s, RELATIONS[k], pick)
         });
     }
@@ -200,8 +207,8 @@ lpg_test! {
     /// A statement has its answer in every setting of [`SETTINGS`] (rmp
     /// #467).
     fn every_setting_gives_the_answer(ctx) {
-        let graphs = ctx.at_least(4);
-        over_graphs(ctx, graphs, 12, &any, SETTINGS.len(), &|_, _| {}, &|rt, lpg, g, s, k, _| {
+        let graphs = rounds(ctx, 4);
+        over_graphs(ctx, graphs, 12, &|rng, _| any(rng), SETTINGS.len(), &|_, _| {}, &|rt, lpg, g, s, k, _| {
             check_with(rt, lpg, g, s, SETTINGS[k])
         });
     }
@@ -210,9 +217,9 @@ lpg_test! {
 lpg_test! {
     /// The same with every kind of index and a uniqueness constraint.
     fn every_setting_gives_the_answer_with_indexes(ctx) {
-        let graphs = ctx.at_least(3);
+        let graphs = rounds(ctx, 3);
         let index = |rt: &tokio::runtime::Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
-        over_graphs(ctx, graphs, 12, &any, SETTINGS.len(), &index, &|rt, lpg, g, s, k, _| {
+        over_graphs(ctx, graphs, 12, &|rng, _| any(rng), SETTINGS.len(), &index, &|rt, lpg, g, s, k, _| {
             if keeps_constraints(s) {
                 check_with(rt, lpg, g, s, SETTINGS[k])
             } else {
@@ -230,7 +237,7 @@ lpg_test! {
             .suppress(Suppress::Cranky)
             .suppress(Suppress::ExtremeCap);
         let rt = ctx.runtime();
-        for round in 0..ctx.at_least(1) {
+        for round in 0..rounds(ctx, 1) {
             let g = graph(ctx.rng());
             let statements: Vec<Statement> = (0..25).map(|_| any(ctx.rng())).collect();
             let mut db = rt.block_on(ctx.new_database());
@@ -290,6 +297,18 @@ lpg_test! {
                 assert!(crate::types::total_cmp(a, b).is_le(), "{a:?} after {b:?}");
             }
         }
+    }
+}
+
+lpg_test! {
+    /// A search by an indexed value has its answer in every setting (rmp
+    /// #467).
+    fn every_setting_gives_the_answer_of_a_seek(ctx) {
+        let graphs = rounds(ctx, 6);
+        let index = |rt: &tokio::runtime::Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
+        over_graphs(ctx, graphs, 12, &Gen::seek, SETTINGS.len(), &index, &|rt, lpg, g, s, k, _| {
+            check_with(rt, lpg, g, s, SETTINGS[k])
+        });
     }
 }
 
@@ -508,7 +527,7 @@ lpg_test! {
         };
         lpg.load(&rt, &g);
         let (mut spilled, mut judged) = (0, 0);
-        for _ in 0..ctx.at_least(25) {
+        for _ in 0..rounds(ctx, 25) {
             let s = Gen::wide(ctx.rng());
             let before = sink.snapshot();
             let v = check_with(&rt, &mut lpg, &g, &s, Setting::Spill);

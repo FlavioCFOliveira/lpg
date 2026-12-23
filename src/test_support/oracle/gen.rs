@@ -145,6 +145,9 @@ pub(crate) fn value(rng: &mut ChaCha8Rng, ty: &Ty, wild: bool) -> Value {
                 5e-324,
             ],
         )),
+        // Values that need all 53 bits, small enough that a statement that
+        // is not `risky` cannot leave the range of the dates with them.
+        Float if percent(rng, 15) => Value::Float(*pick(rng, &[0.1, -1.1, 1.0 / 3.0, 2.7])),
         Float => Value::Float(f64::from(rng.random_range(-6i32..=6)) / 2.0),
         Str => Value::string(pick(
             rng,
@@ -436,6 +439,87 @@ impl<'a> Gen<'a> {
                         cond: None,
                     },
                     Clause::Return(r),
+                ],
+            },
+            risky: false,
+        }
+    }
+
+    /// `MATCH` of the nodes of a label by the values that a node of `graph`
+    /// has: equalities, which an index answers with a row, and ranges.
+    pub(crate) fn seek(rng: &mut ChaCha8Rng, graph: &Graph) -> Statement {
+        let mut g = Gen::new(rng);
+        g.risky = false;
+        let nodes: Vec<&Node> = graph.nodes.values().collect();
+        let labelled: Vec<&Node> = (nodes.iter().copied())
+            .filter(|n| !n.labels.is_empty())
+            .collect();
+        let of = *pick(
+            g.rng,
+            if labelled.is_empty() {
+                &nodes
+            } else {
+                &labelled
+            },
+        );
+        let labels: Vec<&String> = of.labels.iter().collect();
+        let label = (!labels.is_empty()).then(|| Label::Is((*pick(g.rng, &labels)).clone()));
+        let keys: Vec<&str> = match g.rng.random_range(0..4) {
+            0 => vec!["s", "f"],
+            1 => vec!["w", "i"],
+            _ => vec![pick(g.rng, &PROPS).0],
+        };
+        let mut tests = Vec::new();
+        for k in keys {
+            let Some(v) = of.props.get(k) else { continue };
+            let ops = [Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge];
+            let mut test = |g: &mut Gen<'_>, op| {
+                let v = Expr::Lit(v.clone(), g.rng.random());
+                tests.push(Expr::Cmp(op, Box::new(prop("n1", k)), Box::new(v)));
+            };
+            if g.rng.random() {
+                test(&mut g, Cmp::Eq);
+            } else {
+                for _ in 0..g.rng.random_range(1..=2) {
+                    let op = *pick(g.rng, &ops);
+                    test(&mut g, op);
+                }
+            }
+        }
+        let cond = (tests.into_iter()).reduce(|a, b| Expr::And(Box::new(a), Box::new(b)));
+        let node = |v: &str, label| Element {
+            var: Some(v.to_owned()),
+            label,
+            ..Element::default()
+        };
+        let mut items = vec![(prop("n1", "uid"), "c1".to_owned())];
+        let mut steps = Vec::new();
+        if g.chance(30) {
+            let dir = *pick(g.rng, &[Dir::Right, Dir::Left, Dir::Any]);
+            let edge = node("e1", None);
+            steps.push(Step::Edge(edge, dir, None, node("n2", None)));
+            items.push((prop("e1", "uid"), "c2".to_owned()));
+        }
+        Statement {
+            query: Query {
+                clauses: vec![
+                    Clause::Match {
+                        optional: false,
+                        paths: vec![Path {
+                            var: None,
+                            select: None,
+                            start: node("n1", label),
+                            steps,
+                        }],
+                        cond,
+                    },
+                    Clause::Return(Return {
+                        distinct: false,
+                        items,
+                        having: None,
+                        select: false,
+                        page: Page::default(),
+                    }),
                 ],
             },
             risky: false,

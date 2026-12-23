@@ -27,7 +27,7 @@ if [[ -z ${LPG_ORACLE_NEO4J:-} ]]; then
     trap 'exit 130' INT TERM
     docker run -d --name "$name" --memory 2500m --memory-swap 2500m \
         -p 127.0.0.1::7474 -e NEO4J_AUTH=none \
-        -e NEO4J_server_memory_heap_initial__size=1g \
+        -e NEO4J_db_transaction_timeout=20s -e NEO4J_server_memory_heap_initial__size=1g \
         -e NEO4J_server_memory_heap_max__size=1g \
         -e NEO4J_server_memory_pagecache_size=256m \
         "$image" >/dev/null || exit 1

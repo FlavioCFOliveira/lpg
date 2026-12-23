@@ -82,6 +82,11 @@ fn int_float(i: i64, f: f64) -> Option<Ordering> {
     if f < -9_223_372_036_854_775_808.0 {
         return Some(Ordering::Greater);
     }
+    if f == -9_223_372_036_854_775_808.0 && i == i64::MIN && neo4j() {
+        // Neo4j finds the two properties both equal and the float the
+        // less; of the two literals it is not the less (observed).
+        NEO4J_OPEN.set(Some("the least integer and the float equal to it"));
+    }
     let whole = f.trunc();
     Some(
         i.cmp(&(whole as i64))
@@ -563,7 +568,13 @@ fn plus(v: &Value, d: &IsoDuration, sign: i64) -> Option<Eval<Value>> {
             let ts = now.timestamp().as_nanosecond()
                 + i128::from(seconds) * i128::from(BILLION)
                 + i128::from(nanos);
-            let ts = jiff::Timestamp::from_nanosecond(ts).map_err(|_| date_range())?;
+            // `from_nanosecond` of jiff-core 0.1.1 does not check the range
+            // that it documents.
+            let nano = i128::from(BILLION);
+            let ts = i64::try_from(ts.div_euclid(nano))
+                .ok()
+                .and_then(|s| jiff::Timestamp::new(s, ts.rem_euclid(nano) as i32).ok())
+                .ok_or_else(date_range)?;
             Ok(rezoned(z, ts.to_zoned(tz)))
         })(),
         _ => return None,

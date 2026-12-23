@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Dialect, print};
+use super::ast::{Clause, Dialect, Expr, Query, print};
 use super::eval::{Answer, Cell, Fault, Graph, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
@@ -83,6 +83,13 @@ fn compare(s: &Statement, want: &Result<Answer, Fault>, got: &Outcome) -> Findin
                 ),
             ),
         },
+        // The planner may start where the walks are many.
+        (_, Err((code, text)))
+            if code.starts_with("Neo.ClientError.Transaction.TransactionTimedOut")
+                || code == "client" && text.contains("too large") =>
+        {
+            Finding::Known("Neo4j needs too much time or memory")
+        }
         (Err(_), Err(_)) => Finding::Agree,
         // A defect of Neo4j, not an answer.
         (_, Err((code, _))) if code.starts_with("Neo.DatabaseError") => {
@@ -163,12 +170,53 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Plans;
     }
+    // Under a DISTINCT, Neo4j 2026.09.0 leaves a pattern whose variables
+    // are not read out of an `OPTIONAL MATCH`, also when that pattern
+    // matches nothing and so decides the answer.
+    if several_optional(&s.query) {
+        let every = Statement {
+            query: without_distinct(&s.query),
+            risky: s.risky,
+        };
+        let want = expected(g, &every);
+        let got = neo.run(&every.query, "");
+        if writes(s) {
+            neo.load(g);
+        } else if let Ok(got) = got
+            && matches!(compare(&every, &want.map(|w| w.0), &got), Finding::Agree)
+        {
+            return Finding::Plans;
+        }
+    }
     // An operand that lpg evaluates and Neo4j skips, as under LIMIT 0: only
     // a statement drawn to fail somewhere.
     if s.risky && matches!((want, &got.0), (Err(Fault::Code(_)), Ok(_))) {
         return Finding::Known("Neo4j does not evaluate what fails");
     }
     found
+}
+
+/// Whether an `OPTIONAL MATCH` has more than one path pattern.
+fn several_optional(q: &Query) -> bool {
+    q.clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Match { optional: true, paths, .. } if paths.len() > 1))
+}
+
+/// `q` without its `DISTINCT`s.
+fn without_distinct(q: &Query) -> Query {
+    let mut q = q.clone();
+    for c in &mut q.clauses {
+        if let Clause::Return(r) = c {
+            r.distinct = false;
+        }
+    }
+    q.walk_mut(&mut |e| {
+        if let Expr::Agg(_, distinct, _) = e {
+            *distinct = false;
+        }
+    });
+    q
 }
 
 /// The shrunk form of a statement on which Neo4j differs.

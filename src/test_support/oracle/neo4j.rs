@@ -105,6 +105,9 @@ fn from_base64(s: &str) -> Vec<u8> {
     out
 }
 
+/// The most bytes of an answer that the client reads.
+const MAX_ANSWER: u64 = 64 << 20;
+
 impl Neo4j {
     /// The server of `LPG_ORACLE_NEO4J` (`host:port` of its HTTP
     /// connector), when it is set.
@@ -140,8 +143,12 @@ impl Neo4j {
             body.len()
         )
         .map_err(|e| e.to_string())?;
+        // Neo4j gives a result of any size: 8 GB of one were read once.
         let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).map_err(|e| e.to_string())?;
+        let read = stream.take(MAX_ANSWER).read_to_end(&mut answer);
+        if read.map_err(|e| e.to_string())? as u64 == MAX_ANSWER {
+            return Err("an answer that is too large".to_owned());
+        }
         let at = answer
             .windows(4)
             .position(|w| w == b"\r\n\r\n")

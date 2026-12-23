@@ -21,7 +21,7 @@ use rand::rngs::ChaCha8Rng;
 use tokio::runtime::Runtime;
 
 use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, Truth};
-use super::eval::{Env, Fault, Graph, Reference};
+use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
 use super::run::{Lpg, Rows, Verdict};
 use super::value::{group, total};
@@ -362,13 +362,31 @@ impl Case<'_> {
                 })
             }
             Relation::Pqs => {
-                let rows = self.all(items.clone(), false)?;
+                // The pivot comes from the graph, not from lpg, so that a
+                // row that lpg never finds is a pivot too.
+                let every = Query {
+                    clauses: vec![self.pattern.clone(), result(items.clone())],
+                };
+                let rows = match Reference::new(g.clone()).run(&every) {
+                    Ok(a) => a.rows,
+                    Err(Fault::Skip(why)) => return Ok(Verdict::Skipped(why)),
+                    Err(e) => return Err(wrong("the pattern fails", format!("{e:?}"))),
+                };
                 if rows.is_empty() {
                     return Ok(Verdict::Skipped("no row"));
                 }
-                let pivot = &rows[pick % rows.len()];
+                let pivot: Option<Vec<Value>> = rows[pick % rows.len()]
+                    .iter()
+                    .map(|c| match c {
+                        Cell::Exact(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(pivot) = pivot else {
+                    return Ok(Verdict::Skipped("an open pivot"));
+                };
                 let mut env = Env::new();
-                for ((e, _), v) in self.items.iter().zip(pivot) {
+                for ((e, _), v) in self.items.iter().zip(&pivot) {
                     if let Expr::Var(name) = e {
                         env.insert(name.clone(), v.clone());
                     }
