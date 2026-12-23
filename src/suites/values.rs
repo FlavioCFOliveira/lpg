@@ -1047,7 +1047,11 @@ lpg_test! {
     /// Labels, edge types, property and graph names come out as they went
     /// in, or the way that cannot carry them refuses them.
     async fn every_name_comes_out_as_it_went_in(ctx) {
-        let n = budget(ctx, 10);
+        // Ten times more when nightly, not thirty: each import takes a run of
+        // pages at the end of the data file (TS-05 Build pages), and the
+        // files may be in memory.
+        let n = ctx.at_least(10);
+        let n = if ctx.config.nightly { n * 10 } else { n };
         let mut rng = ctx.stream("names");
         let mut names = edge_names();
         for _ in 0..n {
