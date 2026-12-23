@@ -685,7 +685,12 @@ impl Binder<'_> {
                         ));
                         return Err(self.locate(e, item.1));
                     }
-                    out.push(x);
+                    // An item other than a variable may read an element that
+                    // an earlier row deletes.
+                    out.push(match x {
+                        Expr::Slot(_) | Expr::Lit(_) => x,
+                        x => self.before_writing(x),
+                    });
                 }
                 // NODETACH is the default (ISO 13.5; Neo4j: "functionally
                 // the same as using simple DELETE").
@@ -697,6 +702,23 @@ impl Binder<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Computes `e` for every row before the statement being bound writes,
+    /// since `INSERT` and `DELETE` read all their input first: no row sees
+    /// what another one wrote (rmp #486; Neo4j 2026.09.0 plans an `Eager`
+    /// there).
+    pub(super) fn before_writing(&mut self, e: Expr) -> Expr {
+        let slot = self.hidden(VarKind::Value, None);
+        self.parts.push(Part::Project(Project {
+            items: vec![(slot, e)],
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: None,
+            output: vec![slot],
+        }));
+        Expr::Slot(slot)
     }
 
     /// The slot of the visible element variable `name`.
