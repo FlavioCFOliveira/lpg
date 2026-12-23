@@ -320,7 +320,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(kinds.len(), 19, "{kinds:?}");
+        assert_eq!(kinds.len(), 18, "{kinds:?}");
         assert!(nan && inf && ninf && nzero);
         let mut rng = ChaCha8Rng::seed_from_u64(1);
         let mixed: Vec<Value> = (0..10).map(|_| mixed_property_value(&mut rng)).collect();

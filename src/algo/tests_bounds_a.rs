@@ -794,14 +794,14 @@ fn the_stack_of_a_path_expansion_stays_within_the_memory_limit() {
     const PARALLEL: usize = 300;
     const HOPS: usize = 100;
     current(async {
-        // A path of 101 nodes; from each, 300 more edges to one leaf.
-        let leaf = HOPS + 1;
+        // A path of 101 nodes; from each, 300 more edges to a leaf of its
+        // own: one leaf for all has its 30 000 edges read at every visit.
         let mut edges = Vec::new();
         for v in 0..HOPS {
             edges.push((v, v + 1));
-            edges.extend(std::iter::repeat_n((v, leaf), PARALLEL));
+            edges.extend(std::iter::repeat_n((v, HOPS + 1 + v), PARALLEL));
         }
-        let lab = Lab::new(&[0.0; HOPS + 2], &edges).await;
+        let lab = Lab::new(&[0.0; 2 * HOPS + 1], &edges).await;
         let c = record(&[
             ("start", Value::List(vec![lab.node(0)].into())),
             ("relationships", Value::List(vec![txt("E>")].into())),
