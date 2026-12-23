@@ -84,8 +84,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::files::RECORD_FREE;
 use super::model::{
-    Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SKIPPED_ENDPOINT,
-    Source, Tokens, UNKNOWN_ENDPOINT, resolve,
+    Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SHARED_ID,
+    SKIPPED_ENDPOINT, Source, Tokens, UNKNOWN_ENDPOINT, resolve,
 };
 use super::types::{End, TypeCheck};
 use crate::catalog::stats::StatKey;
@@ -201,8 +201,9 @@ fn put_meta(out: &mut Vec<u8>, m: &Meta) {
             out.push(0);
             put_varint(out, n);
         }
-        Pos::Ordinal(n) => {
+        Pos::Ordinal(g, n) => {
             out.push(1);
+            put_varint(out, g);
             put_varint(out, n);
         }
         Pos::Dump(b, r) => {
@@ -277,7 +278,10 @@ impl<'a> Fields<'a> {
         let file = self.varint() as u32;
         let pos = match self.byte() {
             0 => Pos::Line(self.varint()),
-            1 => Pos::Ordinal(self.varint()),
+            1 => {
+                let g = self.varint();
+                Pos::Ordinal(g, self.varint())
+            }
             _ => {
                 let b = self.varint();
                 Pos::Dump(b, self.varint())
@@ -321,8 +325,10 @@ struct Load<'e, 'r, 's> {
     /// uniqueness violation), charged to the cap.
     rejected: HashSet<u64>,
     memory: u64,
-    /// Under abort: the invalid record of the phase with the lowest input
-    /// ordinal, reported when the phase ends ([`Load::settle`]).
+    /// The record of the phase that stops the load, the one with the lowest
+    /// input ordinal, reported when the phase ends ([`Load::settle`]):
+    /// under abort an invalid record, and under either option a node
+    /// identifier of two graphs ([`Load::shared`]).
     first: Option<(u64, Invalid)>,
     /// Threads the load works on (module documentation).
     workers: usize,
@@ -386,11 +392,27 @@ impl<'e> Load<'e, '_, '_> {
         self.invalid_at(m.ord, inv)
     }
 
-    /// Ends a phase: under abort, reports its first invalid record, which
-    /// stops the load.
+    /// Notes the node `m`, whose identifier a node of another graph of the
+    /// document has ([`SHARED_ID`]): it stops the load when the phase ends.
+    /// It goes before another reason of the same record, as in a
+    /// transactional import.
+    fn shared(&mut self, m: &Meta) {
+        if self.first.as_ref().is_none_or(|(o, _)| m.ord <= *o) {
+            let inv = Invalid {
+                file: self.files[m.file as usize].clone(),
+                pos: m.pos,
+                id: m.id.clone(),
+                error: Box::new(super::invalid_input(SHARED_ID)),
+            };
+            self.first = Some((m.ord, inv));
+        }
+    }
+
+    /// Ends a phase: reports the record that stops the load, if any
+    /// ([`Load::first`]).
     fn settle(&mut self) -> Result<(), Error> {
         match self.first.take() {
-            Some((_, inv)) => self.report.invalid(inv),
+            Some((_, inv)) => Err(self.report.refuse(inv)),
             None => Ok(()),
         }
     }
@@ -600,11 +622,36 @@ pub(crate) fn load(
     // PERF: the key and value buffers are reused across records (rmp
     // #216: an allocation and a free per record on the loading thread).
     let (mut key, mut v) = (Vec::new(), Vec::new());
+    // An invalid record of a document of several graphs goes to the sort
+    // too, without its labels and properties: its identifier may be that of
+    // a node of another graph.
+    let refused = |by_id: &mut Sorter, m: &Meta| -> Result<(), Error> {
+        let (Some(_), Some(id)) = (m.pos.graph(), &m.id) else {
+            return Ok(());
+        };
+        let mut key = id_key("", id);
+        key.extend_from_slice(&m.ord.to_be_bytes());
+        if key.len() <= MAX_KEY {
+            let mut v = Vec::new();
+            put_meta(&mut v, m);
+            by_id.push(&key, &v)?;
+        }
+        Ok(())
+    };
     let read = source.nodes(&mut |item| {
         ordinal += 1;
         let n = match item {
             Ok(n) => n,
-            Err(inv) => return l.invalid_at(ordinal, inv),
+            Err(inv) => {
+                let m = Meta {
+                    ord: ordinal,
+                    file: l.file(&inv.file),
+                    pos: inv.pos,
+                    id: inv.id.clone(),
+                };
+                refused(&mut by_id, &m)?;
+                return l.invalid_at(ordinal, inv);
+            }
         };
         let m = Meta {
             ord: ordinal,
@@ -615,7 +662,10 @@ pub(crate) fn load(
         let r = match resolve(&mut l.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
             Err((e, true)) => return Err(e),
-            Err((e, false)) => return l.invalid(&m, e),
+            Err((e, false)) => {
+                refused(&mut by_id, &m)?;
+                return l.invalid(&m, e);
+            }
         };
         key.clear();
         match &n.id {
@@ -632,6 +682,7 @@ pub(crate) fn load(
         v.clear();
         put_meta(&mut v, &m);
         if record::encode(&r.tokens, &r.props, &mut v).is_err() {
+            refused(&mut by_id, &m)?;
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_id.push(&key, &v)?;
@@ -656,7 +707,9 @@ pub(crate) fn load(
     };
     {
         let mut sorted = l.records(by_id.finish()?);
-        let mut last: Option<Vec<u8>> = None;
+        // The last identifier: the graph of its first record, and whether a
+        // record that was read has it.
+        let mut last: Option<(Vec<u8>, Option<u64>, bool)> = None;
         let mut end = Vec::new();
         while let Some((k, v)) = sorted.next_record()? {
             let ident = &k[..k.len() - 8];
@@ -664,18 +717,26 @@ pub(crate) fn load(
             let m = f.meta();
             let rec = f.rest();
             let has_id = ident.first() == Some(&0);
-            if has_id && last.as_deref() == Some(ident) {
-                l.invalid(
-                    &m,
-                    Error::new(
-                        codes::C22N05,
-                        format!("input failed validation: {DUPLICATE_ID}"),
-                    ),
-                )?;
-                continue;
+            // A record that was read has at least its two counts; one
+            // without them is reported already.
+            let read = !rec.is_empty();
+            match &mut last {
+                Some((id, graph, taken)) if has_id && id.as_slice() == ident => {
+                    if *graph != m.pos.graph() {
+                        l.shared(&m);
+                        continue;
+                    }
+                    if read && *taken {
+                        l.invalid(&m, super::invalid_input(DUPLICATE_ID))?;
+                        continue;
+                    }
+                    *taken |= read;
+                }
+                _ if has_id => last = Some((ident.to_vec(), m.pos.graph(), read)),
+                _ => {}
             }
-            if has_id {
-                last = Some(ident.to_vec());
+            if !read {
+                continue;
             }
             let (labels, props) = record::decode(rec).expect("encoded above");
             let el = Element {

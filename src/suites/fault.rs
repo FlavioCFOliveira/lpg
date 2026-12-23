@@ -1459,7 +1459,7 @@ impl crate::ops::bulk::model::Source for FastSource {
             };
             f(Ok(&NodeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i as u64 + 1),
+                pos: Pos::Ordinal(1, i as u64 + 1),
                 id: Some(format!("n{i}")),
                 space: String::new(),
                 labels: vec!["L".into()],
@@ -1482,7 +1482,7 @@ impl crate::ops::bulk::model::Source for FastSource {
         for i in 0..FAST_EDGES {
             f(Ok(&EdgeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i as u64 + 1),
+                pos: Pos::Ordinal(1, i as u64 + 1),
                 id: None,
                 start: (String::new(), format!("n{}", (i * 7) % FAST_NODES)),
                 end: (String::new(), format!("n{}", (i * 13 + 1) % FAST_NODES)),

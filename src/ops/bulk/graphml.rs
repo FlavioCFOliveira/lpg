@@ -573,6 +573,8 @@ impl Keys {
 #[derive(Debug, Default)]
 struct Element {
     edge: bool,
+    /// Its graph and its place ([`Pos::Ordinal`]).
+    graph: u64,
     ordinal: u64,
     id: Option<String>,
     source: Option<String>,
@@ -765,6 +767,8 @@ fn parse_document(
     let mut keys = Keys::default();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
+    // The graphs begun.
+    let mut graphs = 0u64;
     // Whether the root element was read, and is in a namespace.
     let mut root = false;
     let mut bound = false;
@@ -959,6 +963,8 @@ fn parse_document(
                         };
                         Inside::Element(Element {
                             edge,
+                            // One that is a child of the root is in none.
+                            graph: if open.len() == 2 { 0 } else { graphs },
                             ordinal,
                             id: get("id"),
                             source: get("source"),
@@ -975,6 +981,7 @@ fn parse_document(
                     }
                     // The graph in a graph would end with its directedness.
                     (Inside::Nothing, true, "graph") if open.len() == 2 => {
+                        graphs += 1;
                         edges_directed = match get("edgedefault").as_deref() {
                             None | Some("directed") => true,
                             Some("undirected") => false,
@@ -1291,7 +1298,7 @@ fn node_record(
 ) -> Result<NodeIn, Invalid> {
     let invalid = |e: Error| Invalid {
         file: name.clone(),
-        pos: Pos::Ordinal(el.ordinal),
+        pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
         error: Box::new(e),
     };
@@ -1301,7 +1308,7 @@ fn node_record(
     let (labels, _, props) = decode(keys, el, check).map_err(invalid)?;
     Ok(NodeIn {
         file: name.clone(),
-        pos: Pos::Ordinal(el.ordinal),
+        pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
         space: String::new(),
         labels,
@@ -1335,7 +1342,7 @@ fn edge_record(
 ) -> Result<EdgeIn, Invalid> {
     let invalid = |e: Error| Invalid {
         file: name.clone(),
-        pos: Pos::Ordinal(el.ordinal),
+        pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
         error: Box::new(e),
     };
@@ -1358,7 +1365,7 @@ fn edge_record(
     }
     Ok(EdgeIn {
         file: name.clone(),
-        pos: Pos::Ordinal(el.ordinal),
+        pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
         start: (String::new(), s.clone()),
         end: (String::new(), t.clone()),

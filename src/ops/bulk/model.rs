@@ -30,8 +30,10 @@ use crate::types::lexical::is_property_value;
 pub(crate) enum Pos {
     /// A line, from 1.
     Line(u64),
-    /// An element ordinal, from 1.
-    Ordinal(u64),
+    /// The graph of the document that holds the element, from 1 (0 for an
+    /// element outside a graph), and the element's ordinal in the document,
+    /// from 1.
+    Ordinal(u64, u64),
     /// A block ordinal and a record ordinal in it, from 1.
     Dump(u64, u64),
 }
@@ -39,8 +41,18 @@ pub(crate) enum Pos {
 impl Pos {
     fn json(self) -> serde_json::Value {
         match self {
-            Pos::Line(n) | Pos::Ordinal(n) => n.into(),
+            Pos::Line(n) | Pos::Ordinal(_, n) => n.into(),
             Pos::Dump(b, r) => serde_json::Value::Array(vec![b.into(), r.into()]),
+        }
+    }
+
+    /// The graph of the document that holds the record, for a format whose
+    /// files hold several graphs that share one id space (GraphML). A node
+    /// identifier of two of them stops the import ([`SHARED_ID`]).
+    pub(crate) fn graph(self) -> Option<u64> {
+        match self {
+            Pos::Ordinal(g, _) => Some(g),
+            Pos::Line(_) | Pos::Dump(..) => None,
         }
     }
 }
@@ -201,6 +213,24 @@ impl<'s> Report<'s> {
     /// The record's error under abort; 50N00 if the line cannot be
     /// written.
     pub(crate) fn invalid(&mut self, inv: Invalid) -> Result<(), Error> {
+        self.record(&inv)?;
+        match self.on_invalid {
+            OnInvalid::Abort => Err(*inv.error),
+            OnInvalid::Skip => Ok(()),
+        }
+    }
+
+    /// Reports `inv`, which stops the import whichever option is set, and
+    /// returns its error; 50N00 if the line cannot be written.
+    pub(crate) fn refuse(&mut self, inv: Invalid) -> Error {
+        match self.record(&inv) {
+            Ok(()) => *inv.error,
+            Err(e) => e,
+        }
+    }
+
+    /// Counts `inv` and writes its line.
+    fn record(&mut self, inv: &Invalid) -> Result<(), Error> {
         self.count += 1;
         let line = serde_json::json!({
             "file": &*inv.file,
@@ -209,11 +239,7 @@ impl<'s> Report<'s> {
             "gqlstatus": inv.error.code(),
             "reason": inv.error.message(),
         });
-        self.line(&line)?;
-        match self.on_invalid {
-            OnInvalid::Abort => Err(*inv.error),
-            OnInvalid::Skip => Ok(()),
-        }
+        self.line(&line)
     }
 
     /// Reports the definition `d` at `pos` of file `file`, which the import
@@ -797,6 +823,11 @@ impl Constraints {
 
 /// The reason of a duplicate input identifier (TS-26 Invalid records).
 pub(crate) const DUPLICATE_ID: &str = "a duplicate input identifier in its id space";
+/// The reason of a node identifier that a node of another graph of the
+/// document has. It stops the import whichever option is set: skipping the
+/// node would leave the edges of its graph on the other node (rmp #465).
+pub(crate) const SHARED_ID: &str =
+    "a node identifier that a node of another graph of the document has";
 /// The reason of an edge whose endpoint no node has.
 pub(crate) const UNKNOWN_ENDPOINT: &str = "an edge endpoint that no node of the input has";
 /// The reason of an edge whose endpoint was skipped.

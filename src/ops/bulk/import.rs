@@ -14,22 +14,23 @@
 //! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
 //! its records or none, and its writes with their old versions must fit
 //! the memory cap (FR-LIM-007). Its identifier map, its skipped
-//! identifiers and the uniqueness values it checks within the input are
+//! identifiers, those of the records it could not read in a document of
+//! several graphs, and the uniqueness values it checks within the input are
 //! one [`SpillMap`] each ([`ImportMap`]; design Q4 of M-S8Q, rmp #92),
 //! each with a workspace of its own ([`MapWorkspace`]): they spill to
-//! `tmp/` at its quota instead of failing at the cap. Each record is checked before it is written: duplicate
-//! input identifiers, unknown or skipped endpoints, the graph's
-//! constraints (existence, type and node-key existence per record,
-//! uniqueness against the committed data and within the input) and its
-//! closed graph type ([`TypeCheck`]), so that
+//! `tmp/` at its quota instead of failing at the cap. Each record is
+//! checked before it is written: duplicate input identifiers, unknown or
+//! skipped endpoints, the graph's constraints (existence, type and node-key
+//! existence per record, uniqueness against the committed data and within
+//! the input) and its closed graph type ([`TypeCheck`]), so that
 //! a skipped record never reaches the commit's own checks.
 
 use std::collections::{HashMap, HashSet};
 
 use super::dump::{self, Scope};
 use super::model::{
-    Ahead, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
-    UNKNOWN_ENDPOINT, resolve,
+    Ahead, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SHARED_ID,
+    SKIPPED_ENDPOINT, Tokens, UNKNOWN_ENDPOINT, resolve,
 };
 use super::{
     Format, ImportMode, ImportRequest, ImportSummary, ImportTarget, check_import, invalid_argument,
@@ -42,6 +43,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, State, schema_key};
 use crate::storage::btree::Keys;
+use crate::storage::btree::node::put_varint;
 use crate::storage::engine::Engine;
 use crate::storage::error::Error as StorageError;
 use crate::storage::memory::Reservation;
@@ -505,18 +507,77 @@ struct State_<'r, 's> {
     constraints: Constraints,
     types: TypeCheck,
     /// `(space, id)` keys ([`super::fast::id_key`]) to nodes
-    /// ([`TypeCheck::put_end`]).
+    /// ([`TypeCheck::put_end`]), each followed by its [`graph_tag`].
     map: ImportMap,
-    /// The `(space, id)` keys of skipped nodes, with empty values.
+    /// The `(space, id)` keys of skipped nodes, with their [`graph_tag`]s.
     skipped: ImportMap,
+    /// Those of the invalid records that a source of several graphs could
+    /// not read. A later node of the same graph may have the identifier.
+    unread: ImportMap,
     /// The owned-index prefixes taken in this import, with empty values.
     unique: ImportMap,
 }
 
+/// What an import knows of an input identifier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// No record has it, or only one that could not be read.
+    No,
+    /// A node of the import or a skipped one has it.
+    Node,
+    /// A record of another graph of the document has it ([`SHARED_ID`]).
+    OtherGraph,
+}
+
+/// The bytes that tell the graph of the record at `pos` from the others of
+/// its document; empty for a format without them.
+fn graph_tag(pos: Pos) -> Vec<u8> {
+    let mut tag = Vec::new();
+    if let Some(g) = pos.graph() {
+        put_varint(&mut tag, g);
+    }
+    tag
+}
+
 impl State_<'_, '_> {
+    /// Whether an earlier record has the identifier of key `k`, for a
+    /// record with the [`graph_tag`] `tag`.
+    fn seen(&mut self, k: &[u8], tag: &[u8]) -> Result<Seen, Error> {
+        let of = |first: &[u8]| {
+            if first == tag {
+                Seen::Node
+            } else {
+                Seen::OtherGraph
+            }
+        };
+        if !tag.is_empty()
+            && let Some(first) = self.unread.get(k)?
+            && first != tag
+        {
+            return Ok(Seen::OtherGraph);
+        }
+        let end = self.types.end_len();
+        if let Some(v) = self.map.get(k)? {
+            return Ok(of(&v[end..]));
+        }
+        Ok(self.skipped.get(k)?.map_or(Seen::No, of))
+    }
+
     /// Reports `inv`; under abort its error stops the import.
     fn invalid(&mut self, inv: Invalid) -> Result<(), Error> {
         self.report.invalid(inv)
+    }
+
+    /// Reports the node `id` at `pos` of `file`, whose identifier a node of
+    /// another graph of the document has, and returns the error that ends
+    /// the import whichever option is set.
+    fn shared(&mut self, file: &Arc<str>, pos: Pos, id: &str) -> Error {
+        self.report.refuse(Invalid {
+            file: file.clone(),
+            pos,
+            id: Some(id.to_owned()),
+            error: Box::new(super::invalid_input(SHARED_ID)),
+        })
     }
 
     /// Whether an owned-index prefix of `keys` is already taken in this
@@ -575,6 +636,7 @@ pub(crate) fn transactional(
         types: TypeCheck::of(tx, engine, graph)?,
         map: ImportMap::new(engine),
         skipped: ImportMap::new(engine),
+        unread: ImportMap::new(engine),
         unique: ImportMap::new(engine),
     };
     let (mut nodes, mut edges) = (0u64, 0u64);
@@ -582,15 +644,28 @@ pub(crate) fn transactional(
     source.nodes(&mut |item| {
         let n = match item {
             Ok(n) => n,
-            Err(inv) => return st.invalid(inv),
+            Err(inv) => {
+                let tag = graph_tag(inv.pos);
+                if !tag.is_empty()
+                    && let Some(id) = &inv.id
+                {
+                    let k = super::fast::id_key("", id);
+                    if st.seen(&k, &tag)? == Seen::OtherGraph {
+                        return Err(st.shared(&inv.file, inv.pos, id));
+                    }
+                    st.unread.insert(&k, &tag, tx)?;
+                }
+                return st.invalid(inv);
+            }
         };
+        let tag = graph_tag(n.pos);
         let key = n.id.as_ref().map(|id| super::fast::id_key(&n.space, id));
         let fail = |st: &mut State_<'_, '_>, tx: &mut Transaction, e: Error| -> Result<(), Error> {
             if let Some(k) = &key
                 && !st.map.contains(k)?
                 && !st.skipped.contains(k)?
             {
-                st.skipped.insert(k, &[], tx)?;
+                st.skipped.insert(k, &tag, tx)?;
             }
             st.invalid(Invalid {
                 file: n.file.clone(),
@@ -599,16 +674,20 @@ pub(crate) fn transactional(
                 error: Box::new(e),
             })
         };
-        if let Some(k) = &key
-            && (st.map.contains(k)? || st.skipped.contains(k)?)
-        {
-            return st.invalid(Invalid::new(
-                &n.file,
-                n.pos,
-                n.id.as_deref(),
-                codes::C22N05,
-                &format!("input failed validation: {DUPLICATE_ID}"),
-            ));
+        if let (Some(k), Some(id)) = (&key, &n.id) {
+            match st.seen(k, &tag)? {
+                Seen::No => {}
+                Seen::Node => {
+                    return st.invalid(Invalid::new(
+                        &n.file,
+                        n.pos,
+                        Some(id),
+                        codes::C22N05,
+                        &format!("input failed validation: {DUPLICATE_ID}"),
+                    ));
+                }
+                Seen::OtherGraph => return Err(st.shared(&n.file, n.pos, id)),
+            }
         }
         let r = match resolve(&mut st.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
@@ -641,6 +720,7 @@ pub(crate) fn transactional(
         if let Some(k) = &key {
             end.clear();
             st.types.put_end(End { id, node_type }, &mut end);
+            end.extend_from_slice(&tag);
             st.map.insert(k, &end, tx)?;
         }
         nodes += 1;
@@ -665,9 +745,10 @@ pub(crate) fn transactional(
         }; 2];
         for (i, (space, id)) in [&e.start, &e.end].into_iter().enumerate() {
             let k = super::fast::id_key(space, id);
-            // Every value of the identifier map is an `End`, and a spill
-            // file's blocks are checked.
-            let found = st.map.get(&k)?.map(End::read);
+            // Every value of the identifier map begins with an `End`, and a
+            // spill file's blocks are checked.
+            let len = st.types.end_len();
+            let found = st.map.get(&k)?.map(|v| End::read(&v[..len]));
             match found {
                 Some(end) => ends[i] = end,
                 None => {
