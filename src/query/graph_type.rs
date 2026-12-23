@@ -178,6 +178,15 @@ pub(crate) fn edge_violation(label: &str, src: &BTreeSet<String>, dst: &BTreeSet
     ))
 }
 
+/// The error of an element, `what`, that no element type describes, for a
+/// principal that may not read it: it holds nothing of the element.
+pub(crate) fn unnamed_violation(what: &str) -> Error {
+    violation(&format!(
+        "no {what} type describes the {what}, whose labels and properties are named only to a \
+         principal that may READ the graph"
+    ))
+}
+
 impl<N: Ord> GraphType<N> {
     /// The node type a node with `labels`, sorted and without repeats, and
     /// `props` matches.

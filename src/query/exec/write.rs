@@ -23,6 +23,8 @@
 //!   concurrent writers too ([`check_closed`]). The
 //!   statement's failure aborts the transaction, so none of its writes
 //!   stays. A graph of an open type runs no check ([`super::State::type_checks`]).
+//!   The message names the element's labels and properties only to a
+//!   principal that may read them ([`violation`]).
 //! * **Labels** (GD02). `SET n:L` adds a label the node lacks and
 //!   `REMOVE n:L` removes one it has; anything else changes nothing and
 //!   counts nothing (openCypher TCK `Set3.feature`, `Remove2.feature`). The
@@ -61,6 +63,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use super::charge::Charge;
 use super::ops::{corrupt, too_large};
 use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, take, value_bytes};
+use crate::auth::{Action, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -69,7 +72,7 @@ use crate::query::bound::{
     catalog_failure,
 };
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
-use crate::query::graph_type::{GraphType, edge_violation, node_violation};
+use crate::query::graph_type::{GraphType, edge_violation, node_violation, unnamed_violation};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT};
 use crate::storage::spill::{OP_KIND, RowSpool};
@@ -932,6 +935,36 @@ impl Seen {
     }
 }
 
+/// The G2000 error of an element of `g`, a `what`, that no type describes:
+/// `named`, whose message holds the element's labels and property names, if
+/// the principal may `READ` the graph, and one without them otherwise
+/// (rmp #431). The rule does not depend on how the statement got the
+/// element: today `SET`, `REMOVE` and an edge to an existing node need a
+/// `MATCH`, which asks `READ` before the statement starts, so only an
+/// `INSERT` of new elements gets here without it.
+///
+/// `READ` is asked here and not before the statement, which may never need
+/// it: a principal allowed only `CREATE` still inserts. PostgreSQL also
+/// decides when the constraint is violated: the detail leaves out the
+/// columns the user may not `SELECT`, but keeps those the statement wrote
+/// (REL_18_0 `src/backend/executor/execMain.c:2380`,
+/// `ExecBuildSlotValueDescription`). Any failure to get an answer, such as a
+/// stop, counts as a refusal, so that the code stays G2000.
+fn violation(cx: &mut Cx<'_>, g: &Graph, what: &str, named: Error) -> Error {
+    let session = &cx.st.session;
+    let Some(h) = &session.procs.host else {
+        return named;
+    };
+    let request = match on_graph(cx.tx, Action::Read, g.id) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match h.authorise(&session.principal, &[request], cx.tx.engine().status()) {
+        Ok(()) => named,
+        Err(_) => unnamed_violation(what),
+    }
+}
+
 /// Checks node `id` of `g`, if it still exists, against `gt`.
 ///
 /// # Errors
@@ -945,7 +978,8 @@ fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(),
     let props = named_props(cx, props);
     if gt.node_type(&labels, &props).is_none() {
         let props: Vec<&String> = props.iter().map(|(n, _)| n).collect();
-        return Err(node_violation(&labels, &props));
+        let named = node_violation(&labels, &props);
+        return Err(violation(cx, g, "node", named));
     }
     Ok(())
 }
@@ -977,7 +1011,8 @@ fn check_edge(
     let src = labels_of(cx, g, e.src, near)?;
     let dst = labels_of(cx, g, e.dst, near)?;
     if !gt.edge_matches(&label, &props, &src, &dst) {
-        return Err(edge_violation(&label, &src, &dst));
+        let named = edge_violation(&label, &src, &dst);
+        return Err(violation(cx, g, "edge", named));
     }
     if near.is_none() {
         check_later_labels(cx, g, gt, &label, (e.src, &src), (e.dst, &dst))?;
