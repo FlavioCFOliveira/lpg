@@ -2484,6 +2484,50 @@ fn strings(items: &[&str]) -> Value {
     )
 }
 
+/// rmp #470: the text of a CSV column gives the value that Neo4j's import
+/// gives, which `tools/expected-values/import_texts.py` wrote in the table,
+/// or the value that the table states for lpg with its reason.
+#[test]
+fn import_texts_give_the_values_of_neo4j() {
+    let mut wrong = Vec::new();
+    for line in include_str!("import-texts.tsv").lines() {
+        let row: Vec<&str> = line.split('\t').collect();
+        if line.starts_with('#') {
+            continue;
+        }
+        let text: String = serde_json::from_str(row[1]).unwrap();
+        let want = row.get(3).map_or(row[2], |ours| {
+            ours.split_once(" -- ").expect("a value and a reason").0
+        });
+        // lpg has no column type `duration` of its own name.
+        let ty = row[0].replace("duration", "lpg:DURATION");
+        let input = format!(
+            ":ID,uid:int,v:{}\n1,1,\"{}\"\n",
+            ty,
+            text.replace('"', "\"\"")
+        );
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            let got = match import(&e, &write_input(&dir, Format::Csv, input.as_bytes(), mode)) {
+                Err(err) if ["22018", "22007", "22G0H"].contains(&err.code()) => {
+                    "refused".to_owned()
+                }
+                Err(err) => err.to_string(),
+                Ok(_) => {
+                    let nodes = content(&e, DEFAULT_GRAPH_ID).nodes;
+                    let v = nodes[0].2.iter().find(|(k, _)| k == "v");
+                    v.map_or("-".to_owned(), |(_, v)| crate::types::lexical::lexical(v))
+                }
+            };
+            if got != want {
+                wrong.push(format!("{}\t{}\t{got}\tnot {want}", row[0], row[1]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// rmp #456: a `string[]` and a `:LABEL` field split at the delimiter and
 /// nowhere else, and keep every other character. The lists are those that
 /// `neo4j-admin database import` 2026.09.0 gave for these texts.
@@ -4551,8 +4595,24 @@ lpg_test! {
                     }
                 })
                 .collect();
+            // One round of each outcome holds for every seed, added after its
+            // draws: round 2, GraphML, repeats an identifier in two graphs;
+            // round 0, CSV, has an edge between two valid nodes of
+            // identifiers that no other node draws.
+            let fixed: &[(usize, u64)] = match round {
+                0 => &[(0, 1000), (0, 1001)],
+                2 => &[(0, 1), (1, 1)],
+                _ => &[],
+            };
+            nodes.extend((count..).zip(fixed).map(|(uid, &(part, id))| DrawnNode {
+                uid,
+                part,
+                id: Some(id),
+                how: Drawn::Valid,
+                u: None,
+            }));
             nodes.sort_by_key(|n| n.part);
-            let edges: Vec<DrawnEdge> = (0..40)
+            let mut edges: Vec<DrawnEdge> = (0..40)
                 .map(|eid| DrawnEdge {
                     eid,
                     ends: [0, 1].map(|_| {
@@ -4563,6 +4623,13 @@ lpg_test! {
                     valid: rng.random_bool(0.9),
                 })
                 .collect();
+            if round == 0 {
+                edges.push(DrawnEdge {
+                    eid: 40,
+                    ends: [(0, 1000), (0, 1001)],
+                    valid: true,
+                });
+            }
             let spaces = pick(rng, &[["", "", ""], ["P", "C", "P"], ["", "P", "C"]]);
             let ids = pick(rng, &[IdType::String, IdType::Integer]);
             let place = |part: usize| match format {

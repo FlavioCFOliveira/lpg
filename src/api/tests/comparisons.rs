@@ -1,5 +1,7 @@
 //! Order comparisons through the public API (rmp #474): the rows that a
 //! `WHERE` keeps are those of Neo4j 2026.09.0, with an index and without.
+//! One differs: `NOT a > b` of equal points is NULL here, as `a > b` is.
+//! Neo4j answers TRUE, but NULL when `a > b` is computed before the `NOT`.
 
 use super::*;
 use crate::test_support::r#gen::values::point;

@@ -25,8 +25,9 @@
 //! * Link prediction on the stored graph, in the caller's snapshot:
 //!   `relationshipQuery` names one edge type (all types when absent);
 //!   `direction` is `OUTGOING` (`OUT`, `O`, `>`), `INCOMING` (`IN`, `I`,
-//!   `<`) or `BOTH` (`B`, `<>`), any case; another value means `OUTGOING`,
-//!   as GDS's parser falls back to it. Neighbours are the distinct other
+//!   `<`) or `BOTH` (`B`, `<>`), any case; another value fails with 22N11
+//!   (GDS's parser falls back to `OUTGOING`), and so does a node that the
+//!   working graph does not hold (rmp #480). Neighbours are the distinct other
 //!   endpoints, the node itself excluded; a degree counts edges, a
 //!   self-loop once under `BOTH`. Common neighbours of a node and itself
 //!   are none.
@@ -376,6 +377,22 @@ fn node_arg(v: &Value, name: &str) -> Result<u64, Error> {
     }
 }
 
+/// The labels and the properties of a node, by token.
+type NodeParts = (Vec<u64>, Vec<(u64, Value)>);
+
+/// The labels and properties of node `id` of the working graph.
+///
+/// # Errors
+///
+/// 22N11 when the graph does not hold it: a deleted node, or one of
+/// another graph (rmp #480).
+fn node_of(cx: &mut ReadContext<'_>, id: u64) -> Result<NodeParts, Error> {
+    let g = cx.st.graphs[cx.graph];
+    cx.tx
+        .node(&g, id)?
+        .ok_or_else(|| invalid("a node is not in the working graph"))
+}
+
 /// Adjacency entries read per chunk by a [`Stream`].
 const STREAM_CHUNK: usize = 64;
 
@@ -572,7 +589,8 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
                 dir = match d.to_lowercase().as_str() {
                     "incoming" | "in" | "i" | "<" => Direction::In,
                     "both" | "b" | "<>" => Direction::Both,
-                    _ => Direction::Out,
+                    "outgoing" | "out" | "o" | ">" => Direction::Out,
+                    _ => return Err(invalid("direction must be OUTGOING, INCOMING or BOTH")),
                 };
             }
             ("relationshipQuery" | "direction", Value::Null) => {}
@@ -587,6 +605,9 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
                 ));
             }
         }
+    }
+    for id in [a, b] {
+        node_of(cx, id)?;
     }
     let score = match m {
         Measure::Preferential => (degree(cx, a, dir, ty)? * degree(cx, b, dir, ty)?) as f64,
@@ -647,15 +668,13 @@ fn same_community(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Err
     let Value::String(name) = &args[2] else {
         return Err(wrong("the argument communityProperty must be a string"));
     };
-    let Some(prop) = cx.tx.engine().token_id(TokenKind::PropertyKey, name) else {
-        return Ok(Value::Float(0.0));
-    };
-    let g = cx.st.graphs[cx.graph];
+    let prop = cx.tx.engine().token_id(TokenKind::PropertyKey, name);
     let mut value = |id: u64| -> Result<Option<Value>, Error> {
-        Ok(cx
-            .tx
-            .node(&g, id)?
-            .and_then(|(_, ps)| ps.into_iter().find(|(k, _)| *k == prop).map(|(_, v)| v)))
+        let props = node_of(cx, id)?.1;
+        Ok(props
+            .into_iter()
+            .find(|(k, _)| Some(*k) == prop)
+            .map(|(_, v)| v))
     };
     let (va, vb) = (value(a)?, value(b)?);
     let same = match (va, vb) {

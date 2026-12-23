@@ -519,6 +519,46 @@ fn a_backup_of_a_damaged_page_fails_and_leaves_no_artefact() {
     }
 }
 
+/// rmp #494: a `CONTROL` damaged on disk after the open fails the backup as
+/// corruption. Before the fix the backup succeeded and no restore accepted
+/// it.
+#[test]
+fn a_backup_of_a_damaged_control_fails_and_leaves_no_artefact() {
+    // The byte 60 lies in the redo point of a slot (TS-05).
+    let harms: [fn(&dyn crate::storage::StorageFile); 3] = [
+        |f| f.set_len(0).unwrap(),
+        |f| f.set_len(f.len().unwrap() / 2).unwrap(),
+        |f| {
+            for slot in 0..2 {
+                let at = slot * f.len().unwrap() / 2 + 60;
+                let mut b = [0u8; 1];
+                f.read_at(&mut b, at).unwrap();
+                f.write_at(&[b[0] ^ 0x10], at).unwrap();
+            }
+        },
+    ];
+    for (i, harm) in harms.iter().enumerate() {
+        let (src, target) = (
+            tempfile::tempdir_in(crate::test_support::graph_base()).unwrap(),
+            tempfile::tempdir_in(crate::test_support::graph_base()).unwrap(),
+        );
+        closed_database(src.path());
+        let e = Engine::open(src.path(), no_flush(), CAP, sink()).unwrap();
+        // The backup's checkpoint writes the slot that is not
+        // authoritative, so the harm comes after it.
+        let path = src.path().join(CONTROL);
+        let harm = *harm;
+        *e.wal().points.backup_started.lock().unwrap() = Some(Box::new(move || {
+            harm(&*FsStorage.open(&path).unwrap());
+        }));
+        let err = e.backup(target.path()).expect_err("the backup fails");
+        assert!(matches!(err, Error::Corruption(_)), "harm {i}: {err}");
+        assert!(e.check().is_err(), "harm {i}: corruption while open");
+        drop(e);
+        assert!(!target.path().join(MANIFEST).exists(), "harm {i}");
+    }
+}
+
 /// rmp #392: a page that fails its checksum in the copy, but was changed
 /// by a commit after the backup's start, is not damage: it may be torn by
 /// its own write. The log holds its full image, the backup succeeds and

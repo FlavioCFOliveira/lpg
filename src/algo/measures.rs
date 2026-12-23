@@ -687,6 +687,7 @@ fn bellman_ford<I: Ix>(
 fn eccentricity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
+    super::paths::numeric(p, weighted)?;
     r.mem.grow(4 * n * size_of::<f64>())?;
     let mut ecc = Vec::with_capacity(n);
     let mut pace = Pace::new(r.sched);

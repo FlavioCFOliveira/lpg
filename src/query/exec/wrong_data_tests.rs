@@ -887,3 +887,65 @@ fn an_integer_literal_with_a_leading_zero_is_refused() {
         assert!(err.to_string().contains(feature), "{n}: {err}");
     }
 }
+
+/// rmp #471: the count of changed properties is Neo4j's. Each count was
+/// measured on Neo4j 2026.09.0 (2026-12-23), not taken from lpg, except
+/// that of `{x: 1, y: NULL}`: Neo4j counts 4 there, the null included, and
+/// lpg the changed properties only (rmp #470).
+#[test]
+fn the_changed_properties_are_counted_as_neo4j_counts_them() {
+    let node = "MATCH (n:P)";
+    let edge = "MATCH ()-[n:R]->()";
+    for (find, change, want) in [
+        (node, "REMOVE n.name", 1),
+        (node, "REMOVE n.absent", 0),
+        (node, "REMOVE n.name, n.v", 2),
+        (node, "REMOVE n.name, n.name", 1),
+        (node, "SET n.v = 2", 1),
+        (node, "SET n.v = 1", 1),
+        (node, "SET n.v = NULL", 1),
+        (node, "SET n.absent = NULL", 0),
+        (node, "SET n.v = 2, n.name = 'b'", 2),
+        (node, "SET n = {x: 1}", 3),
+        (node, "SET n = {v: 1}", 2),
+        (node, "SET n = {}", 2),
+        (node, "SET n = {x: 1, y: NULL}", 3),
+        (node, "SET n = {v: NULL}", 2),
+        (node, "SET n.v = 2 REMOVE n.v", 2),
+        (node, "SET n.v = 2 REMOVE n.name", 2),
+        (edge, "SET n.w = 5 REMOVE n.w", 2),
+        (edge, "REMOVE n.w", 1),
+        (edge, "REMOVE n.absent", 0),
+        (edge, "SET n = {}", 1),
+    ] {
+        let (_d, e) = db();
+        let insert = "INSERT (:P&Q {name: 'a', v: 1})-[:R {w: 1}]->(:P2)";
+        attempt(&e, insert, &Params::new()).unwrap();
+        let text = format!("{find} {change}");
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = run(&text, &mut tx, &session(), &Params::new()).unwrap();
+        collect(&mut c, &mut tx).unwrap();
+        assert_eq!(c.counters().properties_set, want, "{text}");
+        tx.commit().unwrap();
+    }
+}
+
+/// rmp #475: an inserted node adds its distinct labels. Each count was
+/// measured on Neo4j 2026.09.0 (2026-12-23), not taken from lpg.
+#[test]
+fn the_labels_of_inserted_nodes_are_counted_as_neo4j_counts_them() {
+    for (text, want) in [
+        ("INSERT (:A), (:A&B), ()", 3),
+        ("INSERT (:A&A)", 1),
+        ("INSERT ()", 0),
+        ("INSERT (:A&B)-[:R]->(:A)", 3),
+        ("FOR i IN [1, 2] INSERT (:A)", 2),
+    ] {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+        collect(&mut c, &mut tx).unwrap();
+        assert_eq!(c.counters().labels_added, want, "{text}");
+        tx.commit().unwrap();
+    }
+}

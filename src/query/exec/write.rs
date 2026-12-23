@@ -33,9 +33,13 @@
 //!   after follow it at commit (TS-18 Maintenance), and a uniqueness or
 //!   node key of the new label is checked at once
 //!   ([`crate::storage::graph`] `set_node`).
+//! * **Values of a `SET`.** The binder computes them in a projection below
+//!   the operator (`before_writing`, `src/query/binder/statements.rs`), so
+//!   every item of every row reads the graph as it was before the `SET`, as
+//!   in an SQL `UPDATE` (rmp #497). The operator only assigns them.
 //! * **Items of one row.** The items of a `SET` or `REMOVE` change the
-//!   records in memory, and each record is written once, before an item
-//!   that may read the graph and after the last item ([`Changes`]).
+//!   records in memory, and each record is written once, after the last
+//!   item ([`Changes`]).
 //! * **Deletes** (GD04). Each row's delete items are evaluated; NULL is
 //!   ignored, a node, an edge or a path's elements are deleted, any other
 //!   value fails with 22G03. Edges are deleted as their row is applied;
@@ -290,9 +294,13 @@ fn apply(
                         None => cx.tx.token(TokenKind::Label, &l.name)?,
                     });
                 }
+                // The record holds a label once, in any order.
+                labels.sort_unstable();
+                labels.dedup();
                 let props = eval_props(cx, &n.props, &row)?;
                 let id = cx.tx.create_node(g, &labels, &props)?;
                 cx.st.counters.nodes_created += 1;
+                cx.st.counters.labels_added += labels.len() as u64;
                 cx.st.counters.properties_set += props.len() as u64;
                 row[n.slot] = Value::Node(id);
                 written.push(cx, &Value::Node(id))?;
@@ -321,10 +329,6 @@ fn apply(
                 let (SetItem::Prop(s, ..) | SetItem::All(s, _) | SetItem::Label(s, _)) = item;
                 match item {
                     SetItem::Prop(_, k, e) => {
-                        // An item reads what the items before it wrote.
-                        if reads_graph(e) {
-                            changes.write(cx, g)?;
-                        }
                         let v = eval(e, &row, cx)?;
                         if !v.is_null() {
                             property_value(&v)?;
@@ -335,27 +339,28 @@ fn apply(
                         // property set (openCypher TCK `Set1.feature`
                         // [8]: no side effects).
                         if let Some(c) = changes.of(cx, g, &row[*s])? {
-                            if v.is_null() {
-                                c.props.remove(&key);
+                            // A NULL removes the property: an absent one
+                            // changes nothing and is not counted.
+                            let counted = if v.is_null() {
+                                c.props.remove(&key).is_some()
                             } else {
                                 c.props.insert(key, v);
-                            }
+                                true
+                            };
                             c.dirty = true;
-                            cx.st.counters.properties_set += 1;
+                            cx.st.counters.properties_set += u64::from(counted);
                         }
                     }
                     SetItem::All(_, ps) => {
-                        if ps.iter().any(|(_, e)| reads_graph(e)) {
-                            changes.write(cx, g)?;
-                        }
                         let props = eval_props(cx, ps, &row)?;
-                        let n = props.len() as u64;
                         once(&mut assigned, &row[*s], None)?;
                         // As above (`Set4.feature` [5]).
                         if let Some(c) = changes.of(cx, g, &row[*s])? {
-                            c.props = props.into_iter().collect();
+                            // Those it sets and those it drops.
+                            let old = std::mem::replace(&mut c.props, props.into_iter().collect());
+                            let dropped = old.keys().filter(|k| !c.props.contains_key(k)).count();
                             c.dirty = true;
-                            cx.st.counters.properties_set += n;
+                            cx.st.counters.properties_set += (c.props.len() + dropped) as u64;
                         }
                     }
                     SetItem::Label(_, l) => {
@@ -388,7 +393,9 @@ fn apply(
                         if let Some(c) = changes.of(cx, g, &row[*s])?
                             && let Some(key) = k.token
                         {
-                            c.props.remove(&key);
+                            if c.props.remove(&key).is_some() {
+                                cx.st.counters.properties_set += 1;
+                            }
                             c.dirty = true;
                         }
                     }
@@ -488,23 +495,6 @@ impl Nodes<'_> {
         self.spool = None;
         Ok(())
     }
-}
-
-/// Whether evaluating `e` may read the graph: a property, the labels, a
-/// subquery, or a function, some of which read their arguments' records.
-fn reads_graph(e: &Expr) -> bool {
-    let mut found = false;
-    e.walk(&mut |e| {
-        found |= matches!(
-            e,
-            Expr::Prop(..)
-                | Expr::Labels(..)
-                | Expr::Exists(_)
-                | Expr::ValueQuery(..)
-                | Expr::Call(..)
-        );
-    });
-    found
 }
 
 /// A node (`true`) or an edge, by identifier.

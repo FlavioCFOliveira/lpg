@@ -20,7 +20,7 @@
 //!   `contrib/amcheck/verify_nbtree.c`: item order, high key, parent key
 //!   against child high key, sibling links). Each version entry has a
 //!   delete stamp and follows the current entry of its base key (TS-06
-//!   Version entries).
+//!   Version entries). No stamp is later than the last commit.
 //! - **Garbage completeness** (TS-14 Garbage tree, design D6). Every
 //!   entry with a delete stamp, version entries included, and every
 //!   dropped tree has its garbage-tree entry, and the garbage tree holds no
@@ -44,7 +44,8 @@
 //!   claimer.
 //!
 //! The cross-tree checks run after this one, under the commit latch
-//! ([`crate::storage::engine::Engine::check_graphs`]): adjacency against
+//! ([`crate::storage::engine::Engine::check_graphs`]): the records against
+//! the identifier counter, the names and the constraints, adjacency against
 //! edges, ONLINE indexes against data in both directions
 //! ([`crate::index::check`]), and the statistics against a recount.
 //! Leaves of either key form ([`super::btree::Keys`]) are decoded by their
@@ -203,6 +204,8 @@ struct Checker<'s, 'e> {
     /// Delete-stamped entries found, each with its garbage entry or a
     /// problem reported.
     stamped: u64,
+    /// The last commit timestamp: no entry has a later stamp.
+    newest: u64,
     /// Page buffers of visits that have ended, one per tree level at most
     /// (rmp #221).
     pages: Vec<Vec<u8>>,
@@ -500,7 +503,14 @@ impl Checker<'_, '_> {
                 .filter(|g| g.id() != id && id != DIRECTORY.id());
             let check_versions = self.freed_below.is_none();
             let base = &mut self.base;
+            let newest = self.newest;
             match node::leaf_entries(page, |_, e| {
+                if e.stamps.created.max(e.stamps.deleted) > newest {
+                    versions_bad.push(format!(
+                        "entry {:?} created at {} and deleted at {}, after the last commit {newest}",
+                        e.key, e.stamps.created, e.stamps.deleted
+                    ));
+                }
                 if probe.is_some() && e.stamps.deleted != 0 {
                     deleted.push((e.stamps.deleted, e.key.to_vec()));
                 }
@@ -755,6 +765,7 @@ impl Store<'_> {
             garbage: self.trees.garbage(),
             freed_below: None,
             stamped: 0,
+            newest: st.log_ref().counters.commit_ts,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;

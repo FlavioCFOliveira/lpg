@@ -1,0 +1,138 @@
+# What an import gives for the text of a CSV column: the type, the text as a JSON string, the value of
+# Neo4j 2026.09.0 (`tools/expected-values/import_texts.py` writes it) and, where lpg differs, its value and why.
+long	"7"	7
+long	" 7 "	7	refused -- TS-26: a number has no spaces around it (an error, no other value)
+long	"+7"	refused	7 -- TS-21: an integer is read with an optional sign
+long	"-0"	0
+long	"007"	7
+long	"9223372036854775807"	9223372036854775807
+long	"9223372036854775808"	refused
+long	"-9223372036854775808"	-9223372036854775808
+long	"1.0"	refused
+long	"1e3"	refused
+long	"0x10"	refused
+long	"1_000"	refused
+long	"x"	refused
+long	"7L"	refused
+long	""	-
+int	"2147483647"	2147483647
+int	"2147483648"	2147483648
+short	"32768"	32768
+byte	"128"	128
+double	"1"	1.0
+double	"1.5"	1.5
+double	"-0.0"	-0.0
+double	".5"	0.5
+double	"5."	5.0
+double	"1e3"	1000.0
+double	"1E-400"	0.0
+double	"1e999"	Infinity	refused -- TS-26 (rmp #453): a number past the range is an invalid record
+double	"1.5f"	1.5
+double	"1.5D"	1.5
+double	"NaN"	NaN
+double	"nan"	refused
+double	"Infinity"	Infinity
+double	"-Infinity"	-Infinity
+double	"inf"	refused
+double	"0x1p3"	8.0	refused -- TS-26 (rmp #453): a hexadecimal number is an invalid record
+double	"1,5"	refused
+double	" 2.5 "	2.5
+double	"1_0"	refused
+double	"4.9e-324"	5e-324
+double	"2.2250738585072011e-308"	2.225073858507201e-308
+double	"0.1"	0.1
+double	"123456789012345678"	1.2345678901234568e17
+float	"0.1"	0.1
+float	"1.5"	1.5
+boolean	"true"	TRUE
+boolean	"TRUE"	TRUE
+boolean	"True"	TRUE
+boolean	"false"	FALSE
+boolean	"1"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean	"0"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean	"yes"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean	"no"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean	"t"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean	" true "	TRUE	refused -- lpg reads true and false only
+boolean	"trueish"	FALSE	refused -- lpg reads true and false only; Neo4j stores false for any other text
+string	"a"	'a'
+string	" a "	' a '
+string	"\\n"	'\\n'
+string	"NULL"	'NULL'
+date	"2020-02-29"	2020-02-29
+date	"2020-02-30"	refused
+date	"20200229"	2020-02-29
+date	"2020-060"	2020-02-29
+date	"2020-W09-6"	2020-02-29
+date	"2020W096"	2020-02-29
+date	"2020-02"	2020-02-01
+date	"2020"	2020-01-01
+date	"2020-Q1-60"	2020-02-29	refused -- TS-21 Temporal texts: no quarter dates
+date	" 2020-02-29 "	refused
+date	"2020-2-9"	2020-02-09	refused -- TS-21 Temporal texts: a month and a day have two digits
+date	"+2020-02-29"	2020-02-29	refused -- TS-21 Temporal texts: a sign goes with a year of six digits
+date	"-0001-01-01"	-0001-01-01	refused -- TS-21 Temporal texts: a sign goes with a year of six digits
+date	"2020-02-29T10:00"	refused
+date	"10000-01-01"	refused
+localtime	"10:11:12"	10:11:12
+localtime	"10:11"	10:11:00
+localtime	"10"	10:00:00
+localtime	"1011"	10:11:00
+localtime	"101112.5"	10:11:12.5
+localtime	"10:11:12.123456789"	10:11:12.123456789
+localtime	"10:11:12,5"	10:11:12.5
+localtime	"24:00"	refused
+localtime	"23:59:60"	refused
+localtime	"10:11Z"	refused
+localtime	"10:11:12.1234567890"	refused
+time	"10:11Z"	10:11:00+00:00
+time	"10:11+01:00"	10:11:00+01:00
+time	"10:11+0100"	10:11:00+01:00
+time	"10:11+01"	10:11:00+01:00
+time	"10:11"	10:11:00+00:00	refused -- TS-21 Temporal texts: a zoned time states its offset
+time	"10:11-18:00"	10:11:00-18:00
+time	"10:11+19:00"	refused	10:11:00+19:00 -- TS-21 Temporal texts: offsets up to 25:59:59
+time	"10:11[Europe/Berlin]"	refused
+localdatetime	"2020-02-29T10:11"	2020-02-29T10:11:00
+localdatetime	"2020-02-29"	2020-02-29T00:00:00
+localdatetime	"2020-02-29 10:11"	refused	2020-02-29T10:11:00 -- TS-21 Temporal texts: a space may replace the T
+localdatetime	"20200229T1011"	2020-02-29T10:11:00
+localdatetime	"2020-02-29T10:11Z"	refused
+localdatetime	"2020-02-29T24:00"	refused
+datetime	"2020-02-29T10:11Z"	2020-02-29T10:11:00+00:00
+datetime	"2020-02-29T10:11+01:00"	2020-02-29T10:11:00+01:00
+datetime	"2020-02-29T10:11[Europe/Berlin]"	2020-02-29T10:11:00+01:00[Europe/Berlin]
+datetime	"2020-02-29T10:11+01:00[Europe/Berlin]"	2020-02-29T10:11:00+01:00[Europe/Berlin]
+datetime	"2020-02-29T10:11+05:00[Europe/Berlin]"	refused
+datetime	"2020-03-29T02:30[Europe/Berlin]"	2020-03-29T03:30:00+02:00[Europe/Berlin]
+datetime	"2020-10-25T02:30[Europe/Berlin]"	2020-10-25T02:30:00+02:00[Europe/Berlin]
+datetime	"2020-10-25T02:30+01:00[Europe/Berlin]"	2020-10-25T02:30:00+01:00[Europe/Berlin]
+datetime	"2020-02-29T10:11"	2020-02-29T10:11:00+00:00	refused -- TS-21 Temporal texts: a zoned date-time states its offset or zone
+datetime	"2020-02-29"	2020-02-29T00:00:00+00:00	refused -- TS-21 Temporal texts: a zoned date-time states its offset or zone
+datetime	"2020-02-29T10:11[Mars/Phobos]"	refused
+datetime	"1800-01-01T00:00[Europe/Lisbon]"	1800-01-01T00:00:00-00:36:45[Europe/Lisbon]	1800-01-01T00:00:00-00:37[Europe/Lisbon] -- TS-21 Temporal texts: the offset is written rounded to the minute
+duration	"P1Y2M3DT4H5M6.5S"	P1Y2M3DT4H5M6.5S
+duration	"PT-0.5S"	PT-0.5S
+duration	"P1W"	P7D
+duration	"-P1D"	P-1D
+duration	"P0.5Y"	P6M
+duration	"P0.5M"	P15DT5H14M33S
+duration	"PT0S"	PT0S
+duration	"P"	refused
+duration	"PT1.5H"	PT1H30M
+duration	"P2012-02-03T04:05:06"	P2012Y2M3DT4H5M6S
+duration	"p1d"	P1D
+duration	"P1M1Y"	refused
+long[]	"1;2"	[1, 2]
+long[]	"1;;2"	refused
+long[]	"1; 2"	[1, 2]	refused -- TS-26: a number has no spaces around it (an error, no other value)
+long[]	";"	refused
+long[]	"1"	[1]
+double[]	"1;2.5"	[1.0, 2.5]
+double[]	"NaN;1"	[NaN, 1.0]
+boolean[]	"true;x"	[TRUE, FALSE]	refused -- lpg reads true and false only; Neo4j stores false for any other text
+boolean[]	"true;false"	[TRUE, FALSE]
+string[]	"a;b"	['a', 'b']
+string[]	"a;;b"	['a', '', 'b']
+string[]	" a ;b"	[' a ', 'b']
+date[]	"2020-01-01;2020-01-02"	[DATE '2020-01-01', DATE '2020-01-02']

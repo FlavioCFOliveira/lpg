@@ -1070,6 +1070,12 @@ async fn missing_weight_session(
         .session(crate::test_support::OWNER, None, None)
         .await
         .unwrap();
+    // The database knows both names, also where no edge or node of the
+    // projection has them: an unknown name is refused (rmp #480).
+    let ps = Parameters::from([("x".into(), Value::Float(1.0))]);
+    rows(&s, "INSERT (:Other {w: $x, nw: $x})", ps)
+        .await
+        .unwrap();
     (db, s)
 }
 
@@ -1094,6 +1100,9 @@ async fn insert_weighted(
         let w = w.map_or(String::new(), |w| format!(" {{w: {w:e}}}"));
         format!("(v{a})-[:{ty}{w}]->(v{b})")
     }));
+    // The type exists also without an edge: an unknown name is refused (rmp
+    // #480).
+    parts.push(format!("(:Other)-[:{ty}]->(:Other)"));
     rows(
         s,
         &format!("INSERT {}", parts.join(", ")),

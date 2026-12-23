@@ -634,6 +634,10 @@ impl Binder<'_> {
                 for Spanned(item, span) in items {
                     out.push(self.at(*span, |b| b.bind_set_item(item))?);
                 }
+                // As an SQL `UPDATE`, every item of every row reads the
+                // graph as it was before the `SET` (TS-20 "Values of a
+                // `SET`"; rmp #497).
+                self.before_writing(out.iter_mut().flat_map(SetItem::values_mut));
                 self.parts.push(Part::Set { graph, items: out });
             }
             ast::DataModifyingStatement::Remove(items) => {
@@ -685,13 +689,11 @@ impl Binder<'_> {
                         ));
                         return Err(self.locate(e, item.1));
                     }
-                    // An item other than a variable may read an element that
-                    // an earlier row deletes.
-                    out.push(match x {
-                        Expr::Slot(_) | Expr::Lit(_) => x,
-                        x => self.before_writing(x),
-                    });
+                    out.push(x);
                 }
+                // An item other than a variable may read an element that an
+                // earlier row deletes.
+                self.before_writing(&mut out);
                 // NODETACH is the default (ISO 13.5; Neo4j: "functionally
                 // the same as using simple DELETE").
                 self.parts.push(Part::Delete {
@@ -704,21 +706,34 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// Computes `e` for every row before the statement being bound writes,
-    /// since `INSERT` and `DELETE` read all their input first: no row sees
-    /// what another one wrote (rmp #486; Neo4j 2026.09.0 plans an `Eager`
-    /// there).
-    pub(super) fn before_writing(&mut self, e: Expr) -> Expr {
-        let slot = self.hidden(VarKind::Value, None);
+    /// Computes `values` for every row before the statement being bound
+    /// writes, in one projection, and leaves in their place the slots that
+    /// hold them. A write operator reads all its input first, so no value
+    /// sees what the statement wrote, in its own row or in another one (rmp
+    /// #486, #497). A variable, a literal and a parameter need no
+    /// projection. DuckDB binds the expressions of an `UPDATE` to one
+    /// projection in the same way (@ `767d6279`
+    /// `src/planner/binder/statement/bind_update.cpp:88-104`).
+    pub(super) fn before_writing<'e>(&mut self, values: impl IntoIterator<Item = &'e mut Expr>) {
+        let mut items = Vec::new();
+        for e in values {
+            if !matches!(e, Expr::Slot(_) | Expr::Lit(_) | Expr::Param(_)) {
+                let slot = self.hidden(VarKind::Value, None);
+                items.push((slot, std::mem::replace(e, Expr::Slot(slot))));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let output = items.iter().map(|(s, _)| *s).collect();
         self.parts.push(Part::Project(Project {
-            items: vec![(slot, e)],
+            items,
             aggregates: Vec::new(),
             post: Vec::new(),
             distinct: false,
             having: None,
-            output: vec![slot],
+            output,
         }));
-        Expr::Slot(slot)
     }
 
     /// The slot of the visible element variable `name`.

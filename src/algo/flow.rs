@@ -3,8 +3,11 @@
 //! worker). Both run from every node of `sourceNodes` to every node of
 //! `targetNodes` over the edges in the run's orientation, each edge's
 //! capacity its `capacityProperty` (0 without the key, so the flow is 0,
-//! as GDS 2026.09.0 gives, measured; NaN and negative capacities count as
-//! 0). A super source feeds each source through an edge whose capacity is
+//! as GDS 2026.09.0 gives, measured). A capacity that is missing, not a
+//! number, infinite or negative fails with 22N11, and so do a cost that is
+//! missing, not a number or infinite, and an empty or common `sourceNodes`
+//! and `targetNodes`; sums above the largest FLOAT64 fail with 22003 (rmp
+//! #481). A super source feeds each source through an edge whose capacity is
 //! the source's total outgoing capacity, and each target feeds a super
 //! sink the same way, which the flow cannot exceed. Rows: one per edge
 //! that carries flow, `(source, target, flow)`, parallel edges separately
@@ -259,9 +262,27 @@ impl Network {
     }
 }
 
-/// A capacity as the flows read it: NaN and negative values are 0.
-fn capacity(x: f64) -> f64 {
-    if x > 0.0 { x } else { 0.0 }
+fn invalid(what: &str) -> Error {
+    Error::new(codes::C22N11, format!("invalid argument: {what}"))
+}
+
+/// A sum of capacities or costs above the largest FLOAT64.
+fn too_large(what: &str) -> Error {
+    Error::new(
+        codes::C22003,
+        format!("numeric value out of range: the {what} are too large to add"),
+    )
+}
+
+/// `x` as a capacity: a finite number of at least 0.
+fn capacity(x: f64) -> Result<f64, Error> {
+    if x.is_finite() && x >= 0.0 {
+        Ok(x)
+    } else {
+        Err(invalid(
+            "capacityProperty must be a finite number of at least 0 on every edge",
+        ))
+    }
 }
 
 /// The residual network of `p` (module documentation). Its arrays are
@@ -274,7 +295,8 @@ fn capacity(x: f64) -> f64 {
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`]; the status check's error.
+/// 22N11 and 22003 for capacities and costs (module documentation); as
+/// [`Mem::grow`]; the status check's error.
 fn network<I: Ix>(
     p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
@@ -312,12 +334,14 @@ fn network<I: Ix>(
         for (v, slot) in p.out(u) {
             pace.step(1)?;
             let v = v.index();
-            let c = if u == v {
-                0.0
-            } else {
-                cap.map_or(0.0, |i| capacity(p.edge_prop(i, slot)))
-            };
+            let c = cap.map_or(Ok(0.0), |i| capacity(p.edge_prop(i, slot)))?;
+            let c = if u == v { 0.0 } else { c };
             let k = cost.map_or(0.0, |i| p.edge_prop(i, slot));
+            if !k.is_finite() {
+                return Err(invalid(
+                    "costProperty must be a finite number on every edge",
+                ));
+            }
             head.push(v);
             head.push(u);
             res.push(c);
@@ -329,6 +353,10 @@ fn network<I: Ix>(
             *oc += c;
             in_cap[v] += c;
         }
+    }
+    let sum = |xs: &[usize], cap: &[f64]| xs.iter().map(|x| cap[*x]).sum::<f64>();
+    if !(sum(&sources, &out_cap).is_finite() && sum(&targets, &in_cap).is_finite()) {
+        return Err(too_large("capacities"));
     }
     let m = head.len() / 2;
     for x in &sources {
@@ -385,6 +413,13 @@ fn ends<I: Ix>(
     let mut targets = Vec::with_capacity(to.len());
     for id in to {
         targets.push(node_index(p, &Value::Node(id), "targetNodes")?);
+    }
+    targets.sort_unstable();
+    let common = sources.iter().any(|s| targets.binary_search(s).is_ok());
+    if sources.is_empty() || targets.is_empty() || common {
+        return Err(invalid(
+            "sourceNodes and targetNodes must each hold a node, and none in common",
+        ));
     }
     Ok((sources, targets))
 }
@@ -1041,7 +1076,8 @@ impl Simplex<'_> {
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`]; the status check's error; 50N00 if the artificial
+/// 22003 if the costs are too large to add; as [`Mem::grow`]; the status
+/// check's error; 50N00 if the artificial
 /// arcs keep more than rounding (the value is a maximum flow, so a
 /// feasible flow exists).
 fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result<(), Error> {
@@ -1065,6 +1101,9 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
         }
     }
     let art = (big + 1.0) * (total + 1) as f64;
+    if !(art * total as f64).is_finite() {
+        return Err(too_large("costs"));
+    }
     // Reduced costs within this of 0 are 0 (module documentation): a few
     // units in the last place of the largest potential.
     let tol = 16.0 * f64::EPSILON * art;

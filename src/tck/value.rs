@@ -5,8 +5,8 @@
 //! booleans, integers, floats, `'strings'`, lists `[…]`, maps `{k: v}`,
 //! nodes `(:L {k: v})` and relationships `[:T {k: v}]`. A temporal value is
 //! written as a string, as the openCypher TCK does; it equals an lpg
-//! temporal value when the string parses, as a value of that type, to an
-//! equal value.
+//! temporal value when the string parses, as a value of that type, to the
+//! same value, offset and zone included.
 
 use std::collections::BTreeMap;
 
@@ -284,13 +284,19 @@ pub(super) fn equals(
         (Expected::Null, Value::Null) => true,
         (Expected::Bool(a), Value::Bool(b)) => a == b,
         (Expected::Int(a), Value::Int(b)) => a == b,
-        (Expected::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        (Expected::Float(a), Value::Float(b)) => {
+            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+        }
         (Expected::String(a), Value::String(b)) => a.as_str() == &**b,
         // The TCK writes a duration in lpg's lexical form.
         (Expected::String(a), Value::Duration(_)) => {
             temporal::format(actual).as_deref() == Some(a.as_str())
         }
-        (Expected::String(a), v) => temporal::parse(v, a).is_some_and(|e| &e == v),
+        // As text: values with the same instant and another offset are equal
+        // (`jiff::Zoned`), and are not the same result.
+        (Expected::String(a), v) => {
+            temporal::parse(v, a).is_some_and(|e| temporal::format(&e) == temporal::format(v))
+        }
         (Expected::List(a), Value::List(b)) => {
             a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| equals(x, y, element))
         }

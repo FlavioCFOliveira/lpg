@@ -89,6 +89,32 @@ fn frame_geometry() {
     const { assert!(SEGMENT_SPAN <= SEGMENT_SIZE) };
 }
 
+/// rmp #489: a segment's trailer names its database; any flipped bit of it,
+/// or a segment without one, is corruption.
+#[test]
+fn a_segment_trailer_names_its_database_and_detects_every_flipped_bit() {
+    let dir = crate::test_support::test_dirs().remove(0);
+    let f = FsStorage.create(&dir.path().join("segment")).unwrap();
+    f.set_len(SEGMENT_SIZE).unwrap();
+    let uuid = [0xA5; 16];
+    let check = |uuid| match check_database(&*f, "s", uuid) {
+        Ok(()) => String::new(),
+        Err(Error::Corruption(e)) => e,
+        Err(e) => panic!("{e}"),
+    };
+    assert!(check(&uuid).contains("fails its checksum"));
+    let t = encode_trailer(&uuid);
+    f.write_at(&t, SEGMENT_SPAN).unwrap();
+    assert_eq!(check(&uuid), "");
+    assert!(check(&[0xA4; 16]).contains("belongs to another database"));
+    for bit in 0..TRAILER * 8 {
+        let mut bad = t;
+        bad[bit / 8] ^= 1 << (bit % 8);
+        f.write_at(&bad, SEGMENT_SPAN).unwrap();
+        assert!(check(&uuid).contains("fails its checksum"), "bit {bit}");
+    }
+}
+
 /// rmp #320: a new segment is written from whole pages of zeros, wherever
 /// the linker places them, so that the cost of the kernel's copy does not
 /// change with code that is not lpg's.

@@ -960,9 +960,8 @@ fn definitions(store: &Store<'_>, tree: Tree) -> Result<Option<(Objects, SchemaD
     store.scan_prefix_stamped(tree, &[NAME], |k, v, st| {
         if st.deleted == 0 {
             match decode_object(k, v) {
-                Some(o) => {
-                    objects.insert(o.id, o);
-                }
+                // Two live names never have one identifier.
+                Some(o) => bad |= objects.insert(o.id, o).is_some(),
                 None => bad = true,
             }
         }
@@ -982,6 +981,206 @@ fn definitions(store: &Store<'_>, tree: Tree) -> Result<Option<(Objects, SchemaD
     Ok((!bad).then_some((objects, schema)))
 }
 
+/// Checks the live objects of the catalog tree `tree` against each other
+/// (rmp #490): each has one reverse entry, which holds its parent and name,
+/// and each reverse entry is that of an object; its identifier is below
+/// `next`, the identifier counter; its parent exists and may hold it
+/// ([`parent_allowed`]); and a graph's type is a graph type.
+///
+/// # Errors
+///
+/// Storage errors.
+fn check_objects(
+    store: &Store<'_>,
+    tree: Tree,
+    objects: &Objects,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut found = 0;
+    store.scan_prefix_stamped(tree, &[REVERSE], |k, v, st| {
+        if st.deleted != 0 {
+            return true;
+        }
+        let id = k[1..].try_into().ok().map(u64::from_be_bytes);
+        match (id.and_then(|id| objects.get(&id)), decode_reverse(v)) {
+            (Some(o), Some((parent, name))) => {
+                found += 1;
+                if (o.parent, &o.name) != (parent, &name) {
+                    push(format!(
+                        "catalog object {}: its name entry says {:?} in {}, its reverse entry {name:?} in {parent}",
+                        o.id, o.name, o.parent
+                    ));
+                }
+            }
+            (o, _) => {
+                found += usize::from(o.is_some());
+                push(format!("catalog: the reverse entry {id:?} names no object"));
+            }
+        }
+        true
+    })?;
+    if found != objects.len() {
+        push(format!(
+            "catalog: {} objects have {found} reverse entries",
+            objects.len()
+        ));
+    }
+    for o in objects.values() {
+        if o.id == ROOT || o.id >= next {
+            push(format!(
+                "catalog object {} is not below the next identifier {next}",
+                o.id
+            ));
+        }
+        let parent = objects.get(&o.parent).map(|p| p.kind);
+        if (o.parent != ROOT && parent.is_none()) || !parent_allowed(o.kind, parent) {
+            push(format!(
+                "catalog object {}: a {:?} cannot lie in {} ({parent:?})",
+                o.id, o.kind, o.parent
+            ));
+        }
+        if let Definition::Graph(g) = &o.definition
+            && g.graph_type != 0
+            && objects.get(&g.graph_type).map(|t| t.kind) != Some(Kind::GraphType)
+        {
+            push(format!(
+                "graph {}: its graph type {} is not one",
+                o.id, g.graph_type
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the index and constraint definitions against the objects, the
+/// tokens and each other (rmp #490): the identifier of each is below
+/// `next` and that of no object; its graph exists; its label or edge type
+/// and its property keys have names of their kind; and a constraint of
+/// uniqueness and the index it owns name each other and cover the same
+/// properties, while no other definition names one.
+fn check_definitions(
+    core: &Core,
+    objects: &Objects,
+    schema: &SchemaDefs,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) {
+    use crate::index::{Entity, SchemaKind};
+    for d in schema.values() {
+        let mut bad = |what: String| push(format!("definition {}: {what}", d.id));
+        if d.id == ROOT || d.id >= next || objects.contains_key(&d.id) {
+            bad(format!(
+                "its identifier is that of an object or not below {next}"
+            ));
+        }
+        if objects.get(&d.graph).map(|g| g.kind) != Some(Kind::Graph) {
+            bad(format!("its graph {} is not one", d.graph));
+        }
+        let token = match d.entity {
+            Entity::Node => TokenKind::Label,
+            Entity::Edge => TokenKind::EdgeType,
+        };
+        // A lookup index has no token and no property.
+        let own = (d.kind != SchemaKind::Lookup).then_some((d.token, token));
+        let props = d.props.iter().map(|&p| (p, TokenKind::PropertyKey));
+        for (t, kind) in own.into_iter().chain(props) {
+            let found = core.catalog.tokens.kind(t);
+            if found != Some(kind) {
+                bad(format!("{kind:?} {t} names {found:?}"));
+            }
+        }
+        let pair = schema.get(&d.link);
+        let agrees = match pair {
+            None => d.link == 0 && !d.kind.owns_index(),
+            Some(o) => {
+                o.link == d.id
+                    && d.kind.owns_index() != o.kind.owns_index()
+                    && (d.kind == SchemaKind::Range || o.kind == SchemaKind::Range)
+                    && (d.graph, d.entity, d.token, &d.props)
+                        == (o.graph, o.entity, o.token, &o.props)
+            }
+        };
+        if !agrees {
+            bad(format!(
+                "its link {} is not to its constraint or index",
+                d.link
+            ));
+        }
+    }
+}
+
+/// Checks the two entries of each token against each other (rmp #490) and
+/// its identifier against `next`, the identifier counter. The entries are
+/// compared in the tree, not with the token map, which a creation fills
+/// after its commit ([`Tokens`]).
+///
+/// # Errors
+///
+/// Storage errors.
+fn check_tokens(
+    store: &Store<'_>,
+    tree: Tree,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut err = None;
+    let mut other = Vec::new();
+    for prefix in [TOKEN, TOKEN_ID] {
+        store.scan_prefix(tree, &[prefix], |k, v| {
+            // The kind and name, and the identifier, of either entry.
+            let (name, id) = if prefix == TOKEN {
+                (&k[1..], le(v))
+            } else {
+                (v, k[1..].try_into().ok().map(u64::from_be_bytes))
+            };
+            let entries = id
+                .zip(name.first().copied().and_then(TokenKind::from_byte))
+                .zip(name.get(1..).and_then(|n| std::str::from_utf8(n).ok()))
+                .map(|((id, kind), n)| (id, token_entries(kind, n, id)));
+            let Some((id, [by_name, by_id])) = entries else {
+                push(format!("catalog: malformed token entry {k:?}"));
+                return true;
+            };
+            if id >= next {
+                push(format!(
+                    "token {id} is not below the next identifier {next}"
+                ));
+            }
+            let (key, want) = if prefix == TOKEN { by_id } else { by_name };
+            match store.get(tree, &key, &mut other) {
+                Ok(true) if other == want => {}
+                Ok(_) => push(format!(
+                    "token {id}: its name entry and its identifier entry differ"
+                )),
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            true
+        })?;
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// Fills the cached objects and definitions from the catalog tree, as an
+/// open does, after a test wrote below the transaction layer. Entries that
+/// no open accepts leave the cache as it is.
+///
+/// # Errors
+///
+/// Storage errors.
+#[cfg(test)]
+pub(crate) fn reload(core: &Core) -> Result<()> {
+    let store = core.store();
+    if let Some((objects, schema)) = definitions(&store, catalog_tree(&store)?)? {
+        *core.catalog.objects() = objects;
+        *core.catalog.schema() = schema;
+    }
+    Ok(())
+}
+
 /// Objects by identifier.
 type Objects = BTreeMap<u64, Object>;
 /// Index and constraint definitions by identifier.
@@ -999,7 +1198,9 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 ///   directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
-///   ([`Engine::create_trees`]).
+///   ([`Engine::create_trees`]), and belongs to one definition only;
+/// - the entries agree with each other ([`check_objects`],
+///   [`check_definitions`], [`check_tokens`]).
 ///
 /// A definition whose tree is lost and a tree whose definition is lost are
 /// both reported: the first as Neo4j's consistency checker reports a
@@ -1057,6 +1258,10 @@ pub(crate) fn check(
             }
         }
     }
+    let ids = core.ids.current();
+    check_objects(store, tree, &objects, ids.next_catalog_id, push)?;
+    check_definitions(core, &objects, &schema, ids.next_catalog_id, push);
+    check_tokens(store, tree, ids.next_token_id, push)?;
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
@@ -1068,13 +1273,24 @@ pub(crate) fn check(
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
             for t in [g.nodes, g.edges, g.adj, g.degree] {
-                named.insert(t, format!("graph {}", o.id));
+                let owner = format!("graph {}", o.id);
+                if let Some(other) = named.insert(t, owner) {
+                    push(format!(
+                        "graph {}: its tree {t} is also that of {other}",
+                        o.id
+                    ));
+                }
             }
         }
     }
     for d in schema.values() {
         for t in [d.tree, d.side].into_iter().filter(|&t| t != 0) {
-            named.insert(t, format!("definition {}", d.id));
+            if let Some(other) = named.insert(t, format!("definition {}", d.id)) {
+                push(format!(
+                    "definition {}: its tree {t} is also that of {other}",
+                    d.id
+                ));
+            }
         }
     }
     let mut live = std::collections::BTreeSet::new();
@@ -1100,13 +1316,14 @@ pub(crate) fn check(
 /// TS-13 step 7 for the catalog, at open, before any transaction: loads
 /// the tokens and the catalog cache from the latest committed entries, and
 /// the statistics from the statistics tree, to which it adds `replay`, the
-/// `STATS_DELTA` records recovery collected (TS-17; no recount).
+/// `STATS_DELTA` records recovery collected (TS-17; no recount), having
+/// compared it with `checkpoint`, the commit timestamp of `CONTROL`.
 ///
 /// # Errors
 ///
 /// [`Error::Corruption`] for a malformed entry, a missing tree, or a
 /// statistics tree that contradicts `replay`; storage errors.
-pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
+pub(crate) fn open(core: &Core, replay: stats::Replay, checkpoint: u64) -> Result<()> {
     let store = core.store();
     let tree = catalog_tree(&store)?;
     let defs = definitions(&store, tree)?;
@@ -1137,7 +1354,9 @@ pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     *core.catalog.objects() = objects;
     *core.catalog.schema() = schema;
     let mut st = stats::load(core)?;
-    replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
+    replay
+        .apply(&mut st, checkpoint)
+        .map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
     // The loaded structures are charged once, all together; a refusal
     // fails the open (TS-08 Caches).

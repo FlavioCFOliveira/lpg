@@ -59,24 +59,19 @@ pub struct Window {
     pub end: u64,
 }
 
-/// The runs of a results file's `task_stat` lines.
-#[must_use]
-pub fn windows(lines: &[Value]) -> Vec<Window> {
-    let mut w: Vec<Window> = lines
-        .iter()
-        .filter(|l| l.get("type").and_then(Value::as_str) == Some("task_stat"))
-        .filter_map(|l| {
-            Some(Window {
-                run: l.get("run")?.as_u64()?,
-                name: l.get("name")?.as_str()?.to_owned(),
-                start: l.get("mono_start_ns")?.as_u64()?,
-                end: l.get("mono_end_ns")?.as_u64()?,
-            })
-        })
-        .filter(|w| w.end > w.start)
-        .collect();
-    w.sort_by_key(|x| x.start);
-    w
+/// The run of a `task_stat` line; `None` for a line without its fields, or
+/// for a run that took no time.
+fn window(l: &Value) -> Option<Window> {
+    let (start, end) = (
+        l.get("mono_start_ns")?.as_u64()?,
+        l.get("mono_end_ns")?.as_u64()?,
+    );
+    (end > start).then_some(Window {
+        run: l.get("run")?.as_u64()?,
+        name: l.get("name")?.as_str()?.to_owned(),
+        start,
+        end,
+    })
 }
 
 /// A CPU sample: its time and its frames, leaf first, as indices into
@@ -286,6 +281,35 @@ pub fn attribute_cpu(samples: &Samples, w: &[Window]) -> BTreeMap<String, CpuTal
         .collect()
 }
 
+/// Fills `max` with, at the middle of each range of `w` that [`holding`]
+/// visits, the largest end in that range, and returns that of the whole.
+fn max_ends(w: &[Window], max: &mut [u64]) -> u64 {
+    let m = w.len() / 2;
+    let Some(x) = w.get(m) else { return 0 };
+    let left = max_ends(&w[..m], &mut max[..m]);
+    let right = max_ends(&w[m + 1..], &mut max[m + 1..]);
+    max[m] = x.end.max(left).max(right);
+    max[m]
+}
+
+/// Calls `f` with every window of `w`, sorted by start, that holds the time
+/// `t`. A range that ended before `t` is skipped whole, so the cost grows
+/// with the windows found, not with those before `t`: a run that encloses
+/// 732 268 others made each sample visit half of them (rmp #488).
+fn holding<'a>(w: &'a [Window], max: &[u64], t: u64, f: &mut impl FnMut(&'a Window)) {
+    let m = w.len() / 2;
+    let Some(x) = w.get(m).filter(|_| max[m] >= t) else {
+        return;
+    };
+    holding(&w[..m], &max[..m], t, f);
+    if x.start <= t {
+        if x.end >= t {
+            f(x);
+        }
+        holding(&w[m + 1..], &max[m + 1..], t, f);
+    }
+}
+
 /// The CPU attribution of one profile: the samples read and the tallies
 /// per task name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -309,7 +333,7 @@ type IdTally = (u64, BTreeMap<u32, u64>, BTreeMap<u32, u64>);
 #[derive(Debug, Clone, Default)]
 pub struct CpuStream {
     windows: Vec<Window>,
-    /// `max_end[i]`: the largest end among `windows[..=i]`.
+    /// The largest ends of the ranges of `windows` ([`max_ends`]).
     max_end: Vec<u64>,
     names: Vec<String>,
     ids: std::collections::HashMap<String, u32>,
@@ -326,12 +350,8 @@ impl CpuStream {
     pub fn new(w: &[Window]) -> CpuStream {
         let mut windows = w.to_vec();
         windows.sort_by_key(|x| x.start);
-        let mut max_end = Vec::with_capacity(windows.len());
-        let mut m = 0;
-        for x in &windows {
-            m = m.max(x.end);
-            max_end.push(m);
-        }
+        let mut max_end = vec![0; windows.len()];
+        max_ends(&windows, &mut max_end);
         CpuStream {
             windows,
             max_end,
@@ -353,22 +373,13 @@ impl CpuStream {
     fn close(&mut self) {
         let Some(s) = self.cur.take() else { return };
         self.samples += 1;
-        let t = s.time_ns;
-        let k = self.windows.partition_point(|x| x.start <= t);
         self.seen.clear();
         for f in &s.frames {
             if !self.seen.contains(f) {
                 self.seen.push(*f);
             }
         }
-        for i in (0..k).rev() {
-            if self.max_end[i] < t {
-                break;
-            }
-            let win = &self.windows[i];
-            if win.end < t {
-                continue;
-            }
+        holding(&self.windows, &self.max_end, s.time_ns, &mut |win| {
             let e = self.by.entry(win.name.clone()).or_default();
             e.0 += 1;
             if let Some(leaf) = s.frames.first() {
@@ -377,7 +388,7 @@ impl CpuStream {
             for f in &self.seen {
                 *e.2.entry(*f).or_default() += 1;
             }
-        }
+        });
     }
 
     /// Reads one line of `perf script -F +pid,+tid,+time` output, without
@@ -431,16 +442,23 @@ impl CpuStream {
     }
 }
 
-/// The task windows of `dir/results.jsonl`, read one line at a time.
-fn results_windows(dir: &Path) -> Result<Vec<Window>, String> {
-    let mut lines = Vec::new();
+/// What this module reads of `dir/results.jsonl`: the runs, by start, and
+/// the `attribution` lines. The file is read one line at a time and a
+/// `task_stat` line is dropped once its [`Window`] is read: a parsed line
+/// takes several times its text, and a long run writes hundreds of
+/// thousands of them, 1.6 GB of text (rmp #488).
+fn read_results(dir: &Path) -> Result<(Vec<Window>, Vec<Value>), String> {
+    let (mut w, mut attribution) = (Vec::new(), Vec::new());
     crate::results::for_each_line(&dir.join("results.jsonl"), |l| {
-        if l.get("type").and_then(Value::as_str) == Some("task_stat") {
-            lines.push(l);
+        match l.get("type").and_then(Value::as_str) {
+            Some("task_stat") => w.extend(window(&l)),
+            Some("attribution") => attribution.push(l),
+            _ => {}
         }
         Ok(())
     })?;
-    Ok(windows(&lines))
+    w.sort_by_key(|x| x.start);
+    Ok((w, attribution))
 }
 
 /// The attribution of the last [`stream_cpu_profile`], by directory, for
@@ -462,7 +480,7 @@ static LAST_CPU: std::sync::Mutex<Option<(PathBuf, CpuAttribution)>> = std::sync
 pub fn stream_cpu_profile(dir: &Path) -> Result<u64, String> {
     use std::io::{BufRead as _, Write as _};
     use std::process::{Command, Stdio};
-    let w = results_windows(dir)?;
+    let (w, _) = read_results(dir)?;
     let folded = dir.join("folded.txt");
     let out =
         std::fs::File::create(&folded).map_err(|e| format!("create {}: {e}", folded.display()))?;
@@ -1200,20 +1218,7 @@ fn attribute_recording(
 ///
 /// A missing or unreadable results file or profile.
 pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
-    // Only the lines this step reads, one at a time (a long run's results
-    // file holds hundreds of megabytes: `results::for_each_line`).
-    let mut lines = Vec::new();
-    crate::results::for_each_line(&dir.join("results.jsonl"), |l| {
-        if matches!(
-            l.get("type").and_then(Value::as_str),
-            Some("task_stat" | "attribution")
-        ) {
-            lines.push(l);
-        }
-        Ok(())
-    })?;
-    let w = windows(&lines);
-    let names: BTreeMap<u64, String> = w.iter().map(|x| (x.run, x.name.clone())).collect();
+    let (w, attribution) = read_results(dir)?;
     let mut out = String::new();
     let mut tops: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let json = if heap {
@@ -1226,6 +1231,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
                     .is_some_and(|n| n.to_string_lossy().starts_with("heaptrack."))
             })
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
+        let names = w.into_iter().map(|x| (x.run, x.name)).collect();
         let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
             "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; the innermost frame, inlined frames included, that is a task's do_logic (measured) or of the framework's modules ({}: set-up, tear-down, the executor's sections; the framework's) decides an allocation's owner, and a stack with neither is the framework's when it runs lpg_bench code; the storage wrappers' forwarding methods decide nothing, so what lpg's storage allocates below them is lpg's; the framework's are totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309, #322, #328; allocations whose stack does not pass through Rust's global allocator (libc's own, as opendir's and a thread's start-up, and std's direct System allocations) are invisible to the counting allocator and totalled apart, in no site and no other total, rmp #328)\n",
@@ -1325,9 +1331,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
         serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("write {}: {e}", path.display()))?;
-    let opps: Vec<(String, u64, Vec<String>)> = lines
+    let opps: Vec<(String, u64, Vec<String>)> = attribution
         .iter()
-        .filter(|l| l.get("type").and_then(Value::as_str) == Some("attribution"))
         .filter_map(|l| l.get("opportunities").and_then(Value::as_array))
         .flatten()
         .filter_map(|o| {

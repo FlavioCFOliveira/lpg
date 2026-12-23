@@ -11,7 +11,7 @@
 //! (FR-LIM-003).
 //!
 //! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`]
-//!   (pass 1 before the buffer pool exists, pass 2 through it), then step
+//!   (pass 1 before anything is changed, pass 2 through the pool), then step
 //!   8: it creates the first WAL segment if the log was empty and runs a
 //!   checkpoint, whose `CONTROL` slot clears the clean-shutdown flag and
 //!   whose sequence number becomes this open's salt (TS-09). Only then do
@@ -64,11 +64,11 @@ use crate::tx::mvcc::Mvcc;
 use crate::tx::status::{Reason, Status};
 
 /// The on-disk format version this crate reads and writes (TS-28). Version
-/// 3 writes a duration as its four components (rmp #451); `migrate` takes
-/// a version-2 database to it. Version 2 (rmp #75) has no migration from
-/// version 1. Open refuses an older version with
-/// [`Error::MigrationRequired`] before it writes anything.
-pub(crate) const FORMAT_VERSION: u32 = 3;
+/// 4 names the database in the data file and in each WAL segment (rmp
+/// #489); `migrate` takes a version-3 database to it. Version 3 (rmp #451)
+/// writes a duration as its four components. Open refuses an older version
+/// with [`Error::MigrationRequired`] before it writes anything.
+pub(crate) const FORMAT_VERSION: u32 = 4;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";
@@ -576,10 +576,12 @@ impl Engine {
         clear_tmp(s, location)?;
         let tiers = Tiers::build(temp, &storage, location)?;
         let health = Arc::new(Health::default());
+        let uuid = new_uuid();
         let data = Datafile::create(
             s,
             &location.join(data_name(1)),
             FORMAT_VERSION,
+            uuid,
             health.clone(),
             sink.clone(),
             &catalog::bootstrap_trees(&trees),
@@ -589,7 +591,7 @@ impl Engine {
         let control = Control {
             format_version: FORMAT_VERSION,
             page_size: PAGE_SIZE as u32,
-            uuid: new_uuid(),
+            uuid,
             generation: 1,
             clean_shutdown: true,
             redo_point: 0,
@@ -599,8 +601,9 @@ impl Engine {
             next_token_id: catalog::created_ids().next_token_id,
         };
         let control = ControlSlots::create(s, location, control, health.clone())?;
+        let rec = recovery::scan(s, location, 1, control.current())?;
         Engine::start(
-            location, storage, memory_cap, sink, health, control, data, lock, tuning, 0, tiers,
+            location, storage, memory_cap, sink, health, control, data, rec, lock, tuning, 0, tiers,
         )
     }
 
@@ -611,10 +614,12 @@ impl Engine {
     /// failing if it is absent and creating nothing, since recreating it
     /// would let a second handle open the database while the first still
     /// holds the lock on the deleted file; read both `CONTROL` slots and check
-    /// the format version; remove the data files and WAL segments of every
+    /// the format version; check that `data-<g>` and the WAL segments name
+    /// the database of `CONTROL`, and find the end of the WAL
+    /// ([`super::recovery`]); remove the data files and WAL segments of every
     /// other generation, a leftover temporary segment and a leftover
     /// `CONTROL.tmp`; create `tmp/` if missing and remove every spill file
-    /// in it ([`super::spill`]); recover from the WAL ([`super::recovery`]), which
+    /// in it ([`super::spill`]); recover from the WAL, which
     /// must reach the `stop` of a [`BACKUP_END`] left by a restore; read
     /// page 0 of `data-<g>` and check it holds the same version; run the
     /// open checkpoint (TS-13 step 8) and start the threads; then remove
@@ -628,8 +633,9 @@ impl Engine {
     /// (FR-DB-006, FR-DB-007); [`Error::LockMissing`] if `CONTROL` exists
     /// and `LOCK` does not, with no file created (TS-27);
     /// [`Error::Corruption`] if both `CONTROL` slots
-    /// are invalid, `data-<g>` is missing, page 0 fails its checksum, the
-    /// versions differ (FR-REC-003), a WAL segment is missing or the WAL is
+    /// are invalid, `data-<g>` is missing or of another database, page 0
+    /// fails its checksum, the versions differ (FR-REC-003), a WAL segment is
+    /// of another database, a WAL segment is missing or the WAL is
     /// corrupt (FR-REC-008), or the WAL ends before the `stop` of a
     /// [`BACKUP_END`] or that file is damaged (TS-26 restore step 6);
     /// [`Error::MigrationRequired`] for an older format and
@@ -721,6 +727,11 @@ impl Engine {
             _ => Error::Io(e),
         })?;
         let data = Datafile::attach(data_file, health.clone(), sink.clone())?;
+        // The files must be of one database before anything is replayed,
+        // written or removed (rmp #489).
+        data.check_database(&c.uuid)?;
+        // Step 4 and pass 1.
+        let rec = recovery::scan(s, location, c.generation, &c)?;
         let mut removed = false;
         let mut min_wal_end = 0;
         let mut backup_end = false;
@@ -760,6 +771,7 @@ impl Engine {
             health,
             control,
             data,
+            rec,
             lock,
             tuning,
             min_wal_end,
@@ -774,9 +786,9 @@ impl Engine {
         Ok(engine)
     }
 
-    /// TS-13 steps 4–6 and 8 on a location whose `LOCK` is held and whose
-    /// `CONTROL` was read, then the threads. Recovery must reach
-    /// `min_wal_end` (TS-26 restore step 6).
+    /// TS-13 steps 6–8 on a location whose `LOCK` is held, whose `CONTROL`
+    /// was read and whose WAL was scanned (`rec`), then the threads. The WAL
+    /// must reach `min_wal_end` (TS-26 restore step 6).
     #[expect(
         clippy::too_many_arguments,
         reason = "the parts create and open have prepared"
@@ -789,14 +801,13 @@ impl Engine {
         health: Arc<Health>,
         control: ControlSlots,
         data: Datafile,
+        rec: recovery::Scanned,
         lock: Box<dyn StorageLock>,
         tuning: Tuning,
         min_wal_end: u64,
         temp: Arc<Tiers>,
     ) -> Result<Engine> {
         let c = *control.current();
-        // Step 4 and pass 1.
-        let rec = recovery::scan(&*storage, location, c.generation, &c)?;
         if rec.wal_end < min_wal_end {
             // PostgreSQL: "WAL ends before end of online backup" (R-PG
             // `src/backend/access/transam/xlog.c:6598`).
@@ -861,6 +872,7 @@ impl Engine {
             location,
             storage.clone(),
             c.generation,
+            c.uuid,
             rec.segments,
             durable_lsn.clone(),
             rec.counters,
@@ -955,7 +967,7 @@ impl Engine {
             crate::tx::commit::reapply(&core, l)?;
         }
         // Step 7: the catalog and the statistics.
-        catalog::open(&core, replay)?;
+        catalog::open(&core, replay, c.commit_ts)?;
         // Step 8.
         if rec.empty_log {
             core.wal.create_first(rec.wal_end)?;

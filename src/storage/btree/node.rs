@@ -371,6 +371,12 @@ pub(crate) fn set_right(p: &mut [u8], r: u64) {
     put_u64(p, RIGHT, r);
 }
 
+/// Whether page `p`, which is not deleted, has a right sibling exactly when
+/// it has a high key: only the right-most page of a level has neither.
+pub(crate) fn links_agree(p: &[u8]) -> bool {
+    (right(p) == NONE) == high_key(p).is_none()
+}
+
 /// The high key, or `None` for +∞. `None` also for a malformed length;
 /// [`body_start`] reports that case.
 pub(crate) fn high_key(p: &[u8]) -> Option<&[u8]> {

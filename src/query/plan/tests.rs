@@ -176,6 +176,35 @@ fn point(x: i64, y: i64) -> Value {
     ))
 }
 
+/// rmp #478: a composite index has no entry for an element without one of
+/// its properties, so an equality on the first ones alone does not use it,
+/// and the rows are those found without the index.
+#[test]
+fn a_composite_index_loses_no_element_without_a_later_property() {
+    let (_dir, e) = db();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let insert = "INSERT (:A {x: 1}), (:A {x: 1, y: 2}), (:A {y: 2}), (:A {x: 1, y: 3})";
+    rows_in(&mut tx, insert, &Params::new()).unwrap();
+    tx.commit().unwrap();
+    let id = index(&e, SchemaKind::Range, "A", &["x", "y"]);
+    for (q, n, seeks) in [
+        ("MATCH (n:A) WHERE n.x = 1 RETURN n", 3, false),
+        ("MATCH (n:A {x: 1}) RETURN n", 3, false),
+        ("MATCH (n:A) WHERE n.x = 1 AND n.y > 2 RETURN n", 1, true),
+        ("MATCH (n:A {x: 1, y: 2}) RETURN n", 1, true),
+        ("MATCH (n:A) WHERE n.y = 2 RETURN n", 2, false),
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert_eq!(rows_in(&mut tx, q, &Params::new()).unwrap().len(), n, "{q}");
+        tx.commit().unwrap();
+        let d = plan_of(&e, q, &Params::new());
+        let used = nodes(&d)
+            .into_iter()
+            .any(|o| o.details.contains(&format!("index #{id}")));
+        assert_eq!(used, seeks, "{q}: {d:#?}");
+    }
+}
+
 lpg_test! {
     /// For seeded graphs and queries, results with and without each of the
     /// five index kinds of FR-IDX-001 (single-property, composite, lookup,

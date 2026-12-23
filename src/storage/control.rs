@@ -245,15 +245,24 @@ impl ControlSlots {
 
     /// Both slots as stored, read through the open file: the `CONTROL`
     /// copy of a backup (TS-26 step 2). The caller holds the `CONTROL`
-    /// latch, so no slot write is in progress.
+    /// latch, so no slot write is in progress. The authoritative slot must
+    /// be as it was written: the backup's checksum would otherwise vouch
+    /// for damage (rmp #494). The other slot may be invalid, as after a
+    /// crash.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] from the storage.
+    /// [`Error::Io`] from the storage; [`Error::Corruption`] if the file is
+    /// too short or its authoritative slot is not the one in memory.
     pub(crate) fn raw(&self) -> Result<Vec<u8>> {
         let mut both = vec![0u8; 2 * SLOT_SIZE];
         let n = self.file.read_at(&mut both, 0)?;
-        both.truncate(n);
+        let slot = decode(&both[self.slot * SLOT_SIZE..][..SLOT_SIZE]);
+        if n < both.len() || slot != Some((self.current, self.sequence)) {
+            return Err(Error::Corruption(
+                "CONTROL on disk is not as it was written".into(),
+            ));
+        }
         Ok(both)
     }
 

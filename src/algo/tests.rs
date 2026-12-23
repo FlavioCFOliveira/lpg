@@ -775,6 +775,8 @@ fn worker_counts_follow_concurrency() {
         assert!(two > 1 && two <= 4, "{two} workers on 2 blocks");
         assert_eq!(workers(record(&[("concurrency", int(1))])).await, 1);
         let lone = record(&[("nodeLabels", txt("Lone"))]);
+        exec(&s, "INSERT (:Lone)").await;
+        exec(&s, "MATCH (n:Lone) DELETE n").await;
         assert_eq!(workers(lone.clone()).await, 1, "no node: one worker");
         exec(&s, "INSERT (:Lone)").await;
         assert_eq!(workers(lone).await, 1, "a 1-node projection: one worker");

@@ -296,6 +296,12 @@ impl Tree {
         if self.dist[target].is_infinite() {
             return None;
         }
+        self.trail(target)
+    }
+
+    /// [`Tree::walk`] to a `target` known to be reached, whose distance may
+    /// be infinite.
+    pub(crate) fn trail(&self, target: usize) -> Option<(Vec<usize>, Vec<usize>)> {
         let (mut nodes, mut slots) = (vec![target], Vec::new());
         let mut v = target;
         while self.pred[v] != NONE {
