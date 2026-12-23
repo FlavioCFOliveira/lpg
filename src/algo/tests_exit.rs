@@ -92,11 +92,11 @@ const LIMIT: u64 = 4096;
 /// positional arguments and its configuration (none: a function without
 /// a configuration parameter).
 #[derive(Clone)]
-struct Call {
-    alg: u16,
-    proc: &'static str,
-    args: Vec<Value>,
-    config: Option<Value>,
+pub(super) struct Call {
+    pub(super) alg: u16,
+    pub(super) proc: &'static str,
+    pub(super) args: Vec<Value>,
+    pub(super) config: Option<Value>,
 }
 
 /// The exit graph: 11 nodes `(:G:A)` (uids 0 to 4) and `(:G:B)` (5 to
@@ -105,16 +105,16 @@ struct Call {
 /// edges `:C` back (a matching, so bipartite), each with `weight`,
 /// `capacity`, `cost` and `neg` (`weight`, but −20 on 9 → 0, which closes
 /// a negative cycle).
-struct Graph {
+pub(super) struct Graph {
     _dir: tempfile::TempDir,
     db: Database,
-    s: Session,
+    pub(super) s: Session,
     ids: Vec<Value>,
     key: String,
 }
 
 impl Graph {
-    async fn new() -> Graph {
+    pub(super) async fn new() -> Graph {
         Graph::with_edges(
             &EDGES,
             NODES,
@@ -219,7 +219,7 @@ impl Graph {
             key,
         }
     }
-    fn n(&self, i: usize) -> Value {
+    pub(super) fn n(&self, i: usize) -> Value {
         self.ids[i].clone()
     }
 
@@ -310,7 +310,7 @@ impl Graph {
 
 /// The statement of a call: [`call_text`] for a routine with a
 /// configuration, else its positional arguments only.
-fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
+pub(super) fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
     match config {
         Some(c) => call_text(call.proc, &call.args, c),
         None => {
@@ -325,7 +325,7 @@ fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
 }
 
 /// The table: one call per routine (module documentation).
-fn table(g: &Graph) -> Vec<Call> {
+pub(super) fn table(g: &Graph) -> Vec<Call> {
     let r = |pairs: &[(&str, Value)]| Some(record(pairs));
     let w = || ("relationshipWeightProperty", txt("weight"));
     let dag = || ("relationshipTypes", txt("D"));
@@ -1159,6 +1159,13 @@ fn every_entry_gives_the_recorded_rows_on_random_graphs() {
                             &record(&[("seed", int(seed as i64))]),
                             &call.args,
                             0,
+                        );
+                        super::oracle::dump(
+                            call.proc,
+                            key,
+                            &record(&[]),
+                            &call.args,
+                            out.as_deref(),
                         );
                         match &out {
                             Ok(rows) => super::oracle::check(call.proc, key, Ok(rows)),

@@ -20,9 +20,11 @@
 //!   studied only), whose result depends on thread timing only through
 //!   the identifiers. lpg keeps the rounds (MIT and BSD methods, written
 //!   here) because a round reads a fixed array. GDS's rules are kept:
-//!   with `relationshipWeightProperty` only edges heavier than `threshold`
-//!   join nodes, an edge without the property counts as heavier
-//!   (`Wcc.java` `defaultWeight` = `threshold + 1`); with `seedProperty`
+//!   with a `threshold` above 0 only edges heavier than it join nodes, so
+//!   an edge without the property, whose weight is NaN, joins none
+//!   (measured on GDS 2026.09.0, rmp #473), and
+//!   `relationshipWeightProperty` must be given; with a `threshold` of 0,
+//!   the default, every edge joins its nodes, whatever its weight; with `seedProperty`
 //!   a component's identifier is the smallest non-negative seed of its
 //!   nodes, and a component without one takes the next identifier above
 //!   the largest seed (`HugeAtomicDisjointSetStruct.java` `setIdOf`,
@@ -96,6 +98,7 @@ use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
 use super::sched::{Pace, Sched};
 use super::{Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
@@ -126,7 +129,7 @@ pub(crate) const WCC: Entry = Entry {
         Key::new(
             "threshold",
             Ty::Float {
-                min: f64::NEG_INFINITY,
+                min: 0.0,
                 max: f64::INFINITY,
                 max_open: false,
             },
@@ -385,13 +388,8 @@ pub(crate) fn wcc_labels<I: Ix>(
         *l = v;
     }
     let mut next = r.mem.vec(n, 0usize)?;
-    let keep = |slot: usize| match threshold {
-        None => true,
-        Some(t) => {
-            let w = p.edge_prop(0, slot);
-            w.is_nan() || w > t
-        }
-    };
+    // A missing weight is NaN, which is above no threshold.
+    let keep = |slot: usize| threshold.is_none_or(|t| p.edge_prop(0, slot) > t);
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -435,8 +433,14 @@ pub(crate) fn wcc_labels<I: Ix>(
 }
 
 fn wcc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
-    let weighted = r.cfg.has("relationshipWeightProperty");
-    let threshold = weighted.then(|| r.cfg.float("threshold"));
+    let threshold = Some(r.cfg.float("threshold")).filter(|t| *t > 0.0);
+    if threshold.is_some() && !r.cfg.has("relationshipWeightProperty") {
+        // As GDS: it would have no effect (rmp #480).
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: threshold needs relationshipWeightProperty",
+        ));
+    }
     let (labels, rounds) = wcc_labels(p, r, threshold)?;
     #[cfg(test)]
     if let Some(k) = &r.sched.probe {

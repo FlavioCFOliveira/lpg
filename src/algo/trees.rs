@@ -56,10 +56,13 @@
 //!   distance 0) are computed, the nearest target joins with its path,
 //!   and the path's nodes join the tree at distance 0. GDS computes the
 //!   distances by delta-stepping; lpg by synchronous Bellman-Ford rounds:
-//!   each round, by blocks, a node takes the smallest `(distance, parent,
-//!   edge)` of its own and of `distance(u) + weight` over its incoming
-//!   edges, reading the last round only, until no node changes; ties go
-//!   to the smaller node index. `delta` sets GDS's bucket width and has no
+//!   each round, by blocks, a node whose distance falls takes the smallest
+//!   `(distance(u) + weight, parent, edge)` over its incoming edges,
+//!   reading the last round only, until no node changes; ties of a round go
+//!   to the smaller node index, and a distance an earlier round gave stays
+//!   at a tie, so that edges of weight 0 close no cycle (rmp #485).
+//!   A negative or missing weight fails with 22N11, as in the path entries.
+//!   `delta` sets GDS's bucket width and has no
 //!   effect here. With `applyRerouting`, each tree node `s` in index order
 //!   offers each out-edge `s → t`, by target index, to a tree node `t`
 //!   other than the root:
@@ -367,6 +370,7 @@ fn run_spanning_tree(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
     let n = p.node_count();
+    super::paths::numeric(p, r.cfg.has("relationshipWeightProperty"))?;
     r.mem
         // Prim's state: the tree, the heap, `via` and `done` (57 B a node).
         .grow(n * 64 + p.edge_count() * 32 + widest_row(p))?;
@@ -524,6 +528,7 @@ fn k_spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     let max = maximise(r);
     let mut pace = Pace::new(r.sched);
     let weighted = r.cfg.has("relationshipWeightProperty");
+    super::paths::numeric(p, weighted)?;
     let mst = prim(p, source, weighted, max, &mut pace)?;
     let (included, root) = k_tree(&mst, source, k, max, &mut pace);
     r.sched.status()?;
@@ -821,7 +826,8 @@ fn steiner_tree<I: Ix>(
             let changed = r.sched.fill(&mut next, |_, range, out| {
                 let mut changed = false;
                 for (o, v) in out.iter_mut().zip(range) {
-                    let mut best = prev[v];
+                    let old = prev[v];
+                    let mut best = old;
                     if in_tree[v] == NONE {
                         for (u, slot, c) in p.inc_w(v, weighted) {
                             let u = u.index();
@@ -830,12 +836,15 @@ fn steiner_tree<I: Ix>(
                             }
                             let d = prev[u].0 + c;
                             let cand = (d, u, slot);
-                            if better(cand, best) {
+                            // Only a shorter distance replaces that of an
+                            // earlier round: at an equal one, an edge of
+                            // weight 0 could close a cycle (rmp #485).
+                            if d < old.0 && better(cand, best) {
                                 best = cand;
                             }
                         }
                     }
-                    changed |= best != prev[v];
+                    changed |= best != old;
                     *o = best;
                 }
                 changed
@@ -979,6 +988,7 @@ fn steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
         targets.push(node_index(p, &Value::Node(id), "targetNodes")?);
     }
     let weighted = r.cfg.has("relationshipWeightProperty");
+    super::paths::non_negative(p, weighted)?;
     let reroute = r.cfg.bool("applyRerouting");
     let n = p.node_count();
     r.mem
@@ -1306,6 +1316,7 @@ fn strong_pruning(
 fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
+    super::paths::numeric(p, weighted)?;
     // The edges and the second array of their sort: 24 bytes each. Per node,
     // the growth holds 2 clusters, a merge edge, a flag and an entry of the
     // stack (129 B); the pruning, the adjacency lists of the merge edges,

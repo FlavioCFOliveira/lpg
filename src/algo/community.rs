@@ -141,9 +141,10 @@
 //!   `c`'s modularity is `(e_c − K_c² / m) / m`, where `e_c` sums the
 //!   weights of edges inside `c`, `K_c` those of edges leaving a node of
 //!   `c`, `m` all; its conductance is `ext_c / (ext_c + int_c)` for the
-//!   communities with an edge. An absent community is skipped; a negative
-//!   one counts for modularity, as GDS's, and is skipped by conductance,
-//!   as GDS's.
+//!   communities with an edge, but no row where that is NaN. A node
+//!   without a community gives no row, and its edges count in `m` alone
+//!   (rmp #483); a negative community counts for modularity, as GDS's, and
+//!   is skipped by conductance, as GDS's.
 //!
 //! **Community identifiers.** With `consecutiveIds`, communities are
 //! numbered 0, 1, … in the order of their first node; otherwise a
@@ -2549,29 +2550,47 @@ fn communities<I: Ix>(
     Ok(comm)
 }
 
-/// Per community: the weight of its inside edges and of all edges
-/// leaving its nodes.
+/// Per community: the weight of its inside edges, and of all edges
+/// leaving its nodes or of those that leave it ([`counts`]).
 type Counts = BTreeMap<i64, (f64, f64)>;
 
-/// [`Counts`] by blocks merged in block order, and the total weight.
+/// [`Counts`] by blocks merged in block order, and the total weight. With
+/// `leaving`, the second weight is that of the edges to other communities,
+/// and a community whose nodes have no edge has no entry.
 fn counts<I: Ix>(
     p: &DiskProjection<I>,
     r: &Run<'_, '_>,
     comm: &[Option<i64>],
+    leaving: bool,
 ) -> Result<(Counts, f64), Error> {
     let w = weighted(r);
     let parts = r.sched.map(|_, range| {
         let mut m: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
         let mut total = 0.0;
         for v in range {
-            let Some(c) = comm[v] else { continue };
+            let Some(c) = comm[v] else {
+                // Its edges count in the whole's weight alone, as GDS's.
+                if !leaving {
+                    total += p
+                        .out(v)
+                        .map(|(_, slot)| if w { p.edge_prop(0, slot) } else { 1.0 })
+                        .sum::<f64>();
+                }
+                continue;
+            };
+            if leaving && p.out_degree(v) == 0 {
+                continue;
+            }
             let e = m.entry(c).or_default();
             for (u, slot) in p.out(v) {
                 let x = if w { p.edge_prop(0, slot) } else { 1.0 };
-                if comm[u.index()] == Some(c) {
+                let inside = comm[u.index()] == Some(c);
+                if inside {
                     e.0 += x;
                 }
-                e.1 += x;
+                if !(leaving && inside) {
+                    e.1 += x;
+                }
                 total += x;
             }
         }
@@ -2587,14 +2606,20 @@ fn counts<I: Ix>(
             e.1 += a;
         }
     }
-    trace!("counts", "{out:?} {total:?}");
+    trace!(
+        "counts",
+        "{:?} {total:?}",
+        out.iter()
+            .map(|(c, (i, x))| (*c, (*i, if leaving { i + x } else { *x })))
+            .collect::<Counts>()
+    );
     Ok((out, total))
 }
 
 fn run_modularity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let comm = communities(p, r, true)?;
-        let (m, total) = counts(p, r, &comm)?;
+        let (m, total) = counts(p, r, &comm, false)?;
         let mut rows = OutRows::new();
         for (c, (inside, all)) in m {
             let q = (inside - all * all * (1.0 / total)) / total;
@@ -2607,15 +2632,14 @@ fn run_modularity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn run_conductance(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let comm = communities(p, r, false)?;
-        let (m, _) = counts(p, r, &comm)?;
+        let (m, _) = counts(p, r, &comm, true)?;
         let mut rows = OutRows::new();
-        for (c, (inside, all)) in m {
-            let external = all - inside;
-            if all > 0.0 {
-                r.emit(
-                    &mut rows,
-                    vec![Value::Int(c), Value::Float(external / (external + inside))],
-                )?;
+        // Without a weight to share, or with a missing one, the value is not
+        // defined and has no row (rmp #483).
+        for (c, (inside, external)) in m {
+            let x = external / (external + inside);
+            if !x.is_nan() {
+                r.emit(&mut rows, vec![Value::Int(c), Value::Float(x)])?;
             }
         }
         Ok(Output::Rows { rows, extra: Vec::new() })

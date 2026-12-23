@@ -184,14 +184,15 @@ def wcc_ref(g, threshold=None):
     `LG_CC_FastSV6.c`), as lpg documents them (`components.rs:8-31`):
     a node takes the smallest label of itself and of its neighbours over
     both directions of every edge (with a threshold, only edges heavier
-    than it or without weight, GDS `Wcc.java` `defaultWeight`), then the
-    label of that label. Sequential formulation: these loops."""
+    than it; an edge without weight is not, measured on GDS 2026.09.0, rmp
+    #473), then the label of that label. Sequential formulation: these
+    loops."""
     n = g["n"]
     out, inc = adjacency(g)
 
     def keep(e):
         w = weight(g, e)
-        return threshold is None or w is None or w > threshold
+        return threshold is None or (w is not None and w > threshold)
 
     labels, ev, r = list(range(n)), [], 0
     while True:
@@ -2129,7 +2130,7 @@ def main():
                         source="trace_ref_c.py wcc_ref; components.rs:8-31")
     ev, lab = wcc_ref(G["cc"], threshold=1.0)
     cases["083 threshold"] = case("cc", "gds.wcc.stream", {"relationshipWeightProperty": "weight", "threshold": 1.0}, kinds=["round"],
-                                  want=ev, concurrency=par, rows=ids_rows(lab), source="wcc_ref; GDS Wcc.java defaultWeight")
+                                  want=ev, concurrency=par, rows=ids_rows(lab), source="wcc_ref; GDS 2026.09.0 (rmp #473)")
     cases["083 seeds"] = case("cs", "gds.wcc.stream", {"relationshipWeightProperty": "weight", "threshold": 1.0, "seedProperty": "seed"},
                               kinds=["round"], want=ev, concurrency=par, rows=ids_rows(wcc_ids(lab, SEEDS)),
                               source="wcc_ref, wcc_ids; GDS HugeAtomicDisjointSetStruct setIdOf")

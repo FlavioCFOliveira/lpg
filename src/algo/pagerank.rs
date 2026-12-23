@@ -170,10 +170,19 @@ struct Params {
     tolerance: f64,
     max_iterations: usize,
     weighted: bool,
-    /// Dense indexes of `sourceNodes`, sorted.
-    sources: Vec<usize>,
+    /// Dense indexes of `sourceNodes`, sorted; `None` for every node.
+    sources: Option<Vec<usize>>,
     /// Added to a sender's degree: 0, or ArticleRank's average degree.
     add: f64,
+}
+
+impl Params {
+    /// Whether node `v` is a source.
+    fn starts_at(&self, v: usize) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|s| s.binary_search(&v).is_ok())
+    }
 }
 
 /// The power-iteration variant of a run.
@@ -215,8 +224,13 @@ fn page_rank<I: Ix>(
     }
     sources.sort_unstable();
     sources.dedup();
+    // An empty list given is no source, so every rank is 0, as GDS gives
+    // (measured, rmp #480); GDS's eigenvector takes it as every node.
+    let sources = (!sources.is_empty()
+        || variant != Variant::Eigenvector && cfg.given("sourceNodes") && cfg.has("sourceNodes"))
+    .then_some(sources);
     let graphalytics = variant == Variant::PageRank && cfg.graphalytics();
-    if graphalytics && (!sources.is_empty() || cfg.has("relationshipWeightProperty")) {
+    if graphalytics && (sources.is_some() || cfg.has("relationshipWeightProperty")) {
         return Err(Error::new(
             codes::C22N11,
             "invalid argument: semantics GRAPHALYTICS takes neither sourceNodes nor \
@@ -290,11 +304,7 @@ fn supersteps<I: Ix>(
     // Superstep 0.
     sched.fill(prev, |_, range, out| {
         for (s, v) in out.iter_mut().zip(range) {
-            let rank = if params.sources.is_empty() || params.sources.binary_search(&v).is_ok() {
-                alpha
-            } else {
-                0.0
-            };
+            let rank = if params.starts_at(v) { alpha } else { 0.0 };
             *s = NodeState {
                 rank,
                 delta: rank,
@@ -470,19 +480,11 @@ fn eigenvector<I: Ix>(
     if n == 0 {
         return Ok((0, true));
     }
-    let initial = if params.sources.is_empty() {
-        1.0 / n as f64
-    } else {
-        1.0 / params.sources.len() as f64
-    };
+    let initial = 1.0 / params.sources.as_ref().map_or(n, Vec::len) as f64;
     // Superstep 0: `next` is the initial value; the ranks start there.
     sched.fill(prev, |_, range, out| {
         for (s, v) in out.iter_mut().zip(range) {
-            let x = if params.sources.is_empty() || params.sources.binary_search(&v).is_ok() {
-                initial
-            } else {
-                0.0
-            };
+            let x = if params.starts_at(v) { initial } else { 0.0 };
             *s = NodeState {
                 rank: x,
                 delta: x,
@@ -505,6 +507,11 @@ fn eigenvector<I: Ix>(
                 for (u, slot) in p.inc(v) {
                     let u = u.index();
                     let d = if weighted { degree[u] } else { 1.0 };
+                    if d == 0.0 {
+                        // No weight to share the value over, as in
+                        // `supersteps`; GDS divides by 0 (rmp #483).
+                        continue;
+                    }
                     let message = old[u].delta / d;
                     sum += if weighted {
                         message * p.edge_prop(0, slot)

@@ -66,6 +66,9 @@ async fn load(s: &Session, g: &Graph, label: &str, ty: &str) -> Loaded {
             .iter()
             .map(|(a, b)| format!("(v{a})-[:{ty}]->(v{b})")),
     );
+    // The type exists also where the graph has no edge: an unknown name is
+    // refused (rmp #480).
+    parts.push(format!("(:Other)-[:{ty}]->(:Other)"));
     rows(
         s,
         &format!("INSERT {}", parts.join(", ")),

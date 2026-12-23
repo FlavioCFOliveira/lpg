@@ -290,15 +290,15 @@ fn weighted_eccentricity_stops() {
         const N: usize = 20_000;
         let mut g = Plan::of(N, []);
         for v in 1..N {
-            g.edge(v, v - 1, "E", &[("w", 1.0)]);
+            g.edge(v, v - 1, "E", &[("weight", 1.0)]);
         }
         // From node 0 to the far end: every node reaches every other.
-        g.edge(0, N - 1, "E", &[("w", 1.0)]);
+        g.edge(0, N - 1, "E", &[("weight", 1.0)]);
         let l = g.load().await;
         l.stops(
             "gds.eccentricity.stream",
             &[],
-            &[("relationshipWeightProperty", txt("w"))],
+            &[("relationshipWeightProperty", txt("weight"))],
             false,
         )
         .await;

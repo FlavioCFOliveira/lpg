@@ -10,7 +10,10 @@
 //! * **Costs.** `relationshipWeightProperty` names the edge property each
 //!   edge costs; without it every edge costs 1.0, as GDS's unweighted
 //!   graphs. Entries that need non-negative costs (014, 015, 018, 023,
-//!   027, 028, 029, 030) fail with 22N11 on a negative or NaN cost; a
+//!   027, 028, 029, 030) fail with 22N11 on a negative or NaN cost, the
+//!   others on a cost of NaN or `-Infinity`. An edge of cost `Infinity`
+//!   leads nowhere, where GDS's Dijkstra gives a row of that cost, except in
+//!   032, whose rows show it, as GDS's (rmp #483). A
 //!   negative cycle fails 021, 024 and 025 with 22N11. A path's edge
 //!   between two nodes is the cheapest one ([`kernels::best_slot`]).
 //! * **Rows.** Path entries return PathRows ([`kernels::path_row`]); a
@@ -439,7 +442,7 @@ fn weighted(r: &Run<'_, '_>) -> bool {
 
 /// Fails with 22N11 when an edge of the orientation costs a negative
 /// amount or NaN.
-fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+pub(super) fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
     if weighted && p.edge_values(0).any(|w| w.is_nan() || w < 0.0) {
         return Err(invalid(
             "the relationship weights must be numbers of at least 0",
@@ -448,10 +451,16 @@ fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Erro
     Ok(())
 }
 
-/// Fails with 22N11 when an edge costs NaN.
-fn numeric<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
-    if weighted && p.edge_values(0).any(|w| w.is_nan()) {
-        return Err(invalid("a relationship weight is not a number"));
+/// Fails with 22N11 when an edge costs NaN or `-Infinity`: a path over
+/// either has no cost that another path can be compared with.
+pub(super) fn numeric<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+    if weighted
+        && p.edge_values(0)
+            .any(|w| w.is_nan() || w == f64::NEG_INFINITY)
+    {
+        return Err(invalid(
+            "a relationship weight is not a number or is -Infinity",
+        ));
     }
     Ok(())
 }
@@ -1214,6 +1223,51 @@ fn run_spfa(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => spfa(p, r))
 }
 
+/// A cost for petgraph's functions that mark a missing path with the
+/// largest cost: here `Infinity`, since `f64::MAX`, the mark petgraph takes
+/// for an `f64`, is a cost like another (rmp #483).
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
+struct Cost(f64);
+
+impl std::ops::Add for Cost {
+    type Output = Cost;
+
+    fn add(self, other: Cost) -> Cost {
+        Cost(self.0 + other.0)
+    }
+}
+
+impl std::ops::Sub for Cost {
+    type Output = Cost;
+
+    fn sub(self, other: Cost) -> Cost {
+        Cost(self.0 - other.0)
+    }
+}
+
+impl petgraph::algo::BoundedMeasure for Cost {
+    fn min() -> Cost {
+        Cost(f64::NEG_INFINITY)
+    }
+
+    fn max() -> Cost {
+        Cost(f64::INFINITY)
+    }
+
+    fn overflowing_add(self, other: Cost) -> (Cost, bool) {
+        let sum = self + other;
+        (sum, sum.0.is_infinite())
+    }
+
+    fn from_f32(x: f32) -> Cost {
+        Cost(f64::from(x))
+    }
+
+    fn from_f64(x: f64) -> Cost {
+        Cost(x)
+    }
+}
+
 fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
@@ -1222,12 +1276,16 @@ fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     // petgraph's distances, predecessors, queue, flags and visits, and the
     // tree.
     r.mem.grow(n * 72)?;
-    let paths = petgraph::algo::spfa(p, I::new(s), |e| kernels::cost(p, w, e.id()))
+    let paths = petgraph::algo::spfa(p, I::new(s), |e| Cost(kernels::cost(p, w, e.id())))
         .map_err(|_| negative_cycle())?;
     trace!(
         "petgraph",
         "{:?} {:?}",
-        paths.distances,
+        paths
+            .distances
+            .iter()
+            .map(|d| d.0.min(f64::MAX))
+            .collect::<Vec<_>>(),
         paths
             .predecessors
             .iter()
@@ -1239,7 +1297,7 @@ fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
         if let Some(u) = paths.predecessors[v] {
             t.pred[v] = u.index();
             t.slot[v] = kernels::best_slot(p, w, u.index(), v).map_or(NONE, |b| b.0);
-            t.dist[v] = paths.distances[v];
+            t.dist[v] = paths.distances[v].0;
         }
     }
     t.dist[s] = 0.0;
@@ -1513,9 +1571,10 @@ fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     if (0..n).any(|v| p.out_w(v, w).any(|(x, _, c)| x.index() == v && c < 0.0)) {
         return Err(negative_cycle());
     }
-    // The distance from `i` to `j` at `i * n + j`; `f64::MAX` where no path
-    // is known.
-    let mut dist = r.mem.vec(n.saturating_mul(n), f64::MAX)?;
+    // The distance from `i` to `j` at `i * n + j`; infinite where no path is
+    // known. petgraph's sentinel is `f64::MAX`, which is also a cost, and
+    // from which a large negative cost makes a finite distance (rmp #483).
+    let mut dist = r.mem.vec(n.saturating_mul(n), f64::INFINITY)?;
     for v in 0..n {
         r.mem.st.tick()?;
         for (x, _, c) in p.out_w(v, w) {
@@ -1528,18 +1587,15 @@ fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     for v in 0..n {
         dist[v * n + v] = 0.0;
     }
-    let overflows = |a: f64, b: f64| {
-        (a > 0.0 && b > 0.0 && a > f64::MAX - b) || (a < 0.0 && b < 0.0 && a < f64::MIN - b)
-    };
     for k in 0..n {
         for i in 0..n {
             r.mem.st.tick()?;
             for j in 0..n {
                 // Read again for each `j`: on a negative cycle, row `k` and
                 // column `k` change during their own pass.
-                let (a, b) = (dist[i * n + k], dist[k * n + j]);
-                if dist[i * n + j] > a + b && !overflows(a, b) {
-                    dist[i * n + j] = a + b;
+                let through = dist[i * n + k] + dist[k * n + j];
+                if dist[i * n + j] > through && through > f64::NEG_INFINITY {
+                    dist[i * n + j] = through;
                 }
             }
         }
@@ -1553,7 +1609,7 @@ fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         for t in 0..n {
             r.mem.st.tick()?;
             let x = dist[s * n + t];
-            if x < f64::MAX {
+            if x < f64::INFINITY {
                 r.emit(
                     &mut rows,
                     vec![id_value(p, s), id_value(p, t), Value::Float(x)],
@@ -2574,7 +2630,13 @@ fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     }
     let mut rows = PathRows::default();
     for v in (0..n).filter(|v| reached[*v]) {
-        rows.tree(p, r, &t, v, None)?;
+        rows.fit(r, path_len(&t, v))?;
+        // An edge of cost `Infinity` makes a longest path, unlike a
+        // shortest one.
+        if let Some((nodes, slots)) = t.trail(v) {
+            let costs = t.costs(&nodes);
+            rows.push(p, r, (&nodes, &slots, &costs), None)?;
+        }
     }
     Ok(rows.output())
 }
