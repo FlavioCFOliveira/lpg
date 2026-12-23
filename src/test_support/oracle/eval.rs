@@ -8,6 +8,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rand::SeedableRng;
+use rand::rngs::ChaCha8Rng;
+use rand::seq::SliceRandom;
+
 use super::ast::{
     Agg, Clause, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
     Return, Select, SetItem, Step, Truth, When,
@@ -196,6 +200,8 @@ pub(crate) struct Reference {
     pub(crate) reversed: bool,
     /// How many rows `SET` moves from the start to the end.
     pub(crate) rotated: usize,
+    /// The seed by which `SET` shuffles its rows.
+    pub(crate) shuffled: Option<u64>,
     /// The most rows a `SET` had.
     pub(crate) set_rows: usize,
     fuel: u32,
@@ -218,6 +224,7 @@ impl Reference {
             graph,
             reversed: false,
             rotated: 0,
+            shuffled: None,
             set_rows: 0,
             fuel: 400_000,
             next: 1 << 40,
@@ -1005,6 +1012,9 @@ impl Reference {
                 if !rows.is_empty() {
                     let by = self.rotated % rows.len();
                     rows.rotate_left(by);
+                }
+                if let Some(seed) = self.shuffled {
+                    rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
                 }
                 for env in rows {
                     let mut assigned: Vec<(Value, Option<String>)> = Vec::new();

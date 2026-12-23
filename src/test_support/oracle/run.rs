@@ -365,6 +365,9 @@ pub(crate) fn writes(s: &Statement) -> bool {
 /// The most rows of a `SET` that [`expected`] takes in every order.
 const MAX_SET_ROWS: usize = 40;
 
+/// The random orders of the rows of a `SET` that [`expected`] tries.
+const SHUFFLES: usize = 40;
+
 /// The answer to `s` and the graph it leaves, by the reference evaluator.
 pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
     let mut reference = Reference::new(g.clone());
@@ -373,13 +376,19 @@ pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
         return want.map(|a| (a, Graph::default()));
     }
     // A row that another one overwrites: with every row the last one once,
-    // and once with the rows reversed.
+    // once with the rows reversed, and in random orders: a row that reads
+    // what others write may need several of them in place.
     if reference.set_rows > MAX_SET_ROWS {
         return Err(Fault::Skip("a write of many rows"));
     }
-    for rotated in 0..reference.set_rows {
+    let shuffles = if reference.set_rows > 2 { SHUFFLES } else { 0 };
+    for i in 0..reference.set_rows + shuffles {
         let mut other = Reference::new(g.clone());
-        (other.rotated, other.reversed) = (rotated, rotated == 0);
+        if i < reference.set_rows {
+            (other.rotated, other.reversed) = (i, i == 0);
+        } else {
+            other.shuffled = Some(i as u64);
+        }
         let answer = other.run(&s.query);
         let rows = |a: &Eval<Answer>| {
             let mut rows: Vec<String> = a
