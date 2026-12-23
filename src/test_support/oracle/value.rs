@@ -177,6 +177,30 @@ fn float_total(a: f64, b: f64) -> Ordering {
         .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
+/// Whether `DISTINCT` and grouping take the two rows of these pairs for one.
+pub(crate) fn not_distinct<'a>(pairs: impl IntoIterator<Item = (&'a Value, &'a Value)>) -> bool {
+    fn holds_nan(v: &Value) -> bool {
+        match v {
+            Value::Float(f) => f.is_nan(),
+            Value::List(l) => l.iter().any(holds_nan),
+            Value::Record(r) => r.iter().any(|(_, v)| holds_nan(v)),
+            _ => false,
+        }
+    }
+    let mut nan = false;
+    let one = pairs.into_iter().all(|(a, b)| {
+        nan |= holds_nan(a);
+        total(a, b).is_eq()
+    });
+    // Neo4j takes two NaNs for one only when they are one object of its
+    // memory (`FloatingPointValue.equals`, observed): two stored ones are
+    // two, those of one constant are one.
+    if one && nan && neo4j() {
+        NEO4J_OPEN.set(Some("DISTINCT or a group of several NaN"));
+    }
+    one
+}
+
 /// The total order of `ORDER BY`, `DISTINCT`, grouping, `MIN`, `MAX` and
 /// index keys (TS-21).
 pub(crate) fn total(a: &Value, b: &Value) -> Ordering {

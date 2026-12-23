@@ -19,7 +19,7 @@ use super::ast::{
 pub(crate) use super::value::Fault;
 use super::value::{
     Eval, ExactSum, OVERFLOW, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
-    finite, list, negate, neo4j, normal, same, total,
+    finite, list, negate, neo4j, normal, not_distinct, same, total,
 };
 use crate::types::{IsoDuration, Value};
 
@@ -803,7 +803,7 @@ impl Reference {
             }
             match values
                 .iter_mut()
-                .find(|m| distinct && total(&m[0], &v).is_eq())
+                .find(|m| distinct && not_distinct([(&m[0], &v)]))
             {
                 Some(m) => {
                     if !m.iter().any(|x| same(x, &v)) {
@@ -867,7 +867,7 @@ impl Reference {
                 }
                 match groups
                     .iter_mut()
-                    .find(|(g, _)| g.iter().zip(&key).all(|(a, b)| total(&a[0], b).is_eq()))
+                    .find(|(g, _)| not_distinct(g.iter().map(|a| &a[0]).zip(&key)))
                 {
                     Some((g, members)) => {
                         for (alternatives, v) in g.iter_mut().zip(key) {
@@ -1375,11 +1375,10 @@ fn distinct(rows: Vec<Vec<Cell>>) -> Eval<Vec<Vec<Cell>>> {
                 _ => return Err(Fault::Skip("DISTINCT over an open aggregate")),
             });
         }
-        match out.iter_mut().find(|r| {
-            r.iter()
-                .zip(&alternatives)
-                .all(|(a, b)| total(&a[0], &b[0]).is_eq())
-        }) {
+        match out
+            .iter_mut()
+            .find(|r| not_distinct(r.iter().zip(&alternatives).map(|(a, b)| (&a[0], &b[0]))))
+        {
             Some(r) => {
                 for (a, b) in r.iter_mut().zip(alternatives) {
                     for v in b {
