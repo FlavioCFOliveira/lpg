@@ -7,7 +7,9 @@
 //! notice in `LICENSE-APACHE`; the layout is ported): one `<key>` per
 //! property name and element kind; node labels only in the data key
 //! `labels`, written `:A:B`, and the edge type only in the data key
-//! `label`, `\` escaping `:` and `\` in both. `<node>` and `<edge>` carry
+//! `label`. Neither has an escape, as in APOC (rmp #456): labels of which
+//! one holds `:` or is empty are written as a `LIST<STRING>`, with the lpg
+//! type attribute on the `<data>`. `<node>` and `<edge>` carry
 //! no `labels` or `label` attribute, which the GraphML 1.0 schema rejects.
 //!
 //! **Types** (TS-26 table): a uniform boolean, integer, finite float or
@@ -64,6 +66,12 @@
 //! > THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 //! > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 //! > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//!
+//! **Refusals** (rmp #458): lpg stores no undirected edge, so one is an
+//! invalid record, as is an element with two values of one property. A
+//! document that nests a graph, or holds a hyperedge, a port, markup inside
+//! a `<data>` or two keys of one identifier, or that ends early, fails the
+//! import.
 //!
 //! The file is read twice, nodes first, then edges: GraphML allows an edge
 //! before its nodes, and NetworkX reads every node before any edge
@@ -150,19 +158,18 @@ fn check_name(what: &str, name: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// `:A:B`, `\` escaping `:` and `\` (TS-26).
-fn labels_text(labels: &[String]) -> String {
-    let mut out = String::new();
-    for l in labels {
-        out.push(':');
-        for c in l.chars() {
-            if c == ':' || c == '\\' {
-                out.push('\\');
-            }
-            out.push(c);
-        }
+/// The `<data>` of `labels`, not empty: `:A:B`, or typed when a label
+/// is empty or holds `:` (TS-26).
+fn labels_data(labels: &[String]) -> String {
+    if labels.iter().any(|l| l.is_empty() || l.contains(':')) {
+        let typed = super::export::labels_lexical(labels);
+        return format!(
+            "<data key=\"labels\" lpg:type=\"LIST&lt;STRING&gt;\">{}</data>",
+            text(&typed)
+        );
     }
-    out
+    let plain: String = labels.iter().flat_map(|l| [":", l]).collect();
+    format!("<data key=\"labels\">{}</data>", text(&plain))
 }
 
 /// Writes a GraphML document: its keys, then nodes and edges.
@@ -285,13 +292,7 @@ impl<'w> GraphWriter<'w> {
             for l in &n.labels {
                 check_name("label", l)?;
             }
-            put(
-                self.w,
-                &format!(
-                    "<data key=\"labels\">{}</data>",
-                    text(&labels_text(&n.labels))
-                ),
-            )?;
+            put(self.w, &labels_data(&n.labels))?;
         }
         for (k, v) in &n.props {
             self.data(true, k, v)?;
@@ -313,7 +314,7 @@ impl<'w> GraphWriter<'w> {
                 e.id,
                 e.src,
                 e.dst,
-                text(&labels_text(std::slice::from_ref(&e.ty))[1..])
+                text(&e.ty)
             ),
         )?;
         for (k, v) in &e.props {
@@ -501,26 +502,49 @@ struct Key {
     lpg: Option<String>,
     /// The `<default>` value.
     default: Option<String>,
+    /// Whether its `for` names nodes, and edges: both for `all` and
+    /// without the attribute.
+    domain: [bool; 2],
+}
+
+impl Key {
+    /// Whether the key is one of the elements asked: edges, or nodes.
+    fn is_for(&self, edge: bool) -> bool {
+        self.domain[usize::from(edge)]
+    }
 }
 
 /// The keys of the file read so far.
 #[derive(Debug, Default)]
 struct Keys {
-    by_id: HashMap<String, Key>,
+    /// The keys of each identifier: APOC gives one identifier to a key for
+    /// nodes and to another for edges.
+    by_id: HashMap<String, Vec<Key>>,
     /// The identifiers of the keys with a default, in order: each element
     /// asks for these, not for every key.
     defaults: BTreeSet<String>,
 }
 
 impl Keys {
-    /// Adds key `id`, in place of an earlier one of that identifier.
-    fn insert(&mut self, id: String, k: Key) {
+    /// Adds key `id`; `false` if there is one of that identifier for the
+    /// same elements, which the data would name as well.
+    #[must_use]
+    fn insert(&mut self, id: String, k: Key) -> bool {
         if k.default.is_some() {
             self.defaults.insert(id.clone());
-        } else {
-            self.defaults.remove(&id);
         }
-        self.by_id.insert(id, k);
+        let same = self.by_id.entry(id).or_default();
+        let free = !same
+            .iter()
+            .any(|s| s.is_for(false) && k.is_for(false) || s.is_for(true) && k.is_for(true));
+        same.push(k);
+        free
+    }
+
+    /// The key `id` for edges or for nodes, else for other elements.
+    fn get(&self, id: &str, edge: bool) -> Option<&Key> {
+        let same = self.by_id.get(id)?;
+        same.iter().find(|k| k.is_for(edge)).or(same.first())
     }
 
     /// The keys with a default whose data `el` lacks, by identifier.
@@ -534,7 +558,7 @@ impl Keys {
             .iter()
             .filter(move |id| !has.contains(id.as_str()))
             .filter_map(|id| {
-                let k = self.by_id.get(id)?;
+                let k = self.get(id, el.edge).filter(|k| k.is_for(el.edge))?;
                 Some((id.as_str(), k, k.default.as_deref()?))
             })
     }
@@ -550,6 +574,8 @@ struct Element {
     target: Option<String>,
     /// `(key id, lpg type attribute, text)` of each `<data>`.
     data: Vec<(String, Option<String>, String)>,
+    /// Why the element is an invalid record, found at its start.
+    fault: Option<&'static str>,
 }
 
 /// Bytes charged per `<data>` of an element besides its text: its key
@@ -629,13 +655,15 @@ fn defaulted_bytes(keys: &Keys, el: &Element) -> u64 {
         .sum::<usize>() as u64
 }
 
-/// Of the properties of one name in `props`, keeps the last.
-fn keep_last(props: &mut Vec<(String, Value)>) {
-    let mut seen = HashSet::with_capacity(props.len());
-    let mut last: Vec<bool> = props.iter().rev().map(|(n, _)| seen.insert(&**n)).collect();
-    drop(seen);
-    if last.contains(&false) {
-        props.retain(|_| last.pop() == Some(true));
+/// Why an edge is an invalid record by its `directed` attribute, an XML
+/// Schema boolean, or, without one, by whether its graph's edges are
+/// directed.
+fn edge_fault(attribute: Option<&str>, by_default: bool) -> Option<&'static str> {
+    match attribute {
+        Some("true" | "1") => None,
+        None if by_default => None,
+        None | Some("false" | "0") => Some("an undirected edge, which lpg cannot store"),
+        Some(_) => Some("an edge whose directed attribute is no boolean"),
     }
 }
 
@@ -651,6 +679,9 @@ fn parse_document(
     let mut keys = Keys::default();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
+    // The graph's `edgedefault`. A graph without the attribute says nothing
+    // of undirected edges.
+    let mut edges_directed = true;
     // The bytes of each open start tag, which the reader keeps until the
     // element ends: its name and its namespaces. The reader refuses more
     // than 65 535 open elements.
@@ -671,7 +702,7 @@ fn parse_document(
         match ev {
             Event::Eof => {
                 return match inside {
-                    Inside::Nothing => Ok(()),
+                    Inside::Nothing if open.is_empty() => Ok(()),
                     _ => Err(malformed("unexpected end")),
                 };
             }
@@ -720,27 +751,64 @@ fn parse_document(
                                 ty,
                                 lpg,
                                 default: None,
+                                domain: match get("for").as_deref() {
+                                    None | Some("all") => [true, true],
+                                    Some("node") => [true, false],
+                                    Some("edge") => [false, true],
+                                    Some(_) => [false, false],
+                                },
                             },
                         )
                     }
                     (Inside::Key(id, k), true, "default") => Inside::Default(id, k, String::new()),
                     (Inside::Nothing, true, "node" | "edge") => {
                         ordinal += 1;
+                        let edge = local == "edge";
+                        let fault = if edge {
+                            edge_fault(get("directed").as_deref(), edges_directed)
+                        } else {
+                            None
+                        };
                         Inside::Element(Element {
-                            edge: local == "edge",
+                            edge,
                             ordinal,
                             id: get("id"),
                             source: get("source"),
                             target: get("target"),
                             data: Vec::new(),
+                            fault,
                         })
                     }
                     (Inside::Element(el), true, "data") => {
                         let key = get("key").ok_or_else(|| malformed("data without key"))?;
                         Inside::Data(el, key, lpg, String::new())
                     }
-                    // Any other element (the graph, nested graphs, ports,
-                    // yFiles extensions) is passed through.
+                    (Inside::Nothing, true, "graph") => {
+                        edges_directed = match get("edgedefault").as_deref() {
+                            None | Some("directed") => true,
+                            Some("undirected") => false,
+                            Some(_) => return Err(malformed("edgedefault")),
+                        };
+                        Inside::Nothing
+                    }
+                    // What lpg cannot hold is refused, not dropped (rmp
+                    // #458): the reader would take the data of an element
+                    // inside another as the data of the outer one.
+                    (Inside::Element(_), true, l) if l != "desc" => {
+                        return Err(super::invalid_input(
+                            "a GraphML node or edge with a nested graph, a port or another element",
+                        ));
+                    }
+                    (Inside::Nothing, true, "hyperedge") => {
+                        return Err(super::invalid_input("a GraphML hyperedge"));
+                    }
+                    (Inside::Data(..) | Inside::Default(..), _, _) => {
+                        return Err(super::invalid_input(
+                            "a GraphML data or default element with markup",
+                        ));
+                    }
+                    // Any other element (the document, descriptions, yFiles
+                    // extensions) is passed through.
                     (other, _, _) => other,
                 };
             }
@@ -776,14 +844,18 @@ fn parse_document(
                                 + TEXT_COPIES * (k.name.len() + d.len()) as u64
                                 + k.lpg.as_deref().map_or(0, |t| nested_memory(t, d));
                         }
-                        keys.insert(id, k);
+                        if !keys.insert(id, k) {
+                            return Err(super::invalid_input(
+                                "two GraphML keys of one identifier for the same elements",
+                            ));
+                        }
                         Inside::Nothing
                     }
                     (Inside::Default(id, mut k, text), "default") => {
                         k.default = Some(text);
                         Inside::Key(id, k)
                     }
-                    (Inside::Element(el), "node" | "edge") => {
+                    (Inside::Element(el), "node" | "edge") if in_graphml => {
                         m.mem.need(TEXT_COPIES * m.record + parts + defaults)?;
                         parts = 0;
                         if defaults > 0 {
@@ -801,7 +873,7 @@ fn parse_document(
                     (Inside::Data(mut el, key, lpg, text), "data") => {
                         let ty = lpg
                             .as_deref()
-                            .or_else(|| keys.by_id.get(&key).and_then(|k| k.lpg.as_deref()));
+                            .or_else(|| keys.get(&key, el.edge).and_then(|k| k.lpg.as_deref()));
                         // Before the next one is read: an element may have
                         // any number, of a few bytes of text each.
                         parts += DATA_MEMORY + ty.map_or(0, |t| nested_memory(t, &text));
@@ -866,75 +938,82 @@ fn data_value(k: &Key, lpg: Option<&str>, text: &str) -> Result<Value, Error> {
     })
 }
 
-/// The labels of `:A:B`, `\` escaping `:` and `\`.
-fn parse_labels(text: &str) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut esc = false;
-    for c in text.chars() {
-        if esc {
-            out.last_mut().expect("one").push(c);
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == ':' {
-            out.push(String::new());
-        } else {
-            out.last_mut().expect("one").push(c);
-        }
+/// The labels that a `labels` data holds: `:A:B`, every character but `:`
+/// being text, or the list of a typed one ([`labels_data`]).
+///
+/// # Errors
+///
+/// 22N05 for a type attribute other than `LIST<STRING>`; 22018 for a text
+/// that is not of that type.
+fn read_labels(lpg: Option<&str>, text: &str) -> Result<Vec<String>, Error> {
+    match lpg {
+        None => Ok(text
+            .strip_prefix(':')
+            .unwrap_or(text)
+            .split(':')
+            .map(str::to_owned)
+            .collect()),
+        Some("LIST<STRING>") => super::export::parse_labels(text),
+        Some(_) => Err(super::invalid_input("labels that are not a LIST<STRING>")),
     }
-    if text.starts_with(':') {
-        out.remove(0);
-    }
-    out
 }
 
 /// The type and properties of element `el` under `keys`: the special keys
 /// `labels` (nodes) and `label` (edges), the other keys by name, and each
-/// key's default for an element without that data. Of two values of one
-/// property the later stays.
+/// key's default for an element without that data. A value of the element
+/// stays before the default of another key of the same name.
 ///
 /// # Errors
 ///
-/// The element's reason; the error of `check`, which the caller must ask
-/// again: it is not the element's.
+/// The element's reason, two values of one property among them (rmp #458);
+/// the error of `check`, which the caller must ask again: it is not the
+/// element's.
 fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error> {
-    let mut labels = Vec::new();
+    let twice = || super::invalid_input("an element with two values of one key or property");
+    let special = |id: &str| id == if el.edge { "label" } else { "labels" };
+    let mut labels = None;
     let mut ty = None;
     let mut props: Vec<(String, Value)> = Vec::new();
-    for (i, (key, lpg, text)) in el.data.iter().enumerate() {
+    let mut named: HashSet<&str> = HashSet::with_capacity(el.data.len());
+    for (i, (id, lpg, text)) in el.data.iter().enumerate() {
         if i % CHECK_EVERY == CHECK_EVERY - 1 {
             check()?;
         }
         let k = keys
-            .by_id
-            .get(key)
+            .get(id, el.edge)
             .ok_or_else(|| super::invalid_input("a data element of no declared key"))?;
-        if key == "labels" && !el.edge {
-            labels = parse_labels(text);
-        } else if key == "label" && el.edge {
-            ty = Some(parse_labels(text).concat());
-        } else {
+        let first = if !special(id) {
             props.push((k.name.clone(), data_value(k, lpg.as_deref(), text)?));
+            named.insert(&k.name)
+        } else if el.edge {
+            ty.replace(text.clone()).is_none()
+        } else {
+            labels.replace(read_labels(lpg.as_deref(), text)?).is_none()
+        };
+        if !first {
+            return Err(twice());
         }
     }
-    keep_last(&mut props);
-    if keys.defaults.is_empty() {
-        return Ok((labels, ty, props));
-    }
-    let mut named: HashSet<String> = props.iter().map(|(n, _)| n.clone()).collect();
+    let given = named;
+    let mut defaulted: HashSet<&str> = HashSet::new();
     for (i, (id, k, text)) in keys.defaulted(el).enumerate() {
         if i % CHECK_EVERY == CHECK_EVERY - 1 {
             check()?;
         }
-        if id == "labels" && !el.edge {
-            labels = parse_labels(text);
-        } else if id == "label" && el.edge {
-            ty = Some(parse_labels(text).concat());
-        } else if id != "labels" && id != "label" && named.insert(k.name.clone()) {
+        if special(id) {
+            if el.edge {
+                ty = Some(text.to_owned());
+            } else {
+                labels = Some(read_labels(None, text)?);
+            }
+        } else if !given.contains(&*k.name) {
+            if !defaulted.insert(&k.name) {
+                return Err(twice());
+            }
             props.push((k.name.clone(), data_value(k, None, text)?));
         }
     }
-    Ok((labels, ty, props))
+    Ok((labels.unwrap_or_default(), ty, props))
 }
 
 /// The node record of element `el` of file `name`.
@@ -973,6 +1052,9 @@ fn edge_record(
         id: el.id.clone(),
         error: Box::new(e),
     };
+    if let Some(why) = el.fault {
+        return Err(invalid(super::invalid_input(why)));
+    }
     let (_, ty, props) = decode(keys, el, check).map_err(invalid)?;
     let (Some(s), Some(t)) = (&el.source, &el.target) else {
         return Err(invalid(super::invalid_input(

@@ -505,13 +505,16 @@ fn entity_row(
     ]
 }
 
-/// The `;`-separated array field of `items`, `;` and `\` escaped by `\`.
-fn array_field(items: &[String]) -> String {
-    items
-        .iter()
-        .map(|s| s.replace('\\', "\\\\").replace(';', "\\;"))
-        .collect::<Vec<_>>()
-        .join(";")
+/// The `;`-separated array field of `items`, which has no escape (TS-26).
+///
+/// # Errors
+///
+/// An item that holds `;`.
+fn array_field(items: &[String]) -> Result<String, String> {
+    match items.iter().find(|s| s.contains(';')) {
+        Some(s) => Err(format!("the list item {s:?} holds the delimiter")),
+        None => Ok(items.join(";")),
+    }
 }
 
 fn contract(r: &Record<'_>, out: &mut Rows) -> Result<(), String> {
@@ -538,7 +541,7 @@ fn contract(r: &Record<'_>, out: &mut Rows) -> Result<(), String> {
         vec![
             id.clone(),
             r.text("objectoContrato")?.unwrap_or_default(),
-            array_field(&kinds),
+            array_field(&kinds)?,
             r.date("dataPublicacao")?,
             r.date("dataCelebracaoContrato")?,
             r.int("Ano")?,

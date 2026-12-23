@@ -428,7 +428,12 @@ fn the_charge_of_a_record_covers_its_memory() {
         ),
         (
             Format::GraphMl,
-            xml("", &big("<data key=\"k\"/>", 100_000)),
+            {
+                let ids = |f: &dyn Fn(u32) -> String| (0..100_000).map(f).collect::<String>();
+                let keys = ids(&|i| format!("<key id=\"{i}\" attr.name=\"p{i}\"/>"));
+                let data = ids(&|i| format!("<data key=\"{i}\"/>"));
+                format!("<graphml>{keys}<node>{data}</node></graphml>")
+            },
             "GraphML data",
         ),
         (
@@ -796,8 +801,9 @@ fn the_work_of_a_long_record_is_linear() {
     }
 }
 
-/// rmp #387: of several values of one property the last stays, and new
-/// names keep the order they had, in GraphML as in the resolution.
+/// rmp #387: of several values of one property the resolution keeps the
+/// last. In GraphML a value of the element stands before the default of
+/// another key of the same name, and new names keep their order.
 #[test]
 fn the_last_value_of_a_property_stays() {
     let (_d, e) = crate::tx::tests::db();
@@ -821,8 +827,7 @@ fn the_last_value_of_a_property_stays() {
                 <key id=\"2\" attr.name=\"b\" attr.type=\"int\"><default>9</default></key>\
                 <key id=\"3\" attr.name=\"a\" attr.type=\"int\"><default>8</default></key>\
                 <key id=\"4\" attr.name=\"c\" attr.type=\"int\"><default>7</default></key>\
-                <key id=\"5\" attr.name=\"c\" attr.type=\"int\"><default>6</default></key>\
-                <graph><node id=\"n\"><data key=\"1\">1</data><data key=\"2\">2</data>\
+                <graph><node id=\"n\"><data key=\"2\">2</data>\
                 <data key=\"1\">3</data></node></graph></graphml>";
     let mut req = write_input(&dir, Format::GraphMl, text.as_bytes(), ImportMode::FastLoad);
     req.on_invalid = OnInvalid::Abort;
@@ -861,9 +866,11 @@ fn a_stop_is_seen_inside_a_long_record() {
     assert_eq!((err.code(), fatal), ("25N14", true));
 
     let dir = files_dir(&d, "x");
+    let each = |f: &dyn Fn(u32) -> String| (0..10_000).map(f).collect::<String>();
     let text = format!(
-        "<graphml><key id=\"k\" attr.name=\"x\"/><node>{}</node></graphml>",
-        "<data key=\"k\"/>".repeat(10_000)
+        "<graphml>{}<node>{}</node></graphml>",
+        each(&|i| format!("<key id=\"{i}\" attr.name=\"p{i}\"/>")),
+        each(&|i| format!("<data key=\"{i}\"/>"))
     );
     std::fs::write(dir.join("in"), text).unwrap();
     let pool = &e.core().pool;
@@ -2449,4 +2456,401 @@ fn every_float_survives_an_export() {
             assert_same_in(&want, &content(&new, g), &r, false);
         }
     }
+}
+
+/// Imports `text` in both modes, whole, and hands each database to `f`.
+fn imports(format: Format, text: &str, f: impl Fn(&Engine, &str)) {
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let s = import(&e, &write_input(&dir, format, text.as_bytes(), mode))
+            .unwrap_or_else(|err| panic!("{text} {mode:?}: {err}"));
+        assert_eq!(s.invalid, 0, "{text} {mode:?}");
+        f(&e, &format!("{text} {mode:?}"));
+    }
+}
+
+fn strings(items: &[&str]) -> Value {
+    Value::List(
+        items
+            .iter()
+            .map(|s| Value::string(s))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+/// rmp #456: a `string[]` and a `:LABEL` field split at the delimiter and
+/// nowhere else, and keep every other character. The lists are those that
+/// `neo4j-admin database import` 2026.09.0 gave for these texts.
+#[test]
+fn a_backslash_in_a_csv_list_or_label_is_text() {
+    let cases: &[(&str, &[&str])] = &[
+        (r"C:\dir;D:\new", &[r"C:\dir", r"D:\new"]),
+        ("a;b", &["a", "b"]),
+        (r"a\;b", &[r"a\", "b"]),
+        (r"a\\b;c", &[r"a\\b", "c"]),
+        (r"c;d\", &["c", r"d\"]),
+        (r"c\", &[r"c\"]),
+        (r"\", &[r"\"]),
+        (r"\\;x", &[r"\\", "x"]),
+        (" a ; b ", &[" a ", " b "]),
+        (r#""a;b";c"#, &[r#""a"#, r#"b""#, "c"]),
+        (r#"a"b;c"#, &[r#"a"b"#, "c"]),
+        (r"\n;\t", &[r"\n", r"\t"]),
+        (r#"\"q\";z"#, &[r#"\"q\""#, "z"]),
+    ];
+    // An empty item is a string of a list; a label cannot be empty.
+    let empty: &[(&str, &[&str])] = &[
+        ("a;;b", &["a", "", "b"]),
+        (";a", &["", "a"]),
+        ("a;", &["a", ""]),
+    ];
+    let quoted = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
+    let mut lists = ":ID,uid:int,v:string[]\n".to_owned();
+    let mut labels = ":ID,uid:int,:LABEL\n".to_owned();
+    for (i, (t, _)) in cases.iter().chain(empty).enumerate() {
+        lists += &format!("{i},{i},{}\n", quoted(t));
+        if i < cases.len() {
+            labels += &format!("{i},{i},{}\n", quoted(t));
+        }
+    }
+    imports(Format::Csv, &lists, |e, what| {
+        let got = content(e, DEFAULT_GRAPH_ID).nodes;
+        assert_eq!(got.len(), cases.len() + empty.len(), "{what}");
+        for (n, (t, want)) in got.iter().zip(cases.iter().chain(empty)) {
+            assert_eq!(n.2[1], ("v".to_owned(), strings(want)), "{t}: {what}");
+        }
+    });
+    imports(Format::Csv, &labels, |e, what| {
+        let got = content(e, DEFAULT_GRAPH_ID).nodes;
+        assert_eq!(got.len(), cases.len(), "{what}");
+        for (n, (t, want)) in got.iter().zip(cases) {
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            assert_eq!(n.1, want, "{t}: {what}");
+        }
+    });
+}
+
+/// rmp #456: GraphML labels split at `:` and an edge type is its whole
+/// text, as APOC writes them.
+#[test]
+fn a_backslash_or_colon_in_a_graphml_name_is_text() {
+    let xml = r#"<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+        <key id="labels" for="node" attr.name="labels"/>
+        <key id="label" for="edge" attr.name="label"/>
+        <key id="uid" for="node" attr.name="uid" attr.type="long"/>
+        <key id="eid" for="edge" attr.name="eid" attr.type="long"/>
+        <graph edgedefault="directed"><node id="1"><data key="labels">:C\dir:a\\b:\:end\</data>
+        <data key="uid">1</data></node>
+        <edge source="1" target="1"><data key="label">a:b\c\</data><data key="eid">1</data></edge>
+        </graph></graphml>"#;
+    imports(Format::GraphMl, xml, |e, what| {
+        let c = content(e, DEFAULT_GRAPH_ID);
+        assert_eq!(c.nodes[0].1, [r"C\dir", r"\", r"a\\b", r"end\"], "{what}");
+        assert_eq!(c.edges[0].3, r"a:b\c\", "{what}");
+    });
+}
+
+lpg_test! {
+    /// rmp #456: labels, edge types, strings and string lists made of the
+    /// characters that the text formats use come back from an export.
+    fn names_and_lists_of_separators_survive_an_export(ctx) {
+        const PARTS: [&str; 12] =
+            ["\\", "\\", ";", ";", ":", ":", "\"", ",", "'", "a", " ", "]"];
+        // The first graph always has a list and a label of every kind.
+        for round in 0..12 {
+            let mut word = |pool: &[&str]| -> String {
+                (0..ctx.rng().random_range(1..5)).map(|_| pick(ctx.rng(), pool)).collect()
+            };
+            let mut nodes: Vec<GenNode> = (0..6)
+                .map(|i| GenNode {
+                    labels: vec![word(&PARTS), format!("L{}", word(&PARTS))],
+                    props: vec![
+                        ("uid".into(), Value::Int(i)),
+                        ("s".into(), Value::string(&word(&PARTS))),
+                        ("l".into(), strings(&[&word(&PARTS), &word(&PARTS)])),
+                        // Never the delimiter: the column stays `string[]`.
+                        ("p".into(), strings(&[&word(&["\\", ":", "\"", "a"]), "\\"])),
+                    ],
+                })
+                .collect();
+            if round == 0 {
+                nodes[0].labels = vec!["a;b\\".into(), "\\;".into(), ":".into()];
+                nodes[0].props[2].1 = strings(&["a;b\\", "\\;", "\\\\"]);
+            }
+            let edges: Vec<GenEdge> = (0..6)
+                .map(|i| GenEdge {
+                    src: i,
+                    dst: 0,
+                    ty: word(&PARTS),
+                    props: vec![
+                        ("eid".into(), Value::Int(i as i64)),
+                        ("l".into(), strings(&[&word(&PARTS)])),
+                    ],
+                })
+                .collect();
+            let (d, e) = crate::tx::tests::db();
+            load_generated(&e, DEFAULT_GRAPH_ID, &nodes, &edges);
+            let want = content(&e, DEFAULT_GRAPH_ID);
+            let dir = files_dir(&d, "x");
+            for format in TEXT_FORMATS {
+                let stem = format!("{format:?}");
+                let names = export_graph(&e, DEFAULT_GRAPH_ID, format, &dir, &stem);
+                for (i, mode) in MODES.into_iter().enumerate() {
+                    let g = new_graph(&e, &format!("{stem}{i}"));
+                    let r = format!("{stem}-{i}");
+                    let path = format!("/public/{stem}{i}");
+                    let mut req = request(format, &path, &dir, &names, &r);
+                    req.mode = mode;
+                    import(&e, &req).unwrap_or_else(|err| panic!("{r}: {err}"));
+                    assert_same(&want, &content(&e, g), &r);
+                }
+            }
+        }
+    }
+}
+
+/// rmp #457: a key that the format does not have makes its line invalid, at
+/// each level of both kinds of line; what APOC writes is read.
+#[test]
+fn an_unknown_json_key_is_an_invalid_line() {
+    const A: &str = r#"{"type":"node","id":"1","labels":["L"],"properties":{"uid":1}}"#;
+    for bad in [
+        r#"{"type":"node","id":"2","propertes":{"a":1}}"#,
+        r#"{"type":"node","id":"2","label":"A"}"#,
+        r#"{"type":"node","id":"2","label":["A"],"properties":{"a":1}}"#,
+        r#"{"type":"node","id":"2","start":{"id":"1"}}"#,
+        r#"{"type":"node","id":"2","":null}"#,
+        r#"{"type":"relationship","id":"2","label":"R","labels":["R"],"start":{"id":"1"},"end":{"id":"1"}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","start":{"id":"1"},"end":{"id":"1"},"props":{"w":1}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","start":{"id":"1","weight":1},"end":{"id":"1"}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","start":{"id":"1"},"end":{"id":"1","label":"L"}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":{"$lpg_type":"DATE","$value":"2020-01-01","zone":"Z"}}}"#,
+    ] {
+        refused_at(Format::JsonLines, &format!("{A}\n{bad}\n"), "22N05", 2);
+    }
+    // `apoc.export.json` with its defaults: the ends repeat their nodes.
+    let good = [
+        A,
+        r#"{"id":"2","type":"relationship","label":"R","properties":{"eid":1,"propertes":2,"label":3},"start":{"id":"1","labels":["L"],"properties":{"uid":1}},"end":{"id":"1","labels":["L"],"properties":{"uid":1}}}"#,
+    ];
+    imports(Format::JsonLines, &good.join("\n"), |e, what| {
+        let edges = content(e, DEFAULT_GRAPH_ID).edges;
+        let names: Vec<&str> = edges[0].4.iter().map(|p| &*p.0).collect();
+        assert_eq!(names, ["eid", "label", "propertes"], "{what}");
+    });
+}
+
+/// rmp #457: an integer outside the range of its type is never a rounded
+/// float, alone, in a list or as an identifier; other numbers are read.
+#[test]
+fn a_json_integer_past_its_range_is_an_invalid_line() {
+    let node = |i: u8, v: &str| {
+        format!("{{\"type\":\"node\",\"id\":\"{i}\",\"properties\":{{\"uid\":{i},\"v\":{v}}}}}\n")
+    };
+    let long = format!("1{}", "0".repeat(300));
+    for v in [
+        "18446744073709551616",
+        "9223372036854775808",
+        "18446744073709551615",
+        "-9223372036854775809",
+        "-18446744073709551616",
+        "[1,18446744073709551616]",
+        "[1.5e300,\"1\\\"\",-9223372036854775809]",
+        &long,
+    ] {
+        refused_at(Format::JsonLines, &(node(1, "1") + &node(2, v)), "22003", 2);
+    }
+    // Two identifiers that round to one float.
+    let text = r#"{"type":"node","id":"18446744073709552000"}
+{"type":"node","id":18446744073709551617}"#;
+    refused_at(Format::JsonLines, text, "22003", 2);
+    let cases = [
+        ("9223372036854775807", Value::Int(i64::MAX)),
+        ("-9223372036854775808", Value::Int(i64::MIN)),
+        (
+            "9223372036854775808.0",
+            Value::Float(9_223_372_036_854_775_808.0),
+        ),
+        (
+            "18446744073709551616e0",
+            Value::Float(18_446_744_073_709_551_616.0),
+        ),
+        ("1E30", Value::Float(1e30)),
+        ("-1e+300", Value::Float(-1e300)),
+        ("-0", Value::Float(-0.0)),
+        (
+            "\"a\\\\\\\" 18446744073709551616\"",
+            Value::string("a\\\" 18446744073709551616"),
+        ),
+        (
+            "[1e300,\"18446744073709551616\"]",
+            Value::List(vec![Value::Float(1e300), Value::string("18446744073709551616")].into()),
+        ),
+    ];
+    for (v, want) in cases {
+        imports(Format::JsonLines, &node(1, v), |e, what| {
+            let got = &content(e, DEFAULT_GRAPH_ID).nodes[0].2[1].1;
+            assert!(bit_eq(got, &want), "{what}: {got:?}");
+        });
+    }
+}
+
+/// A GraphML document with the graph attributes `graph`, a node `1`, then
+/// `body`.
+fn graphml(graph: &str, body: &str) -> String {
+    format!(
+        "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
+         <key id=\"labels\" for=\"node\" attr.name=\"labels\"/>\
+         <key id=\"label\" for=\"edge\" attr.name=\"label\"/>\
+         <key id=\"a\" for=\"node\" attr.name=\"a\"/>\
+         <key id=\"b\" for=\"node\" attr.name=\"a\"/>\
+         <key id=\"w\" for=\"edge\" attr.name=\"w\" attr.type=\"int\"/>\
+         <key id=\"x\" for=\"edge\" attr.name=\"w\" attr.type=\"int\"/>\
+         <graph{graph}><node id=\"1\"/>{body}</graph></graphml>"
+    )
+}
+
+/// rmp #458: an undirected edge is an invalid record, by its own attribute
+/// or by its graph's; a directed one is read in either graph.
+#[test]
+fn an_undirected_graphml_edge_is_an_invalid_record() {
+    const UNDIRECTED: &str = " edgedefault=\"undirected\"";
+    const DIRECTED: &str = " edgedefault=\"directed\"";
+    let edge = |a: &str| {
+        graphml(
+            "",
+            &format!("<edge source=\"1\" target=\"1\"{a}><data key=\"label\">R</data></edge>"),
+        )
+    };
+    let with = |g: &str, a: &str| edge(a).replacen("<graph>", &format!("<graph{g}>"), 1);
+    for (g, a) in [
+        (DIRECTED, " directed=\"false\""),
+        (UNDIRECTED, ""),
+        (UNDIRECTED, " directed=\"false\""),
+        (UNDIRECTED, " directed=\"0\""),
+        ("", " directed=\"false\""),
+        (DIRECTED, " directed=\"no\""),
+    ] {
+        // The record is the element's ordinal: the node is the first.
+        refused_at(Format::GraphMl, &with(g, a), "22N05", 2);
+    }
+    for (g, a) in [
+        (DIRECTED, ""),
+        (DIRECTED, " directed=\"true\""),
+        (UNDIRECTED, " directed=\"true\""),
+        ("", ""),
+    ] {
+        imports(Format::GraphMl, &with(g, a), |e, what| {
+            assert_eq!(size(e), (1, 1), "{what}");
+        });
+    }
+}
+
+/// rmp #458: two data of one key, or of two keys with one name, make a node
+/// or an edge an invalid record.
+#[test]
+fn repeated_graphml_data_is_an_invalid_record() {
+    let node = |data: &str| format!("<node id=\"2\">{data}</node>");
+    let edge = |data: &str| format!("<edge source=\"1\" target=\"1\">{data}</edge>");
+    const R: &str = "<data key=\"label\">R</data>";
+    for body in [
+        node("<data key=\"a\">1</data><data key=\"a\">2</data>"),
+        node("<data key=\"a\">1</data><data key=\"a\">1</data>"),
+        node("<data key=\"a\">1</data><data key=\"b\">2</data>"),
+        node("<data key=\"labels\">:A</data><data key=\"labels\">:B</data>"),
+        edge(&format!(
+            "{R}<data key=\"w\">1</data><data key=\"w\">2</data>"
+        )),
+        edge(&format!(
+            "{R}<data key=\"x\">1</data><data key=\"w\">2</data>"
+        )),
+        edge(&format!("{R}{R}")),
+    ] {
+        refused_at(Format::GraphMl, &graphml("", &body), "22N05", 2);
+    }
+}
+
+/// rmp #458: what lpg cannot hold fails the import instead of being dropped
+/// or read as the data of another element, and so does a document that
+/// ends early.
+#[test]
+fn graphml_that_lpg_cannot_hold_is_refused() {
+    let whole = graphml("", "<node id=\"2\"/><node id=\"3\"/>");
+    let cut = whole.split("<node id=\"3\"").next().unwrap().to_owned();
+    for text in [
+        graphml(
+            "",
+            "<node id=\"2\"><graph edgedefault=\"directed\"><node id=\"3\">\
+             <data key=\"a\">1</data></node></graph></node>",
+        ),
+        graphml("", "<hyperedge><endpoint node=\"1\"/></hyperedge>"),
+        graphml(
+            "",
+            "<node id=\"2\"><port name=\"p\"><data key=\"a\">1</data></port></node>",
+        ),
+        graphml("", "<node id=\"2\"><data key=\"a\">x<b>y</b></data></node>"),
+        graphml(" edgedefault=\"both\"", ""),
+        whole.replacen("id=\"b\"", "id=\"a\"", 1),
+        cut,
+    ] {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        refused(&e, &dir, Format::GraphMl, text.as_bytes(), "22N05", &text);
+    }
+    imports(Format::GraphMl, &whole, |e, what| {
+        assert_eq!(size(e), (3, 0), "{what}");
+    });
+    // A description, an extension and the graph's own data are no elements.
+    let other = graphml(
+        "",
+        "<desc>d</desc><data key=\"a\">1</data><node id=\"2\"><desc>d</desc>\
+         <y:node xmlns:y=\"urn:y\"/><data key=\"a\">1</data></node>",
+    );
+    imports(Format::GraphMl, &other, |e, what| {
+        assert_eq!(size(e), (2, 0), "{what}");
+        assert_eq!(
+            rows(e, "MATCH (n) WHERE n.a = '1' RETURN n.a AS a").len(),
+            1,
+            "{what}"
+        );
+    });
+}
+
+/// rmp #458: a key belongs to the elements its `for` names: APOC writes one
+/// identifier for a node and an edge property of one name, which may differ
+/// in type, and a default is not for the other elements.
+#[test]
+fn a_graphml_key_is_for_the_elements_it_names() {
+    let text = r#"<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+        <key id="k" for="node" attr.name="k" attr.type="string"/>
+        <key id="k" for="edge" attr.name="k" attr.type="long"/>
+        <key id="n" for="node" attr.name="n" attr.type="long"><default>1</default></key>
+        <key id="e" for="edge" attr.name="e" attr.type="long"><default>2</default></key>
+        <key id="all" for="all" attr.name="all" attr.type="long"><default>3</default></key>
+        <key id="label" for="edge" attr.name="label" attr.type="string"/>
+        <graph edgedefault="directed"><node id="1"><data key="k">07</data></node>
+        <edge source="1" target="1"><data key="label">R</data><data key="k">07</data></edge>
+        </graph></graphml>"#;
+    imports(Format::GraphMl, text, |e, what| {
+        let q = "MATCH (a)-[r]->() RETURN a.k AS a, a.n AS b, a.e AS c, a.\"all\" AS d, \
+                 r.k AS e, r.n AS f, r.e AS g, r.\"all\" AS h";
+        let int = Value::Int;
+        assert_eq!(
+            rows(e, q),
+            [[
+                Value::string("07"),
+                int(1),
+                Value::Null,
+                int(3),
+                int(7),
+                Value::Null,
+                int(2),
+                int(3)
+            ]],
+            "{what}"
+        );
+    });
 }

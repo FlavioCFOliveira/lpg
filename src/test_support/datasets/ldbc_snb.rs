@@ -509,16 +509,6 @@ pub(crate) fn is_graph_file(path: &Path) -> bool {
         })
 }
 
-/// An array field of the source (`a;b;c`) as an lpg array field: the same
-/// elements, `;`-separated, with `\` escaped (TS-26: inside an array field
-/// `\` escapes `;` and `\`; a source element holds no `;`).
-fn array_field(text: &str) -> String {
-    text.split(';')
-        .map(|e| e.replace('\\', "\\\\"))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
 /// The converter of the composite CSV files (module documentation).
 pub(crate) struct SnbConverter;
 
@@ -565,13 +555,11 @@ impl SnbConverter {
             let rec = rec.map_err(|e| format!("{} record {}: {e}", f.stem, n + 1))?;
             let mut row = vec![rec[0].to_owned()];
             for (i, (_, h)) in f.columns.iter().enumerate() {
-                let Some(h) = h else { continue };
-                let v = &rec[i + 1];
-                row.push(if h.ends_with("[]") {
-                    array_field(v)
-                } else {
-                    v.to_owned()
-                });
+                // An array field of the source (`a;b;c`) is one of lpg's
+                // import (TS-26).
+                if h.is_some() {
+                    row.push(rec[i + 1].to_owned());
+                }
             }
             let table = match (single, type_col) {
                 (Some(t), _) => t,
@@ -2439,12 +2427,6 @@ mod tests {
                 assert!(read_spec(ty).is_some(), "{} has no result spec", ty.code());
             }
         }
-    }
-
-    #[test]
-    fn array_fields_keep_their_elements_and_escape_backslashes() {
-        assert_eq!(array_field("si;en"), "si;en");
-        assert_eq!(array_field(r"a\b;c"), r"a\\b;c");
     }
 
     #[test]

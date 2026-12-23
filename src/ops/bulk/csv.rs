@@ -6,7 +6,11 @@
 //! are the union of the property names, and an absent property is an
 //! empty field. Fields are quoted as RFC 4180 requires (`csv` 1.4.0).
 //! Inside an array or `:LABEL` field the elements are separated by the
-//! array delimiter, `;` on export, and `\` escapes it and itself.
+//! array delimiter, `;` on export, and every other character is text: there
+//! is no escape, as in Neo4j (rmp #456). A string list or a label that holds
+//! `;` is written in the lexical form of `LIST<STRING>`: the property's
+//! column type is then `lpg:LIST<STRING>`, the label column's header
+//! [`LABELS_HEADER`].
 //!
 //! **Column types** (TS-26 table, [`Kind`]): a uniform property of a
 //! Neo4j type has that column type (`long`, `double`, `boolean`, `string`,
@@ -96,6 +100,10 @@ pub(crate) fn kind_of(seen: &Seen) -> Kind {
     if neo4j_name(t).is_some() {
         return Kind::Neo4j(t.clone(), false);
     }
+    // A `string[]` field has no escape for its delimiter (rmp #456).
+    if seen.delimiter {
+        return Kind::Lpg(t.clone());
+    }
     if let TypeName::List(Some(inner)) = t
         && neo4j_name(inner).is_some()
     {
@@ -124,16 +132,6 @@ pub(crate) fn header_field(name: &str, kind: &Kind) -> Result<String, Error> {
     })
 }
 
-/// Appends `s` with `delim` and `\` escaped by `\`.
-fn push_escaped(out: &mut String, s: &str, delim: char) {
-    for c in s.chars() {
-        if c == delim || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-}
-
 /// The text of a value in a Neo4j column: a string as itself, a float in
 /// the float form (`NaN`, `Infinity`, `-Infinity` included), every other
 /// value in its lexical form.
@@ -154,14 +152,8 @@ pub(crate) fn field(v: &Value, kind: &Kind, c: &dyn Contents) -> String {
             let Value::List(items) = v else {
                 return neo4j_text(v, c);
             };
-            let mut out = String::new();
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(';');
-                }
-                push_escaped(&mut out, &neo4j_text(item, c), ';');
-            }
-            out
+            let items: Vec<String> = items.iter().map(|i| neo4j_text(i, c)).collect();
+            items.join(";")
         }
         Kind::Lpg(_) => lexical_with(v, c),
         Kind::Annotated => annotated(v, c),
@@ -179,16 +171,28 @@ fn writer(w: &mut Writer) -> ::csv::Writer<&mut Writer> {
     ::csv::WriterBuilder::new().flexible(true).from_writer(w)
 }
 
-/// The labels field: the labels separated by `;`, each escaped.
-pub(crate) fn labels_field(labels: &[String]) -> String {
-    let mut out = String::new();
-    for (i, l) in labels.iter().enumerate() {
-        if i > 0 {
-            out.push(';');
-        }
-        push_escaped(&mut out, l, ';');
+/// The header field of a label column whose fields are the lexical form of
+/// a `LIST<STRING>`: that of a node file with a label that a `:LABEL`
+/// field cannot hold ([`Analysis::typed_labels`]).
+const LABELS_HEADER: &str = ":LABEL:lpg:LIST<STRING>";
+
+/// The header field of the label column of nodes `a`.
+pub(crate) fn labels_header(a: &Analysis) -> &'static str {
+    if a.typed_labels {
+        LABELS_HEADER
+    } else {
+        ":LABEL"
     }
-    out
+}
+
+/// The labels field of a node in the column of [`labels_header`]: empty
+/// without labels.
+pub(crate) fn labels_field(labels: &[String], a: &Analysis) -> String {
+    if a.typed_labels && !labels.is_empty() {
+        super::export::labels_lexical(labels)
+    } else {
+        labels.join(";")
+    }
 }
 
 /// Writes graph `g` to the node file `files[0]` and the edge file
@@ -219,11 +223,11 @@ pub(crate) fn write_graph(
     let (node_cols, edge_cols) = (columns(&a.node)?, columns(&a.edge)?);
     {
         let mut w = writer(out.writer(files[0]));
-        let mut head = vec![":ID".to_owned(), ":LABEL".to_owned()];
+        let mut head = vec![":ID".to_owned(), labels_header(a).to_owned()];
         head.extend(node_cols.iter().map(|(_, _, h)| h.clone()));
         w.write_record(&head).map_err(csv_error)?;
         each_node(engine, tx, g, &mut |n| {
-            let mut rec = vec![n.id.to_string(), labels_field(&n.labels)];
+            let mut rec = vec![n.id.to_string(), labels_field(&n.labels, a)];
             for (name, kind, _) in &node_cols {
                 rec.push(match n.props.iter().find(|(k, _)| k == name) {
                     Some((_, v)) => field(v, kind, &NoContents),
@@ -362,7 +366,8 @@ enum Field {
     Id(String, String),
     StartId(String),
     EndId(String),
-    Label,
+    /// The label column: `:LABEL`, or, if set, [`LABELS_HEADER`].
+    Label(bool),
     Type,
     Ignore,
     Property {
@@ -396,6 +401,9 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
     if let Some(i) = raw.find(":lpg:") {
         let name = &raw[..i];
         let t = &raw[i + 5..];
+        if raw.eq_ignore_ascii_case(LABELS_HEADER) {
+            return Ok(Field::Label(true));
+        }
         if name.contains(':') {
             return Err(bad());
         }
@@ -469,7 +477,7 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
         Some("ID") => special(Field::Id(space.clone(), name.to_owned())),
         Some("START_ID") => special(Field::StartId(space.clone())),
         Some("END_ID") => special(Field::EndId(space.clone())),
-        Some("LABEL") => Ok(Field::Label),
+        Some("LABEL") => Ok(Field::Label(false)),
         Some("TYPE") => special(Field::Type),
         Some("IGNORE") => Ok(Field::Ignore),
         None | Some("STRING") => neo4j(TypeName::String),
@@ -484,26 +492,6 @@ fn parse_field(raw: &str) -> Result<Field, Error> {
         Some("POINT") => neo4j(TypeName::Point),
         Some(_) => Err(bad()),
     }
-}
-
-/// Splits an array or `:LABEL` field at `delim`, `\` escaping it and
-/// itself.
-fn split_array(text: &str, delim: char) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut esc = false;
-    for c in text.chars() {
-        if esc {
-            out.last_mut().expect("one").push(c);
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == delim {
-            out.push(String::new());
-        } else {
-            out.last_mut().expect("one").push(c);
-        }
-    }
-    out
 }
 
 /// A point of a Neo4j map `{k: v, …}` with the keys `x`, `y`, `z`,
@@ -643,8 +631,7 @@ fn property_value(
     match ty {
         ColType::Neo4j(t, false) => neo4j_value(t, text, options),
         ColType::Neo4j(t, true) => Ok(Value::List(
-            split_array(text, adelim)
-                .iter()
+            text.split(adelim)
                 .map(|e| neo4j_value(t, e, options))
                 .collect::<Result<Vec<_>, _>>()?
                 .into(),
@@ -915,7 +902,7 @@ impl Separators {
             array: any(|f| {
                 matches!(
                     f,
-                    Field::Label
+                    Field::Label(false)
                         | Field::Property {
                             ty: ColType::Neo4j(_, true),
                             ..
@@ -926,10 +913,11 @@ impl Separators {
             lexical: any(|f| {
                 matches!(
                     f,
-                    Field::Property {
-                        ty: ColType::Lpg(_) | ColType::Annotated,
-                        ..
-                    }
+                    Field::Label(true)
+                        | Field::Property {
+                            ty: ColType::Lpg(_) | ColType::Annotated,
+                            ..
+                        }
                 )
             }),
         }
@@ -1369,7 +1357,7 @@ fn check_header(fields: &[Field_], edges: bool) -> Result<(), Error> {
     let id = count(&|f| matches!(f, Field::Id(..)));
     let start = count(&|f| matches!(f, Field::StartId(_)));
     let end = count(&|f| matches!(f, Field::EndId(_)));
-    let label = count(&|f| matches!(f, Field::Label));
+    let label = count(&|f| matches!(f, Field::Label(_)));
     let ty = count(&|f| matches!(f, Field::Type));
     let ok = if edges {
         start == 1 && end == 1 && id == 0 && label == 0 && ty <= 1
@@ -1455,7 +1443,12 @@ pub(crate) fn node_record(
                     }
                 }
             }
-            Field::Label if !v.is_empty() => labels.extend(split_array(v, o.array)),
+            Field::Label(false) if !v.is_empty() => {
+                labels.extend(v.split(o.array).map(str::to_owned));
+            }
+            Field::Label(true) if !v.is_empty() => {
+                labels.extend(super::export::parse_labels(v).map_err(|e| invalid(None, e))?);
+            }
             _ => {}
         }
     }

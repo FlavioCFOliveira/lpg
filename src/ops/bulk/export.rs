@@ -171,6 +171,8 @@ pub(crate) struct Seen {
     pub(crate) types: BTreeSet<TypeName>,
     /// A string value, or a string element of a list, is empty.
     pub(crate) empty_string: bool,
+    /// A string element of a list holds `;`, the CSV array delimiter.
+    pub(crate) delimiter: bool,
     /// A float value is NaN or infinite.
     pub(crate) non_finite: bool,
     /// A point value, or a point element of a list, has a NaN or infinite
@@ -189,7 +191,10 @@ impl Seen {
             Value::List(items) => {
                 for i in items.iter() {
                     match i {
-                        Value::String(s) => self.empty_string |= s.is_empty(),
+                        Value::String(s) => {
+                            self.empty_string |= s.is_empty();
+                            self.delimiter |= s.contains(';');
+                        }
                         Value::Float(x) => self.non_finite |= !x.is_finite(),
                         Value::Point(p) => self.non_finite_point |= !finite(p),
                         _ => {}
@@ -216,10 +221,14 @@ impl Seen {
 pub(crate) struct Analysis {
     pub(crate) node: BTreeMap<String, Seen>,
     pub(crate) edge: BTreeMap<String, Seen>,
+    /// A node label is empty or holds `;`: a CSV `:LABEL` field cannot
+    /// hold it.
+    pub(crate) typed_labels: bool,
 }
 
 impl Analysis {
     pub(crate) fn node(&mut self, n: &NodeOut) {
+        self.typed_labels |= n.labels.iter().any(|l| l.is_empty() || l.contains(';'));
         for (k, v) in &n.props {
             self.node.entry(k.clone()).or_default().add(v);
         }
@@ -230,6 +239,43 @@ impl Analysis {
             self.edge.entry(k.clone()).or_default().add(v);
         }
     }
+}
+
+/// The type of [`labels_lexical`].
+fn labels_type() -> TypeName {
+    TypeName::List(Some(Box::new(TypeName::String)))
+}
+
+/// The labels as a `LIST<STRING>` in its lexical form: how CSV and GraphML
+/// write labels that their plain form, which has no escape, cannot hold
+/// (rmp #456).
+pub(crate) fn labels_lexical(labels: &[String]) -> String {
+    let items: Vec<Value> = labels.iter().map(|l| Value::string(l)).collect();
+    crate::types::lexical::lexical(&Value::List(items.into()))
+}
+
+/// The labels that `text` states in the form of [`labels_lexical`].
+///
+/// # Errors
+///
+/// 22018 for any other text.
+pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>, Error> {
+    // An empty list has no element type: its form is not one of `t`.
+    if text == "[]" {
+        return Ok(Vec::new());
+    }
+    let t = labels_type();
+    let labels = match super::model::typed_value(&t, text)? {
+        Value::List(items) => items
+            .iter()
+            .map(|i| match i {
+                Value::String(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    labels.ok_or_else(|| super::model::lexical_error(&t))
 }
 
 /// Contents of the nodes and edges of a query result, read in its
