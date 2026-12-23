@@ -1,0 +1,1273 @@
+//! The statements of the query oracles and their text in GQL and in Cypher
+//! 25 (rmp #467, #468).
+//!
+//! A statement is a tree, as in SQLancer's `common/ast/newast` and
+//! GDBMeter's `cypher/ast` (SQLancer @ `a513c87`, GDBMeter @ `1a743f7`,
+//! both MIT, studied only), so that it can be evaluated, printed in two
+//! languages and shrunk. The tree is the generator's own: it shares nothing
+//! with `src/query/ast`.
+
+use std::collections::BTreeSet;
+
+use crate::api::Parameters;
+use crate::test_support::r#gen::names::quote;
+use crate::types::Value;
+
+/// A comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Cmp {
+    fn text(self) -> &'static str {
+        match self {
+            Cmp::Eq => "=",
+            Cmp::Ne => "<>",
+            Cmp::Lt => "<",
+            Cmp::Le => "<=",
+            Cmp::Gt => ">",
+            Cmp::Ge => ">=",
+        }
+    }
+}
+
+/// An arithmetic operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// The truth value an `IS` predicate asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+/// A Unicode normal form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+}
+
+impl Form {
+    fn text(self) -> &'static str {
+        match self {
+            Form::Nfc => "NFC",
+            Form::Nfd => "NFD",
+            Form::Nfkc => "NFKC",
+            Form::Nfkd => "NFKD",
+        }
+    }
+}
+
+/// A built-in function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fun {
+    CharLength,
+    Upper,
+    Lower,
+    Trim,
+    Left,
+    Right,
+    Normalize(Form),
+    Size,
+    Cardinality,
+    TrimList,
+    PathLength,
+    Elements,
+    /// `DURATION_BETWEEN`.
+    Between,
+    /// `DURATION_BETWEEN … YEAR TO MONTH`.
+    BetweenMonths,
+    /// `DURATION_BETWEEN … DAY TO SECOND`.
+    BetweenSeconds,
+    AbsDuration,
+}
+
+/// An aggregate function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Agg {
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    StddevSamp,
+    StddevPop,
+    Collect,
+}
+
+/// A test of a simple `CASE`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum When {
+    Cmp(Cmp, Expr),
+    IsNull(bool),
+}
+
+/// A value expression.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Expr {
+    /// A value, written as a parameter when the flag is set or when it has
+    /// no literal.
+    Lit(Value, bool),
+    Var(String),
+    Prop(Box<Expr>, String),
+    Not(Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    /// `x IS [NOT] truth`.
+    IsTruth(Box<Expr>, bool, Truth),
+    /// `x IS [NOT] NULL`.
+    IsNull(Box<Expr>, bool),
+    /// `x IS [NOT] form NORMALIZED`.
+    IsNormalized(Box<Expr>, bool, Form),
+    Cmp(Cmp, Box<Expr>, Box<Expr>),
+    Arith(Op, Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    Concat(Box<Expr>, Box<Expr>),
+    Call(Fun, Vec<Expr>),
+    List(Vec<Expr>),
+    /// A searched `CASE`; no `ELSE` is NULL.
+    Case(Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    /// A simple `CASE`.
+    Switch(Box<Expr>, Vec<(Vec<When>, Expr)>, Option<Box<Expr>>),
+    Coalesce(Vec<Expr>),
+    NullIf(Box<Expr>, Box<Expr>),
+    Exists(Box<Query>),
+    /// `VALUE { … }`.
+    Scalar(Box<Query>),
+    /// `PATH [n, e, n, …]` of variables.
+    PathOf(Vec<String>),
+    /// An aggregate; only in the items and the `HAVING` of a result.
+    Agg(Agg, bool, Box<Expr>),
+}
+
+/// A label expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Label {
+    Is(String),
+    Not(Box<Label>),
+    And(Box<Label>, Box<Label>),
+    Or(Box<Label>, Box<Label>),
+}
+
+/// What a node and an edge pattern share.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Element {
+    pub(crate) var: Option<String>,
+    pub(crate) label: Option<Label>,
+    pub(crate) props: Vec<(String, Expr)>,
+    /// The inline `WHERE`; exclusive with `props` in the grammar.
+    pub(crate) cond: Option<Expr>,
+}
+
+/// The direction of an edge pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dir {
+    Right,
+    Left,
+    /// `<-[]->`.
+    Either,
+    /// `-[]-`.
+    Any,
+}
+
+/// The bounds of a quantifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quant {
+    pub(crate) min: u32,
+    pub(crate) max: Option<u32>,
+}
+
+/// One step of a path pattern after its start node.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Step {
+    /// An edge, quantified or not, and the node after it.
+    Edge(Element, Dir, Option<Quant>, Element),
+    /// `((n)-[]->(m)…){q}` and the node after it.
+    Group(Element, Vec<(Element, Dir, Element)>, Quant, Element),
+}
+
+/// A path search prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Select {
+    All,
+    Any(u32),
+    AnyShortest,
+    AllShortest,
+    Shortest(u32),
+    Groups(u32),
+}
+
+/// A path pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Path {
+    pub(crate) var: Option<String>,
+    pub(crate) select: Option<Select>,
+    pub(crate) start: Element,
+    pub(crate) steps: Vec<Step>,
+}
+
+/// The order and the page of a result or of a statement: variables, each
+/// ascending or descending.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Page {
+    pub(crate) keys: Vec<(String, bool)>,
+    pub(crate) offset: Option<u64>,
+    pub(crate) limit: Option<u64>,
+}
+
+/// A result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Return {
+    pub(crate) distinct: bool,
+    pub(crate) items: Vec<(Expr, String)>,
+    /// Only with `select`.
+    pub(crate) having: Option<Expr>,
+    /// Written as `SELECT … FROM CURRENT_GRAPH MATCH …`: the statement is
+    /// then one `MATCH` and this result.
+    pub(crate) select: bool,
+    pub(crate) page: Page,
+}
+
+/// An item of `SET`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SetItem {
+    Prop(String, String, Expr),
+    All(String, Vec<(String, Expr)>),
+    Label(String, String),
+}
+
+impl SetItem {
+    /// The variable of the element it changes.
+    pub(crate) fn variable(&self) -> &str {
+        match self {
+            SetItem::Prop(v, ..) | SetItem::All(v, _) | SetItem::Label(v, _) => v,
+        }
+    }
+}
+
+/// An item of `REMOVE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoveItem {
+    Prop(String, String),
+    Label(String, String),
+}
+
+/// A node of an `INSERT`: a bound variable, or a new node.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NewEnd {
+    Bound(String),
+    New(Vec<String>, Vec<(String, Expr)>),
+}
+
+/// The label and the properties of an inserted edge, and its other end.
+pub(crate) type NewEdge = (String, Vec<(String, Expr)>, NewEnd);
+
+/// A clause.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Clause {
+    Match {
+        optional: bool,
+        paths: Vec<Path>,
+        cond: Option<Expr>,
+    },
+    Let(Vec<(String, Expr)>),
+    Filter(Expr),
+    For(String, Expr),
+    Order(Page),
+    Return(Return),
+    /// `NEXT [YIELD name AS alias, …]`, after a result.
+    Next(Option<Vec<(String, String)>>),
+    /// A new node, or an edge between two ends: `(a)-[:T {…}]->(b)`.
+    Insert(NewEnd, Option<NewEdge>),
+    Set(Vec<SetItem>),
+    Remove(Vec<RemoveItem>),
+    /// `[DETACH] DELETE` of the elements that the expressions give.
+    Delete(bool, Vec<Expr>),
+}
+
+/// A statement: clauses in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Query {
+    pub(crate) clauses: Vec<Clause>,
+}
+
+/// A language to print in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    Gql,
+    /// Cypher 25, as Neo4j 2026.09 reads it.
+    Cypher,
+}
+
+/// The text of `q` in `d` with its parameters, or the construct of `q` that
+/// `d` cannot express.
+pub(crate) fn print(q: &Query, d: Dialect) -> Result<(String, Parameters), &'static str> {
+    let mut p = Printer {
+        cypher: d == Dialect::Cypher,
+        params: Parameters::new(),
+    };
+    let text = p.query(q)?;
+    Ok((text, p.params))
+}
+
+/// A string literal both languages read back unchanged.
+fn string_literal(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+struct Printer {
+    cypher: bool,
+    params: Parameters,
+}
+
+type Text = Result<String, &'static str>;
+
+impl Printer {
+    fn param(&mut self, v: &Value) -> Text {
+        if self.cypher && matches!(v, Value::Bytes(_)) {
+            return Err("byte string");
+        }
+        let name = format!("p{}", self.params.len());
+        self.params.insert(name.clone(), v.clone());
+        Ok(format!("${name}"))
+    }
+
+    /// The literal of `v`, `None` when it has none that both languages read
+    /// alike.
+    fn literal(&self, v: &Value) -> Option<String> {
+        let temporal = |gql: &str, cypher: &str| {
+            let t = crate::types::temporal::format(v)?;
+            // A year outside 0 to 9999 has six digits in lpg's text.
+            (!t.starts_with(['+', '-'])).then(|| {
+                if self.cypher {
+                    format!("{cypher}('{t}')")
+                } else {
+                    format!("{gql} '{t}'")
+                }
+            })
+        };
+        match v {
+            Value::Null => Some("NULL".to_owned()),
+            Value::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_owned()),
+            Value::Int(i) if *i < 0 => Some(format!("({i})")),
+            Value::Int(i) => Some(i.to_string()),
+            Value::Float(f) if f.is_finite() && f.is_sign_negative() => Some(format!("({f:e})")),
+            Value::Float(f) if f.is_finite() => Some(format!("{f:e}")),
+            Value::String(s) => Some(string_literal(s)),
+            Value::Date(_) => temporal("DATE", "date"),
+            Value::LocalTime(_) => temporal("TIME", "localtime"),
+            Value::ZonedTime(_) => temporal("TIME", "time"),
+            Value::LocalDateTime(_) => temporal("DATETIME", "localdatetime"),
+            Value::ZonedDateTime(_) => temporal("DATETIME", "datetime"),
+            Value::Duration(d) => {
+                let t = d.text();
+                Some(if self.cypher {
+                    format!("duration('{t}')")
+                } else {
+                    format!("DURATION '{t}'")
+                })
+            }
+            Value::List(l) => {
+                let xs: Option<Vec<String>> = l.iter().map(|x| self.literal(x)).collect();
+                Some(format!("[{}]", xs?.join(", ")))
+            }
+            _ => None,
+        }
+    }
+
+    fn list(&mut self, xs: &[Expr]) -> Text {
+        let xs: Result<Vec<String>, _> = xs.iter().map(|x| self.expr(x)).collect();
+        Ok(xs?.join(", "))
+    }
+
+    fn else_branch(&mut self, e: Option<&Expr>) -> Text {
+        Ok(match e {
+            Some(e) => format!(" ELSE {}", self.expr(e)?),
+            None => String::new(),
+        })
+    }
+
+    /// The text of `e`, in parentheses unless it is atomic: the precedence
+    /// of the two parsers is not what the oracles check here.
+    #[allow(clippy::too_many_lines)]
+    fn expr(&mut self, e: &Expr) -> Text {
+        Ok(match e {
+            Expr::Lit(v, param) => match self.literal(v) {
+                Some(t) if !*param => t,
+                _ => self.param(v)?,
+            },
+            Expr::Var(v) => v.clone(),
+            // Neo4j has no order of byte arrays: their place is a project
+            // decision (TS-21), so they are not a shared construct.
+            Expr::Prop(_, k) if self.cypher && k == "bs" => return Err("byte string"),
+            Expr::Prop(x, k) => format!("{}.{}", self.primary(x)?, quote_plain(k)),
+            Expr::Not(x) => format!("(NOT {})", self.expr(x)?),
+            Expr::And(a, b) => format!("({} AND {})", self.expr(a)?, self.expr(b)?),
+            Expr::Or(a, b) => format!("({} OR {})", self.expr(a)?, self.expr(b)?),
+            Expr::IsTruth(x, not, t) => {
+                let x = self.primary(x)?;
+                let is = if *not { "IS NOT" } else { "IS" };
+                if self.cypher {
+                    // Cypher has no truth-value predicate.
+                    let test = match t {
+                        Truth::True => format!("coalesce({x}, false)"),
+                        Truth::False => format!("coalesce(NOT {x}, false)"),
+                        Truth::Unknown => format!("({x} IS NULL)"),
+                    };
+                    if *not { format!("(NOT {test})") } else { test }
+                } else {
+                    let t = match t {
+                        Truth::True => "TRUE",
+                        Truth::False => "FALSE",
+                        Truth::Unknown => "UNKNOWN",
+                    };
+                    format!("({x} {is} {t})")
+                }
+            }
+            Expr::IsNull(x, not) => {
+                format!(
+                    "({} IS {}NULL)",
+                    self.primary(x)?,
+                    if *not { "NOT " } else { "" }
+                )
+            }
+            Expr::IsNormalized(x, not, f) => format!(
+                "({} IS {}{} NORMALIZED)",
+                self.primary(x)?,
+                if *not { "NOT " } else { "" },
+                f.text()
+            ),
+            Expr::Cmp(op, a, b) => {
+                format!("({} {} {})", self.expr(a)?, op.text(), self.expr(b)?)
+            }
+            Expr::Arith(op, a, b) => {
+                let op = match op {
+                    Op::Add => "+",
+                    Op::Sub => "-",
+                    Op::Mul => "*",
+                    Op::Div => "/",
+                };
+                format!("({} {op} {})", self.expr(a)?, self.expr(b)?)
+            }
+            Expr::Neg(x) => format!("(-{})", self.expr(x)?),
+            Expr::Concat(a, b) => format!("({} || {})", self.expr(a)?, self.expr(b)?),
+            Expr::Call(f, xs) => self.call(*f, xs)?,
+            Expr::List(xs) => format!("[{}]", self.list(xs)?),
+            Expr::Case(ws, other) => {
+                let mut out = String::from("CASE");
+                for (c, r) in ws {
+                    out.push_str(&format!(" WHEN {} THEN {}", self.expr(c)?, self.expr(r)?));
+                }
+                format!("{out}{} END", self.else_branch(other.as_deref())?)
+            }
+            Expr::Switch(x, ws, other) => {
+                let operand = self.unsigned(x)?;
+                let mut out = format!("CASE {operand}");
+                for (tests, r) in ws {
+                    let mut texts = Vec::new();
+                    for t in tests {
+                        texts.push(match t {
+                            When::Cmp(Cmp::Eq, x) => self.unsigned(x)?,
+                            When::Cmp(op, x) => format!("{} {}", op.text(), self.expr(x)?),
+                            When::IsNull(false) => "IS NULL".to_owned(),
+                            When::IsNull(true) => "IS NOT NULL".to_owned(),
+                        });
+                    }
+                    out.push_str(&format!(
+                        " WHEN {} THEN {}",
+                        texts.join(", "),
+                        self.expr(r)?
+                    ));
+                }
+                format!("{out}{} END", self.else_branch(other.as_deref())?)
+            }
+            Expr::Coalesce(xs) => format!("COALESCE({})", self.list(xs)?),
+            Expr::NullIf(a, b) => format!("NULLIF({}, {})", self.expr(a)?, self.expr(b)?),
+            Expr::Exists(q) => format!("EXISTS {{ {} }}", self.query(q)?),
+            Expr::Scalar(q) => {
+                let q = self.query(q)?;
+                if self.cypher {
+                    // The generator makes subqueries of at most one row.
+                    format!("head(COLLECT {{ {q} }})")
+                } else {
+                    format!("VALUE {{ {q} }}")
+                }
+            }
+            Expr::PathOf(vars) => {
+                if self.cypher {
+                    return Err("path value constructor");
+                }
+                format!("PATH[{}]", vars.join(", "))
+            }
+            Expr::Agg(Agg::CountStar, _, _) => "COUNT(*)".to_owned(),
+            Expr::Agg(kind, distinct, x) => {
+                let x = self.expr(x)?;
+                let d = if *distinct { "DISTINCT " } else { "" };
+                let (gql, cypher) = match kind {
+                    Agg::CountStar | Agg::Count => ("COUNT", "count"),
+                    Agg::Sum => ("SUM", "sum"),
+                    Agg::Avg => ("AVG", "avg"),
+                    Agg::Min => ("MIN", "min"),
+                    Agg::Max => ("MAX", "max"),
+                    Agg::StddevSamp => ("STDDEV_SAMP", "stDev"),
+                    Agg::StddevPop => ("STDDEV_POP", "stDevP"),
+                    Agg::Collect => ("COLLECT_LIST", "collect"),
+                };
+                if !self.cypher {
+                    return Ok(format!("{gql}({d}{x})"));
+                }
+                // Neo4j's `sum` of nothing is 0 and its `stDev` of one value
+                // 0.0; in GQL a set function other than COUNT of too few
+                // values is NULL (TS-21, "SUM over no row is NULL").
+                match kind {
+                    Agg::Sum => format!("CASE WHEN count({x}) = 0 THEN null ELSE sum({d}{x}) END"),
+                    Agg::StddevSamp => {
+                        format!("CASE WHEN count({d}{x}) < 2 THEN null ELSE stDev({d}{x}) END")
+                    }
+                    _ => format!("{cypher}({d}{x})"),
+                }
+            }
+        })
+    }
+
+    /// The text of `e` as a primary: a function call is not one.
+    /// An operand of a simple `CASE`, where the grammar takes no
+    /// parentheses and no sign: a literal that needs them is a parameter.
+    fn unsigned(&mut self, e: &Expr) -> Text {
+        let text = self.expr(e)?;
+        match e {
+            Expr::Lit(v, false) if text.starts_with(['(', '-']) => {
+                self.expr(&Expr::Lit(v.clone(), true))
+            }
+            _ => Ok(text),
+        }
+    }
+
+    fn primary(&mut self, e: &Expr) -> Text {
+        let text = self.expr(e)?;
+        Ok(match e {
+            Expr::Var(_) | Expr::Prop(..) => text,
+            _ => format!("({text})"),
+        })
+    }
+
+    fn call(&mut self, f: Fun, xs: &[Expr]) -> Text {
+        if self.cypher {
+            let args = self.list(xs)?;
+            return Ok(match f {
+                Fun::CharLength => format!("char_length({args})"),
+                Fun::Upper => format!("upper({args})"),
+                Fun::Lower => format!("lower({args})"),
+                Fun::Trim => format!("trim(BOTH ' ' FROM {args})"),
+                Fun::Left => format!("left({args})"),
+                Fun::Right => format!("right({args})"),
+                Fun::Normalize(form) => format!("normalize({args}, {})", form.text()),
+                Fun::Size | Fun::Cardinality => format!("size({args})"),
+                Fun::PathLength => format!("length({args})"),
+                Fun::Between => format!("duration.between({args})"),
+                Fun::BetweenMonths => format!("duration.inMonths({args})"),
+                Fun::BetweenSeconds => format!("duration.inSeconds({args})"),
+                Fun::TrimList => return Err("TRIM of a list"),
+                Fun::Elements => return Err("ELEMENTS"),
+                Fun::AbsDuration => return Err("ABS of a duration"),
+            });
+        }
+        let args = self.list(xs)?;
+        Ok(match f {
+            Fun::CharLength => format!("CHAR_LENGTH({args})"),
+            Fun::Upper => format!("UPPER({args})"),
+            Fun::Lower => format!("LOWER({args})"),
+            Fun::Trim | Fun::TrimList => format!("TRIM({args})"),
+            Fun::Left => format!("LEFT({args})"),
+            Fun::Right => format!("RIGHT({args})"),
+            Fun::Normalize(form) => format!("NORMALIZE({args}, {})", form.text()),
+            Fun::Size => format!("SIZE({args})"),
+            Fun::Cardinality => format!("CARDINALITY({args})"),
+            Fun::PathLength => format!("PATH_LENGTH({args})"),
+            Fun::Elements => format!("ELEMENTS({args})"),
+            Fun::Between => format!("DURATION_BETWEEN({args})"),
+            Fun::BetweenMonths => format!("DURATION_BETWEEN({args}) YEAR TO MONTH"),
+            Fun::BetweenSeconds => format!("DURATION_BETWEEN({args}) DAY TO SECOND"),
+            Fun::AbsDuration => format!("ABS({args})"),
+        })
+    }
+
+    fn element(&mut self, e: &Element) -> Text {
+        let mut out = e.var.clone().unwrap_or_default();
+        if let Some(l) = &e.label {
+            out.push(':');
+            out.push_str(&label(l));
+        }
+        if !e.props.is_empty() {
+            out.push_str(&format!(" {{{}}}", self.fields(&e.props)?));
+        } else if let Some(c) = &e.cond {
+            out.push_str(&format!(" WHERE {}", self.expr(c)?));
+        }
+        Ok(out)
+    }
+
+    fn fields(&mut self, fields: &[(String, Expr)]) -> Text {
+        let mut out = Vec::new();
+        for (k, x) in fields {
+            out.push(format!("{}: {}", quote_plain(k), self.expr(x)?));
+        }
+        Ok(out.join(", "))
+    }
+
+    fn edge(&mut self, e: &Element, d: Dir) -> Text {
+        let x = self.element(e)?;
+        Ok(match d {
+            Dir::Right => format!("-[{x}]->"),
+            Dir::Left => format!("<-[{x}]-"),
+            // Cypher writes both with one form.
+            Dir::Either if !self.cypher => format!("<-[{x}]->"),
+            Dir::Either | Dir::Any => format!("-[{x}]-"),
+        })
+    }
+
+    fn path(&mut self, p: &Path) -> Text {
+        let mut out = String::new();
+        if let Some(v) = &p.var {
+            out.push_str(&format!("{v} = "));
+        }
+        if let Some(s) = p.select {
+            out.push_str(&match s {
+                Select::All => "ALL ".to_owned(),
+                Select::Any(1) => "ANY ".to_owned(),
+                Select::Any(k) => format!("ANY {k} "),
+                Select::AnyShortest => "ANY SHORTEST ".to_owned(),
+                Select::AllShortest => "ALL SHORTEST ".to_owned(),
+                Select::Shortest(k) => format!("SHORTEST {k} "),
+                Select::Groups(k) => format!("SHORTEST {k} GROUPS "),
+            });
+        }
+        out.push_str(&format!("({})", self.element(&p.start)?));
+        for s in &p.steps {
+            match s {
+                Step::Edge(e, d, q, n) => {
+                    out.push_str(&self.edge(e, *d)?);
+                    out.push_str(&q.map(quantifier).unwrap_or_default());
+                    out.push_str(&format!("({})", self.element(n)?));
+                }
+                Step::Group(first, steps, q, n) => {
+                    out.push_str(&format!(" (({})", self.element(first)?));
+                    for (e, d, m) in steps {
+                        out.push_str(&self.edge(e, *d)?);
+                        out.push_str(&format!("({})", self.element(m)?));
+                    }
+                    out.push_str(&format!("){} ({})", quantifier(*q), self.element(n)?));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn matches(&mut self, paths: &[Path], cond: Option<&Expr>) -> Text {
+        if self.cypher && paths.len() > 1 && paths.iter().any(|p| p.select.is_some()) {
+            // Neo4j refuses a selective path pattern beside another one.
+            return Err("a selective path pattern beside another");
+        }
+        let texts: Result<Vec<String>, _> = paths.iter().map(|p| self.path(p)).collect();
+        let mut out = format!("MATCH {}", texts?.join(", "));
+        if let Some(c) = cond {
+            out.push_str(&format!(" WHERE {}", self.expr(c)?));
+        }
+        Ok(out)
+    }
+
+    fn page(&mut self, p: &Page) -> String {
+        let mut out = String::new();
+        if !p.keys.is_empty() {
+            let keys: Vec<String> = p
+                .keys
+                .iter()
+                .map(|(v, desc)| format!("{v}{}", if *desc { " DESC" } else { "" }))
+                .collect();
+            out.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+        }
+        if let Some(n) = p.offset {
+            out.push_str(&format!(" OFFSET {n}"));
+        }
+        if let Some(n) = p.limit {
+            out.push_str(&format!(" LIMIT {n}"));
+        }
+        out
+    }
+
+    fn result(&mut self, r: &Return) -> Text {
+        let mut items = Vec::new();
+        for (e, alias) in &r.items {
+            items.push(format!("{} AS {alias}", self.expr(e)?));
+        }
+        let distinct = if r.distinct { "DISTINCT " } else { "" };
+        let page = self.page(&r.page);
+        if let Some(h) = &r.having {
+            let aliases: Vec<&str> = r.items.iter().map(|(_, a)| a.as_str()).collect();
+            return Ok(format!(
+                "WITH {distinct}{}, {} AS having__ WHERE having__ RETURN {}{page}",
+                items.join(", "),
+                self.expr(h)?,
+                aliases.join(", ")
+            ));
+        }
+        Ok(format!("RETURN {distinct}{}{page}", items.join(", ")))
+    }
+
+    fn end(&mut self, e: &NewEnd) -> Text {
+        Ok(match e {
+            NewEnd::Bound(v) => format!("({v})"),
+            NewEnd::New(labels, props) => {
+                let labels: Vec<String> = labels.iter().map(|l| quote_plain(l)).collect();
+                let labels = if labels.is_empty() {
+                    String::new()
+                } else {
+                    format!(":{}", labels.join("&"))
+                };
+                format!("({labels} {{{}}})", self.fields(props)?)
+            }
+        })
+    }
+
+    pub(crate) fn query(&mut self, q: &Query) -> Text {
+        if let [
+            Clause::Match {
+                paths,
+                cond,
+                optional: false,
+            },
+            Clause::Return(r),
+        ] = q.clauses.as_slice()
+            && r.select
+            && !self.cypher
+        {
+            let mut items = Vec::new();
+            for (e, alias) in &r.items {
+                items.push(format!("{} AS {alias}", self.expr(e)?));
+            }
+            let mut out = format!(
+                "SELECT {}{} FROM CURRENT_GRAPH {}",
+                if r.distinct { "DISTINCT " } else { "" },
+                items.join(", "),
+                self.matches(paths, cond.as_ref())?
+            );
+            if let Some(h) = &r.having {
+                out.push_str(&format!(" HAVING {}", self.expr(h)?));
+            }
+            out.push_str(&self.page(&r.page));
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        for c in &q.clauses {
+            out.push(match c {
+                Clause::Match {
+                    optional,
+                    paths,
+                    cond,
+                } => format!(
+                    "{}{}",
+                    if *optional { "OPTIONAL " } else { "" },
+                    self.matches(paths, cond.as_ref())?
+                ),
+                Clause::Let(defs) => {
+                    let mut texts = Vec::new();
+                    for (v, e) in defs {
+                        texts.push(format!("{v} = {}", self.expr(e)?));
+                    }
+                    format!("LET {}", texts.join(", "))
+                }
+                Clause::Filter(e) => format!("FILTER {}", self.expr(e)?),
+                Clause::For(v, e) if self.cypher => format!("UNWIND {} AS {v}", self.expr(e)?),
+                Clause::For(v, e) => format!("FOR {v} IN {}", self.expr(e)?),
+                Clause::Order(p) if self.cypher => format!("WITH *{}", self.page(p)),
+                Clause::Order(p) => self.page(p).trim_start().to_owned(),
+                Clause::Return(r) => {
+                    if r.having.is_some() && !self.cypher {
+                        return Err("HAVING outside SELECT");
+                    }
+                    self.result(r)?
+                }
+                Clause::Next(None) => "NEXT".to_owned(),
+                Clause::Next(Some(names)) => {
+                    let texts: Vec<String> =
+                        names.iter().map(|(n, a)| format!("{n} AS {a}")).collect();
+                    if self.cypher {
+                        // Cypher has no YIELD after NEXT.
+                        format!("NEXT WITH {}", texts.join(", "))
+                    } else {
+                        format!("NEXT YIELD {}", texts.join(", "))
+                    }
+                }
+                Clause::Insert(a, None) => format!("INSERT {}", self.end(a)?),
+                Clause::Insert(a, Some((ty, props, b))) => {
+                    let fields = self.fields(props)?;
+                    format!(
+                        "INSERT {}-[:{} {{{fields}}}]->{}",
+                        self.end(a)?,
+                        quote_plain(ty),
+                        self.end(b)?
+                    )
+                }
+                Clause::Set(items) => {
+                    let mut texts = Vec::new();
+                    for i in items {
+                        texts.push(match i {
+                            SetItem::Prop(v, k, e) => {
+                                format!("{v}.{} = {}", quote_plain(k), self.expr(e)?)
+                            }
+                            SetItem::All(v, fs) => format!("{v} = {{{}}}", self.fields(fs)?),
+                            SetItem::Label(v, l) => format!("{v}:{}", quote_plain(l)),
+                        });
+                    }
+                    format!("SET {}", texts.join(", "))
+                }
+                Clause::Remove(items) => {
+                    let texts: Vec<String> = items
+                        .iter()
+                        .map(|i| match i {
+                            RemoveItem::Prop(v, k) => format!("{v}.{}", quote_plain(k)),
+                            RemoveItem::Label(v, l) => format!("{v}:{}", quote_plain(l)),
+                        })
+                        .collect();
+                    format!("REMOVE {}", texts.join(", "))
+                }
+                Clause::Delete(detach, items) => {
+                    let texts: Result<Vec<String>, _> =
+                        items.iter().map(|x| self.expr(x)).collect();
+                    let detach = if *detach { "DETACH " } else { "" };
+                    format!("{detach}DELETE {}", texts?.join(", "))
+                }
+            });
+        }
+        Ok(out.join(" "))
+    }
+}
+
+fn quantifier(q: Quant) -> String {
+    match (q.min, q.max) {
+        (0, None) => "*".to_owned(),
+        (1, None) => "+".to_owned(),
+        (a, Some(b)) if a == b => format!("{{{a}}}"),
+        (a, Some(b)) => format!("{{{a},{b}}}"),
+        (a, None) => format!("{{{a},}}"),
+    }
+}
+
+/// `name` as it is when it is one of the plain names of this module's
+/// schema, else delimited: `YEAR` and other component names are reserved
+/// words of GQL.
+pub(crate) fn quote_plain(name: &str) -> String {
+    const PLAIN: [&str; 8] = ["uid", "dt", "zt", "du", "pt", "bs", "A", "B"];
+    if PLAIN.contains(&name) || (name.len() == 1 && name.is_ascii()) {
+        name.to_owned()
+    } else {
+        quote(name)
+    }
+}
+
+fn label(l: &Label) -> String {
+    match l {
+        Label::Is(n) => quote_plain(n),
+        Label::Not(x) => format!("!{}", label_atom(x)),
+        Label::And(a, b) => format!("{}&{}", label_atom(a), label_atom(b)),
+        Label::Or(a, b) => format!("{}|{}", label_atom(a), label_atom(b)),
+    }
+}
+
+fn label_atom(l: &Label) -> String {
+    match l {
+        Label::Is(_) => label(l),
+        _ => format!("({})", label(l)),
+    }
+}
+
+impl Expr {
+    /// The direct subexpressions that do not belong to a nested query.
+    pub(crate) fn children(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Lit(..) | Expr::Var(_) | Expr::Exists(_) | Expr::Scalar(_) | Expr::PathOf(_) => {
+                vec![]
+            }
+            Expr::Prop(x, _)
+            | Expr::Not(x)
+            | Expr::IsTruth(x, ..)
+            | Expr::IsNull(x, _)
+            | Expr::IsNormalized(x, ..)
+            | Expr::Neg(x)
+            | Expr::Agg(_, _, x) => vec![x],
+            Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::Arith(_, a, b)
+            | Expr::Concat(a, b)
+            | Expr::NullIf(a, b) => vec![a, b],
+            Expr::Call(_, xs) | Expr::List(xs) | Expr::Coalesce(xs) => xs.iter().collect(),
+            Expr::Case(ws, o) => ws
+                .iter()
+                .flat_map(|(c, r)| [c, r])
+                .chain(o.as_deref())
+                .collect(),
+            Expr::Switch(x, ws, o) => std::iter::once(&**x)
+                .chain(ws.iter().flat_map(|(ts, r)| {
+                    ts.iter()
+                        .filter_map(|t| match t {
+                            When::Cmp(_, x) => Some(x),
+                            When::IsNull(_) => None,
+                        })
+                        .chain(std::iter::once(r))
+                }))
+                .chain(o.as_deref())
+                .collect(),
+        }
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Lit(..) | Expr::Var(_) | Expr::Exists(_) | Expr::Scalar(_) | Expr::PathOf(_) => {
+                vec![]
+            }
+            Expr::Prop(x, _)
+            | Expr::Not(x)
+            | Expr::IsTruth(x, ..)
+            | Expr::IsNull(x, _)
+            | Expr::IsNormalized(x, ..)
+            | Expr::Neg(x)
+            | Expr::Agg(_, _, x) => vec![x],
+            Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::Arith(_, a, b)
+            | Expr::Concat(a, b)
+            | Expr::NullIf(a, b) => vec![a, b],
+            Expr::Call(_, xs) | Expr::List(xs) | Expr::Coalesce(xs) => xs.iter_mut().collect(),
+            Expr::Case(ws, o) => ws
+                .iter_mut()
+                .flat_map(|(c, r)| [c, r])
+                .chain(o.as_deref_mut())
+                .collect(),
+            Expr::Switch(x, ws, o) => std::iter::once(&mut **x)
+                .chain(ws.iter_mut().flat_map(|(ts, r)| {
+                    ts.iter_mut()
+                        .filter_map(|t| match t {
+                            When::Cmp(_, x) => Some(x),
+                            When::IsNull(_) => None,
+                        })
+                        .chain(std::iter::once(r))
+                }))
+                .chain(o.as_deref_mut())
+                .collect(),
+        }
+    }
+
+    /// Calls `f` on this expression and every one inside it, nested queries
+    /// included.
+    pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        match self {
+            Expr::Exists(q) | Expr::Scalar(q) => q.walk(f),
+            _ => self.children().into_iter().for_each(|x| x.walk(f)),
+        }
+    }
+
+    pub(crate) fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        f(self);
+        match self {
+            Expr::Exists(q) | Expr::Scalar(q) => q.walk_mut(f),
+            _ => self.children_mut().into_iter().for_each(|x| x.walk_mut(f)),
+        }
+    }
+
+    /// Whether an aggregate is in the expression.
+    pub(crate) fn aggregates(&self) -> bool {
+        matches!(self, Expr::Agg(..)) || self.children().into_iter().any(Expr::aggregates)
+    }
+}
+
+impl Element {
+    fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        self.props
+            .iter_mut()
+            .map(|(_, e)| e)
+            .chain(&mut self.cond)
+            .collect()
+    }
+}
+
+impl Path {
+    /// The elements of the pattern, in order.
+    pub(crate) fn elements_mut(&mut self) -> Vec<&mut Element> {
+        let mut out = vec![&mut self.start];
+        for s in &mut self.steps {
+            match s {
+                Step::Edge(e, _, _, n) => out.extend([e, n]),
+                Step::Group(a, steps, _, n) => {
+                    out.push(a);
+                    for (e, _, m) in steps {
+                        out.extend([e, m]);
+                    }
+                    out.push(n);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Clause {
+    /// The expressions of the clause.
+    pub(crate) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Clause::Match { paths, cond, .. } => paths
+                .iter_mut()
+                .flat_map(Path::elements_mut)
+                .flat_map(Element::exprs_mut)
+                .chain(cond)
+                .collect(),
+            Clause::Let(ds) => ds.iter_mut().map(|(_, e)| e).collect(),
+            Clause::Filter(e) | Clause::For(_, e) => vec![e],
+            Clause::Return(r) => r
+                .items
+                .iter_mut()
+                .map(|(e, _)| e)
+                .chain(&mut r.having)
+                .collect(),
+            Clause::Insert(a, rest) => {
+                let mut out = Vec::new();
+                if let NewEnd::New(_, fs) = a {
+                    out.extend(fs.iter_mut().map(|(_, e)| e));
+                }
+                if let Some((_, fs, b)) = rest {
+                    out.extend(fs.iter_mut().map(|(_, e)| e));
+                    if let NewEnd::New(_, fs) = b {
+                        out.extend(fs.iter_mut().map(|(_, e)| e));
+                    }
+                }
+                out
+            }
+            Clause::Set(items) => items
+                .iter_mut()
+                .flat_map(|i| match i {
+                    SetItem::Prop(_, _, e) => vec![e],
+                    SetItem::All(_, fs) => fs.iter_mut().map(|(_, e)| e).collect(),
+                    SetItem::Label(..) => vec![],
+                })
+                .collect(),
+            Clause::Delete(_, items) => items.iter_mut().collect(),
+            Clause::Order(_) | Clause::Next(_) | Clause::Remove(_) => vec![],
+        }
+    }
+
+    /// Whether the clause changes the graph.
+    pub(crate) fn writes(&self) -> bool {
+        matches!(
+            self,
+            Clause::Insert(..) | Clause::Set(_) | Clause::Remove(_) | Clause::Delete(..)
+        )
+    }
+}
+
+impl Query {
+    pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        let mut q = self.clone();
+        for c in &mut q.clauses {
+            for e in c.exprs_mut() {
+                e.walk(f);
+            }
+        }
+    }
+
+    pub(crate) fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        for c in &mut self.clauses {
+            for e in c.exprs_mut() {
+                e.walk_mut(f);
+            }
+        }
+    }
+
+    /// The constructs the statement uses, as the coverage tests count them.
+    pub(crate) fn features(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.clause_features(&mut out);
+        self.walk(&mut |e| {
+            match e {
+                Expr::Exists(q) | Expr::Scalar(q) => q.clause_features(&mut out),
+                _ => {}
+            }
+            out.insert(match e {
+                Expr::Lit(_, true) => "parameter".to_owned(),
+                Expr::Lit(..) => "literal".to_owned(),
+                Expr::Var(_) => "variable".to_owned(),
+                Expr::Prop(x, _) if matches!(**x, Expr::Var(_)) => "property".to_owned(),
+                Expr::Prop(..) => "component".to_owned(),
+                Expr::Not(_) => "NOT".to_owned(),
+                Expr::And(..) => "AND".to_owned(),
+                Expr::Or(..) => "OR".to_owned(),
+                Expr::IsTruth(_, _, t) => format!("IS {t:?}"),
+                Expr::IsNull(..) => "IS NULL".to_owned(),
+                Expr::IsNormalized(..) => "IS NORMALIZED".to_owned(),
+                Expr::Cmp(op, ..) => format!("compare {op:?}"),
+                Expr::Arith(op, ..) => format!("arithmetic {op:?}"),
+                Expr::Neg(_) => "unary minus".to_owned(),
+                Expr::Concat(..) => "concatenation".to_owned(),
+                Expr::Call(Fun::Normalize(_), _) => "function Normalize".to_owned(),
+                Expr::Call(f, _) => format!("function {f:?}"),
+                Expr::List(_) => "list".to_owned(),
+                Expr::Case(..) => "searched CASE".to_owned(),
+                Expr::Switch(..) => "simple CASE".to_owned(),
+                Expr::Coalesce(_) => "COALESCE".to_owned(),
+                Expr::NullIf(..) => "NULLIF".to_owned(),
+                Expr::Exists(_) => "EXISTS".to_owned(),
+                Expr::Scalar(_) => "VALUE".to_owned(),
+                Expr::PathOf(_) => "PATH".to_owned(),
+                Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
+                Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
+            });
+        });
+        out
+    }
+
+    fn clause_features(&self, out: &mut BTreeSet<String>) {
+        let mut add = |s: &str| {
+            out.insert(s.to_owned());
+        };
+        let page = |p: &Page, add: &mut dyn FnMut(&str)| {
+            if !p.keys.is_empty() {
+                add("ORDER BY");
+            }
+            if p.keys.iter().any(|(_, d)| *d) {
+                add("ORDER BY DESC");
+            }
+            if p.offset.is_some() {
+                add("OFFSET");
+            }
+            if p.limit.is_some() {
+                add("LIMIT");
+            }
+        };
+        for c in &self.clauses {
+            match c {
+                Clause::Match {
+                    optional,
+                    paths,
+                    cond,
+                } => {
+                    add(if *optional { "OPTIONAL MATCH" } else { "MATCH" });
+                    if cond.is_some() {
+                        add("WHERE");
+                    }
+                    if paths.len() > 1 {
+                        add("several path patterns");
+                    }
+                    for p in paths {
+                        if p.var.is_some() {
+                            add("path variable");
+                        }
+                        if let Some(s) = p.select {
+                            add(match s {
+                                Select::All => "ALL paths",
+                                Select::Any(_) => "ANY k",
+                                Select::AnyShortest => "ANY SHORTEST",
+                                Select::AllShortest => "ALL SHORTEST",
+                                Select::Shortest(_) => "SHORTEST k",
+                                Select::Groups(_) => "SHORTEST k GROUPS",
+                            });
+                        }
+                        for s in &p.steps {
+                            match s {
+                                Step::Edge(_, d, q, _) => {
+                                    add(match d {
+                                        Dir::Right => "edge right",
+                                        Dir::Left => "edge left",
+                                        Dir::Either => "edge left or right",
+                                        Dir::Any => "edge any direction",
+                                    });
+                                    match q {
+                                        Some(Quant { max: None, .. }) => add("unbounded edge"),
+                                        Some(_) => add("bounded edge"),
+                                        None => {}
+                                    }
+                                }
+                                Step::Group(..) => add("quantified path"),
+                            }
+                        }
+                        for e in p.clone().elements_mut() {
+                            match &e.label {
+                                Some(Label::Is(_)) => add("label"),
+                                Some(Label::Not(_)) => add("label NOT"),
+                                Some(Label::And(..)) => add("label AND"),
+                                Some(Label::Or(..)) => add("label OR"),
+                                None => {}
+                            }
+                            if !e.props.is_empty() {
+                                add("element properties");
+                            }
+                            if e.cond.is_some() {
+                                add("element WHERE");
+                            }
+                        }
+                    }
+                }
+                Clause::Let(_) => add("LET"),
+                Clause::Filter(_) => add("FILTER"),
+                Clause::For(..) => add("FOR"),
+                Clause::Order(p) => {
+                    add("ORDER BY statement");
+                    page(p, &mut add);
+                }
+                Clause::Return(r) => {
+                    add(if r.select { "SELECT" } else { "RETURN" });
+                    if r.distinct {
+                        add("DISTINCT");
+                    }
+                    if r.having.is_some() {
+                        add("HAVING");
+                    }
+                    let grouped = r.items.iter().any(|(e, _)| e.aggregates());
+                    if grouped && r.items.iter().any(|(e, _)| !e.aggregates()) {
+                        add("grouping");
+                    }
+                    page(&r.page, &mut add);
+                }
+                Clause::Next(None) => add("NEXT"),
+                Clause::Next(Some(_)) => add("NEXT YIELD"),
+                Clause::Insert(..) => add("INSERT"),
+                Clause::Set(_) => add("SET"),
+                Clause::Remove(_) => add("REMOVE"),
+                Clause::Delete(detach, items) => {
+                    add(if *detach { "DETACH DELETE" } else { "DELETE" });
+                    if items.iter().any(|x| matches!(x, Expr::Scalar(_))) {
+                        add("DELETE VALUE");
+                    }
+                }
+            }
+        }
+    }
+}

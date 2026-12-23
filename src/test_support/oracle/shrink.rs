@@ -1,0 +1,375 @@
+//! Shrinking of a failing statement and its graph (rmp #467).
+//!
+//! Greedy delta debugging, as the reducers of SQLancer
+//! (`src/sqlancer/StatementReducer.java`, `ASTBasedReducer.java` @
+//! `a513c87`, MIT, studied only): try each smaller form, keep the first that
+//! fails in the same way, and start again until none does.
+
+use super::ast::{Clause, Element, Expr, Query, Return, Step, When};
+use super::eval::Graph;
+use super::r#gen::Statement;
+use crate::types::Value;
+
+/// The size of a statement, which every step makes smaller.
+fn size(q: &Query) -> usize {
+    format!("{q:?}").len()
+}
+
+/// The smaller forms of an expression: its parts, and constants.
+fn simpler(e: &Expr) -> Vec<Expr> {
+    if matches!(e, Expr::Lit(Value::Null, false)) {
+        return vec![];
+    }
+    let mut out: Vec<Expr> = e.children().into_iter().cloned().collect();
+    match e {
+        Expr::Lit(v, true) => out.push(Expr::Lit(v.clone(), false)),
+        Expr::Lit(Value::List(l), _) => {
+            for i in 0..l.len() {
+                let mut l = l.to_vec();
+                l.remove(i);
+                out.push(Expr::Lit(Value::List(l.into()), false));
+            }
+        }
+        Expr::List(xs) | Expr::Coalesce(xs)
+            if xs.len() > 1 + usize::from(matches!(e, Expr::Coalesce(_))) =>
+        {
+            for i in 0..xs.len() {
+                let mut xs = xs.clone();
+                xs.remove(i);
+                out.push(match e {
+                    Expr::List(_) => Expr::List(xs),
+                    _ => Expr::Coalesce(xs),
+                });
+            }
+        }
+        Expr::Case(ws, other) => {
+            for i in 0..ws.len() {
+                if ws.len() > 1 {
+                    let mut ws = ws.clone();
+                    ws.remove(i);
+                    out.push(Expr::Case(ws, other.clone()));
+                }
+            }
+            if other.is_some() {
+                out.push(Expr::Case(ws.clone(), None));
+            }
+        }
+        Expr::Switch(x, ws, other) => {
+            for i in 0..ws.len() {
+                if ws.len() > 1 {
+                    let mut ws = ws.clone();
+                    ws.remove(i);
+                    out.push(Expr::Switch(x.clone(), ws, other.clone()));
+                }
+                for j in 0..ws[i].0.len() {
+                    if ws[i].0.len() > 1 {
+                        let mut ws = ws.clone();
+                        ws[i].0.remove(j);
+                        out.push(Expr::Switch(x.clone(), ws, other.clone()));
+                    }
+                }
+            }
+            if ws
+                .iter()
+                .all(|(t, _)| t.iter().all(|t| matches!(t, When::IsNull(_))))
+            {
+                out.push(Expr::Lit(Value::Null, false));
+            }
+        }
+        _ => {}
+    }
+    for v in [
+        Value::Null,
+        Value::Bool(true),
+        Value::Bool(false),
+        Value::Int(1),
+    ] {
+        let lit = Expr::Lit(v, false);
+        if *e != lit {
+            out.push(lit);
+        }
+    }
+    out
+}
+
+/// Every statement one step smaller than `q`, the largest steps first.
+fn smaller(q: &Query) -> Vec<Query> {
+    let mut out = Vec::new();
+    let mut with = |f: &dyn Fn(&mut Query)| {
+        let mut x = q.clone();
+        f(&mut x);
+        out.push(x);
+    };
+    for i in 0..q.clauses.len() {
+        with(&|x| {
+            x.clauses.remove(i);
+        });
+        if matches!(q.clauses[i], Clause::Next(_)) && i > 0 {
+            with(&|x| {
+                x.clauses.drain(i - 1..=i);
+            });
+        }
+        match &q.clauses[i] {
+            Clause::Match {
+                paths,
+                cond,
+                optional,
+            } => {
+                if cond.is_some() {
+                    with(&|x| {
+                        if let Clause::Match { cond, .. } = &mut x.clauses[i] {
+                            *cond = None;
+                        }
+                    });
+                }
+                if *optional {
+                    with(&|x| {
+                        if let Clause::Match { optional, .. } = &mut x.clauses[i] {
+                            *optional = false;
+                        }
+                    });
+                }
+                for p in 0..paths.len() {
+                    let edit = |f: &dyn Fn(&mut super::ast::Path)| {
+                        let mut x = q.clone();
+                        if let Clause::Match { paths, .. } = &mut x.clauses[i] {
+                            f(&mut paths[p]);
+                        }
+                        x
+                    };
+                    let mut more = Vec::new();
+                    more.push(edit(&|p| p.select = None));
+                    more.push(edit(&|p| p.var = None));
+                    if !paths[p].steps.is_empty() {
+                        more.push(edit(&|p| {
+                            p.steps.pop();
+                        }));
+                        more.push(edit(&|p| {
+                            let (Step::Edge(_, _, _, n) | Step::Group(_, _, _, n)) =
+                                p.steps.remove(0);
+                            p.start = n;
+                        }));
+                    }
+                    for s in 0..paths[p].steps.len() {
+                        more.push(edit(&|p| match &mut p.steps[s] {
+                            Step::Edge(_, _, q, _) => *q = None,
+                            Step::Group(_, hops, _, _) if hops.len() > 1 => {
+                                hops.pop();
+                            }
+                            Step::Group(..) => {}
+                        }));
+                    }
+                    let n = paths[p].clone().elements_mut().len();
+                    for e in 0..n {
+                        let mut element = |f: &dyn Fn(&mut Element)| {
+                            more.push(edit(&|p| f(p.elements_mut().remove(e))));
+                        };
+                        element(&|e| e.label = None);
+                        element(&|e| e.cond = None);
+                        element(&|e| e.props.clear());
+                        element(&|e| e.var = None);
+                    }
+                    for x in more {
+                        with(&|q| q.clone_from(&x));
+                    }
+                    if paths.len() > 1 {
+                        with(&|x| {
+                            if let Clause::Match { paths, .. } = &mut x.clauses[i] {
+                                paths.remove(p);
+                            }
+                        });
+                    }
+                }
+            }
+            Clause::Let(defs) => {
+                for d in 0..defs.len() {
+                    with(&|x| {
+                        if let Clause::Let(defs) = &mut x.clauses[i]
+                            && defs.len() > 1
+                        {
+                            defs.remove(d);
+                        }
+                    });
+                }
+            }
+            Clause::Return(r) => {
+                let edit = |f: &dyn Fn(&mut Return)| {
+                    let mut x = q.clone();
+                    if let Clause::Return(r) = &mut x.clauses[i] {
+                        f(r);
+                    }
+                    x
+                };
+                let mut more = vec![
+                    edit(&|r| r.distinct = false),
+                    edit(&|r| r.having = None),
+                    edit(&|r| r.page.keys.clear()),
+                    edit(&|r| r.page.limit = None),
+                    edit(&|r| r.page.offset = None),
+                ];
+                if r.having.is_none() {
+                    more.push(edit(&|r| r.select = false));
+                }
+                for n in 0..r.items.len() {
+                    if r.items.len() > 1 {
+                        more.push(edit(&|r| {
+                            let (_, alias) = r.items.remove(n);
+                            r.page.keys.retain(|(k, _)| *k != alias);
+                        }));
+                    }
+                }
+                for k in 0..r.page.keys.len() {
+                    more.push(edit(&|r| {
+                        r.page.keys.remove(k);
+                    }));
+                }
+                for x in more {
+                    with(&|q| q.clone_from(&x));
+                }
+            }
+            Clause::Set(items) => {
+                for n in 0..items.len() {
+                    with(&|x| {
+                        if let Clause::Set(items) = &mut x.clauses[i]
+                            && items.len() > 1
+                        {
+                            items.remove(n);
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    // Every expression of the statement, by its place in the walk.
+    let mut count = 0;
+    let mut forms = Vec::new();
+    q.clone().walk_mut(&mut |e| {
+        forms.extend(simpler(e).into_iter().map(|x| (count, x)));
+        count += 1;
+    });
+    for (at, x) in forms {
+        let mut q = q.clone();
+        let mut i = 0;
+        q.walk_mut(&mut |e| {
+            if i == at {
+                *e = x.clone();
+                i = usize::MAX / 2;
+            }
+            i += 1;
+        });
+        out.push(q);
+    }
+    let was = size(q);
+    out.retain(|x| size(x) < was && !x.clauses.is_empty());
+    out
+}
+
+fn smaller_graphs(g: &Graph) -> Vec<Graph> {
+    let mut out = Vec::new();
+    for id in g.nodes.keys() {
+        let mut x = g.clone();
+        x.nodes.remove(id);
+        x.edges.retain(|_, e| e.from != *id && e.to != *id);
+        out.push(x);
+    }
+    for id in g.edges.keys() {
+        let mut x = g.clone();
+        x.edges.remove(id);
+        out.push(x);
+    }
+    // A property on every element at once, then one by one.
+    let mut names: Vec<&String> = g
+        .nodes
+        .values()
+        .flat_map(|n| n.props.keys())
+        .chain(g.edges.values().flat_map(|e| e.props.keys()))
+        .filter(|k| *k != "uid")
+        .collect();
+    names.sort();
+    names.dedup();
+    for k in names {
+        let mut x = g.clone();
+        x.nodes.values_mut().for_each(|n| {
+            n.props.remove(k);
+        });
+        x.edges.values_mut().for_each(|e| {
+            e.props.remove(k);
+        });
+        out.push(x);
+        for id in g
+            .nodes
+            .keys()
+            .filter(|id| g.nodes[id].props.contains_key(k))
+        {
+            let mut x = g.clone();
+            x.nodes.get_mut(id).unwrap().props.remove(k);
+            out.push(x);
+        }
+        for id in g
+            .edges
+            .keys()
+            .filter(|id| g.edges[id].props.contains_key(k))
+        {
+            let mut x = g.clone();
+            x.edges.get_mut(id).unwrap().props.remove(k);
+            out.push(x);
+        }
+    }
+    for (id, n) in &g.nodes {
+        for l in &n.labels {
+            let mut x = g.clone();
+            x.nodes.get_mut(id).unwrap().labels.remove(l);
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The smallest graph and statement found that still fail; `fails` runs
+/// them, and is called at most `tries` times.
+pub(crate) fn shrink(
+    mut g: Graph,
+    mut s: Statement,
+    mut tries: usize,
+    fails: &mut dyn FnMut(&Graph, &Statement) -> bool,
+) -> (Graph, Statement) {
+    loop {
+        let mut progress = false;
+        'statement: loop {
+            for query in smaller(&s.query) {
+                if tries == 0 {
+                    return (g, s);
+                }
+                tries -= 1;
+                let x = Statement {
+                    query,
+                    risky: s.risky,
+                };
+                if fails(&g, &x) {
+                    s = x;
+                    progress = true;
+                    continue 'statement;
+                }
+            }
+            break;
+        }
+        'graph: loop {
+            for x in smaller_graphs(&g) {
+                if tries == 0 {
+                    return (g, s);
+                }
+                tries -= 1;
+                if fails(&x, &s) {
+                    g = x;
+                    progress = true;
+                    continue 'graph;
+                }
+            }
+            break;
+        }
+        if !progress {
+            return (g, s);
+        }
+    }
+}
