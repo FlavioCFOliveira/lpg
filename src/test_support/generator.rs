@@ -33,7 +33,7 @@ pub(crate) struct GenEdge {
 }
 
 /// Labels of generated graphs: plain, and holding the `:`, `;` and `\`
-/// that CSV and GraphML escape (rmp #54).
+/// that CSV and GraphML treat apart (rmp #54, #456).
 pub(crate) const LABELS: [&str; 4] = ["A", "B", "C:D", "E;F\\"];
 /// Edge types of generated graphs.
 pub(crate) const EDGE_TYPES_NAMED: [&str; 3] = ["R", "S:T", "U;V"];

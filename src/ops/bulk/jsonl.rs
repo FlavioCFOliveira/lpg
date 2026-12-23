@@ -8,7 +8,9 @@
 //! `{"type": "relationship", "id", "label", "properties", "start",
 //! "end"}`; `id` is a JSON string; `start` and `end` are `{"id",
 //! "labels"}`; `labels` and `properties` are left out when empty, as
-//! APOC does. Import reads only the `id` of `start` and `end`.
+//! APOC does. Import reads only the `id` of `start` and `end`; APOC also
+//! writes the `properties` of those nodes there. Any other key at one of
+//! these places makes the line invalid (22N05; rmp #457).
 //!
 //! **Values** (TS-26 table): a boolean, an integer, a finite float, a
 //! string and a list of BOOLEAN, INTEGER, FLOAT, STRING, a temporal
@@ -19,8 +21,9 @@
 //! an object that holds one key twice is invalid (22N05; rmp #452): the
 //! reader would keep the last value and lose the other. A JSON
 //! `null` property value is invalid (22004); an integer outside the `i64`
-//! range is invalid (22003); serde_json reads `-0` and integers of larger
-//! magnitude as floats, which import keeps (TS-26).
+//! range is invalid (22003), also where serde_json would read it as a
+//! rounded float ([`shape_of`]); `-0` is the float that serde_json reads
+//! (TS-26).
 //!
 //! The reader reads its file twice, nodes first, then edges (TS-26
 //! Records); each line is one `serde_json::from_slice` call. The memory of
@@ -96,6 +99,14 @@ pub(crate) fn to_json(v: &Value, c: &dyn Contents) -> Json {
     }
 }
 
+/// The error of an integer outside the `i64` range.
+fn wide() -> Error {
+    Error::new(
+        codes::C22003,
+        "numeric value out of range: a JSON integer outside the 64-bit range",
+    )
+}
+
 /// The value of the JSON form `j` (module documentation).
 ///
 /// # Errors
@@ -117,10 +128,7 @@ pub(crate) fn from_json(j: &Json) -> Result<Value, Error> {
             if let Some(i) = n.as_i64() {
                 Value::Int(i)
             } else if n.is_u64() {
-                return Err(Error::new(
-                    codes::C22003,
-                    "numeric value out of range: a JSON integer outside the 64-bit range",
-                ));
+                return Err(wide());
             } else {
                 Value::Float(n.as_f64().unwrap_or(f64::NAN))
             }
@@ -327,15 +335,55 @@ fn json_counts(text: &[u8]) -> (u64, u64) {
     (items, fields)
 }
 
-/// The fields of every object in `j`. Fewer than the text has
+/// The fields of every object in `j`, and whether it holds a float of
+/// magnitude 2^63 or more. The fields are fewer than the text has
 /// ([`json_counts`]) if an object of the text holds a key twice, as
-/// [`Map`] keeps the last one. serde_json bounds the depth of `j` to 128.
-fn fields_of(j: &Json) -> u64 {
+/// [`Map`] keeps the last one. Such a float may be an integer of the text
+/// ([`wide_integer`]). serde_json bounds the depth of `j` to 128.
+fn shape_of(j: &Json) -> (u64, bool) {
+    let sum = |(n, wide): (u64, bool), j: &Json| {
+        let (m, w) = shape_of(j);
+        (n + m, wide || w)
+    };
     match j {
-        Json::Array(a) => a.iter().map(fields_of).sum(),
-        Json::Object(m) => m.len() as u64 + m.values().map(fields_of).sum::<u64>(),
-        _ => 0,
+        Json::Array(a) => a.iter().fold((0, false), sum),
+        Json::Object(m) => m.values().fold((m.len() as u64, false), sum),
+        Json::Number(n) if n.is_f64() => {
+            let x = n.as_f64().unwrap_or(f64::INFINITY);
+            (0, x.abs() >= 9_223_372_036_854_775_808.0)
+        }
+        _ => (0, false),
     }
+}
+
+/// Whether the valid JSON `text` holds, outside strings, a number without
+/// fraction or exponent that serde_json does not read as an integer: one
+/// below -2^63 or above 2^64 - 1 (rmp #457).
+fn wide_integer(text: &[u8]) -> bool {
+    let number = |b: &u8| matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E');
+    let mut at = 0;
+    while let Some(&b) = text.get(at) {
+        match b {
+            b'"' => {
+                at += 1;
+                while text.get(at).is_some_and(|b| *b != b'"') {
+                    at += if text[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+            }
+            b'0'..=b'9' | b'-' => {
+                let len = text[at..].iter().take_while(|b| number(b)).count();
+                let n = std::str::from_utf8(&text[at..at + len]).unwrap_or("");
+                let integer = !n.contains(['.', 'e', 'E']);
+                if integer && n.parse::<i64>().is_err() && n.parse::<u64>().is_err() {
+                    return true;
+                }
+                at += len;
+            }
+            _ => at += 1,
+        }
+    }
+    false
 }
 
 /// The memory of the lists and records that the tagged objects of `j` hold
@@ -352,8 +400,8 @@ fn tagged_memory(j: &Json) -> u64 {
 }
 
 /// Calls `f` with each non-empty line of `r` and its object, or an
-/// invalid record for a line that is not a JSON object or holds an object
-/// with a repeated key (the reader of [`Input`] and of the `jsonl_read` fuzz
+/// invalid record for a line that is not a JSON object, holds an object
+/// with a repeated key or holds an integer that serde_json rounds (the reader of [`Input`] and of the `jsonl_read` fuzz
 /// target). A long line's memory is charged to `pool` as it is read, then
 /// before it is parsed ([`json_counts`]).
 pub(crate) fn each_line(
@@ -408,22 +456,22 @@ pub(crate) fn each_line(
         if long && let Ok(j) = &parsed {
             mem.need(memory + tagged_memory(j))?;
         }
-        let invalid = |why: &str| {
-            let reason = format!("input failed validation: {why}");
-            Err(Invalid::new(
-                name,
-                Pos::Line(n),
-                None,
-                codes::C22N05,
-                &reason,
-            ))
+        let invalid = |e: Error| {
+            Err(Invalid {
+                file: name.clone(),
+                pos: Pos::Line(n),
+                id: None,
+                error: Box::new(e),
+            })
         };
+        let shape = parsed.as_ref().map_or((0, false), shape_of);
         let item = match parsed {
-            Ok(j) if fields_of(&j) != fields => {
-                invalid("a line with a JSON object that holds one key twice")
-            }
+            Ok(Json::Object(_)) if shape.0 != fields => invalid(super::invalid_input(
+                "a line with a JSON object that holds one key twice",
+            )),
+            Ok(Json::Object(_)) if shape.1 && wide_integer(text) => invalid(wide()),
             Ok(Json::Object(m)) => Ok(m),
-            _ => invalid("a line that is not a JSON object"),
+            _ => invalid(super::invalid_input("a line that is not a JSON object")),
         };
         f(n, item)?;
     }
@@ -436,6 +484,19 @@ fn id_of(j: Option<&Json>) -> Option<String> {
         Json::String(s) => Some(s.clone()),
         Json::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+/// Fails with 22N05 if `m` holds a key that is not one of `keys` (rmp
+/// #457): its content would be lost.
+fn check_keys(m: &Map<String, Json>, keys: &[&str]) -> Result<(), Error> {
+    match m.keys().find(|k| !keys.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => {
+            // A key may be as long as its line.
+            let k: String = k.chars().take(64).collect();
+            Err(super::invalid_input(&format!("the unknown key {k:?}")))
+        }
     }
 }
 
@@ -461,6 +522,7 @@ pub(crate) fn node_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         id: id.clone(),
         error: Box::new(e),
     };
+    check_keys(m, &["type", "id", "labels", "properties"]).map_err(bad)?;
     let labels = match m.get("labels") {
         None => Vec::new(),
         Some(Json::Array(a)) => a
@@ -490,6 +552,13 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         id: id.clone(),
         error: Box::new(e),
     };
+    let keys = ["type", "id", "label", "properties", "start", "end"];
+    check_keys(m, &keys).map_err(bad)?;
+    for end in ["start", "end"] {
+        if let Some(Json::Object(o)) = m.get(end) {
+            check_keys(o, &["id", "labels", "properties"]).map_err(bad)?;
+        }
+    }
     let end = |k: &str| match m.get(k) {
         Some(Json::Object(o)) => id_of(o.get("id")),
         _ => None,

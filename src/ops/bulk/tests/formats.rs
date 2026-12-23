@@ -295,7 +295,9 @@ fn write_samples_for_the_external_checks() {
             };
             match (&t, v) {
                 (TypeName::List(Some(inner)), Value::List(items)) => {
-                    neo(inner) && items.iter().all(scalar)
+                    // A `string[]` field cannot hold its delimiter.
+                    let plain = |v: &Value| !matches!(v, Value::String(s) if s.contains(';'));
+                    neo(inner) && items.iter().all(|v| scalar(v) && plain(v))
                 }
                 _ => neo(&t) && scalar(v),
             }
@@ -303,6 +305,8 @@ fn write_samples_for_the_external_checks() {
     };
     for (i, n) in ns.iter_mut().enumerate() {
         keep(&mut n.props);
+        // Neo4j has no escape for a label that holds `;`.
+        n.labels.retain(|l| !l.contains(';'));
         // Lists of the generator's list kind vary in element type between
         // nodes, a mixed column; a uniform `long[]` column instead.
         n.props.retain(|(k, _)| k != "p13");
