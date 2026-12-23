@@ -421,7 +421,9 @@ impl TxCursor<'_> {
         }
         let more = bytes - self.held;
         let tx = &mut *self.tx;
-        if let Err(e) = tx.check_memory(more) {
+        // A refusal first writes the write set out; the cursor reads its own
+        // writes by key, so it stays where it is.
+        if let Err(e) = tx.make_room(more) {
             return Err(tx.fail(e));
         }
         // A refusal first merges read intervals, which only widens them

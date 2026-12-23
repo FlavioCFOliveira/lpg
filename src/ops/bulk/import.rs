@@ -352,13 +352,15 @@ impl MapWorkspace {
     /// # Errors
     ///
     /// 51N73 at the transaction's memory limit, 51N72 at the cap.
-    fn must_grow(&mut self, tx: &Transaction, bytes: u64) -> Result<(), Error> {
+    fn must_grow(&mut self, tx: &mut Transaction, bytes: u64) -> Result<(), Error> {
         let want = self
             .used
             .checked_add(bytes)
             .ok_or(StorageError::MemoryLimit { requested: bytes })?;
         let have = self.reserved();
         if want > have {
+            // The write set gives way first (rmp #455).
+            tx.make_room(want - have)?;
             self.reserve(tx, want - have)?;
         }
         self.used = want;
@@ -377,7 +379,7 @@ impl Drop for MapWorkspace {
 /// A [`MapWorkspace`] lent to its [`SpillMap`] with the transaction.
 struct MapBudget<'w, 't> {
     ws: &'w mut MapWorkspace,
-    tx: &'t Transaction,
+    tx: &'t mut Transaction,
 }
 
 impl Budget for MapBudget<'_, '_> {
@@ -446,7 +448,7 @@ impl ImportMap {
     ///
     /// 51N72, 51N73 for memory the map cannot work without; 50N00 when a
     /// spill file cannot be written or read (ENOSPC included).
-    fn insert(&mut self, key: &[u8], value: &[u8], tx: &Transaction) -> Result<(), Error> {
+    fn insert(&mut self, key: &[u8], value: &[u8], tx: &mut Transaction) -> Result<(), Error> {
         if key.len() > RUN_KEY {
             if !self.long.contains_key(key) {
                 self.ws
@@ -507,7 +509,7 @@ impl State_<'_, '_> {
         Ok(false)
     }
 
-    fn take_unique(&mut self, keys: &[(u64, Vec<u8>)], tx: &Transaction) -> Result<(), Error> {
+    fn take_unique(&mut self, keys: &[(u64, Vec<u8>)], tx: &mut Transaction) -> Result<(), Error> {
         for (_, k) in keys {
             self.unique.insert(crate::index::prefix_of(k), &[], tx)?;
         }
@@ -562,7 +564,7 @@ pub(crate) fn transactional(
             Err(inv) => return st.invalid(inv),
         };
         let key = n.id.as_ref().map(|id| super::fast::id_key(&n.space, id));
-        let fail = |st: &mut State_<'_, '_>, tx: &Transaction, e: Error| -> Result<(), Error> {
+        let fail = |st: &mut State_<'_, '_>, tx: &mut Transaction, e: Error| -> Result<(), Error> {
             if let Some(k) = &key
                 && !st.map.contains(k)?
                 && !st.skipped.contains(k)?
