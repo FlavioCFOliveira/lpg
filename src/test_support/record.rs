@@ -34,6 +34,7 @@ use crate::query::binder::SessionCtx;
 use crate::query::exec::{Counters, Params};
 use crate::storage::graph::{decode_edge, element_of};
 use crate::tx::Transaction;
+use crate::types::spatial::{Point, Srid};
 use crate::types::{Value, lexical, record, temporal};
 
 /// The most nodes, and the most edges, of a graph that is written.
@@ -324,7 +325,8 @@ impl Recording {
 }
 
 /// Runs the statements of the file `LPG_STATEMENTS`, one JSON object
-/// `{"setup": [text, …], "text": text, "params": {name: {"float": text}}}`
+/// `{"setup": [text, …], "text": text, "params": {name: value}}`, a value
+/// `{"float": text}` or `{"point": [srid, [text, …]]}`,
 /// per line, the first and the last optional, each in an empty graph
 /// after its set-up, so that they are recorded: how the script records the
 /// expressions of its grid.
@@ -344,12 +346,20 @@ fn record_the_statements_of_a_file() {
             let mut c = run(s.as_str().unwrap(), &mut tx, &session, &Params::new()).unwrap();
             collect(&mut c, &mut tx).unwrap();
         }
-        let float = |v: &Json| lexical::parse_float(v["float"].as_str()?).map(Value::Float);
+        let float = |v: &Json| lexical::parse_float(v.as_str()?);
+        let value = |v: &Json| -> Option<Value> {
+            let Some(p) = v.get("point") else {
+                return float(&v["float"]).map(Value::Float);
+            };
+            let srid = Srid::from_code(u32::try_from(p[0].as_u64()?).ok()?)?;
+            let coords: Option<Vec<f64>> = p[1].as_array()?.iter().map(float).collect();
+            Point::new(srid, &coords?).map(|p| Value::Point(p.into()))
+        };
         let params: Params = case["params"]
             .as_object()
             .into_iter()
             .flatten()
-            .map(|(k, v)| (k.clone(), float(v).expect("a float")))
+            .map(|(k, v)| (k.clone(), value(v).expect("a float or a point")))
             .collect();
         let text = case["text"].as_str().expect("a text");
         if let Ok(mut c) = run(text, &mut tx, &session, &params) {

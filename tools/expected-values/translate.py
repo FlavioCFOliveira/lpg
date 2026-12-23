@@ -101,6 +101,8 @@ def cypher(text):
                 ts[i:n + 1] = [["word", f], ["op", "("], ["text", after], ["op", ")"]]
             elif up == "RECORD" and after == "{":
                 ts[i] = ["space", " "]
+            elif up == "PATH" and after == "[":
+                raise NoForm("a path constructor")
             elif up in ("LIST", "ARRAY") and after == "[":
                 ts[i] = ["space", " "]
             elif up == "VALUE" and after == "{":
@@ -144,8 +146,9 @@ def cypher(text):
                 p = "".join(t[1] for t in ts[n + 1:j]).strip()
                 if not re.fullmatch(r"\w+", p):
                     raise NoForm("ELEMENTS of an expression")
-                ts[i:j + 1] = [["done", f"[i IN range(0, 2 * length({p})) | CASE i % 2 WHEN 0 "
-                                        f"THEN nodes({p})[i / 2] ELSE relationships({p})[i / 2] END]"]]
+                ts[i:j + 1] = [["done", f"CASE WHEN {p} IS NULL THEN NULL ELSE "
+                                        f"[i IN range(0, 2 * length({p})) | CASE i % 2 WHEN 0 "
+                                        f"THEN nodes({p})[i / 2] ELSE relationships({p})[i / 2] END] END"]]
             elif low in OPERATORS and after == "(":
                 j = _close(ts, n)
                 comma = _comma(ts, n, j)

@@ -20,6 +20,10 @@ NAN = {"nan": "NaN", "inf": "Infinity", "ninf": "-Infinity"}
 NUMBERS = ["0", "1", "-1", "2", "3", "7", "-7", "10", MAX, f"-{MAX}", f"(-{MAX} - 1)",
            "9007199254740993", "0e0", "-0e0", "1e0", "1.5e0", "-2.5e0", "3e0", "0.1e0", "1e308", "5e-324",
            "9.007199254740992e15", "9.223372036854775807e18", "$nan", "$inf", "$ninf"]
+POINTS = {"pa": [7203, ["1.0", "2.0"]], "pb": [7203, ["1.0", "3.0"]], "pc": [7203, ["2.0", "1.0"]],
+          "pz": [7203, ["-0.0", "0.0"]], "p3": [9157, ["1.0", "2.0", "3.0"]], "pg": [4326, ["1.0", "2.0"]],
+          "ph": [4979, ["1.0", "2.0", "3.0"]]}
+PARAMS = {**{k: {"float": v} for k, v in NAN.items()}, **{k: {"point": v} for k, v in POINTS.items()}}
 TEMPORAL = ["DATE '2020-02-29'", "DATE '2020-03-01'", "TIME '10:00'", "TIME '10:00:00.000000001'",
             "TIME '10:00+01:00'", "TIME '09:00Z'", "TIME '23:59:59.999999999-18:00'",
             "DATETIME '2020-02-29T10:00'", "DATETIME '2020-02-29T00:00'",
@@ -48,13 +52,45 @@ def cases(stated):
             yield from one(f"{a} {op} {b}")
     every = NUMBERS[:1] + ["1", "1e0", "2", "0.5e0", "-0e0", "$nan", "$inf", "9007199254740993",
                            "9.007199254740992e15"] + TEMPORAL + DURATIONS + OTHER
-    for a, b in itertools.product(every, every):
+    points = [f"${p}" for p in POINTS] + ["[$pa]", "[$pb]", "{a: $pa}"]
+    for a, b in itertools.chain(itertools.product(every, every), itertools.product(points, points),
+                                itertools.product(points, ["1", "'a'", "[1]", "NULL", "$nan"])):
         yield {"text": f"LET a = {a}, b = {b} RETURN a = b AS eq, a <> b AS ne, a < b AS lt, a <= b AS le, "
                        "a > b AS gt, a >= b AS ge"}
         yield {"text": f"FOR x IN [{a}, {b}] RETURN x ORDER BY x"}
         yield {"text": f"FOR x IN [{a}, {b}] RETURN DISTINCT x AS x"}
         yield {"text": f"FOR x IN [{a}, {b}] RETURN min(x) AS lo, max(x) AS hi, count(x) AS n, "
                        "count(DISTINCT x) AS d"}
+    for a in points:
+        for form in ("{} IS NULL", "SIZE({})", "ABS({})", "{} + 1", "{} || 'z'", "NULLIF({}, $pa)", "[{}, {}]",
+                     "{}.x", "{}.y", "{}.z", "{}.longitude", "{}.latitude", "{}.height", "{}.srid", "{}.crs",
+                     "{}.foo"):
+            yield from one(form.format(*[a] * form.count("{}")))
+        for f in ("sum", "avg", "min", "max", "collect_list"):
+            yield {"text": f"FOR x IN [{a}, $pa, NULL] RETURN {f}(x) AS r"}
+    setup = ["INSERT (:A {k: 1})-[:R {k: 1}]->(:A {k: 2})-[:R {k: 2}]->(:A {k: 3})"]
+    graph = ["n", "m", "e", "f", "p", "q", "[n]", "[m]", "[p]", "{a: n}"]
+    for a, b in itertools.chain(itertools.product(graph, graph), itertools.product(graph, ["1", "'a'", "NULL"])):
+        yield {"text": f"MATCH p = (n)-[e]->(m)-[f]->() MATCH q = (n)-[e]->(m) LET a = {a}, b = {b} RETURN a = b "
+                       "AS eq, a <> b AS ne, a < b AS lt, a <= b AS le, a > b AS gt, a >= b AS ge", "setup": setup}
+        yield {"text": f"MATCH p = (n)-[e]->(m)-[f]->() MATCH q = (n)-[e]->(m) FOR x IN [{a}, {b}] RETURN DISTINCT "
+                       "x AS x", "setup": setup}
+        yield {"text": f"MATCH p = (n)-[e]->(m)-[f]->() MATCH q = (n)-[e]->(m) FOR x IN [{a}, {b}] RETURN x "
+                       "ORDER BY x", "setup": setup}
+    match = "MATCH p = (n)-[e]->(m)-[f]->(o) MATCH q = (n)-[e]->(m) MATCH r = (m)-[f]->(o) "
+    for a in ["n", "e", "p", "q", "[n]", "NULL"]:
+        for form in ("PATH_LENGTH({})", "ELEMENTS({})", "SIZE(ELEMENTS({}))", "CARDINALITY({})", "SIZE({})", "{}.k",
+                     "{}.nothing", "{} IS NULL", "{} IS NOT NULL", "{} IS LABELED A", "{} IS LABELED B", "{} + 1",
+                     "{} || {}", "ABS({})", "UPPER({})", "CAST({} AS STRING)", "NULLIF({}, n)", "COALESCE(NULL, {})",
+                     "PROPERTY_EXISTS({}, k)", "PROPERTY_EXISTS({}, z)", "{} IS DIRECTED", "n IS SOURCE OF {}",
+                     "m IS SOURCE OF {}", "m IS DESTINATION OF {}", "SAME({}, n)", "ALL_DIFFERENT({}, n)"):
+            yield {"text": match + f"RETURN {form.format(*[a] * form.count('{}'))} AS x", "setup": setup}
+        for f in ("count", "min", "max", "sum", "avg", "collect_list"):
+            yield {"text": match + f"FOR x IN [{a}, {a}, NULL] RETURN {f}(x) AS r", "setup": setup}
+    for a, b in itertools.product("pqr", "pqr"):
+        yield {"text": match + f"RETURN {a} || {b} AS x", "setup": setup}
+    for items in ("n", "n, e, m", "m, e, n", "n, e, m, f, o", "m, f, o", "n, f, m", "n, e", "e", "n, e, NULL"):
+        yield {"text": match + f"RETURN PATH [{items}] AS x", "setup": setup}
     truth = ["TRUE", "FALSE", "NULL"]
     for a, b in itertools.product(truth, truth):
         yield from one(f"{a} AND {b}")
@@ -186,7 +222,7 @@ def main():
             if c["text"] in seen:
                 continue
             seen.add(c["text"])
-            used = {k: {"float": v} for k, v in NAN.items() if f"${k}" in c["text"]}
+            used = {k: v for k, v in PARAMS.items() if f"${k}" in c["text"]}
             out.write(json.dumps({**c, **({"params": used} if used else {})}) + "\n")
             n += 1
     print(n, "statements,", len(stated), "stated texts")

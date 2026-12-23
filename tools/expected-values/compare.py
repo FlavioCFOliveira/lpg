@@ -9,7 +9,9 @@ ran on in lpg, in a transaction that is rolled back; columns, types, values,
 row order, counters, the graph after a write and the condition of an error
 are compared. DIR receives `differences.jsonl`, one line per statement that
 does not agree, and `summary.tsv`. The server is emptied: never point it at
-one that holds data.
+one that holds data. With `--restart`, publish its port on 127.0.0.1: a
+container that restarts may get another address, and its old one another
+server.
 """
 
 import argparse
@@ -24,6 +26,7 @@ import sys
 import time
 
 import bolt
+import trails
 import translate
 
 NANOS = 10**9
@@ -496,13 +499,25 @@ def normal_counter(c):
 FIELDS = ("text", "test", "error", "message", "neo4j_error", "neo4j_message")
 
 
-def recorded(reasons, kind, d):
+def null_in_lpg(d):
+    """Whether every value that differs is NULL in lpg."""
+    a, b = d.get("lpg") or [], d.get("neo4j") or []
+    return len(a) == len(b) < 20 and all(x is None or x == y for r, s in zip(a, b) for x, y in zip(r, s))
+
+
+CHECKS = {
+    "closed trails": lambda d, case, state: trails.closed_are_right(case["text"], state, case["rows"]),
+    "null in lpg": lambda d, case, state: null_in_lpg(d),
+}
+
+
+def recorded(reasons, kind, d, case, state):
     """The recorded reason of a difference: the first whose expressions all
-    match."""
+    match and whose check, if it names one, finds lpg's answer right."""
     for r in reasons:
         if re.fullmatch(r["class"], kind) and all(
             re.search(r[f], str(d.get(f) or "")) for f in FIELDS if f in r
-        ):
+        ) and ("check" not in r or CHECKS[r["check"]](d, case, state)):
             return r["id"]
     return None
 
@@ -601,7 +616,7 @@ def main():
                     d = {**said, **d}
                     found, why_not = kind, None
                     if kind not in ("agrees", "no equivalent", "both refuse"):
-                        why_not = recorded(reasons, kind, d)
+                        why_not = recorded(reasons, kind, d, c, states[n])
                         kind = "recorded reason" if why_not else kind
                     slow[module] += time.monotonic() - began > 10
                     done[k] = kind
