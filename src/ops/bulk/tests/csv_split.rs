@@ -1,21 +1,23 @@
-//! The parallel CSV reader reads every input exactly as the serial reader
-//! does (rmp #216): the same header outcome, the same records, fields,
-//! invalid records and line numbers, in the same order, whatever the
-//! quotes, line breaks, empty lines and byte order marks of the input.
+//! The parallel CSV reader reads every input exactly as one pass over the
+//! whole of it (rmp #216): the same header outcome, the same records,
+//! fields, invalid records and line numbers, in the same order, whatever
+//! the quotes, line breaks, empty lines and byte order marks of the input.
+//! That pass reads the records and fields that the `csv` crate reads, and
+//! refuses the quotes that the crate takes as they come (rmp #459).
 
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
-use super::super::csv::{read_file_for_tests, read_parallel_for_tests};
+use super::super::csv::{Values, read_parallel_for_tests, read_whole_for_tests};
 use super::*;
 
 /// What a reader gave: each record's line and fields, or its invalid
 /// record's text, then its outcome.
-type Read = (Vec<(u64, Result<Vec<String>, String>)>, Result<(), String>);
+type Read = (Vec<(u64, Result<Values, String>)>, Result<(), String>);
 
-fn serial(data: &[u8]) -> Read {
+fn whole(data: &[u8]) -> Read {
     let mut out = Vec::new();
-    let r = read_file_for_tests(data, &mut |line, item| out.push((line, item)));
+    let r = read_whole_for_tests(data, &mut |line, item| out.push((line, item)));
     (out, r.map_err(|e| e.to_string()))
 }
 
@@ -23,6 +25,45 @@ fn parallel(e: &Engine, data: &[u8], workers: usize) -> Read {
     let mut out = Vec::new();
     let r = read_parallel_for_tests(e, data, workers, &mut |line, item| out.push((line, item)));
     (out, r.map_err(|e| e.to_string()))
+}
+
+/// Compares `read` with the records of the `csv` crate: the same number of
+/// them, on the lines where their text starts, with the same fields where
+/// neither the field count nor the text is invalid.
+fn assert_as_the_csv_crate(data: &[u8], read: &Read) {
+    let mut rd = ::csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(data);
+    let mut records = rd.byte_records().map(Result::unwrap);
+    let what = String::from_utf8_lossy(data);
+    let Some(header) = records.next() else {
+        assert!(read.0.is_empty() && read.1.is_err(), "{what:?}");
+        return;
+    };
+    if read.0.is_empty() && read.1.is_err() {
+        // A malformed header.
+        return;
+    }
+    let records: Vec<::csv::ByteRecord> = records.collect();
+    assert_eq!(records.len(), read.0.len(), "{what:?}");
+    for (want, (line, got)) in records.iter().zip(&read.0) {
+        // The crate counts the empty lines before a record as part of it.
+        let at = want.position().unwrap().byte() as usize;
+        let empty = data[at..].iter().take_while(|b| matches!(b, b'\n' | b'\r'));
+        let before = &data[..at + empty.count()];
+        let breaks = before.iter().filter(|b| **b == b'\n').count() as u64;
+        assert_eq!(*line, breaks + 1, "{what:?}");
+        let utf8 = want.iter().all(|f| std::str::from_utf8(f).is_ok());
+        match got {
+            Ok(values) => {
+                let got = values.iter().map(|v| v.as_deref().unwrap_or("").as_bytes());
+                assert!(got.eq(want.iter()), "{what:?}: {values:?}");
+            }
+            Err(why) if why.contains("quote") => {}
+            Err(_) => assert!(want.len() != header.len() || !utf8, "{what:?}"),
+        }
+    }
 }
 
 /// Random CSV-like bytes over the characters that decide where records and
@@ -56,7 +97,7 @@ fn random_input(rng: &mut ChaCha8Rng) -> Vec<u8> {
 }
 
 #[test]
-fn the_parallel_reader_reads_as_the_serial_reader() {
+fn the_parallel_reader_reads_as_one_pass_over_the_input() {
     let (_d, e) = crate::tx::tests::db_with_cap(64 << 20);
     let mut rng = ChaCha8Rng::seed_from_u64(216);
     let fixed: [&[u8]; 12] = [
@@ -88,7 +129,8 @@ fn the_parallel_reader_reads_as_the_serial_reader() {
         inputs.push(v);
     }
     for (i, data) in inputs.iter().enumerate() {
-        let want = serial(data);
+        let want = whole(data);
+        assert_as_the_csv_crate(data, &want);
         for workers in [1, 2, 5] {
             assert_eq!(
                 parallel(&e, data, workers),
@@ -109,7 +151,40 @@ fn a_small_cap_reads_the_chunks_on_one_thread() {
     for j in 0..300u32 {
         v.extend_from_slice(format!("{j},\"x\ny\",{j}\n").as_bytes());
     }
-    let want = serial(&v);
+    let want = whole(&v);
     assert!(want.0.len() == 300 && want.1.is_ok());
     assert_eq!(parallel(&e, &v, 4), want);
+}
+
+/// Quotes and empty fields, one record each: what the reader says of them.
+#[test]
+fn quotes_and_empty_fields_are_told_apart() {
+    let read = |record: &str| {
+        let (records, end) = whole(format!("a,b\n{record}").as_bytes());
+        let item = records.into_iter().next().unwrap().1;
+        (item, end.is_ok())
+    };
+    let text = |s: &str| Some(s.to_owned());
+    for (record, want) in [
+        ("\"\",", vec![text(""), None]),
+        (",\"\"", vec![None, text("")]),
+        (",", vec![None, None]),
+        ("\"\"\"\",\"a\"\"b\"\n", vec![text("\""), text("a\"b")]),
+        ("\"x\ny\",\"\r\n\"", vec![text("x\ny"), text("\r\n")]),
+        ("x\"y\",\t\"\"", vec![text("x\"y\""), text("\t\"\"")]),
+    ] {
+        assert_eq!(read(record), (Ok(want), true), "{record:?}");
+    }
+    for (record, ends) in [
+        ("\"x\"y,z", true),
+        ("\"\"y,z", true),
+        ("z,\"x\"\"\" \n", true),
+        ("z,\"x", false),
+        ("z,\"", false),
+        ("z,\"x\"\"", false),
+    ] {
+        let (item, end) = read(record);
+        assert!(item.unwrap_err().contains("quote"), "{record:?}");
+        assert_eq!(end, ends, "{record:?}");
+    }
 }

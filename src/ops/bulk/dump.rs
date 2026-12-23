@@ -246,14 +246,18 @@ impl<'a> Cursor<'a> {
 
     fn varint(&mut self) -> Option<u64> {
         let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
+        for shift in (0..63).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7F) << shift;
             if b < 0x80 {
                 return Some(v);
             }
         }
-        None
+        // The tenth byte holds the highest bit alone: any other bit would be
+        // lost, and the identifier would be that of another element (rmp
+        // #459).
+        let b = self.byte()?;
+        (b <= 1).then(|| v | u64::from(b) << 63)
     }
 
     fn bytes(&mut self) -> Option<&'a [u8]> {
@@ -519,7 +523,8 @@ fn read_block(
 
 /// Reads and checks the whole dump in `file` (`name` for the report):
 /// header, every block's length and CRC-32C, the block order, the trailer
-/// and its counts, and that nothing follows it. Returns the dump with its
+/// and its counts, that nothing follows it, and that the catalog names each
+/// token once and fits the scope. Returns the dump with its
 /// catalog and definitions. Nothing is written before this succeeds, so a
 /// damaged dump adds nothing (rmp #57 acceptance). `check` runs before each
 /// block, here and when the dump's graphs are read, and ends the read when
@@ -585,6 +590,18 @@ pub(crate) fn verify<'f>(
                 keep(DumpCatalog::memory(&b.payload).ok_or_else(|| damaged("catalog"))?)?;
                 let c: DumpCatalog =
                     DumpCatalog::decode(&b.payload).ok_or_else(|| damaged("catalog"))?;
+                // Of two tokens of one identifier or name, the elements would
+                // keep one (rmp #459).
+                let ids: HashSet<u64> = c.tokens.iter().map(|t| t.0).collect();
+                let names: HashSet<(TokenKind, &str)> =
+                    c.tokens.iter().map(|(_, k, n)| (*k, n.as_str())).collect();
+                if ids.len() != c.tokens.len() || names.len() != c.tokens.len() {
+                    return Err(damaged("a token defined twice"));
+                }
+                drop(names);
+                if scope == Scope::Graph && !c.objects.is_empty() {
+                    return Err(damaged("a catalog object in the dump of a graph"));
+                }
                 graphs = match scope {
                     Scope::Graph => HashSet::from([0]),
                     Scope::Database => c
@@ -824,12 +841,6 @@ impl Dump<'_> {
     /// 22N05; 51N72 when the memory cap cannot hold the paths.
     pub(crate) fn check_catalog(&self) -> Result<Placement<'_>, Error> {
         let c = &self.catalog;
-        let names: HashSet<(TokenKind, &str)> =
-            c.tokens.iter().map(|(_, k, n)| (*k, n.as_str())).collect();
-        if self.tokens.len() != c.tokens.len() || names.len() != c.tokens.len() {
-            return Err(damaged("a token defined twice"));
-        }
-        drop(names);
         let objects: HashMap<u64, &DumpObject> = c.objects.iter().map(|o| (o.id, o)).collect();
         if objects.len() != c.objects.len() || objects.contains_key(&ROOT) {
             return Err(damaged("an object identifier used twice"));

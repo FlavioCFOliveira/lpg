@@ -2854,3 +2854,406 @@ fn a_graphml_key_is_for_the_elements_it_names() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// rmp #459: files that lose data. The CSV cases were measured with
+// `neo4j-admin database import` 2026.09.0, multi-line fields aside.
+
+/// Asserts that an import of `text`, with either option for invalid
+/// records, fails with 22N05 and a reason that holds each of `names`, and
+/// stores nothing. Returns the report's lines with skip.
+fn file_refused(format: Format, text: &[u8], names: &[&str]) -> Vec<serde_json::Value> {
+    let what = String::from_utf8_lossy(text);
+    let mut report = Vec::new();
+    for mode in MODES {
+        for option in [OnInvalid::Abort, OnInvalid::Skip] {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            let mut req = write_input(&dir, format, text, mode);
+            req.on_invalid = option;
+            let err = import(&e, &req).expect_err(&what);
+            assert_eq!(err.code(), "22N05", "{what} {mode:?}: {err}");
+            assert_eq!(size(&e), (0, 0), "{what} {mode:?}");
+            report = report_lines(&dir, "r");
+            if option == OnInvalid::Skip || report.is_empty() {
+                for name in names {
+                    assert!(err.to_string().contains(name), "{what} {mode:?}: {err}");
+                }
+            }
+        }
+    }
+    report
+}
+
+/// A quote that is not closed ends the import at its record, whichever
+/// option is set: the records after it are inside the field.
+#[test]
+fn a_csv_quote_that_is_not_closed_is_refused() {
+    for (text, line) in [
+        (":ID,s\n1,\"abc\n2,def\n3,ghi\n", 2),
+        (":ID,s\n1,a\n\n2,\"b\n3,c\n", 4),
+        (":ID,s\r\n1,a\r\n2,\"b\r\n", 3),
+        (":ID,s\n1,\"abc", 2),
+        (":ID,s\n1,\"", 2),
+        (":ID,s\n1,\"a\"\"\n", 2),
+    ] {
+        refused_at(Format::Csv, text, "22N05", line);
+        let names = [&*format!("line {line} "), "\"in\"", "quote"];
+        let report = file_refused(Format::Csv, text.as_bytes(), &names);
+        assert_eq!(report.len(), 1, "{text}");
+        assert_eq!(report[0]["record"], line, "{text}");
+    }
+}
+
+/// Text after a closing quote makes its record invalid; a quote inside an
+/// unquoted field is text, and a quoted field may hold line breaks.
+#[test]
+fn csv_text_after_a_closing_quote_is_an_invalid_record() {
+    for bad in ["\"abc\"def", "\"abc\" ", "\"abc\"\"\" ", "\"\"x"] {
+        refused_at(Format::Csv, &format!(":ID,s\n1,a\n2,{bad}\n"), "22N05", 3);
+        refused_at(Format::Csv, &format!(":ID,s,t\n1,{bad},x\n"), "22N05", 2);
+    }
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let text = ":ID,s\n1,a\n2,\"b\"c\n3,d\n";
+    let mut req = write_input(&dir, Format::Csv, text.as_bytes(), ImportMode::FastLoad);
+    req.on_invalid = OnInvalid::Skip;
+    let s = import(&e, &req).unwrap();
+    assert_eq!((s.nodes, s.invalid), (2, 1));
+    let text = ":ID,uid:int,s\n\
+                1,1, \"abc\"\n2,2,ab\"c\"d\n3,3,\"\"\"abc\"\"\"\n4,4,\"a\r\nb\"\n5,5,\"x\"";
+    imports(Format::Csv, text, |e, what| {
+        let want = [" \"abc\"", "ab\"c\"d", "\"abc\"", "a\r\nb", "x"];
+        let got = content(e, DEFAULT_GRAPH_ID).nodes;
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (n, want) in got.iter().zip(want) {
+            assert_eq!(n.2[0], ("s".to_owned(), Value::string(want)), "{what}");
+        }
+    });
+}
+
+/// `""` is an empty string in a column of strings and an absent value in
+/// any other; an empty field without quotes is always absent.
+#[test]
+fn a_quoted_empty_csv_field_is_an_empty_string() {
+    let text = ":ID,uid:int,s:string,t\n1,1,\"\",\"\"\n2,2,,\n3,3,\"\",x\n";
+    imports(Format::Csv, text, |e, what| {
+        let got = content(e, DEFAULT_GRAPH_ID).nodes;
+        let props = |i: usize| -> Vec<(&str, &Value)> {
+            let p = got[i].2.iter().filter(|(k, _)| k != "uid");
+            p.map(|(k, v)| (&**k, v)).collect()
+        };
+        let empty = Value::string("");
+        assert_eq!(props(0), [("s", &empty), ("t", &empty)], "{what}");
+        assert_eq!(props(1), [], "{what}");
+        assert_eq!(
+            props(2),
+            [("s", &empty), ("t", &Value::string("x"))],
+            "{what}"
+        );
+    });
+    let types = [
+        "long",
+        "double",
+        "boolean",
+        "date",
+        "localtime",
+        "time",
+        "localdatetime",
+        "datetime",
+        "point",
+        "string[]",
+        "long[]",
+        "lpg:LIST<STRING>",
+        "lpg:STRING",
+        "lpg:annotated",
+    ];
+    for t in types {
+        imports(
+            Format::Csv,
+            &format!(":ID,uid:int,v:{t}\n1,1,\"\"\n"),
+            |e, what| {
+                assert_eq!(content(e, DEFAULT_GRAPH_ID).nodes[0].2.len(), 1, "{what}");
+            },
+        );
+    }
+    imports(Format::Csv, ":ID,uid:int,:LABEL\n1,1,\"\"\n", |e, what| {
+        assert!(content(e, DEFAULT_GRAPH_ID).nodes[0].1.is_empty(), "{what}");
+    });
+    // An identifier is a string too: the named one is stored.
+    imports(Format::Csv, "k:ID,uid:int\n\"\",1\n,2\n", |e, what| {
+        let got = content(e, DEFAULT_GRAPH_ID).nodes;
+        assert_eq!(got[0].2[0], ("k".to_owned(), Value::string("")), "{what}");
+        assert_eq!(got[1].2.len(), 1, "{what}");
+    });
+}
+
+/// `""` names the node whose identifier it is; an edge field without an
+/// identifier names none.
+#[test]
+fn an_empty_csv_identifier_names_a_node_only_in_quotes() {
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        std::fs::write(dir.join("n"), ":ID,uid:int\n\"\",1\n2,2\n").unwrap();
+        let edges = ":START_ID,:END_ID,:TYPE,eid:int\n\"\",2,R,1\n,2,R,2\n2,,R,3\n2,2,\"\",4\n";
+        std::fs::write(dir.join("e"), edges).unwrap();
+        let mut req = ImportRequest::csv(
+            "/public/lpg",
+            &dir,
+            vec![InputFile::new("n")],
+            vec![InputFile::new("e")],
+            "r",
+        );
+        req.mode = mode;
+        req.on_invalid = OnInvalid::Skip;
+        let s = import(&e, &req).unwrap();
+        assert_eq!((s.nodes, s.edges, s.invalid), (2, 1, 3), "{mode:?}");
+        let c = content(&e, DEFAULT_GRAPH_ID);
+        assert_eq!((c.edges[0].0, c.edges[0].1, c.edges[0].2), (1, 1, 2));
+        let lines: Vec<_> = report_lines(&dir, "r")
+            .iter()
+            .map(|l| l["record"].clone())
+            .collect();
+        assert_eq!(lines, [3, 4, 5], "{mode:?}");
+    }
+}
+
+/// An option of a header field that lpg does not read fails the import; the
+/// options of a point are read.
+#[test]
+fn an_unknown_csv_header_option_is_refused() {
+    for field in [
+        "k:ID{id-type:long}",
+        ":ID,v:long{nope=1}",
+        ":ID,v:long{nope:1}",
+        ":ID,v{x:y}",
+        ":ID,v:IGNORE{x:y}",
+        ":ID,:LABEL{x:y}",
+        ":ID,v:datetime{timezone:Europe/Stockholm}",
+        ":ID,p:point{sridd:7203}",
+        ":ID,p:point{srid}",
+        ":ID,p:point{}",
+        ":ID,\"p:point{srid:7203,srid:4326}\"",
+        ":ID,\"p:point{srid:7203,}\"",
+        // The quotes of a header field are those of any other.
+        ":ID,\"v",
+        ":ID,\"v\"x",
+    ] {
+        let report = file_refused(Format::Csv, field.as_bytes(), &["line 1 ", "\"in\""]);
+        assert!(report.is_empty(), "{field}");
+        let rows = format!("{field}\n1,\n");
+        file_refused(Format::Csv, rows.as_bytes(), &["line 1 ", "\"in\""]);
+    }
+    for (option, value, want) in [
+        ("{srid:7203}", "{x:1,y:2}", "{srid: 7203, x: 1.0, y: 2.0}"),
+        ("{SRID: 7203}", "{x:1,y:2}", "{srid: 7203, x: 1.0, y: 2.0}"),
+        (
+            "{crs:'WGS-84'}",
+            "{x:1,y:2}",
+            "{srid: 4326, x: 1.0, y: 2.0}",
+        ),
+        ("{x:5}", "{y:2}", "{srid: 7203, x: 5.0, y: 2.0}"),
+    ] {
+        let text = format!(":ID,uid:int,p:point{option}\n1,1,\"{value}\"\n");
+        imports(Format::Csv, &text, |e, what| {
+            let got = &content(e, DEFAULT_GRAPH_ID).nodes[0].2[0].1;
+            assert_eq!(crate::types::lexical::lexical(got), want, "{what}");
+        });
+    }
+}
+
+/// The labels in the attribute that APOC writes beside the data are read,
+/// whether or not the data is there.
+#[test]
+fn the_labels_attribute_of_a_graphml_node_is_read() {
+    const KEYS: &str = r#"<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+        <key id="labels" for="node" attr.name="labels"/>
+        <key id="uid" for="node" attr.name="uid" attr.type="long"/><graph>"#;
+    let data = |l: &str| format!("<data key=\"labels\">{l}</data>");
+    let cases: [(&str, String, &[&str]); 5] = [
+        (" labels=\":A:B\"", String::new(), &["A", "B"]),
+        (" labels=\"A\"", String::new(), &["A"]),
+        (" labels=\":A:B\"", data(":A:B"), &["A", "B"]),
+        (" labels=\":A\"", data(":B"), &["A", "B"]),
+        (" labels=\"\"", String::new(), &[]),
+    ];
+    for (attribute, data, want) in cases {
+        let node = format!("<node id=\"1\"{attribute}><data key=\"uid\">1</data>{data}</node>");
+        let text = format!("{KEYS}{node}</graph></graphml>");
+        imports(Format::GraphMl, &text, |e, what| {
+            assert_eq!(content(e, DEFAULT_GRAPH_ID).nodes[0].1, want, "{what}");
+        });
+        // The attribute is the node's own: the default stays out.
+        let default = "attr.name=\"labels\"><default>:D</default></key>";
+        let text = text.replacen("attr.name=\"labels\"/>", default, 1);
+        let want: &[&str] = if want.is_empty() { &["D"] } else { want };
+        imports(Format::GraphMl, &text, |e, what| {
+            assert_eq!(content(e, DEFAULT_GRAPH_ID).nodes[0].1, want, "{what}");
+        });
+    }
+}
+
+/// A document whose root is not a `graphml` element of the GraphML
+/// namespace, or of none, holds no graph that lpg reads.
+#[test]
+fn a_document_that_is_not_graphml_is_refused() {
+    let good = graphml("", "<node id=\"2\"/>");
+    let ns = "http://graphml.graphdrawing.org/xmlns";
+    let prefixed = good
+        .replace("</", "</g:")
+        .replace("<", "<g:")
+        .replace("<g:/", "</");
+    for text in [
+        good.replacen(ns, &format!("{ns}/graphml"), 1),
+        good.replacen(ns, "urn:other", 1),
+        prefixed.replacen("xmlns=", "xmlns:h=", 1),
+        "<html><graph><node id=\"1\"/></graph></html>".to_owned(),
+        "<!-- nothing -->".to_owned(),
+        String::new(),
+    ] {
+        let report = file_refused(Format::GraphMl, text.as_bytes(), &["\"in\"", "root"]);
+        assert!(report.is_empty(), "{text}");
+    }
+    let declared = format!("<?xml version=\"1.0\"?><!-- c -->{good}");
+    for text in [&declared, &prefixed.replacen("xmlns=", "xmlns:g=", 1)] {
+        imports(Format::GraphMl, text, |e, what| {
+            assert_eq!(size(e), (2, 0), "{what}");
+        });
+    }
+}
+
+/// A node identifier that is neither a string nor a number is refused: the
+/// node would lose it. A node without the key has none.
+#[test]
+fn a_json_identifier_of_another_type_is_an_invalid_line() {
+    const A: &str = r#"{"type":"node","id":"1"}"#;
+    for id in ["true", "null", "[1]", r#"{"a":1}"#] {
+        let text = format!("{A}\n{{\"type\":\"node\",\"id\":{id}}}\n");
+        refused_at(Format::JsonLines, &text, "22N05", 2);
+    }
+    let text = format!("{A}\n{{\"type\":\"node\",\"id\":2}}\n{{\"type\":\"node\"}}\n");
+    imports(Format::JsonLines, &text, |e, what| {
+        assert_eq!(size(e), (3, 0), "{what}");
+    });
+}
+
+/// The dump of a graph is refused when its catalog gives one identifier two
+/// names or one name two identifiers, or holds an object, and when an
+/// identifier does not fit 64 bits: each lost data without notice.
+#[test]
+fn a_graph_dump_that_loses_data_is_refused() {
+    let key = |id, name: &str| (id, TokenKind::PropertyKey, name.to_owned());
+    let mut rec = Vec::new();
+    record::encode(&[], &[(7, Value::Int(1)), (8, Value::Int(2))], &mut rec).unwrap();
+    let good = dump_of(vec![key(7, "x"), key(8, "y")], &rec);
+    let object = {
+        let catalog = DumpCatalog {
+            tokens: vec![key(7, "x"), key(8, "y")],
+            objects: vec![directory(5, 0, "d".into())],
+        };
+        let mut b = Vec::new();
+        let mut w = DumpWriter::new(&mut b, Scope::Graph, &catalog).unwrap();
+        w.node(0, 1, &rec).unwrap();
+        w.finish(&[]).unwrap();
+        b
+    };
+    let wide = {
+        let mut b = Vec::new();
+        let catalog = DumpCatalog::default();
+        let mut w = DumpWriter::new(&mut b, Scope::Graph, &catalog).unwrap();
+        w.node(0, u64::MAX, &[0]).unwrap();
+        w.finish(&[]).unwrap();
+        let (at, n) = blocks_of(&b)[1];
+        // The tenth byte of the identifier, after the graph's.
+        assert_eq!(b[at + 5 + 10], 1);
+        b[at + 5 + 10] = 3;
+        let crc = crc32c::crc32c(&b[at..at + 5 + n]);
+        b[at + 5 + n..at + 9 + n].copy_from_slice(&crc.to_le_bytes());
+        b
+    };
+    for (what, bytes) in [
+        (
+            "one name twice",
+            dump_of(vec![key(7, "x"), key(8, "x")], &rec),
+        ),
+        (
+            "one identifier twice",
+            dump_of(vec![key(7, "x"), key(8, "y"), key(8, "z")], &rec),
+        ),
+        ("a catalog object", object),
+        ("an identifier of 65 bits", wide),
+    ] {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        refused(&e, &dir, Format::Dump, &bytes, "22N05", what);
+    }
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    import(&e, &write_input(&dir, Format::Dump, &good, MODES[0])).unwrap();
+    assert_eq!(size(&e), (1, 0));
+}
+
+lpg_test! {
+    /// Empty strings, absent properties, quotes and line breaks come back
+    /// from an export in every format.
+    fn empty_and_absent_values_survive_an_export(ctx) {
+        const PARTS: [&str; 9] = ["", "\"", "\"\"", "\n", "\r", "\r\n", ",", "a", " "];
+        const FORMATS: [Format; 4] =
+            [Format::Csv, Format::JsonLines, Format::GraphMl, Format::Dump];
+        for round in 0..12 {
+            let mut props = |key: &str, i: i64| -> Vec<(String, Value)> {
+                let mut word = || -> String {
+                    (0..ctx.rng().random_range(0..4)).map(|_| pick(ctx.rng(), &PARTS)).collect()
+                };
+                let mut all = vec![
+                    ("s".to_owned(), Value::string(&word())),
+                    // Never empty: a `string` column.
+                    ("t".to_owned(), Value::string(&format!("\"{}", word()))),
+                    ("l".to_owned(), strings(&[&word(), &word()])),
+                    // Of every type, the empty string of each kind of round.
+                    ("m".to_owned(), if i % 2 == 0 { Value::Int(i) } else { Value::string("") }),
+                ];
+                all.retain(|_| ctx.rng().random_bool(0.6));
+                if round == 0 && i < 2 {
+                    // One element with an empty string, one without it.
+                    all.retain(|(k, _)| k != "s");
+                    all.extend((i == 0).then(|| ("s".to_owned(), Value::string(""))));
+                }
+                all.push((key.to_owned(), Value::Int(i)));
+                all
+            };
+            let nodes: Vec<GenNode> = (0..6)
+                .map(|i| GenNode {
+                    labels: vec!["L\n\"".into(); (i % 2) as usize],
+                    props: props("uid", i),
+                })
+                .collect();
+            let edges: Vec<GenEdge> = (0..6)
+                .map(|i| GenEdge {
+                    src: i,
+                    dst: 0,
+                    ty: "R\n\"".into(),
+                    props: props("eid", i as i64),
+                })
+                .collect();
+            let (d, e) = crate::tx::tests::db();
+            load_generated(&e, DEFAULT_GRAPH_ID, &nodes, &edges);
+            let want = content(&e, DEFAULT_GRAPH_ID);
+            let dir = files_dir(&d, "x");
+            for format in FORMATS {
+                let stem = format!("{format:?}");
+                let names = export_graph(&e, DEFAULT_GRAPH_ID, format, &dir, &stem);
+                for (i, mode) in MODES.into_iter().enumerate() {
+                    let g = new_graph(&e, &format!("{stem}{i}"));
+                    let r = format!("{stem}-{i}");
+                    let path = format!("/public/{stem}{i}");
+                    let mut req = request(format, &path, &dir, &names, &r);
+                    req.mode = mode;
+                    import(&e, &req).unwrap_or_else(|err| panic!("{r}: {err}"));
+                    assert_same(&want, &content(&e, g), &r);
+                }
+            }
+        }
+    }
+}

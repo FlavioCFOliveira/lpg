@@ -395,6 +395,16 @@ impl<'e> Load<'e, '_, '_> {
         }
     }
 
+    /// The result `read` of reading a phase's records. Under abort, when the
+    /// input cannot be read further (22N05), an invalid record found before
+    /// that is what stops the load, as in a transactional import (rmp #459).
+    fn settle_read(&mut self, read: Result<(), Error>) -> Result<(), Error> {
+        if matches!(&read, Err(e) if e.code() == "22N05") {
+            self.settle()?;
+        }
+        read
+    }
+
     /// Rejects element `id`; `false` if it was rejected already, so a
     /// record that breaks two constraints is reported once (rmp #58
     /// FINDING 455).
@@ -590,7 +600,7 @@ pub(crate) fn load(
     // PERF: the key and value buffers are reused across records (rmp
     // #216: an allocation and a free per record on the loading thread).
     let (mut key, mut v) = (Vec::new(), Vec::new());
-    source.nodes(&mut |item| {
+    let read = source.nodes(&mut |item| {
         ordinal += 1;
         let n = match item {
             Ok(n) => n,
@@ -630,7 +640,8 @@ pub(crate) fn load(
             v = Vec::new();
         }
         Ok(())
-    })?;
+    });
+    l.settle_read(read)?;
     // Identifiers in sorted order; duplicates and per-record constraints.
     let mut nodes_by_id = l.sorter()?;
     let mut starts = l.sorter()?;
@@ -707,7 +718,7 @@ pub(crate) fn load(
     let mut by_start = l.sorter()?;
     let mut ordinal = 0u64;
     let (mut key, mut end, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    source.edges(&mut |item| {
+    let read = source.edges(&mut |item| {
         ordinal += 1;
         let e = match item {
             Ok(e) => e,
@@ -753,7 +764,8 @@ pub(crate) fn load(
             v = Vec::new();
         }
         Ok(())
-    })?;
+    });
+    l.settle_read(read)?;
     let mut by_end = l.sorter()?;
     {
         let mut edges = l.records(by_start.finish()?);
