@@ -393,6 +393,19 @@ pub(crate) enum SetItem {
     Label(Slot, Name),
 }
 
+impl SetItem {
+    /// The values the item assigns, in the order they are written.
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let (one, all) = match self {
+            SetItem::Prop(_, _, e) => (Some(e), None),
+            SetItem::All(_, props) => (None, Some(props)),
+            SetItem::Label(..) => (None, None),
+        };
+        one.into_iter()
+            .chain(all.into_iter().flatten().map(|(_, e)| e))
+    }
+}
+
 /// A `REMOVE` item.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RemoveItem {

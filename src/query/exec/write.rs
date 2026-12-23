@@ -33,9 +33,13 @@
 //!   after follow it at commit (TS-18 Maintenance), and a uniqueness or
 //!   node key of the new label is checked at once
 //!   ([`crate::storage::graph`] `set_node`).
+//! * **Values of a `SET`.** The binder computes them in a projection below
+//!   the operator (`before_writing`, `src/query/binder/statements.rs`), so
+//!   every item of every row reads the graph as it was before the `SET`, as
+//!   in an SQL `UPDATE` (rmp #497). The operator only assigns them.
 //! * **Items of one row.** The items of a `SET` or `REMOVE` change the
-//!   records in memory, and each record is written once, before an item
-//!   that may read the graph and after the last item ([`Changes`]).
+//!   records in memory, and each record is written once, after the last
+//!   item ([`Changes`]).
 //! * **Deletes** (GD04). Each row's delete items are evaluated; NULL is
 //!   ignored, a node, an edge or a path's elements are deleted, any other
 //!   value fails with 22G03. Edges are deleted as their row is applied;
@@ -325,10 +329,6 @@ fn apply(
                 let (SetItem::Prop(s, ..) | SetItem::All(s, _) | SetItem::Label(s, _)) = item;
                 match item {
                     SetItem::Prop(_, k, e) => {
-                        // An item reads what the items before it wrote.
-                        if reads_graph(e) {
-                            changes.write(cx, g)?;
-                        }
                         let v = eval(e, &row, cx)?;
                         if !v.is_null() {
                             property_value(&v)?;
@@ -352,9 +352,6 @@ fn apply(
                         }
                     }
                     SetItem::All(_, ps) => {
-                        if ps.iter().any(|(_, e)| reads_graph(e)) {
-                            changes.write(cx, g)?;
-                        }
                         let props = eval_props(cx, ps, &row)?;
                         once(&mut assigned, &row[*s], None)?;
                         // As above (`Set4.feature` [5]).
@@ -498,23 +495,6 @@ impl Nodes<'_> {
         self.spool = None;
         Ok(())
     }
-}
-
-/// Whether evaluating `e` may read the graph: a property, the labels, a
-/// subquery, or a function, some of which read their arguments' records.
-fn reads_graph(e: &Expr) -> bool {
-    let mut found = false;
-    e.walk(&mut |e| {
-        found |= matches!(
-            e,
-            Expr::Prop(..)
-                | Expr::Labels(..)
-                | Expr::Exists(_)
-                | Expr::ValueQuery(..)
-                | Expr::Call(..)
-        );
-    });
-    found
 }
 
 /// A node (`true`) or an edge, by identifier.
