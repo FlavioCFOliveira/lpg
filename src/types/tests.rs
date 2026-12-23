@@ -261,6 +261,21 @@ lpg_test! {
     }
 }
 
+/// rmp #460: a ten-byte integer whose last byte holds more than the highest
+/// bit is malformed, not the integer without the bits above 64.
+#[test]
+fn a_record_integer_of_more_than_64_bits_is_malformed() {
+    let mut b = Vec::new();
+    record::encode(&[u64::MAX], &[], &mut b).unwrap();
+    assert_eq!(record::decode(&b), Some((vec![u64::MAX], vec![])));
+    let last = b.iter().rposition(|x| *x == 1).unwrap();
+    assert_eq!(b[last - 1], 0xFF);
+    for wide in [2, 3, 0x7F] {
+        b[last] = wide;
+        assert_eq!(record::decode(&b), None, "{wide}");
+    }
+}
+
 /// Values round-trip through a record committed in a tree and read back
 /// after a reopen (FR-TYPE-001, FR-TYPE-002).
 #[test]

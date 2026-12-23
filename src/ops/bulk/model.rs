@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
 
-use super::OnInvalid;
 use super::files::{ITEM, Outputs, io_error};
+use super::{OnInvalid, SkippedDefinition};
+use crate::api::{ConstraintKind, IndexKind};
 use crate::catalog::{MAX_TOKEN_NAME, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
@@ -154,8 +155,9 @@ pub(crate) trait Source {
 }
 
 /// The report file of an import (TS-26 item C): one JSON object per
-/// invalid record, keys `file`, `record`, `id`, `gqlstatus`, `reason`,
-/// written as an export file.
+/// invalid record, keys `file`, `record`, `id`, `gqlstatus`, `reason`, and
+/// one per definition that the import did not create, with the key
+/// `definition` besides; written as an export file.
 pub(crate) struct Report<'s> {
     out: Outputs<'s>,
     file: usize,
@@ -207,13 +209,85 @@ impl<'s> Report<'s> {
             "gqlstatus": inv.error.code(),
             "reason": inv.error.message(),
         });
-        let w = self.out.writer(self.file);
-        serde_json::to_writer(&mut *w, &line).map_err(|e| io_error(e.into()))?;
-        w.write_all(b"\n").map_err(io_error)?;
+        self.line(&line)?;
         match self.on_invalid {
             OnInvalid::Abort => Err(*inv.error),
             OnInvalid::Skip => Ok(()),
         }
+    }
+
+    /// Reports the definition `d` at `pos` of file `file`, which the import
+    /// did not create (rmp #460), with the words of `SHOW INDEXES` and
+    /// `SHOW CONSTRAINTS`. It is no invalid record: it is not counted and
+    /// stops nothing.
+    ///
+    /// # Errors
+    ///
+    /// 50N00 if the line cannot be written.
+    pub(crate) fn skipped(
+        &mut self,
+        file: &str,
+        pos: Pos,
+        d: &SkippedDefinition,
+    ) -> Result<(), Error> {
+        let side = |entity: &crate::api::Entity| match entity {
+            crate::api::Entity::Node => "NODE",
+            crate::api::Entity::Relationship => "RELATIONSHIP",
+        };
+        let (what, kind, entity, label, properties, types) = match d {
+            SkippedDefinition::Index {
+                kind,
+                entity,
+                label,
+                properties,
+            } => {
+                let kind = match kind {
+                    IndexKind::Lookup => "LOOKUP",
+                    IndexKind::Point => "POINT",
+                    _ => "RANGE",
+                };
+                ("INDEX", kind.to_owned(), entity, label, properties, None)
+            }
+            SkippedDefinition::Constraint {
+                kind,
+                entity,
+                label,
+                properties,
+            } => {
+                let side = side(entity);
+                let (kind, types) = match kind {
+                    ConstraintKind::Unique => (format!("{side}_PROPERTY_UNIQUENESS"), None),
+                    ConstraintKind::Exists => (format!("{side}_PROPERTY_EXISTENCE"), None),
+                    ConstraintKind::NodeKey => ("NODE_KEY".to_owned(), None),
+                    ConstraintKind::PropertyType(t) => {
+                        (format!("{side}_PROPERTY_TYPE"), super::describe(t))
+                    }
+                };
+                ("CONSTRAINT", kind, entity, label, properties, types)
+            }
+        };
+        self.line(&serde_json::json!({
+            "file": file,
+            "record": pos.json(),
+            "id": null,
+            "gqlstatus": codes::C01000.code(),
+            "reason": "an index or constraint of the dump that the import did not create",
+            "definition": {
+                "object": what,
+                "kind": kind,
+                "entity": side(entity),
+                "label": label,
+                "properties": properties,
+                "types": types,
+            },
+        }))
+    }
+
+    /// Writes one line.
+    fn line(&mut self, line: &serde_json::Value) -> Result<(), Error> {
+        let w = self.out.writer(self.file);
+        serde_json::to_writer(&mut *w, line).map_err(|e| io_error(e.into()))?;
+        w.write_all(b"\n").map_err(io_error)
     }
 
     /// Commits the report file.

@@ -709,6 +709,34 @@ fn a_failure_after_the_first_change_makes_the_database_unusable() {
     }
 }
 
+/// rmp #460: an integer of ten bytes whose last one holds more than the
+/// highest bit is corruption, not the integer without the bits above 64.
+#[test]
+fn a_stamp_of_more_than_64_bits_is_corruption() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    s.apply(&[Write {
+        tree,
+        key: b"a",
+        value: Some(b"1"),
+        stamp: u64::MAX,
+    }])
+    .unwrap();
+    let mut out = Vec::new();
+    assert!(s.get(tree, b"a", &mut out).unwrap());
+    {
+        let pin = e.pool().fetch(tree.root()).unwrap();
+        let mut g = pin.write().unwrap();
+        let stamp = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1];
+        let at = g.windows(10).position(|w| w == stamp).unwrap();
+        g[at + 9] = 3;
+    }
+    let r = s.get(tree, b"a", &mut out);
+    assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
+}
+
 /// B-link recovery, deterministically: a reader that reaches a page
 /// through a pointer read before a split (the left half) or before a
 /// delete (a page since marked deleted) still finds every key by moving
