@@ -152,10 +152,13 @@ pub(crate) struct ParallelSummary {
     pub(crate) key_indexes: usize,
 }
 
-/// Whether `e` aborted a transaction for its concurrency alone (TS-15): a
-/// serialization failure or a deadlock.
+/// Whether `e` aborted a transaction for its concurrency alone: a
+/// serialization failure or a deadlock (TS-15), or a refusal by the memory
+/// cap, whose last bytes the other sessions' transactions may hold (TS-08
+/// First come). A transaction that the cap can never hold is refused at
+/// every retry, and still fails the load.
 fn concurrency_abort(e: &Error) -> bool {
-    matches!(e.code(), "25N11" | "50N05")
+    matches!(e.code(), "25N11" | "50N05" | "51N72")
 }
 
 /// How the edge statements find a node of one ID space: by its key
