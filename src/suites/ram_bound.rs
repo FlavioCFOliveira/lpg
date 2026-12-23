@@ -415,7 +415,7 @@ impl Source for Generated {
         let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
         let node = |pos: u64, id: String, label: &str, props: Vec<(String, Value)>| NodeIn {
             file: file.clone(),
-            pos: Pos::Ordinal(pos),
+            pos: Pos::Ordinal(1, pos),
             id: Some(id),
             space: String::new(),
             labels: vec![label.to_owned()],
@@ -441,7 +441,7 @@ impl Source for Generated {
         let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
         let edge = |pos: u64, start: String, end: String, ty: &str| EdgeIn {
             file: file.clone(),
-            pos: Pos::Ordinal(pos),
+            pos: Pos::Ordinal(1, pos),
             id: None,
             start: (String::new(), start),
             end: (String::new(), end),
@@ -1104,7 +1104,7 @@ impl Source for QueryRows {
         for i in 0..self.n {
             f(Ok(&NodeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i + 1),
+                pos: Pos::Ordinal(1, i + 1),
                 id: None,
                 space: String::new(),
                 labels: vec!["V".to_owned()],
@@ -1146,7 +1146,7 @@ impl Source for AlgoGraph {
         for i in 0..self.nodes {
             f(Ok(&NodeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i + 1),
+                pos: Pos::Ordinal(1, i + 1),
                 id: Some(format!("a{i}")),
                 space: String::new(),
                 labels: vec!["P".to_owned()],
@@ -1161,7 +1161,7 @@ impl Source for AlgoGraph {
         for j in 0..self.edges {
             f(Ok(&EdgeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(j + 1),
+                pos: Pos::Ordinal(1, j + 1),
                 id: None,
                 start: (String::new(), format!("a{}", j % self.nodes)),
                 end: (String::new(), format!("a{}", edge_end(j, self.nodes))),

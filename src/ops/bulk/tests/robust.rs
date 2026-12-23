@@ -4015,3 +4015,158 @@ fn a_graphml_label_key_is_read_as_it_is_declared() {
         refused_at(Format::GraphMl, &text, "22N05", 2);
     }
 }
+
+// rmp #465: a node identifier shared between two graphs of a document.
+
+/// The document of [`graphml`] with node `2` and an edge `R` from `1` to
+/// `2`, and after its graph a graph for each of `graphs`.
+fn graphs(graphs: &[&str]) -> String {
+    let own = format!("<node id=\"2\"/>{}", edge("1", "2"));
+    let more: String = graphs
+        .iter()
+        .map(|g| format!("<graph>{g}</graph>"))
+        .collect();
+    graphml_with(&own, "</graphml>", &format!("{more}</graphml>"))
+}
+
+/// A GraphML edge `R` between two nodes.
+fn edge(from: &str, to: &str) -> String {
+    format!("<edge source=\"{from}\" target=\"{to}\"><data key=\"label\">R</data></edge>")
+}
+
+/// A GraphML node whose data has no key: an invalid record.
+fn unread(id: &str) -> String {
+    format!("<node id=\"{id}\"><data key=\"none\">x</data></node>")
+}
+
+/// An identifier of two graphs ends the import with either option: the
+/// edges of the one graph would be stored on the node of the other. So it
+/// does when one of the two nodes, or both, is an invalid record.
+#[test]
+fn a_node_identifier_of_two_graphs_is_refused() {
+    let (n1, n3, e) = ("<node id=\"1\"/>", "<node id=\"3\"/>", edge("1", "1"));
+    let nameless = "<node id=\"3\" labels=\":A::B\"/>";
+    for (text, record, lines) in [
+        (graphs(&[&format!("{n1}{e}")]), 4, 1),
+        (graphs(&[n1]), 4, 1),
+        (graphs(&[n3, "", &format!("{n1}{e}")]), 5, 1),
+        (graphs(&[n3, n3]), 5, 1),
+        // Of the two, the first in the document is reported.
+        (graphs(&["<node id=\"2\"/><node id=\"1\"/>"]), 4, 1),
+        // Invalid in the later graph, in the earlier one, and in both. The
+        // fast load, whose report this is, names it for that reason too.
+        (graphs(&[&format!("{}{e}", unread("1"))]), 4, 2),
+        (graphs(&[&unread("3"), n3]), 5, 2),
+        (graphs(&[&unread("3"), &unread("3")]), 5, 3),
+        (graphs(&[n3, nameless]), 5, 2),
+        // Twice in the earlier graph, valid or not.
+        (graphs(&[&format!("{n3}{n3}"), n3]), 6, 2),
+        (graphs(&[&format!("{}{n3}", unread("3")), n3]), 6, 2),
+        // Beside the graph.
+        (
+            graphs(&[]).replacen("</graphml>", "<node id=\"1\"/></graphml>", 1),
+            4,
+            1,
+        ),
+    ] {
+        let report = file_refused(Format::GraphMl, text.as_bytes(), &[]);
+        assert_eq!(report.len(), lines, "{text}");
+        let shared = report
+            .iter()
+            .find(|l| l["reason"].as_str().unwrap().contains("another graph"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(shared["record"], record, "{text}");
+        assert_eq!(shared["gqlstatus"], "22N05", "{text}");
+    }
+    // One that is invalid by its label, which aborts with its own code.
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let text = graphs(&[nameless, n3]);
+        let mut req = write_input(&dir, Format::GraphMl, text.as_bytes(), mode);
+        req.on_invalid = OnInvalid::Skip;
+        let err = import(&e, &req).expect_err(&text);
+        assert!(err.to_string().contains("another graph"), "{mode:?}: {err}");
+        assert_eq!(size(&e), (0, 0), "{mode:?}");
+        let report = report_lines(&dir, "r");
+        assert_eq!(report.len(), 2, "{mode:?}");
+        assert_eq!(report[1]["record"], 5, "{mode:?}");
+    }
+}
+
+/// Graphs of distinct identifiers are one graph after the import, and an
+/// identifier twice in one graph is an invalid record.
+#[test]
+fn graphs_of_distinct_node_identifiers_are_merged() {
+    let more = format!(
+        "<node id=\"3\"/><node id=\"4\"/>{}{}",
+        edge("4", "3"),
+        edge("1", "4")
+    );
+    let none = ["", "", "", ""];
+    graphml_gives(&graphs(&[&more]), &none, &["1-R-2", "4-R-3", "1-R-4"]);
+    let split = ["<node id=\"3\"/>", "<node id=\"4\"/>"];
+    graphml_gives(&graphs(&split), &none, &["1-R-2"]);
+
+    let own = format!("<node id=\"3\"/><node id=\"3\"/>{}", edge("3", "3"));
+    let again = format!("{}<node id=\"3\"/>{}", unread("3"), edge("3", "3"));
+    for text in [
+        graphs(&[&own]),
+        graphs(&[&again]),
+        graphml("", &own),
+        graphml("", &again),
+    ] {
+        let (nodes, record) = match text.contains("id=\"2\"") {
+            true => (3, 4),
+            false => (2, 2),
+        };
+        let record = record + u64::from(!text.contains("none"));
+        refused_at(Format::GraphMl, &text, "22N05", record);
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            let mut req = write_input(&dir, Format::GraphMl, text.as_bytes(), mode);
+            req.on_invalid = OnInvalid::Skip;
+            let s = import(&e, &req).unwrap();
+            let edges = nodes - 1;
+            assert_eq!((s.nodes, s.edges, s.invalid), (nodes, edges, 1), "{text}");
+            assert_eq!(report_lines(&dir, "r")[0]["record"], record, "{text}");
+        }
+    }
+}
+
+/// The search for a shared identifier stays within the cap: 5 MB of
+/// identifiers, half of them of invalid records, under a cap of 4 MiB.
+#[test]
+fn a_shared_identifier_is_found_within_the_cap() {
+    const CAP: u64 = 4 << 20;
+    const N: usize = 5_000;
+    let id = |i: usize| format!("{i:0>1000}");
+    let mut body = String::new();
+    for i in 0..N {
+        body.push_str(&match i % 2 {
+            0 => format!("<node id=\"{}\"/>", id(i)),
+            _ => unread(&id(i)),
+        });
+    }
+    for shared in [0, 1] {
+        let last = format!("<node id=\"x\"/><node id=\"{}\"/>", id(shared));
+        let text = graphml_with(
+            &body,
+            "</graphml>",
+            &format!("<graph>{last}</graph></graphml>"),
+        );
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db_with_cap(CAP);
+            let dir = files_dir(&d, "x");
+            let mut req = write_input(&dir, Format::GraphMl, text.as_bytes(), mode);
+            req.on_invalid = OnInvalid::Skip;
+            let err = import(&e, &req).expect_err("a shared identifier");
+            assert!(err.to_string().contains("another graph"), "{mode:?}: {err}");
+            assert_eq!(size(&e), (0, 0), "{mode:?}");
+            assert_eq!(report_lines(&dir, "r").len(), N / 2 + 1, "{mode:?}");
+            let peak = e.accountant().peak();
+            assert!(peak <= CAP, "{mode:?}: peak {peak}");
+        }
+    }
+}
