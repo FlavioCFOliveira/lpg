@@ -574,9 +574,11 @@ struct Element {
     target: Option<String>,
     /// The `labels` attribute of a node.
     labels: Option<String>,
+    /// The `label` attribute of an edge.
+    label: Option<String>,
     /// `(key id, lpg type attribute, text)` of each `<data>`.
     data: Vec<(String, Option<String>, String)>,
-    /// Why the element is an invalid record, found at its start.
+    /// Why the element is an invalid record, found before its end.
     fault: Option<&'static str>,
 }
 
@@ -710,6 +712,7 @@ fn parse_document(
             .read_resolved_event_into(&mut buf)
             .map_err(xml_error)?;
         let in_graphml = graphml(&ns);
+        let undeclared = matches!(ns, ResolveResult::Unknown(_));
         // It borrows the reader.
         drop(ns);
         match ev {
@@ -739,6 +742,7 @@ fn parse_document(
                 let local = e.local_name();
                 let local = local.as_ref();
                 let mut attrs: HashMap<(bool, String), String> = HashMap::new();
+                let mut label = None;
                 for a in e.attributes() {
                     let a = a.map_err(malformed)?;
                     let (ans, an) = reader.resolver().resolve_attribute(a.key);
@@ -747,6 +751,10 @@ fn parse_document(
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(xml_error)?
                         .into_owned();
+                    // `yfiles:label` is another attribute.
+                    if a.key.as_ref() == "label" {
+                        label = Some(v.clone());
+                    }
                     attrs.insert((lpg, an.as_ref().to_owned()), v);
                 }
                 let get = |k: &str| attrs.get(&(false, k.to_owned())).cloned();
@@ -794,6 +802,7 @@ fn parse_document(
                             source: get("source"),
                             target: get("target"),
                             labels: get("labels").filter(|l| !edge && !l.trim().is_empty()),
+                            label: label.filter(|_| edge),
                             data: Vec::new(),
                             fault,
                         })
@@ -809,6 +818,14 @@ fn parse_document(
                             Some(_) => return Err(malformed("edgedefault")),
                         };
                         Inside::Nothing
+                    }
+                    // No reader can tell what it is (rmp #460). An element of
+                    // a declared namespace is another tool's extension.
+                    (Inside::Element(mut el), _, _) if undeclared => {
+                        el.fault.get_or_insert(
+                            "an element whose namespace prefix is not declared in a node or edge",
+                        );
+                        Inside::Element(el)
                     }
                     // What lpg cannot hold is refused, not dropped (rmp
                     // #458): the reader would take the data of an element
@@ -1049,12 +1066,16 @@ fn node_record(
     el: &Element,
     check: Check<'_>,
 ) -> Result<NodeIn, Invalid> {
-    let (labels, _, props) = decode(keys, el, check).map_err(|e| Invalid {
+    let invalid = |e: Error| Invalid {
         file: name.clone(),
         pos: Pos::Ordinal(el.ordinal),
         id: el.id.clone(),
         error: Box::new(e),
-    })?;
+    };
+    if let Some(why) = el.fault {
+        return Err(invalid(super::invalid_input(why)));
+    }
+    let (labels, _, props) = decode(keys, el, check).map_err(invalid)?;
     Ok(NodeIn {
         file: name.clone(),
         pos: Pos::Ordinal(el.ordinal),
@@ -1063,6 +1084,14 @@ fn node_record(
         labels,
         props,
     })
+}
+
+/// Whether the `label` attribute `a` of an edge says its type `ty`. APOC
+/// writes both (rmp #460), a tab or line break of the type as it is, which
+/// an XML reader gives as a space in an attribute (XML 1.0 §3.3.3).
+fn same_type(a: &str, ty: &str) -> bool {
+    let spaced = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    a == ty || spaced(a) == spaced(ty)
 }
 
 /// The edge record of element `el` of file `name`.
@@ -1090,6 +1119,11 @@ fn edge_record(
     let Some(ty) = ty else {
         return Err(invalid(super::invalid_input("an edge without a type")));
     };
+    if el.label.as_ref().is_some_and(|l| !same_type(l, &ty)) {
+        return Err(invalid(super::invalid_input(
+            "an edge whose label attribute is not its label data",
+        )));
+    }
     Ok(EdgeIn {
         file: name.clone(),
         pos: Pos::Ordinal(el.ordinal),

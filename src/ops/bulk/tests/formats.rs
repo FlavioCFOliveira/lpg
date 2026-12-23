@@ -601,3 +601,71 @@ fn the_neo4j_point_probe_imports_in_both_modes() {
         assert_intact(&e, "neo4j probe");
     }
 }
+
+/// rmp #460: the summary of the import of a graph-scope dump gives the
+/// definitions that it did not create, in the terms of the calls that
+/// create them. Other formats hold no definitions.
+#[test]
+fn the_summary_gives_the_definitions_of_a_graph_dump() {
+    use crate::api::{ConstraintKind, Entity, IndexKind, TypeSpec};
+    use crate::index::{Entity as Of, PropertyType, SchemaKind, TypeSet};
+    use crate::ops::bulk::SkippedDefinition as Skipped;
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let t = |kind, name: &str| e.token(kind, name).unwrap();
+    let (a, r) = (t(TokenKind::Label, "A"), t(TokenKind::EdgeType, "R"));
+    let (x, y) = (
+        t(TokenKind::PropertyKey, "x"),
+        t(TokenKind::PropertyKey, "y"),
+    );
+    let g = new_graph(&e, "g");
+    let ix = e.create_index(g, SchemaKind::Range, Of::Node, a, &[y, x]);
+    e.wait_index(ix.unwrap()).unwrap();
+    let types = TypeSet::of(PropertyType::String).or(TypeSet::list(PropertyType::String));
+    e.create_constraint(g, SchemaKind::Type(types), Of::Edge, r, &[x])
+        .unwrap();
+    e.create_constraint(g, SchemaKind::NodeKey, Of::Node, a, &[x])
+        .unwrap();
+    let index = |kind, entity, label: &str, properties: &[&str]| Skipped::Index {
+        kind,
+        entity,
+        label: label.to_owned(),
+        properties: properties.iter().map(|p| (*p).to_owned()).collect(),
+    };
+    let constraint = |kind, entity, label: &str| Skipped::Constraint {
+        kind,
+        entity,
+        label: label.to_owned(),
+        properties: vec!["x".to_owned()],
+    };
+    let want = [
+        index(IndexKind::Lookup, Entity::Node, "", &[]),
+        index(IndexKind::Lookup, Entity::Relationship, "", &[]),
+        index(IndexKind::Range, Entity::Node, "A", &["y", "x"]),
+        constraint(
+            ConstraintKind::PropertyType(vec![
+                TypeSpec::Of(PropertyType::String),
+                TypeSpec::ListOf(PropertyType::String),
+            ]),
+            Entity::Relationship,
+            "R",
+        ),
+        constraint(ConstraintKind::NodeKey, Entity::Node, "A"),
+    ];
+    for (i, format) in FORMATS.into_iter().enumerate() {
+        let names = export_graph(&e, g, format, &dir, &format!("g{i}"));
+        for (j, mode) in MODES.into_iter().enumerate() {
+            let name = format!("t{i}{j}");
+            new_graph(&e, &name);
+            let mut req = request(format, &format!("/public/{name}"), &dir, &names, &name);
+            req.mode = mode;
+            let got = import(&e, &req).unwrap().skipped_definitions;
+            if format == Format::Dump {
+                assert_eq!(got.len(), want.len(), "{got:?}");
+                assert!(want.iter().all(|w| got.contains(w)), "{got:?}");
+            } else {
+                assert!(got.is_empty(), "{format:?}: {got:?}");
+            }
+        }
+    }
+}

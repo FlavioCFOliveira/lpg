@@ -41,9 +41,10 @@ pub(crate) mod tests;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use crate::api::Parameters;
+use crate::api::{ConstraintKind, Entity, IndexKind, Parameters, TypeSpec};
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::index::{PropertyType, TypeSet};
 
 /// A file format of import and export (FR-IMP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,6 +280,78 @@ pub struct ImportSummary {
     /// written it is too late to abort, PostgreSQL `xact.c:2442-2445`).
     /// `None` when the report was written.
     pub report_error: Option<Error>,
+    /// The indexes and constraints that the native dump of a graph holds,
+    /// none of which the import created: each is also a line of the report
+    /// (TS-26 Report). A constraint stands for the index it owns. Empty for
+    /// every other import.
+    pub skipped_definitions: Vec<SkippedDefinition>,
+}
+
+/// An index or constraint of a native dump that the import did not create.
+/// Its fields are the arguments of [`crate::Session::create_index`] or
+/// [`crate::Session::create_constraint`] that create it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkippedDefinition {
+    /// An index.
+    Index {
+        /// Its kind.
+        kind: IndexKind,
+        /// The elements it covers.
+        entity: Entity,
+        /// Its label or edge type; empty for a lookup index.
+        label: String,
+        /// Its properties, in order.
+        properties: Vec<String>,
+    },
+    /// A constraint.
+    Constraint {
+        /// Its kind.
+        kind: ConstraintKind,
+        /// The elements it covers.
+        entity: Entity,
+        /// Its label or edge type.
+        label: String,
+        /// Its properties, in order.
+        properties: Vec<String>,
+    },
+}
+
+/// The types of `set`, in the order of [`TypeSet::describe`].
+fn type_specs(set: TypeSet) -> Vec<TypeSpec> {
+    use PropertyType as P;
+    const TYPES: [P; 12] = [
+        P::Boolean,
+        P::Integer,
+        P::Float,
+        P::String,
+        P::Date,
+        P::LocalTime,
+        P::LocalDateTime,
+        P::ZonedTime,
+        P::ZonedDateTime,
+        P::Duration,
+        P::Point,
+        P::Bytes,
+    ];
+    let holds = |one: TypeSet| set.or(one) == set;
+    let of = TYPES.into_iter().filter(|t| holds(TypeSet::of(*t)));
+    let lists = TYPES.into_iter().filter(|t| holds(TypeSet::list(*t)));
+    of.map(TypeSpec::Of)
+        .chain(lists.map(TypeSpec::ListOf))
+        .collect()
+}
+
+/// `types` as `SHOW CONSTRAINTS` writes them; `None` without a type.
+fn describe(types: &[TypeSpec]) -> Option<String> {
+    let one = |t: &TypeSpec| match *t {
+        TypeSpec::Of(p) => TypeSet::of(p),
+        TypeSpec::ListOf(p) => TypeSet::list(p),
+    };
+    types
+        .iter()
+        .map(one)
+        .reduce(TypeSet::or)
+        .map(TypeSet::describe)
 }
 
 /// 22N11, invalid argument (TS-26 GQLSTATUS table).

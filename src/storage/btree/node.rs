@@ -166,6 +166,11 @@ fn get_varint(p: &[u8], at: &mut usize, end: usize) -> Option<u64> {
         }
         let b = p[*at];
         *at += 1;
+        // The tenth byte holds the highest bit alone: any other bit would
+        // be lost (rmp #460).
+        if shift == 63 && b > 1 {
+            return None;
+        }
         v |= u64::from(b & 0x7F) << shift;
         if b < 0x80 {
             return Some(v);

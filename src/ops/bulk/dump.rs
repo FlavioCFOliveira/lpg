@@ -30,12 +30,13 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
 use super::files::{ITEM, RecordMemory};
-use super::invalid_input;
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
+use super::{SkippedDefinition, invalid_input, type_specs};
+use crate::api::{ConstraintKind, IndexKind};
 use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::index::{SchemaDef, SchemaKind, schema_key};
+use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
 use crate::query::graph_type::{GraphType, PropType};
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
@@ -453,6 +454,8 @@ pub(crate) struct Dump<'f> {
     pub(crate) scope: Scope,
     pub(crate) catalog: DumpCatalog,
     pub(crate) definitions: Vec<SchemaDef>,
+    /// The ordinal of their block.
+    definitions_at: u64,
     /// The places of the tokens in the catalog, by the dump's identifiers.
     tokens: HashMap<u64, usize>,
     /// Where the node and edge blocks are, sorted by kind, graph and offset:
@@ -579,6 +582,7 @@ pub(crate) fn verify<'f>(
     };
     let mut graphs: HashSet<u64> = HashSet::new();
     let mut definitions = None;
+    let mut definitions_at = 0;
     let mut runs: Vec<Run> = Vec::new();
     loop {
         check()?;
@@ -655,6 +659,7 @@ pub(crate) fn verify<'f>(
                 // its vector and in the set of the tokens to create.
                 let len = b.payload.len() as u64;
                 keep(DEFINITION_MEMORY * (len / DEFINITION_BYTES as u64) + 6 * len)?;
+                definitions_at = ordinal;
                 definitions =
                     Some(decode_definitions(&b.payload).ok_or_else(|| damaged("definitions"))?);
             }
@@ -691,6 +696,7 @@ pub(crate) fn verify<'f>(
         scope,
         catalog,
         definitions: definitions.expect("checked by the order"),
+        definitions_at,
         tokens,
         runs,
         check,
@@ -726,6 +732,9 @@ fn decode_definitions(b: &[u8]) -> Option<Vec<SchemaDef>> {
     c.done().then_some(out)
 }
 
+/// Why the definitions of a dump are refused.
+const UNFIT: &str = "an index or constraint that does not fit the catalog";
+
 /// Whether `b` is a graph type definition as the catalog holds it: it
 /// decodes, is written as [`GraphType::encode`] writes it, and keeps the
 /// rules of a graph type (`crate::query::graph_type`), which the binder
@@ -746,12 +755,12 @@ fn is_graph_type(b: &[u8]) -> bool {
             .all(|e| types.insert(&e.label) && props_ok(&e.props))
 }
 
-/// Whether the definitions `defs` fit the objects `objects` and the tokens
-/// of their dump, whose kinds `token` gives: each has an identifier of its own, lies on a
-/// graph of the dump and has the token and properties its kind takes, and
+/// Whether the definitions `defs` fit the graphs of their dump, which
+/// `is_graph` tells, and its tokens, whose kinds `token` gives: each has an
+/// identifier of its own, lies on a graph of the dump and has the token and properties its kind takes, and
 /// a constraint and the index it owns name each other.
 fn definitions_fit(
-    objects: &HashMap<u64, &DumpObject>,
+    is_graph: impl Fn(u64) -> bool,
     token: impl Fn(u64) -> Option<TokenKind>,
     defs: &[SchemaDef],
 ) -> bool {
@@ -774,9 +783,15 @@ fn definitions_fit(
         && defs.iter().all(|d| {
             d.id != 0
                 && linked(d)
-                && objects.get(&d.graph).map(|o| o.kind) == Some(Kind::Graph)
+                && is_graph(d.graph)
                 && crate::index::fits(d.kind, d.entity, d.token, &d.props, &token)
         })
+}
+
+/// The definitions of a graph-scope dump ([`Dump::skipped_definitions`]).
+pub(crate) struct Skipped {
+    pub(crate) all: Vec<(Pos, SkippedDefinition)>,
+    _charge: Option<Reservation>,
 }
 
 /// An object of a checked catalog.
@@ -876,10 +891,9 @@ impl Dump<'_> {
         }
         drop(names);
         let token = |id: u64| self.tokens.get(&id).map(|i| c.tokens[*i].1);
-        if !definitions_fit(&objects, token, &self.definitions) {
-            return Err(damaged(
-                "an index or constraint that does not fit the catalog",
-            ));
+        let is_graph = |id: u64| kind(id) == Some(Kind::Graph);
+        if !definitions_fit(is_graph, token, &self.definitions) {
+            return Err(damaged(UNFIT));
         }
         let places = places(&objects).ok_or_else(|| damaged("a cycle of directories"))?;
         let memory = objects.values().fold(0u64, |sum, o| {
@@ -910,6 +924,74 @@ impl Dump<'_> {
         }
         Ok(Placement {
             objects: placed,
+            _charge: charge,
+        })
+    }
+
+    /// The definitions of a graph-scope dump, by name, each with its place:
+    /// the import creates none of them (rmp #460). A constraint stands for
+    /// the index it owns. The reservation is the memory of the names, which
+    /// each definition copies.
+    ///
+    /// # Errors
+    ///
+    /// 22N05 for a definition that does not fit the dump; 51N72 when the cap
+    /// cannot hold the names.
+    pub(crate) fn skipped_definitions(&self) -> Result<Skipped, Error> {
+        let token = |id: u64| self.tokens.get(&id).map(|i| &self.catalog.tokens[*i]);
+        if !definitions_fit(|g| g == 0, |id| token(id).map(|t| t.1), &self.definitions) {
+            return Err(damaged(UNFIT));
+        }
+        let name = |id: u64| token(id).map_or("", |t| &*t.2);
+        let own = |d: &&SchemaDef| d.kind.owns_index() || d.link == 0;
+        let memory = self
+            .definitions
+            .iter()
+            .filter(own)
+            .flat_map(|d| d.props.iter().chain([&d.token]))
+            .fold(0u64, |sum, id| {
+                sum + DEFINITION_MEMORY + name(*id).len() as u64
+            });
+        let charge = self.pool.map(|p| p.reserve(memory)).transpose()?;
+        let all = self.definitions.iter().zip(1..);
+        let all = all.filter(|(d, _)| own(d)).map(|(d, n)| {
+            let entity = match d.entity {
+                Entity::Node => crate::api::Entity::Node,
+                Entity::Edge => crate::api::Entity::Relationship,
+            };
+            // A lookup index has no token, and 0 is the identifier of one.
+            let label = match d.kind {
+                SchemaKind::Lookup => String::new(),
+                _ => name(d.token).to_owned(),
+            };
+            let properties: Vec<String> = d.props.iter().map(|p| name(*p).to_owned()).collect();
+            let kind = match d.kind {
+                SchemaKind::Lookup => Ok(IndexKind::Lookup),
+                SchemaKind::Range => Ok(IndexKind::Range),
+                SchemaKind::Point => Ok(IndexKind::Point),
+                SchemaKind::Unique => Err(ConstraintKind::Unique),
+                SchemaKind::Exists => Err(ConstraintKind::Exists),
+                SchemaKind::NodeKey => Err(ConstraintKind::NodeKey),
+                SchemaKind::Type(t) => Err(ConstraintKind::PropertyType(type_specs(t))),
+            };
+            let skipped = match kind {
+                Ok(kind) => SkippedDefinition::Index {
+                    kind,
+                    entity,
+                    label,
+                    properties,
+                },
+                Err(kind) => SkippedDefinition::Constraint {
+                    kind,
+                    entity,
+                    label,
+                    properties,
+                },
+            };
+            (Pos::Dump(self.definitions_at, n), skipped)
+        });
+        Ok(Skipped {
+            all: all.collect(),
             _charge: charge,
         })
     }

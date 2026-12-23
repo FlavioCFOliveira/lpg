@@ -115,11 +115,12 @@ fn into(
     req
 }
 
-/// The statuses in report `r` of `dir`, sorted, the G2000 ones checked to
-/// name the graph type.
+/// The statuses of the invalid records in report `r` of `dir`, sorted, the
+/// G2000 ones checked to name the graph type.
 fn statuses(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = report_lines(dir, "r")
         .iter()
+        .filter(|l| l.get("definition").is_none())
         .map(|l| {
             let (code, reason) = (l["gqlstatus"].as_str(), l["reason"].as_str());
             assert_eq!(

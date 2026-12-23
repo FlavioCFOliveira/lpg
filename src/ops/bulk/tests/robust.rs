@@ -3257,3 +3257,197 @@ lpg_test! {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// rmp #460: content that an import passed over without notice.
+
+/// An element with an undeclared prefix inside a node or edge makes it an
+/// invalid record; one of a declared namespace is another tool's extension.
+#[test]
+fn a_graphml_element_of_an_undeclared_prefix_is_an_invalid_record() {
+    const EDGE: &str = "<edge source=\"1\" target=\"1\"><data key=\"label\">R</data>";
+    for inner in [
+        "<foo:data key=\"a\">1</foo:data>",
+        "<foo:node/>",
+        "<foo:x><data key=\"a\">1</data></foo:x>",
+        "<desc><foo:x>d</foo:x></desc>",
+    ] {
+        let node = graphml("", &format!("<node id=\"2\">{inner}</node>"));
+        refused_at(Format::GraphMl, &node, "22N05", 2);
+        let edge = inner.replace("\"a\"", "\"w\"");
+        let edge = graphml("", &format!("{EDGE}{edge}</edge>"));
+        refused_at(Format::GraphMl, &edge, "22N05", 2);
+        let declared = node.replacen("<graph>", "<graph xmlns:foo=\"urn:foo\">", 1);
+        imports(Format::GraphMl, &declared, |e, what| {
+            assert_eq!(size(e), (2, 0), "{what}");
+        });
+    }
+}
+
+/// The `label` attribute that APOC writes beside the data must say the same
+/// edge type. A tab or line break in an attribute is read as a space.
+#[test]
+fn a_graphml_label_attribute_that_is_not_the_data_is_an_invalid_record() {
+    let edge = |attribute: &str, data: &str| {
+        let edge = format!("<edge source=\"1\" target=\"1\"{attribute}>{data}</edge>");
+        graphml("", &edge)
+    };
+    const R: &str = "<data key=\"label\">R</data>";
+    for a in ["S", "r", "", " R", ":R"] {
+        let text = edge(&format!(" label=\"{a}\""), R);
+        refused_at(Format::GraphMl, &text, "22N05", 2);
+    }
+    // The type may come from the key's default.
+    let with_default = |text: String| {
+        let default = "attr.name=\"label\"><default>R</default></key>";
+        text.replacen("attr.name=\"label\"/>", default, 1)
+    };
+    let text = with_default(edge(" label=\"S\"", ""));
+    refused_at(Format::GraphMl, &text, "22N05", 2);
+    let lines = "<data key=\"label\">A\nB\tC</data>";
+    for (text, ty) in [
+        (edge(" label=\"R\"", R), "R"),
+        (with_default(edge(" label=\"R\"", "")), "R"),
+        (edge(" label=\"A\nB\tC\"", lines), "A\nB\tC"),
+        // The attribute of another namespace is another tool's.
+        (edge(" xmlns:y=\"urn:y\" y:label=\"S\"", R), "R"),
+    ] {
+        imports(Format::GraphMl, &text, |e, what| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+            let mut types = Vec::new();
+            each_edge(e, &mut tx, &g, &mut |x| {
+                types.push(x.ty);
+                Ok(())
+            })
+            .unwrap();
+            tx.abort();
+            assert_eq!(types, [ty], "{what}");
+        });
+    }
+}
+
+/// A graph-scope dump with an index and a constraint of each kind.
+fn dump_with_definitions(e: &Engine, dir: &Path) -> Vec<u8> {
+    use crate::index::{PropertyType, TypeSet};
+    let g = new_graph(e, "defined");
+    let t = |kind, name: &str| e.token(kind, name).unwrap();
+    let (a, r) = (t(TokenKind::Label, "A"), t(TokenKind::EdgeType, "R"));
+    let (x, y) = (
+        t(TokenKind::PropertyKey, "x"),
+        t(TokenKind::PropertyKey, "y"),
+    );
+    for (kind, entity, token, props) in [
+        (SchemaKind::Range, Entity::Node, a, vec![x, y]),
+        (SchemaKind::Point, Entity::Edge, r, vec![y]),
+    ] {
+        let ix = e.create_index(g, kind, entity, token, &props).unwrap();
+        e.wait_index(ix).unwrap();
+    }
+    let types = TypeSet::list(PropertyType::Bytes).or(TypeSet::of(PropertyType::Integer));
+    for (kind, entity, token) in [
+        (SchemaKind::Unique, Entity::Edge, r),
+        (SchemaKind::Exists, Entity::Node, a),
+        (SchemaKind::Type(types), Entity::Node, a),
+        (SchemaKind::NodeKey, Entity::Node, a),
+    ] {
+        e.create_constraint(g, kind, entity, token, &[x]).unwrap();
+    }
+    let names = export_graph(e, g, Format::Dump, dir, "defined");
+    std::fs::read(dir.join(&names[0])).unwrap()
+}
+
+/// The report names each definition of a graph-scope dump that the import
+/// did not create, and nothing after a failed import.
+#[test]
+fn the_report_names_the_definitions_of_a_graph_dump() {
+    let (d, e) = crate::tx::tests::db();
+    let bytes = dump_with_definitions(&e, &files_dir(&d, "x"));
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let s = import(&e, &write_input(&dir, Format::Dump, &bytes, mode)).unwrap();
+        assert_eq!(s.invalid, 0, "{mode:?}");
+        let mut got = Vec::new();
+        for line in report_lines(&dir, "r") {
+            assert_eq!(line["file"], "in", "{line}");
+            assert_eq!(line["gqlstatus"], "01000", "{line}");
+            assert_eq!(line["record"][0], 2, "{line}");
+            let d = &line["definition"];
+            let text = |k: &str| d[k].as_str().unwrap_or("-").to_owned();
+            let props = d["properties"].to_string().replace('"', "");
+            got.push(format!(
+                "{} {} {} {} {props} {}",
+                text("object"),
+                text("kind"),
+                text("entity"),
+                text("label"),
+                text("types")
+            ));
+        }
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "CONSTRAINT NODE_KEY NODE A [x] -",
+                "CONSTRAINT NODE_PROPERTY_EXISTENCE NODE A [x] -",
+                "CONSTRAINT NODE_PROPERTY_TYPE NODE A [x] INTEGER | LIST<BYTES NOT NULL>",
+                "CONSTRAINT RELATIONSHIP_PROPERTY_UNIQUENESS RELATIONSHIP R [x] -",
+                "INDEX LOOKUP NODE  [] -",
+                "INDEX LOOKUP RELATIONSHIP  [] -",
+                "INDEX POINT RELATIONSHIP R [y] -",
+                "INDEX RANGE NODE A [x,y] -",
+            ],
+            "{mode:?}"
+        );
+    }
+    // A failed import passed nothing over.
+    let mut req = write_input(&files_dir(&d, "y"), Format::Dump, &bytes, MODES[1]);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    tx.create_node(&g, &[], &[]).unwrap();
+    tx.commit().unwrap();
+    req.on_invalid = OnInvalid::Skip;
+    assert_eq!(import(&e, &req).unwrap_err().code(), "51N41");
+    assert!(report_lines(&req.location, "r").is_empty());
+}
+
+/// A definition of a graph-scope dump that names no token of the dump
+/// cannot be reported: the dump is refused, as one of a database is.
+#[test]
+fn a_graph_dump_whose_definitions_do_not_fit_is_refused() {
+    let (d, e) = crate::tx::tests::db();
+    let bytes = dump_with_definitions(&e, &files_dir(&d, "x"));
+    let memory = Memory(bytes);
+    let read = verify(&memory, "x", None, &|| Ok(())).unwrap();
+    let mut rec = Vec::new();
+    record::encode(&[], &[], &mut rec).unwrap();
+    let of = |defs: &[SchemaDef]| {
+        let mut b = Vec::new();
+        let mut w = DumpWriter::new(&mut b, Scope::Graph, &read.catalog).unwrap();
+        w.node(0, 1, &rec).unwrap();
+        w.finish(defs).unwrap();
+        b
+    };
+    let good = read.definitions.clone();
+    let range = good.iter().position(|d| d.props.len() == 2).unwrap();
+    let change = |f: &dyn Fn(&mut SchemaDef)| {
+        let mut defs = good.clone();
+        f(&mut defs[range]);
+        of(&defs)
+    };
+    for (what, bytes) in [
+        ("an unknown property", change(&|d| d.props[1] = 1 << 40)),
+        ("an unknown label", change(&|d| d.token = 1 << 40)),
+        ("another graph", change(&|d| d.graph = 7)),
+        ("a link to nothing", change(&|d| d.link = 1 << 40)),
+    ] {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        refused(&e, &dir, Format::Dump, &bytes, "22N05", what);
+    }
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    import(&e, &write_input(&dir, Format::Dump, &of(&good), MODES[1])).unwrap();
+    assert_eq!(size(&e), (1, 0));
+}

@@ -107,9 +107,26 @@ pub(crate) fn run(
         req,
         report: None,
     };
-    let r = run_with(engine, req, principal, memory_limit, auth, &mut report);
+    let mut skipped = None;
+    let r = run_with(
+        engine,
+        req,
+        principal,
+        memory_limit,
+        auth,
+        &mut report,
+        &mut skipped,
+    );
+    // A failed import skipped nothing: it added nothing.
+    let skipped = skipped.filter(|_| r.is_ok());
     let (invalid, committed) = match report.report {
-        Some(report) => (report.count, report.commit()),
+        Some(mut report) => {
+            let count = report.count;
+            let mut lines = skipped.iter().flat_map(|s| &s.all);
+            let written =
+                lines.try_for_each(|(pos, d)| report.skipped(&req.nodes[0].name, *pos, d));
+            (count, written.and_then(|()| report.commit()))
+        }
         None => (0, Ok(())),
     };
     // The data commit is the import's commit point: after it the outcome
@@ -120,6 +137,8 @@ pub(crate) fn run(
         Ok(mut summary) => {
             summary.invalid = invalid;
             summary.report_error = committed.err();
+            let skipped = skipped.into_iter().flat_map(|s| s.all);
+            summary.skipped_definitions = skipped.map(|(_, d)| d).collect();
             Ok(summary)
         }
         Err(e) => Err(match committed {
@@ -156,6 +175,7 @@ fn run_with(
     memory_limit: Option<u64>,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
     report: &mut ReportSlot<'_>,
+    skipped: &mut Option<dump::Skipped>,
 ) -> Result<ImportSummary, Error> {
     let storage = engine.core().storage.clone();
     let open = |name: &str| -> Result<Box<dyn crate::storage::StorageFile>, Error> {
@@ -230,6 +250,7 @@ fn run_with(
                     "a database-scope dump imports into a database, not a graph",
                 ));
             }
+            *skipped = Some(d.skipped_definitions()?);
             go(&mut d.graph(0))
         }
         Format::JsonLines => {
