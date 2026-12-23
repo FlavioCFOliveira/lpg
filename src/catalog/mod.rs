@@ -347,6 +347,11 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
     loop {
         let b = *value.get(at)?;
         at += 1;
+        // The tenth byte holds the highest bit alone: any other bit would
+        // be lost (rmp #462).
+        if shift == 63 && b > 1 {
+            return None;
+        }
         n |= u64::from(b & 0x7F) << shift;
         if b < 0x80 {
             break;

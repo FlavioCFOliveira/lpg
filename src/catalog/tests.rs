@@ -532,6 +532,38 @@ mod catalog {
         check(&reopen(d.path()));
     }
 
+    /// rmp #462: a name entry whose owner length takes more than 64 bits is
+    /// corruption, not an entry of the length without the bits above.
+    #[test]
+    fn a_catalog_integer_of_more_than_64_bits_is_corruption() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        tx.create_directory(ROOT, "d", "alice").unwrap();
+        let key = name_key(ROOT, "d");
+        let tree = tx.catalog_tree().unwrap();
+        let good = tx.get(tree, &key).unwrap().unwrap();
+        // The kind, eight bytes of identifier, then the length of `alice`.
+        assert_eq!(good[9], 5);
+        for (last, ok) in [(0, true), (2, false), (3, false), (0x7F, false)] {
+            let mut b = good[..9].to_vec();
+            b.push(5 | 0x80);
+            b.extend([0x80; 8]);
+            b.push(last);
+            b.extend(&good[10..]);
+            tx.put(tree, &key, &b).unwrap();
+            match tx.lookup(ROOT, "d") {
+                Ok(o) => assert!(ok && o.unwrap().owner == "alice", "{last}"),
+                Err(err) => {
+                    assert!(
+                        !ok && matches!(err, Error::Corruption(_)),
+                        "{last}: {err:?}"
+                    );
+                }
+            }
+        }
+        tx.abort();
+    }
+
     /// TS-17 Dropping a graph: the dropped graph's three trees, and the
     /// trees of its two default lookup indexes (TS-18), stay while a
     /// snapshot older than the drop runs, which still reads its nodes;

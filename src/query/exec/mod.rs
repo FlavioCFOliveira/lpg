@@ -1699,7 +1699,7 @@ pub(crate) fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<Grap
         Some(t) if t.kind == Kind::GraphType => match t.definition {
             Definition::GraphType(bytes) => GraphType::decode(&bytes)
                 .map(Some)
-                .ok_or_else(|| super::expr::internal("a malformed graph type definition")),
+                .ok_or_else(|| StorageError::Corruption("malformed graph type".into()).into()),
             _ => Ok(None),
         },
         _ => Ok(None),

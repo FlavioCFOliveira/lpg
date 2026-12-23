@@ -243,3 +243,63 @@ lpg_test! {
         e.close().expect("close");
     }
 }
+
+/// rmp #462: a graph type whose integer takes more than 64 bits is corrupt,
+/// not one with the integer that remains without the bits above.
+#[test]
+fn a_graph_type_integer_of_more_than_64_bits_is_corruption() {
+    use crate::catalog::DEFAULT_SCHEMA_ID;
+    use crate::query::exec::graph_type_of;
+    use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
+    let node = |l: &str| NodeType {
+        labels: BTreeSet::from([l.into()]),
+        props: vec![("p".into(), PropType::from_byte(1).unwrap())],
+    };
+    let ty = GraphType {
+        nodes: vec![node("A"), node("B")],
+        edges: vec![EdgeType {
+            label: "E".into(),
+            src: 0,
+            dst: 1,
+            props: vec![],
+        }],
+    };
+    let good = ty.encode();
+    // Byte `i` as the first of ten, whose last is `last`.
+    let ten = |i: usize, last: u8| {
+        let mut b = good[..i].to_vec();
+        b.push(good[i] | 0x80);
+        b.extend([0x80; 8]);
+        b.push(last);
+        b.extend(&good[i + 1..]);
+        b
+    };
+    let same = |b: &[u8]| GraphType::decode(b).is_some_and(|t| t.encode() == good);
+    // The integers of the encoding: with a last byte of 0 the value stays.
+    let integers: Vec<usize> = (1..good.len()).filter(|i| same(&ten(*i, 0))).collect();
+    assert_eq!(integers.len(), 14, "{integers:?}");
+    for i in integers {
+        for last in [2, 3, 0x7F] {
+            assert!(GraphType::decode(&ten(i, last)).is_none(), "{i} {last}");
+        }
+    }
+    let (_d, e) = crate::tx::tests::db();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    for (name, bytes, ok) in [("good", good.clone(), true), ("wide", ten(1, 2), false)] {
+        let t = tx.create_graph_type(DEFAULT_SCHEMA_ID, name, "o", &bytes);
+        let g = tx.create_graph(
+            DEFAULT_SCHEMA_ID,
+            &format!("g{name}"),
+            "o",
+            Some(t.unwrap()),
+        );
+        match graph_type_of(&mut tx, g.unwrap()) {
+            Ok(t) => assert!(ok && t.is_some(), "{name}"),
+            Err(err) => {
+                assert!(!ok, "{name}: {err}");
+                assert!(err.to_string().contains("corruption detected"), "{err}");
+            }
+        }
+    }
+    tx.abort();
+}

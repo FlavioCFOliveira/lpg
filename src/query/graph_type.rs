@@ -361,6 +361,11 @@ impl Reader<'_> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
+            // The tenth byte holds the highest bit alone: any other bit
+            // would be lost (rmp #462).
+            if shift == 63 && b > 1 {
+                return None;
+            }
             v |= u64::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
                 return Some(v);
