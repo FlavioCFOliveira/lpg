@@ -221,6 +221,8 @@ fn spilled_writes_equal_in_memory() {
     for text in [
         "MATCH (n:S) SET n.a = n.v, n.b = n.w RETURN n AS n, n.a AS a, n.b AS b",
         "MATCH (n:S) INSERT (n)-[e:U {x: n.w}]->(m:M {v: n.v}) RETURN n AS n, e AS e, m AS m",
+        "MATCH (n:S)-[t:T]->(o) SET o.v = n.v, n.a = o.v, t.w = o.w \
+         RETURN n.a AS a, o.v AS v, t.w AS w",
         "MATCH (n:S)-[t:T]->(o) REMOVE t.w, n.v RETURN t AS t, o AS o",
         "MATCH (n:S) SET n = {c: n.w} REMOVE n.a",
         "MATCH (m:M) INSERT (:K {v: m.v}), (:K)",
@@ -305,9 +307,17 @@ fn a_closed_type_violation_after_the_spill_point_fails_alike() {
 /// a third per spool) its input and output spools spill, the write set
 /// spills, and the transaction commits on the large path with every value
 /// written. The statement's transient heap stays below the cap
-/// (allocation counter), and the accountant never passes it.
+/// (allocation counter), and the accountant never passes it. The same
+/// holds for a value computed before the write (rmp #497), which the
+/// spools hold.
 #[test]
 fn a_set_over_eight_times_the_cap_commits() {
+    for value in ["$s", "$s || ''"] {
+        set_over_eight_times_the_cap(value);
+    }
+}
+
+fn set_over_eight_times_the_cap(value: &str) {
     const CAP4: u64 = 4 << 20;
     const N: u64 = 8_192;
     let (_d, e) = db_with_cap(CAP4);
@@ -329,7 +339,7 @@ fn a_set_over_eight_times_the_cap_commits() {
     let info = allocation_counter::measure(|| {
         r = Some((|| -> Result<(), Error> {
             let mut c = run(
-                "MATCH (n:Wide) SET n.p = $s RETURN n AS n",
+                &format!("MATCH (n:Wide) SET n.p = {value} RETURN n AS n"),
                 &mut tx,
                 &session(),
                 &params,
@@ -343,7 +353,7 @@ fn a_set_over_eight_times_the_cap_commits() {
     });
     r.unwrap().unwrap();
     let transient = info.bytes_max - info.bytes_current.max(0) as u64;
-    println!("SET of 32 MiB at a 4 MiB cap: transient heap {transient} B");
+    println!("SET n.p = {value} of 32 MiB at a 4 MiB cap: transient heap {transient} B");
     assert_eq!(rows as u64, N);
     let sp = spilled();
     assert!(sp.input == 1 && sp.output == 1, "{sp:?}");

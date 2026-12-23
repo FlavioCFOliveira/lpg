@@ -1380,11 +1380,7 @@ impl Binder<'_> {
         props: Option<&Vec<Spanned<ast::PropertyKeyValuePair>>>,
     ) -> Result<Vec<(Name, Expr)>, Error> {
         let mut out = self.insert_props(props)?;
-        for (_, e) in &mut out {
-            if e.has_subquery() {
-                *e = self.before_writing(e.clone());
-            }
-        }
+        self.before_writing(out.iter_mut().map(|(_, e)| e).filter(|e| e.has_subquery()));
         Ok(out)
     }
 

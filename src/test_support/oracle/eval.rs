@@ -236,16 +236,17 @@ impl Reference {
         }
     }
 
-    /// The values a `SET` item assigns.
-    fn item_values(&mut self, i: &SetItem, env: &Env) -> Eval<Vec<(String, Value)>> {
-        match i {
-            SetItem::Prop(_, k, e) => Ok(vec![(k.clone(), self.expr(e, env)?)]),
-            SetItem::All(_, fs) => fs
-                .iter()
-                .map(|(k, e)| Ok((k.clone(), self.expr(e, env)?)))
-                .collect(),
-            SetItem::Label(..) => Ok(Vec::new()),
-        }
+    /// The values that each of the `SET` items assigns.
+    fn item_values(&mut self, items: &[SetItem], env: &Env) -> Eval<Vec<Vec<(String, Value)>>> {
+        let mut value = |(k, e): (&String, &Expr)| Ok((k.clone(), self.expr(e, env)?));
+        items
+            .iter()
+            .map(|i| match i {
+                SetItem::Prop(_, k, e) => Ok(vec![value((k, e))?]),
+                SetItem::All(_, fs) => fs.iter().map(|(k, e)| value((k, e))).collect(),
+                SetItem::Label(..) => Ok(Vec::new()),
+            })
+            .collect()
     }
 
     fn burn(&mut self) -> Eval<()> {
@@ -1023,10 +1024,11 @@ impl Reference {
                 }
             }
             Clause::Set(items) => {
-                // Row by row and item by item: an item reads what the ones
-                // before it wrote (TS-20, "Items of one row"). A second
-                // assignment to a property in a row is an error, and
-                // `v = {…}` assigns all of them (IA017).
+                // Every item of every row reads the graph before the `SET`
+                // (TS-20, "Values of a `SET`"; #497); then the items are
+                // written row by row. A second assignment to a property in
+                // a row is an error, and `v = {…}` assigns all of them
+                // (IA017).
                 self.set_rows = self.set_rows.max(rows.len());
                 let mut rows: Vec<&Env> = rows.iter().collect();
                 if self.reversed {
@@ -1050,22 +1052,23 @@ impl Reference {
                 } else {
                     vec![items.as_slice()]
                 };
+                let mut before = VecDeque::new();
+                if !neo4j() {
+                    for env in &rows {
+                        before.push_back(self.item_values(items, env)?);
+                    }
+                }
                 for (items, env) in groups
                     .iter()
                     .flat_map(|g| rows.iter().map(move |r| (*g, *r)))
                 {
                     let mut assigned: Vec<(Value, Option<String>)> = Vec::new();
-                    let mut ready: VecDeque<Vec<(String, Value)>> = VecDeque::new();
-                    for (at, i) in items.iter().enumerate() {
-                        let v = i.variable();
-                        if ready.is_empty() {
-                            let n = if neo4j() { items.len() } else { 1 };
-                            for i in &items[at..at + n] {
-                                ready.push_back(self.item_values(i, env)?);
-                            }
-                        }
-                        let fields = ready.pop_front().unwrap();
-                        let target = get(env, v)?;
+                    let values = match before.pop_front() {
+                        Some(v) => v,
+                        None => self.item_values(items, env)?,
+                    };
+                    for (i, fields) in items.iter().zip(values) {
+                        let target = get(env, i.variable())?;
                         if matches!(target, Value::Null) {
                             continue;
                         }
