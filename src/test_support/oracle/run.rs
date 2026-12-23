@@ -328,6 +328,9 @@ pub(crate) fn judge(
                 format!("{why}\n  got:  {rows:?}\n  want: {:?}", answer.rows),
             ),
         },
+        // Both fail for one reason, also in a statement that was not drawn
+        // to fail: a value left its range.
+        (Err(Fault::Code(want)), Err((code, _))) if want == code => Verdict::Failed,
         (want, Err((code, text))) => {
             if !s.risky || !risks(&s.query).contains(code.as_str()) {
                 // The message without the place and the names.

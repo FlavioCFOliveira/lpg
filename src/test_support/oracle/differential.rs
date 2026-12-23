@@ -14,7 +14,7 @@ use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
 use super::run::{Lpg, Outcome, Verdict, check, describe, expected, graph_difference, writes};
 use super::shrink::shrink;
-use super::tests::report;
+use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
 use super::value::as_neo4j;
 use crate::api::Parameters;
 use crate::test_support::env::Suppress;
@@ -267,7 +267,10 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut wrong: Vec<String> = Vec::new();
-    'graphs: for _ in 0..graphs {
+    'graphs: for n in 0..graphs {
+        if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
+            lpg = renewed(ctx, &rt, lpg);
+        }
         let g = without_bytes(graph(ctx.rng()));
         neo.load(&g);
         lpg.load(&rt, &g);
@@ -318,9 +321,7 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
         }
     }
     println!("{counts:#?}");
-    let Lpg { db, session, .. } = lpg;
-    drop(session);
-    rt.block_on(db.close()).unwrap();
+    finish(ctx, &rt, lpg);
     assert!(wrong.is_empty(), "{} differences", wrong.len());
 }
 
@@ -348,6 +349,20 @@ fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
         |v: &Value| matches!(v, Value::List(l) if matches!(l.first(), Some(Value::Bytes(_))));
     if s.params.values().any(bytes) {
         return Err("Neo4j stores no list of byte strings");
+    }
+    // An lpg property holds a list of any points (IV011).
+    let mixed = |v: &Value| match v {
+        Value::List(l) => {
+            let srid = |v: &Value| match v {
+                Value::Point(p) => Some(p.srid().code()),
+                _ => None,
+            };
+            l.iter().any(|x| srid(x) != srid(&l[0]))
+        }
+        _ => false,
+    };
+    if s.params.values().any(mixed) {
+        return Err("Neo4j stores no list of points of several systems");
     }
     // `VALUE` is the one element of `COLLECT`; a backslash of a delimited
     // name is itself in Cypher; a date is made by a function.

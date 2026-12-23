@@ -661,6 +661,7 @@ related:
         | Dates outside the years -9999 to 9999 | Range of lpg's temporal types, [TS-21](values-and-types.md) |
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |
         | `=` of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater |
+        | Neo4j orders -0.0 before 0.0 with `<`, `<=`, `>` and `>=`, and finds them equal with `=` | IEEE 754 comparison |
         | The least integer and the float equal to it | Neo4j finds the two properties equal and the float the less |
         | A statement that Neo4j does not finish in 20 s, or whose answer passes 64 MiB | Not compared; counted as such |
         | `OPTIONAL MATCH p = (n:L)` that fails for a bound `n` | Neo4j returns the path of `n`; a failed optional match binds nothing |

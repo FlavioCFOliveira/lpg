@@ -304,6 +304,13 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
             (equal(a, b) == Some(true)).then_some(Ordering::Equal)
         }
         _ => match numbers(a, b) {
+            // Neo4j puts -0.0 before 0.0 and 0, which `=` finds equal to it
+            // (observed); IEEE 754 has no such order.
+            Some(Some(Ordering::Equal)) if neo4j() => {
+                let zero =
+                    |v: &Value| matches!(v, Value::Float(f) if *f == 0.0 && f.is_sign_negative());
+                Some(zero(b).cmp(&zero(a)))
+            }
             Some(o) => o,
             None => Some(total(a, b)),
         },
@@ -761,20 +768,32 @@ fn civil_nanos(d: DateTime) -> i128 {
         + i128::from(day_nanos(d.time()))
 }
 
-/// The whole months, whole days and the rest from `a` to `b` on one clock.
 /// The whole months from `a` to `b` by the calendar and the clock.
 fn whole_months(a: DateTime, b: DateTime) -> i64 {
-    let months_of = |d: DateTime| i64::from(d.year()) * 12 + i64::from(d.month());
-    let rest = |d: DateTime| i64::from(d.day()) * DAY * BILLION + day_nanos(d.time());
-    let mut months = months_of(b) - months_of(a);
-    if months > 0 && rest(b) < rest(a) {
-        months -= 1;
-    } else if months < 0 && rest(b) > rest(a) {
-        months += 1;
+    let (from, mut to) = (epoch_day(a.date()), epoch_day(b.date()));
+    let (start, end) = (day_nanos(a.time()), day_nanos(b.time()));
+    // A last day that is not whole does not count, before the months do:
+    // from 31 December 23:59 to 1 March 12:00 is to 28 or 29 February, one
+    // month and some days (java.time, `LocalDateTime.until`; observed on
+    // Neo4j 2026.09.0).
+    if to > from && end < start {
+        to -= 1;
+    } else if to < from && end > start {
+        to += 1;
     }
-    months
+    let (y, m, day) = civil_from_days(to);
+    let first = i64::from(a.day());
+    let months = (y - i64::from(a.year())) * 12 + m - i64::from(a.month());
+    if months > 0 && day < first {
+        months - 1
+    } else if months < 0 && day > first {
+        months + 1
+    } else {
+        months
+    }
 }
 
+/// The whole months, whole days and the rest from `a` to `b` on one clock.
 fn between(a: DateTime, b: DateTime) -> Eval<Value> {
     let months = whole_months(a, b);
     let at = DateTime::from_parts(add_months(a.date(), months)?, a.time());
@@ -944,9 +963,10 @@ pub(crate) fn component(v: &Value, name: &str) -> Eval<Value> {
         }
         Value::Duration(d) => {
             let of = |x: i64, n: i64| x % n;
-            // Seconds cut toward zero, with the nanoseconds.
-            let nanos = i128::from(d.seconds()) * i128::from(BILLION) + i128::from(d.nanos());
-            let seconds = (nanos / i128::from(BILLION)) as i64;
+            // The seconds of a negative duration are those below it, and
+            // the nanoseconds are never negative, as in Neo4j 2026.09.0
+            // (observed; `DurationFields.java`).
+            let seconds = d.seconds();
             return Ok(Value::Int(match name {
                 "years" => d.months() / 12,
                 "quarters" => d.months() / 3,
@@ -960,7 +980,7 @@ pub(crate) fn component(v: &Value, name: &str) -> Eval<Value> {
                 "daysOfWeek" => of(d.days(), 7),
                 "minutesOfHour" => of(seconds / 60, 60),
                 "secondsOfMinute" => of(seconds, 60),
-                "nanosecondsOfSecond" => (nanos % i128::from(BILLION)) as i64,
+                "nanosecondsOfSecond" => d.nanos().into(),
                 _ => return Err(Fault::Code("22G07")),
             }));
         }

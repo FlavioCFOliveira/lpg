@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rand::RngExt;
+use tokio::runtime::Runtime;
 
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::obs::recording::RecordingSink;
@@ -10,7 +11,7 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Dialect, print};
+use super::ast::{Dialect, Fun, print};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
@@ -18,15 +19,17 @@ use super::relations::{RELATIONS, holds, pick, subject};
 use super::run::{Lpg, Verdict, check, describe};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
+use super::value::{call, component};
+use crate::types::{IsoDuration, Value};
 
 /// The shrunk form of a failing statement.
 pub(super) fn report(
-    rt: &tokio::runtime::Runtime,
+    rt: &Runtime,
     lpg: &mut Lpg,
     g: Graph,
     s: Statement,
     class: &str,
-    judge: &mut dyn FnMut(&tokio::runtime::Runtime, &mut Lpg, &Graph, &Statement) -> Verdict,
+    judge: &mut dyn FnMut(&Runtime, &mut Lpg, &Graph, &Statement) -> Verdict,
 ) -> String {
     let mut loaded = g.clone();
     let (g, s) = shrink(g, s, 6_000, &mut |g, s| {
@@ -55,6 +58,31 @@ fn keep_going() -> usize {
     std::env::var("LPG_ORACLE_KEEP").map_or(1, |n| n.parse().unwrap())
 }
 
+/// The graphs after which an oracle changes to a new database: a test's
+/// storage keeps its log and its unsynced writes in memory, and `/tmp` may
+/// be memory too, so what a test holds must not grow with its rounds.
+pub(super) const GRAPHS_OF_ONE_DATABASE: usize = 50;
+
+/// The statements after which the oracle of spilled statements does.
+const STATEMENTS_OF_ONE_DATABASE: usize = 50;
+
+/// Closes the database of `lpg`, runs the check on close and removes it.
+pub(super) fn finish(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) {
+    let Lpg { db, session, .. } = lpg;
+    drop(session);
+    let location = db.inner.location.clone();
+    rt.block_on(db.close()).unwrap();
+    drop(db);
+    ctx.check_on_close_of(&location).unwrap();
+}
+
+/// [`finish`], and a new, empty database.
+pub(super) fn renewed(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) -> Lpg {
+    finish(ctx, rt, lpg);
+    let db = rt.block_on(ctx.new_database());
+    Lpg::new(rt, db, &Graph::default())
+}
+
 /// Compares lpg with the reference evaluator on `graphs` graphs.
 fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
     ctx.env()
@@ -65,7 +93,10 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
-    'graphs: for _ in 0..graphs {
+    'graphs: for n in 0..graphs {
+        if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
+            lpg = renewed(ctx, &rt, lpg);
+        }
         let g = graph(ctx.rng());
         lpg.load(&rt, &g);
         for i in 0..statements {
@@ -100,9 +131,7 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
         }
     }
     println!("{counts:#?}");
-    let Lpg { db, session, .. } = lpg;
-    drop(session);
-    rt.block_on(db.close()).unwrap();
+    finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
         "{} differences; the first: {}",
@@ -122,8 +151,7 @@ lpg_test! {
 
 /// Judges a statement for one kind of check, by its number, with one draw of
 /// its own.
-type Judge<'a> =
-    &'a dyn Fn(&tokio::runtime::Runtime, &mut Lpg, &Graph, &Statement, usize, usize) -> Verdict;
+type Judge<'a> = &'a dyn Fn(&Runtime, &mut Lpg, &Graph, &Statement, usize, usize) -> Verdict;
 
 /// Runs `judge` on `statements` statements of each of `graphs` graphs, and
 /// panics with every difference, shrunk.
@@ -133,7 +161,7 @@ fn over_graphs(
     statements: usize,
     draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng, &Graph) -> Statement,
     kinds: usize,
-    prepare: &dyn Fn(&tokio::runtime::Runtime, &Lpg),
+    prepare: &dyn Fn(&Runtime, &Lpg),
     judge: Judge<'_>,
 ) {
     ctx.env()
@@ -145,7 +173,11 @@ fn over_graphs(
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
     prepare(&rt, &lpg);
-    'graphs: for _ in 0..graphs {
+    'graphs: for n in 0..graphs {
+        if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
+            lpg = renewed(ctx, &rt, lpg);
+            prepare(&rt, &lpg);
+        }
         let g = graph(ctx.rng());
         lpg.load(&rt, &g);
         for _ in 0..statements {
@@ -173,9 +205,7 @@ fn over_graphs(
         }
     }
     println!("{counts:#?}");
-    let Lpg { db, session, .. } = lpg;
-    drop(session);
-    rt.block_on(db.close()).unwrap();
+    finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
         "{} differences; the first: {}",
@@ -218,7 +248,7 @@ lpg_test! {
     /// The same with every kind of index and a uniqueness constraint.
     fn every_setting_gives_the_answer_with_indexes(ctx) {
         let graphs = rounds(ctx, 3);
-        let index = |rt: &tokio::runtime::Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
+        let index = |rt: &Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
         over_graphs(ctx, graphs, 12, &|rng, _| any(rng), SETTINGS.len(), &index, &|rt, lpg, g, s, k, _| {
             if keeps_constraints(s) {
                 check_with(rt, lpg, g, s, SETTINGS[k])
@@ -242,13 +272,13 @@ lpg_test! {
             let statements: Vec<Statement> = (0..25).map(|_| any(ctx.rng())).collect();
             let mut db = rt.block_on(ctx.new_database());
             let mut lpg = Lpg::new(&rt, db.clone(), &g);
+            let target = ctx.temp_dir().join(format!("oracle-backup-{round}"));
             for step in ["loaded", "checkpointed", "reopened", "restored"] {
                 match step {
                     "checkpointed" => {
                         db.engine_handle().checkpoint().unwrap();
                     }
                     "reopened" | "restored" => {
-                        let target = ctx.temp_dir().join(format!("oracle-backup-{round}"));
                         let location = db.inner.location.clone();
                         if step == "restored" {
                             std::fs::create_dir(&target).unwrap();
@@ -257,6 +287,7 @@ lpg_test! {
                         drop(lpg);
                         rt.block_on(db.close()).unwrap();
                         db = if step == "restored" {
+                            ctx.check_on_close_of(&location).unwrap();
                             rt.block_on(ctx.restore_database(&target))
                         } else {
                             rt.block_on(ctx.open_database(&location))
@@ -271,9 +302,60 @@ lpg_test! {
                     }
                 }
             }
-            drop(lpg);
-            rt.block_on(db.close()).unwrap();
+            drop(db);
+            finish(ctx, &rt, lpg);
+            std::fs::remove_dir_all(&target).unwrap();
         }
+    }
+}
+
+/// The reference computes with durations as Neo4j 2026.09.0 answered when
+/// it was asked (rmp #468).
+#[test]
+fn the_reference_knows_the_durations_of_neo4j() {
+    let duration = |s, n| Value::from(IsoDuration::new(0, 0, s, n).unwrap());
+    let parts = [
+        "seconds",
+        "minutes",
+        "hours",
+        "minutesOfHour",
+        "secondsOfMinute",
+        "nanosecondsOfSecond",
+    ];
+    for (d, want) in [
+        (duration(-1, 500_000_000), [-1, 0, 0, 0, -1, 500_000_000]),
+        (
+            duration(-3601, 999_999_999),
+            [-3601, -60, -1, 0, -1, 999_999_999],
+        ),
+        (duration(-61, 1), [-61, -1, 0, -1, -1, 1]),
+    ] {
+        for (name, want) in parts.into_iter().zip(want) {
+            assert_eq!(component(&d, name), Ok(Value::Int(want)), "{d:?}.{name}");
+        }
+    }
+    let at = |s: &str| Value::LocalDateTime(s.parse().unwrap());
+    for (a, b, want) in [
+        (
+            "1969-12-31T23:59:59.25",
+            "2024-03-01T12:30:15.25",
+            (649, 29, 45_016, 0),
+        ),
+        (
+            "2024-01-16T12:30:15.25",
+            "1970-01-31T23:59:59.5",
+            (-647, -15, -45_016, 250_000_000),
+        ),
+        (
+            "2023-08-15T18:15:26.999999999",
+            "2025-03-28T01:00:00",
+            (19, 12, 24_273, 1),
+        ),
+    ] {
+        let (m, d, s, n) = want;
+        let want = IsoDuration::new(m, d, s, n).unwrap();
+        let got = call(Fun::Between, &[at(a), at(b)]);
+        assert_eq!(got, Ok(want.into()), "from {a} to {b}");
     }
 }
 
@@ -305,7 +387,7 @@ lpg_test! {
     /// #467).
     fn every_setting_gives_the_answer_of_a_seek(ctx) {
         let graphs = rounds(ctx, 6);
-        let index = |rt: &tokio::runtime::Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
+        let index = |rt: &Runtime, lpg: &Lpg| index_everything(rt, &lpg.db, lpg);
         over_graphs(ctx, graphs, 12, &Gen::seek, SETTINGS.len(), &index, &|rt, lpg, g, s, k, _| {
             check_with(rt, lpg, g, s, SETTINGS[k])
         });
@@ -500,9 +582,7 @@ lpg_test! {
         };
         assert_eq!(missing(CONSTRUCTS, &constructs), Vec::<String>::new());
         assert_eq!(missing(OPERATORS, &operators), Vec::<String>::new());
-        let Lpg { db, session, .. } = lpg;
-        drop(session);
-        rt.block_on(db.close()).unwrap();
+        finish(ctx, &rt, lpg);
     }
 }
 
@@ -514,34 +594,37 @@ lpg_test! {
             .suppress(Suppress::Cranky)
             .suppress(Suppress::ExtremeCap);
         let rt = ctx.runtime();
-        let sink = Arc::new(RecordingSink::default());
-        let mut options = crate::Options::new(Arc::new(AllowAll));
-        options.metrics = Some(sink.clone());
-        let db = rt.block_on(ctx.new_database_with(options));
-        let mut lpg = Lpg::new(&rt, db, &Graph::default());
-        let g = loop {
-            let g = graph(ctx.rng());
-            if g.nodes.len() == 8 {
-                break g;
-            }
-        };
-        lpg.load(&rt, &g);
         let (mut spilled, mut judged) = (0, 0);
-        for _ in 0..rounds(ctx, 25) {
-            let s = Gen::wide(ctx.rng());
-            let before = sink.snapshot();
-            let v = check_with(&rt, &mut lpg, &g, &s, Setting::Spill);
-            let bytes = sink.snapshot().since(&before).counter(SPILL_BYTES);
-            spilled += usize::from(bytes > 0);
-            judged += usize::from(!matches!(v, Verdict::Skipped(_)));
-            if let Verdict::Wrong(_, why) = v {
-                panic!("{why}\n{}", describe(&g, &s));
+        let mut left = rounds(ctx, 25);
+        while left > 0 {
+            let sink = Arc::new(RecordingSink::default());
+            let mut options = crate::Options::new(Arc::new(AllowAll));
+            options.metrics = Some(sink.clone());
+            let db = rt.block_on(ctx.new_database_with(options));
+            let mut lpg = Lpg::new(&rt, db, &Graph::default());
+            let g = loop {
+                let g = graph(ctx.rng());
+                if g.nodes.len() == 8 {
+                    break g;
+                }
+            };
+            lpg.load(&rt, &g);
+            let batch = left.min(STATEMENTS_OF_ONE_DATABASE);
+            left -= batch;
+            for _ in 0..batch {
+                let s = Gen::wide(ctx.rng());
+                let before = sink.snapshot();
+                let v = check_with(&rt, &mut lpg, &g, &s, Setting::Spill);
+                let bytes = sink.snapshot().since(&before).counter(SPILL_BYTES);
+                spilled += usize::from(bytes > 0);
+                judged += usize::from(!matches!(v, Verdict::Skipped(_)));
+                if let Verdict::Wrong(_, why) = v {
+                    panic!("{why}\n{}", describe(&g, &s));
+                }
             }
+            finish(ctx, &rt, lpg);
         }
         println!("{judged} judged, {spilled} spilled");
         assert!(spilled > 0, "no statement spilled");
-        let Lpg { db, session, .. } = lpg;
-        drop(session);
-        rt.block_on(db.close()).unwrap();
     }
 }
