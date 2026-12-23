@@ -1,6 +1,6 @@
 //! What each statement and operation asks the authoriser, and what a
 //! refusal leaves behind (TS-23; FR-AUTH-001 to FR-AUTH-005; rmp #380,
-//! #381, #394, #401, #405, #428, #429).
+//! #381, #394, #401, #405, #428, #429, #431).
 
 use std::collections::BTreeMap;
 
@@ -109,6 +109,10 @@ async fn fixture(dir: &Path, auth: &Arc<TestAuth>) -> (Database, Session, Sessio
 /// Every kind of write statement, with exactly what it asks.
 fn writes() -> Vec<(&'static str, Vec<(Action, Object)>)> {
     let create_new = |a, path| vec![on(a, path)];
+    let of_type = |create| {
+        let t = "/public/t";
+        vec![on(Action::Traverse, t), on(Action::Read, t), create]
+    };
     vec![
         ("INSERT (:Q {v: 1})", vec![on(Action::Create, G)]),
         (
@@ -192,6 +196,22 @@ fn writes() -> Vec<(&'static str, Vec<(Action, Object)>)> {
         (
             "DROP GRAPH TYPE /public/t",
             vec![on(Action::DropGraphType, "/public/t")],
+        ),
+        (
+            "CREATE GRAPH /public/new TYPED /public/t",
+            of_type(on(Action::CreateGraph, "/public/new")),
+        ),
+        (
+            "CREATE GRAPH TYPE /public/nt COPY OF /public/t",
+            of_type(on(Action::CreateGraphType, "/public/nt")),
+        ),
+        (
+            "CREATE OR REPLACE GRAPH TYPE /public/t COPY OF /public/t",
+            [
+                of_type(on(Action::CreateGraphType, "/public/t")),
+                vec![on(Action::DropGraphType, "/public/t")],
+            ]
+            .concat(),
         ),
         ("CREATE SCHEMA /s2", create_new(Action::CreateSchema, "/s2")),
         ("DROP SCHEMA /s", vec![on(Action::DropSchema, "/s")]),
@@ -885,6 +905,175 @@ fn a_replacement_asks_the_drop_with_the_objects_owner() {
                 .any(|r| r.1 == Action::DropGraph && r.2 == at("/public/w") && r.3 == P),
             "{asked:?}"
         );
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #431: a statement that takes the content of a graph type asks
+/// `TRAVERSE` and `READ` on it with its own owner, not that of the object it
+/// creates; for a graph's inline type, on the graph too. A refusal of either
+/// on either creates nothing. A type the same list creates is the
+/// principal's, and a missing one fails as missing.
+#[test]
+fn a_graph_type_that_is_read_is_asked_with_its_own_owner() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        let other = session(&db, "other").await;
+        rows(&other, "CREATE GRAPH TYPE /public/ht { (:Hush {x INT}) }").await;
+        rows(&other, "CREATE GRAPH /public/hg { (:Hush {x INT}) }").await;
+        let before = state(&owner).await;
+        let (ht, hg) = ("/public/ht", "/public/hg");
+        let inline = "/public/$graph type of hg";
+        let quoted = "/public/`$graph type of hg`";
+        for (from, asked_on) in [(ht, vec![ht]), (quoted, vec![inline, hg])] {
+            for (gql, new) in [
+                (
+                    format!("CREATE GRAPH /public/mine TYPED {from}"),
+                    on(Action::CreateGraph, "/public/mine"),
+                ),
+                (
+                    format!("CREATE GRAPH TYPE /public/mt COPY OF {from}"),
+                    on(Action::CreateGraphType, "/public/mt"),
+                ),
+            ] {
+                let reads: Vec<_> = asked_on
+                    .iter()
+                    .flat_map(|o| [on(Action::Traverse, o), on(Action::Read, o)])
+                    .collect();
+                for missing in &reads {
+                    let mut allowed = reads.clone();
+                    allowed.retain(|r| r != missing);
+                    allowed.push(new.clone());
+                    auth.allow_only(&allowed);
+                    let why = format!("{gql} without {missing:?}");
+                    let e = error(&p, &gql).await;
+                    assert_eq!(e.code(), "42NFF", "{why}");
+                    assert!(!e.to_string().contains("Hush"), "{why}: {e}");
+                    assert_eq!(state(&owner).await, before, "{why}");
+                }
+                auth.allow_all();
+                auth.clear();
+                let tx = p.begin(TransactionOptions::default()).await.unwrap();
+                drain(&tx, &gql, Parameters::new())
+                    .await
+                    .unwrap_or_else(|e| panic!("{gql}: {e}"));
+                tx.rollback().await.unwrap();
+                let want: BTreeSet<_> = reads
+                    .into_iter()
+                    .map(|(a, o)| (a, o, "other".to_string()))
+                    .chain([(new.0, new.1, OWNER.to_string())])
+                    .collect();
+                let asked: BTreeSet<_> = auth
+                    .requests()
+                    .into_iter()
+                    .filter(|r| r.0 == P)
+                    .map(|r| (r.1, r.2, r.3))
+                    .collect();
+                assert_eq!(asked, want, "{gql}");
+            }
+        }
+        auth.clear();
+        let list = "CREATE GRAPH TYPE /public/w { (:W) } CREATE GRAPH /public/wg TYPED /public/w";
+        assert_eq!(explain_code(&p, list, Parameters::new()).await, None);
+        let read = (P.to_string(), Action::Read, at("/public/w"), P.to_string());
+        assert!(auth.requests().contains(&read), "{:?}", auth.requests());
+        auth.allow_only(&[on(Action::CreateGraphType, "/public/mt")]);
+        let missing = error(&p, "CREATE GRAPH TYPE /public/mt COPY OF /public/none").await;
+        let graph = error(&p, "CREATE GRAPH TYPE /public/mt COPY OF /public/hg").await;
+        for e in [missing, graph] {
+            // The code of the absence, 42002, is the cause (`catalog_failure`).
+            assert_eq!(e.code(), "42000", "{e}");
+        }
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #431: the message of G2000 names the labels and properties of an
+/// element only to a principal that may `READ` its graph; the code is the
+/// same, and the statement changes nothing either way. A `SET` or an edge
+/// to a node that exists needs a `MATCH`: without `READ` it is refused
+/// before it starts, and names nothing.
+#[test]
+fn a_type_violation_names_the_element_only_to_a_reader() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        let c = "/public/c";
+        for q in [
+            "CREATE GRAPH /public/c { (:Hush {hidden INT}), (:Veil), (:Hush)-[:To]->(:Veil) }",
+            "USE /public/c INSERT (:Hush {hidden: 7})-[:To]->(:Veil)",
+        ] {
+            rows(&owner, q).await;
+        }
+        let kept = "USE /public/c MATCH (n)-[e]->(m) RETURN n.hidden AS h, n.y AS y";
+        let nodes = "USE /public/c MATCH (n) RETURN count(*) AS c";
+        let extra = "USE /public/c MATCH (n:Extra) RETURN count(*) AS c";
+        let read = [on(Action::Traverse, c), on(Action::Read, c)];
+        for (gql, action, matches, names) in [
+            (
+                "USE /public/c INSERT (:Hush {other: 1})",
+                Action::Create,
+                false,
+                ["Hush", "other"],
+            ),
+            (
+                "USE /public/c INSERT (:Veil)-[:To]->(:Hush)",
+                Action::Create,
+                false,
+                ["Veil", "Hush"],
+            ),
+            (
+                "USE /public/c MATCH (n:Hush) SET n.y = 1",
+                Action::SetProperty,
+                true,
+                ["Hush", "hidden"],
+            ),
+            (
+                "USE /public/c MATCH (n) WHERE n.hidden = 7 SET n:Extra",
+                Action::SetLabel,
+                true,
+                ["Hush", "hidden"],
+            ),
+            (
+                "USE /public/c MATCH (n)-[e]->(m) INSERT (m)-[:To]->(n)",
+                Action::Create,
+                true,
+                ["Veil", "Hush"],
+            ),
+        ] {
+            let write = on(action, c);
+            auth.allow_only(std::slice::from_ref(&write));
+            auth.clear();
+            let e = error(&p, gql).await;
+            let want = if matches { "42NFF" } else { "G2000" };
+            assert_eq!(e.code(), want, "{gql}: {e}");
+            for name in names {
+                assert!(!format!("{e} {e:?}").contains(name), "{gql}: {e:?}");
+            }
+            if !matches {
+                let asked = auth.take_pairs(P);
+                assert_eq!(asked, [write.clone(), read[1].clone()].into(), "{gql}");
+            }
+            auth.allow_only(&[&read[..], &[write]].concat());
+            let e = error(&p, gql).await;
+            assert_eq!(e.code(), "G2000", "{gql}: {e}");
+            for name in names {
+                assert!(e.to_string().contains(name), "{gql}: {e}");
+            }
+            let left = rows(&owner, kept).await;
+            assert_eq!(left, [[Value::Int(7), Value::Null]], "{gql}");
+            assert_eq!(int(&owner, nodes).await, 2, "{gql}");
+            assert_eq!(int(&owner, extra).await, 0, "{gql}");
+        }
+        // A write that breaks nothing asks nothing more than its action.
+        let write = on(Action::Create, c);
+        auth.allow_only(std::slice::from_ref(&write));
+        auth.clear();
+        rows(&p, "USE /public/c INSERT (:Hush {hidden: 8})").await;
+        assert_eq!(auth.take_pairs(P), [write].into());
         db.close().await.unwrap();
     });
 }

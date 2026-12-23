@@ -11,6 +11,10 @@
 //!   refused action, even when the data would not have led it to. EXPLAIN
 //!   asks the same pairs, from the same plan (rmp #428). The statements a
 //!   procedure runs are asked about when they run.
+//! * **Error messages.** A statement that breaks a closed graph type fails
+//!   with G2000. Its message names the element's labels and properties only
+//!   if `READ` on the graph is allowed, which is asked at that moment
+//!   (rmp #431; `src/query/exec/write.rs`).
 //! * **API calls** (index, constraint and directory management,
 //!   transaction listing and termination) ask once per call. The methods of
 //!   [`crate::Database`] ask nothing: the handle is an administrative
@@ -28,6 +32,9 @@
 //!     and `REMOVE`; `SET PROPERTY` also covers the removal of a property;
 //!   * `CREATE` and `DROP` per catalog kind; `CREATE OR REPLACE` of an
 //!     object that exists asks both;
+//!   * `TRAVERSE` and `READ` for a graph type whose content a catalog
+//!     statement takes: `COPY OF`, and the type a new graph names
+//!     ([`type_requests`]);
 //!   * `EXECUTE PROCEDURE` and `EXECUTE FUNCTION` for a call, beside the
 //!     actions on data that the routine declares ([`crate::proc`]);
 //!   * the index, constraint and transaction actions.
@@ -42,6 +49,8 @@
 //! for `EXPLAIN` (REL_18_0 `src/backend/executor/execMain.c:851`, `InitPlan`
 //! calls `ExecCheckPermissions`), and `ACL_EXECUTE` before it enters a
 //! routine (`src/backend/commands/functioncmds.c:2226`, `ExecuteCallStmt`).
+//! `CREATE TABLE ... LIKE` needs `SELECT` on the table it copies
+//! (`src/backend/parser/parse_utilcmd.c:1168`, `transformTableLikeClause`).
 //!
 //! The trait is dyn-compatible: its methods return boxed futures, as
 //! `async fn` in a trait is not object-safe, so no `async-trait`
@@ -56,10 +65,11 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::catalog::Kind;
+use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::bound::{CatalogOp, RemoveItem, Selector, SetItem};
+use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, RemoveItem, Selector, SetItem};
+use crate::query::exec::write::inline_type_name;
 use crate::query::expr::{Expr, Slot};
 use crate::query::functions::Func;
 use crate::query::plan::{Node, Op, Plan, Seek};
@@ -73,9 +83,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Action {
     /// Find nodes and edges of a graph. On any catalog object: see it in
-    /// `show_catalog`.
+    /// `show_catalog`. Asked with [`Action::Read`] on a graph type that a
+    /// catalog statement reads.
     Traverse,
-    /// Read the properties, labels and endpoints of a graph's elements.
+    /// Read the properties, labels and endpoints of a graph's elements. On
+    /// a graph type: take its content, to copy it or to create a graph of
+    /// that type.
     Read,
     /// Create nodes and edges in a graph.
     Create,
@@ -228,6 +241,14 @@ pub struct Authenticated {
 ///   [`Action::ExecuteFunction`] on its name, before its code is entered.
 ///   It runs with the caller's own rights: the data it touches through its
 ///   context is asked about as well.
+/// * `CREATE GRAPH TYPE ... COPY OF` and `CREATE GRAPH ... TYPED` with the
+///   name of a graph type ask [`Action::Traverse`] and [`Action::Read`] on
+///   that type, with its own owner; for the inline type of a graph, on the
+///   graph too.
+/// * A statement that breaks a closed graph type has failed when
+///   [`Action::Read`] on the graph is asked for it. The answer only decides
+///   whether the message of its G2000 error names the labels and properties
+///   of the element.
 /// * The methods of [`crate::Database`] ask nothing. Who holds the handle
 ///   administers the database: give it only to code that may take backups,
 ///   register routines and open sessions of any principal.
@@ -690,7 +711,8 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
 /// parent does not exist yet (the same list creates it). `CREATE OR
 /// REPLACE` drops an object of its kind that exists, and so asks the drop
 /// of it too, with that object's owner (rmp #394); an object an earlier
-/// statement of the list creates is `principal`'s.
+/// statement of the list creates is `principal`'s. The graph type a
+/// statement reads is asked about too ([`type_requests`]).
 fn catalog_requests(
     tx: &mut Transaction,
     ops: &[CatalogOp],
@@ -717,6 +739,11 @@ fn catalog_requests(
         };
         let names: Vec<&str> = path.iter().map(|s| &**s).collect();
         let object = Object::Catalog(format!("/{}", names.join("/")));
+        // Before `op` is recorded below: a type may replace itself by a copy.
+        if let Some(read) = type_read(op) {
+            let mine = created.get(read) == Some(&Kind::GraphType);
+            out.extend(type_requests(tx, read, mine.then_some(principal))?);
+        }
         if drop {
             let mine = created.get(path.as_slice()) == Some(&kind);
             let owner = match tx.resolve(&names)? {
@@ -736,6 +763,60 @@ fn catalog_requests(
             out.push((creates, object, owner));
             created.insert(path, kind);
         }
+    }
+    Ok(out)
+}
+
+/// The path of the graph type whose content `op` takes, if it takes one's.
+/// No wildcard arm: a new statement, or a new source of a type, must state
+/// what it reads (rmp #431).
+fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
+    match op {
+        CatalogOp::CreateGraph { graph_type, .. } => match graph_type {
+            GraphTypeOf::Named(p) => Some(p),
+            GraphTypeOf::Open | GraphTypeOf::Inline(_) => None,
+        },
+        CatalogOp::CreateGraphType { source, .. } => match source {
+            GraphTypeSource::Copy(p) => Some(p),
+            GraphTypeSource::Inline(_) => None,
+        },
+        CatalogOp::CreateSchema(_)
+        | CatalogOp::DropSchema(_)
+        | CatalogOp::DropGraph(_)
+        | CatalogOp::DropGraphType(_) => None,
+    }
+}
+
+/// The requests of a statement that takes the content of the graph type at
+/// `path`: `TRAVERSE` and `READ`, as for a graph that is read, with the
+/// type's own owner, or `creator` if an earlier statement of the list
+/// creates it. The inline type of a graph is a part of the graph, so the
+/// graph is asked about too: an application knows it by the graph's path,
+/// not by the name the crate gives the type. Nothing is asked for a type
+/// that does not exist: the statement fails with 42002 (FR-AUTH-005).
+fn type_requests(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+    creator: Option<&str>,
+) -> Result<Vec<Request>, Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    let on = |path: String, owner: &str| {
+        [Action::Traverse, Action::Read]
+            .map(|a| (a, Object::Catalog(path.clone()), owner.to_string()))
+    };
+    let at = format!("/{}", names.join("/"));
+    if let Some(owner) = creator {
+        return Ok(on(at, owner).into());
+    }
+    let Some(t) = tx.resolve(&names)?.filter(|o| o.kind == Kind::GraphType) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::from(on(at, &t.owner));
+    if let Some(name) = t.name.strip_prefix(&inline_type_name(""))
+        && let Some(g) = tx.lookup(t.parent, name)?
+        && matches!(&g.definition, Definition::Graph(d) if d.graph_type == t.id)
+    {
+        out.extend(on(path_of(tx, g.id)?, &g.owner));
     }
     Ok(out)
 }
