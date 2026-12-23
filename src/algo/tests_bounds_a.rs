@@ -1588,7 +1588,11 @@ lpg_test! {
                         let c = f64::from(g.random_range(0..=4_u8));
                         if dag { (a.min(b), a.max(b), c) } else { (a, b, c) }
                     });
-                    (n, edges.filter(|e| !dag || e.0 != e.1).collect())
+                    // One edge at least: without any, no element ever had
+                    // the property `weight`, and the call is refused.
+                    let first = dag.then_some((0, 1, 1.0));
+                    let kept = edges.filter(|e| !dag || e.0 != e.1);
+                    (n, first.into_iter().chain(kept).collect())
                 }
             })
             .collect();
