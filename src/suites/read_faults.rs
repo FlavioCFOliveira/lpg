@@ -29,7 +29,7 @@ use rand::rngs::ChaCha8Rng;
 
 use crate::ops::bulk::{ExportScope, Format};
 use crate::storage::engine::{Engine, Tuning};
-use crate::storage::fault::{Fault, FaultStorage, Kind};
+use crate::storage::fault::{Crash, Fault, FaultStorage, Kind};
 use crate::storage::sort::MIN_MEMORY;
 use crate::storage::{Storage, StorageFile, StorageLock};
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -330,6 +330,18 @@ impl Bed {
         self.queries = q;
     }
 
+    /// A new fault storage over the same files, once every database is
+    /// closed. The old one keeps the bytes of each removed spill file until
+    /// its directory is synced, which lpg never does: 1.8 GB after 80 s of
+    /// cases.
+    fn renew(&mut self) {
+        self.fault
+            .crash(Crash::KeepAll)
+            .expect("apply what is unsynced");
+        self.fault = Arc::new(FaultStorage::new(Box::new(NoFlush)));
+        self.fault.skip_device_sync();
+    }
+
     fn open(&self) -> Result<Database, String> {
         let storage = Arc::new(Spoil {
             inner: self.fault.clone(),
@@ -553,7 +565,7 @@ enum Harm {
 
 /// Runs `cases` cases; `spare` gives the number of the call that fails.
 async fn sweep(ctx: &mut TestContext, cases: usize) {
-    let b = bed(ctx).await;
+    let mut b = bed(ctx).await;
     let mut jobs: Vec<Job> = (0..b.queries.len())
         .flat_map(|q| [Job::Query(q, false), Job::Query(q, true)])
         .collect();
@@ -639,6 +651,9 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
             }
         };
         let (job, (harm, n)) = (jobs[j], harm);
+        // Kept until the storage is renewed: a failed backup leaves files
+        // with unsynced writes, which the renewal applies.
+        let outs = [out(), out(), out()];
         let db = b.open().expect("open");
         let e = db.engine_handle();
         let told = b.plan.told.load(Ordering::Relaxed);
@@ -655,7 +670,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
                     .set_cranky(Some((1.0 / f64::from(one_in), rng)));
             }
         }
-        let r = b.run(&db, job, out().path()).await;
+        let r = b.run(&db, job, outs[0].path()).await;
         struck += b.plan.told.load(Ordering::Relaxed) - told;
         *b.plan.armed.lock().expect("the plan") = None;
         b.fault.clear_faults();
@@ -669,7 +684,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
         }
         // The same work without the fault, on the open database, or on a
         // reopened one when this one became unusable.
-        let again = b.run(&db, job, out().path()).await;
+        let again = b.run(&db, job, outs[1].path()).await;
         let usable = again.is_ok();
         if let Ok(Some(d)) = again {
             wrong.push(format!("{what}: then, without the fault: {d}"));
@@ -679,7 +694,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
             match b.open() {
                 Err(e) => wrong.push(format!("{what}: it does not open again: {e}")),
                 Ok(db) => {
-                    let r = b.run(&db, job, out().path()).await;
+                    let r = b.run(&db, job, outs[2].path()).await;
                     if r != Ok(None) {
                         wrong.push(format!("{what}: after a reopen: {r:?}"));
                     }
@@ -694,6 +709,8 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
         if wrong.len() > 12 {
             break;
         }
+        b.renew();
+        drop(outs);
     }
     eprintln!(
         "NOTE: read faults: {cases} cases, {failed} errors, {whole} whole results, {struck} lies told"
