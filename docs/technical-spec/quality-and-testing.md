@@ -666,7 +666,7 @@ related:
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |
         | `=`, `DISTINCT` and grouping of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater; they are an hour apart |
         | Neo4j orders -0.0 before 0.0 with `<`, `<=`, `>` and `>=`, and finds them equal with `=` | IEEE 754 comparison |
-        | `DISTINCT` and grouping of several NaN: one value in lpg; in Neo4j, two stored NaN are two values and two NaN of one constant are one | openCypher, CIP2016-06-14: any two NaN are equivalent, and `DISTINCT` and grouping use equivalence; [TS-21](values-and-types.md). Not compared |
+        | `DISTINCT` and grouping of several NaN: one value in lpg; in Neo4j, two stored NaN are two values and two NaN of one constant are one | openCypher, CIP2016-06-14: any two NaN are equivalent, and `DISTINCT` and grouping use equivalence; [TS-21](values-and-types.md). Memgraph 3.8.0 also counts two stored NaN as two. Not compared |
         | The least integer and the float equal to it | Neo4j finds the two properties equal and the float the less |
         | A statement that Neo4j does not finish in 20 s, or whose answer passes 64 MiB | Not compared; counted as such |
         | `OPTIONAL MATCH p = (n:L)`, or `p = (n) (()-[]->()-[]->()){1,2} ()`, that fails for a bound `n` | Neo4j returns the path of `n` alone, and NULL for the other variables; a failed optional match binds nothing |
