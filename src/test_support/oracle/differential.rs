@@ -96,6 +96,16 @@ fn compare(s: &Statement, want: &Result<Answer, Fault>, got: &Outcome) -> Findin
             Finding::Known("an internal error of Neo4j")
         }
         (Ok(_), Err(_)) if s.risky => Finding::Known("Neo4j fails earlier"),
+        // Before it runs: an element of `[n.w] || [n.w]` is a Boolean to
+        // Neo4j's type check, which so refuses `x + 1` for it (observed).
+        (Ok(_), Err((code, text)))
+            if code == "Neo.ClientError.Statement.SyntaxError"
+                && text.starts_with("Type mismatch")
+                && text.contains("but was Boolean")
+                && s.query.features().contains("concatenation") =>
+        {
+            Finding::Known("Neo4j's type check of a list concatenation")
+        }
         (Ok(a), Err((code, text))) => Finding::Differs(
             format!(
                 "error {}",

@@ -603,8 +603,12 @@ lpg_test! {
             .suppress(Suppress::ExtremeCap);
         let rt = ctx.runtime();
         let (mut spilled, mut judged) = (0, 0);
-        let mut left = rounds(ctx, 25);
-        while left > 0 {
+        let (mut left, mut extra) = (rounds(ctx, 25), 20);
+        // Few statements may spill none: then some more.
+        while left > 0 || (spilled == 0 && extra > 0) {
+            if left == 0 {
+                (left, extra) = (25, extra - 1);
+            }
             let sink = Arc::new(RecordingSink::default());
             let mut options = crate::Options::new(Arc::new(AllowAll));
             options.metrics = Some(sink.clone());
