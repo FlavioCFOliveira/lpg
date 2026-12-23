@@ -177,6 +177,20 @@ fn float_total(a: f64, b: f64) -> Ordering {
         .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
+const REPEATED: &str = "the two instants of a repeated local time";
+
+/// Whether these are the two instants of a repeated local time in one named
+/// zone. Neo4j finds them equal, and one of them the greater (observed).
+fn repeated_local_time(a: &Value, b: &Value) -> bool {
+    let (Value::ZonedDateTime(x), Value::ZonedDateTime(y)) = (a, b) else {
+        return false;
+    };
+    x.zone_name().is_some()
+        && x.zone_name() == y.zone_name()
+        && x.zoned().datetime() == y.zoned().datetime()
+        && x.zoned().offset() != y.zoned().offset()
+}
+
 /// Whether `DISTINCT` and grouping take the two rows of these pairs for one.
 pub(crate) fn not_distinct<'a>(pairs: impl IntoIterator<Item = (&'a Value, &'a Value)>) -> bool {
     fn holds_nan(v: &Value) -> bool {
@@ -187,11 +201,17 @@ pub(crate) fn not_distinct<'a>(pairs: impl IntoIterator<Item = (&'a Value, &'a V
             _ => false,
         }
     }
-    let mut nan = false;
+    let (mut nan, mut repeated) = (false, false);
     let one = pairs.into_iter().all(|(a, b)| {
         nan |= holds_nan(a);
-        total(a, b).is_eq()
+        let twice = neo4j() && repeated_local_time(a, b);
+        repeated |= twice;
+        twice || total(a, b).is_eq()
     });
+    if one && repeated {
+        NEO4J_OPEN.set(Some(REPEATED));
+        return false;
+    }
     // Neo4j takes two NaNs for one only when they are one object of its
     // memory (`FloatingPointValue.equals`, observed): two stored ones are
     // two, those of one constant are one.
@@ -276,16 +296,8 @@ pub(crate) fn equal(a: &Value, b: &Value) -> Option<bool> {
             }
             out
         }
-        (Value::ZonedDateTime(x), Value::ZonedDateTime(y))
-            if neo4j()
-                && x.zone_name().is_some()
-                && x.zone_name() == y.zone_name()
-                && x.zoned().datetime() == y.zoned().datetime()
-                && x.zoned().offset() != y.zoned().offset() =>
-        {
-            // Neo4j finds the two instants of a repeated local time equal,
-            // and one of them the greater (observed).
-            NEO4J_OPEN.set(Some("the two instants of a repeated local time"));
+        _ if neo4j() && repeated_local_time(a, b) => {
+            NEO4J_OPEN.set(Some(REPEATED));
             Some(false)
         }
         (Value::Point(x), Value::Point(y)) => {
@@ -338,6 +350,16 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
             Some(o) => o,
             None => Some(total(a, b)),
         },
+    }
+}
+
+/// Neo4j takes `NOT (a < b)` for `a >= b`, also where `a < b` is NULL: for
+/// two equal durations or points, `NOT NULL` is then TRUE (observed; not
+/// when `a < b` has a name first).
+pub(crate) fn negated_order(a: &Value, b: &Value) {
+    let unordered = matches!(a, Value::Duration(_) | Value::Point(_));
+    if neo4j() && unordered && equal(a, b) == Some(true) {
+        NEO4J_OPEN.set(Some("a negated order of equal durations or points"));
     }
 }
 

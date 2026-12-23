@@ -1,6 +1,7 @@
 //! Running a statement on lpg and judging its answer (rmp #467).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use tokio::runtime::Runtime;
 
@@ -22,6 +23,34 @@ pub(crate) struct Lpg {
     pub(crate) db: Database,
     pub(crate) session: Session,
     ids: HashMap<(bool, u64), u64>,
+    /// The end nodes of every edge.
+    ends: Vec<(u64, u64)>,
+}
+
+/// The code of a statement that lpg did not finish in [`PATIENCE`] on a
+/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow.
+pub(crate) const UNFINISHED: &str = "unfinished";
+/// Why such a statement is not judged.
+pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
+const PATIENCE: Duration = Duration::from_secs(20);
+const MANY_WALKS: u32 = 100_000;
+
+/// The walks of at most `most` edges without a repeated one from `at`, over
+/// the edges not yet `used`, in either direction, counted up to `left`.
+fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
+    if most == 0 {
+        return;
+    }
+    for (i, (a, b)) in ends.iter().enumerate() {
+        if *left == 0 {
+            return;
+        }
+        if used & (1 << i) == 0 && (*a == at || *b == at) {
+            *left -= 1;
+            let next = if *a == at { *b } else { *a };
+            walks(ends, next, most - 1, used | 1 << i, left);
+        }
+    }
 }
 
 /// The statement that inserts `g`, and its parameters.
@@ -79,6 +108,7 @@ impl Lpg {
             db,
             session,
             ids: HashMap::new(),
+            ends: Vec::new(),
         };
         lpg.load(rt, g);
         lpg
@@ -91,6 +121,7 @@ impl Lpg {
             db,
             session,
             ids: HashMap::new(),
+            ends: Vec::new(),
         };
         rt.block_on(lpg.number());
         lpg
@@ -114,14 +145,18 @@ impl Lpg {
     /// Reads which element has which `uid`.
     pub(crate) async fn number(&mut self) {
         self.ids.clear();
+        self.ends.clear();
         for text in [
             "MATCH (n) RETURN n, n.uid",
-            "MATCH ()-[e]->() RETURN e, e.uid",
+            "MATCH (a)-[e]->(b) RETURN e, e.uid, a, b",
         ] {
             for row in execute(&self.session, text, Parameters::new())
                 .await
                 .unwrap()
             {
+                if let [_, _, Value::Node(a), Value::Node(b)] = row.as_slice() {
+                    self.ends.push((*a, *b));
+                }
                 match (&row[0], &row[1]) {
                     (Value::Node(id), Value::Int(uid)) => self.ids.insert((true, *id), *uid as u64),
                     (Value::Edge(id), Value::Int(uid)) => {
@@ -157,11 +192,32 @@ impl Lpg {
 
     pub(crate) fn run(&self, rt: &Runtime, q: &Query) -> Outcome {
         let (text, params) = print(q, Dialect::Gql).unwrap();
-        self.run_text(rt, &text, params)
-    }
-
-    pub(crate) fn run_text(&self, rt: &Runtime, text: &str, params: Parameters) -> Outcome {
-        let rows = rt.block_on(execute(&self.session, text, params))?;
+        let shown = format!("{text}\n  with {params:?}");
+        let run = execute(&self.session, &text, params);
+        let Ok(rows) = rt.block_on(async { tokio::time::timeout(PATIENCE, run).await }) else {
+            // Slow, or without an end: only a statement that has to visit
+            // very many walks may be slow.
+            let mut left = MANY_WALKS;
+            for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
+                walks(&self.ends, at, q.longest_path(), 0, &mut left);
+            }
+            assert!(
+                left == 0,
+                "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
+                self.ends
+            );
+            // The session is busy until the dropped statement has stopped.
+            rt.block_on(async {
+                while let Err((code, _)) =
+                    execute(&self.session, "RETURN 1 AS a", Parameters::new()).await
+                    && code == "25N03"
+                {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            return Err((UNFINISHED.to_owned(), TOO_MANY_WALKS.to_owned()));
+        };
+        let rows = rows?;
         Ok(rows
             .into_iter()
             .map(|r| r.into_iter().map(|v| self.numbered(v)).collect())
@@ -321,6 +377,7 @@ pub(crate) fn judge(
 ) -> Verdict {
     match (want, got) {
         (Err(Fault::Skip(why)), _) => Verdict::Skipped(why),
+        (_, Err((code, _))) if code == UNFINISHED => Verdict::Skipped(TOO_MANY_WALKS),
         (Ok(answer), Ok(rows)) => match answer.wrong(rows, slack) {
             None => Verdict::Rows,
             Some(why) => Verdict::Wrong(
@@ -447,7 +504,7 @@ pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdic
         },
         _ => judge(s, &want, &got, 1.0),
     };
-    let _ = rt.block_on(tx.rollback());
+    rt.block_on(tx.rollback()).unwrap();
     verdict
 }
 

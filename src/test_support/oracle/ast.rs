@@ -1154,6 +1154,33 @@ impl Query {
         out
     }
 
+    /// The most edges that a path of a pattern may have, subqueries
+    /// included; a quantifier without a maximum counts as `u32::MAX`.
+    pub(crate) fn longest_path(&self) -> u32 {
+        let of = |q: &Query| {
+            let paths = q.clauses.iter().filter_map(|c| match c {
+                Clause::Match { paths, .. } => Some(paths),
+                _ => None,
+            });
+            let edges = |s: &Step| {
+                let (each, quant) = match s {
+                    Step::Edge(_, _, q, _) => (1, q.as_ref()),
+                    Step::Group(_, inner, q, _) => (inner.len() as u32, Some(q)),
+                };
+                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or(u32::MAX)))
+            };
+            let all = |p: &Path| p.steps.iter().map(edges).fold(0, u32::saturating_add);
+            paths.flatten().map(all).max().unwrap_or(0)
+        };
+        let mut longest = of(self);
+        self.walk(&mut |e| {
+            if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                longest = longest.max(of(q));
+            }
+        });
+        longest
+    }
+
     fn clause_features(&self, out: &mut BTreeSet<String>) {
         let mut add = |s: &str| {
             out.insert(s.to_owned());
@@ -1215,7 +1242,12 @@ impl Query {
                                         None => {}
                                     }
                                 }
-                                Step::Group(..) => add("quantified path"),
+                                Step::Group(_, _, q, _) => {
+                                    add("quantified path");
+                                    if q.max.is_none() {
+                                        add("unbounded path");
+                                    }
+                                }
                             }
                         }
                         for e in p.clone().elements_mut() {

@@ -13,13 +13,13 @@ use rand::rngs::ChaCha8Rng;
 use rand::seq::SliceRandom;
 
 use super::ast::{
-    Agg, Clause, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
+    Agg, Clause, Cmp, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
     Return, Select, SetItem, Step, Truth, When,
 };
 pub(crate) use super::value::Fault;
 use super::value::{
     Eval, ExactSum, OVERFLOW, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
-    finite, list, negate, neo4j, normal, not_distinct, same, total,
+    finite, list, negate, negated_order, neo4j, normal, not_distinct, same, total,
 };
 use crate::types::{IsoDuration, Value};
 
@@ -205,6 +205,8 @@ pub(crate) struct Reference {
     /// The most rows a `SET` had.
     pub(crate) set_rows: usize,
     fuel: u32,
+    /// How many negations are around the expression.
+    negations: u32,
     /// Identifiers for inserted elements, above those of the graph.
     next: u64,
     /// The elements this statement deleted.
@@ -227,6 +229,7 @@ impl Reference {
             shuffled: None,
             set_rows: 0,
             fuel: 400_000,
+            negations: 0,
             next: 1 << 40,
             dead: BTreeSet::new(),
             group: None,
@@ -272,8 +275,15 @@ impl Reference {
                             let mut env = env;
                             // Neo4j gives a path of one bound node also
                             // when its pattern fails (observed: another
-                            // variable of the pattern is NULL then).
-                            for p in paths.iter().filter(|p| neo4j() && p.steps.is_empty()) {
+                            // variable of the pattern is NULL then), also
+                            // when only quantified paths of two or more
+                            // edges follow the node.
+                            let short = |p: &&Path| {
+                                (p.steps.iter()).all(
+                                    |s| matches!(s, Step::Group(_, inner, _, _) if inner.len() > 1),
+                                )
+                            };
+                            for p in paths.iter().filter(|p| neo4j() && short(p)) {
                                 if let (Some(v), Some(n)) = (&p.var, &p.start.var)
                                     && let Some(Value::Node(id)) = env.get(n)
                                 {
@@ -624,7 +634,12 @@ impl Reference {
                 let x = self.expr(x, env)?;
                 self.property(&x, k)?
             }
-            Expr::Not(x) => truth(self.boolean(x, env)?.map(|b| !b)),
+            Expr::Not(x) => {
+                self.negations += 1;
+                let b = self.boolean(x, env);
+                self.negations -= 1;
+                truth(b?.map(|b| !b))
+            }
             Expr::And(a, b) => {
                 let (a, b) = (self.boolean(a, env), self.boolean(b, env));
                 match (a, b) {
@@ -644,7 +659,12 @@ impl Reference {
                 }
             }
             Expr::IsTruth(x, not, t) => {
-                let is = self.boolean(x, env)?
+                // Cypher writes `IS FALSE` with a `NOT`.
+                let negations = u32::from(matches!(t, Truth::False));
+                self.negations += negations;
+                let b = self.boolean(x, env);
+                self.negations -= negations;
+                let is = b?
                     == match t {
                         Truth::True => Some(true),
                         Truth::False => Some(false),
@@ -660,6 +680,9 @@ impl Reference {
             },
             Expr::Cmp(op, a, b) => {
                 let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                if self.negations > 0 && !matches!(op, Cmp::Eq | Cmp::Ne) {
+                    negated_order(&a, &b);
+                }
                 truth(compare(*op, &a, &b))
             }
             Expr::Arith(op, a, b) => {
@@ -1016,16 +1039,27 @@ impl Reference {
                 if let Some(seed) = self.shuffled {
                     rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
                 }
-                for env in rows {
+                // Neo4j carries out consecutive items of one variable for
+                // every row before the items after them (an `Eager` between
+                // them, when one reads what the other writes), and reads
+                // the values of all of them before it writes the first.
+                let groups: Vec<&[SetItem]> = if neo4j() {
+                    items
+                        .chunk_by(|a, b| a.variable() == b.variable())
+                        .collect()
+                } else {
+                    vec![items.as_slice()]
+                };
+                for (items, env) in groups
+                    .iter()
+                    .flat_map(|g| rows.iter().map(move |r| (*g, *r)))
+                {
                     let mut assigned: Vec<(Value, Option<String>)> = Vec::new();
                     let mut ready: VecDeque<Vec<(String, Value)>> = VecDeque::new();
                     for (at, i) in items.iter().enumerate() {
                         let v = i.variable();
                         if ready.is_empty() {
-                            // Neo4j reads the values of consecutive items
-                            // of one variable before it writes the first.
-                            let together = items[at..].iter().take_while(|i| i.variable() == v);
-                            let n = if neo4j() { together.count() } else { 1 };
+                            let n = if neo4j() { items.len() } else { 1 };
                             for i in &items[at..at + n] {
                                 ready.push_back(self.item_values(i, env)?);
                             }
