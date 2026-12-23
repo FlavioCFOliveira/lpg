@@ -151,7 +151,10 @@ guard() {
         if [[ -n $base && -n ${names[$base]:-} ]]; then
             echo "dataset guard: $path has the name of a catalogue file" >&2
             found=1
+        # `target/` holds builds: those of the cargo profile `datasets`, and
+        # the sources that `cargo package` copies.
         elif [[ /$path == */datasets/* && $path != tests/datasets/catalogue.json &&
+            $path != target/* &&
             ! $path =~ ^src/test_support/datasets/[^/]+\.rs$ ]]; then
             echo "dataset guard: $path lies in a datasets directory" >&2
             found=1
