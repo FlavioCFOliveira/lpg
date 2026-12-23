@@ -619,7 +619,11 @@ fn plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static s
     }
     let mut out: Vec<(String, Vec<Put>, &'static str)> = Vec::new();
     for (name, t) in &trees {
-        let all = entries(e, *t);
+        let mut all = entries(e, *t);
+        if name == "degrees" {
+            // A count of 0 says what its absence says (TS-12).
+            all.retain(|x| x.1[..8] != [0; 8]);
+        }
         assert!(all.len() > 1, "{name} holds {} entries", all.len());
         for _ in 0..2 {
             let (k, v) = all[rng.random_range(0..all.len())].clone();

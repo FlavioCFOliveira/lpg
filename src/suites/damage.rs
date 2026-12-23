@@ -12,8 +12,9 @@
 //!
 //! - damage anywhere but in the newest synced group of the WAL gives an
 //!   error or the last committed state ([`Rule::Exact`]);
-//! - damage in the newest group may lose that group, and what looks like a
-//!   shorter log may lose more: a committed prefix ([`Rule::Prefix`]);
+//! - damage in the last groups, with no intact group after them, looks like
+//!   a torn end of the log and may lose those groups, no others: a committed
+//!   prefix ([`Rule::Prefix`]);
 //! - damage under a **valid** checksum, and an older copy of a page, cannot
 //!   be refused by the checksum. Then every difference that a read shows
 //!   must be reported by the integrity check, except in what has no second
@@ -225,6 +226,37 @@ impl Image {
             at += FRAME_BYTES;
         }
         (at, group)
+    }
+
+    /// The last groups of the log, counted back from its end, that `now`
+    /// holds with another byte. No valid group follows them, so recovery
+    /// cannot tell them from a torn tail and may discard them (TS-13,
+    /// Damage in the newest group); damage before them is corruption.
+    fn damaged_tail(&self, now: &Image) -> usize {
+        // Each group: whether it holds another byte.
+        let mut groups: Vec<bool> = Vec::new();
+        let mut last = None;
+        for name in self.segments() {
+            let first = parse_segment_name(name.as_ref()).expect("a segment").1;
+            let f = &self.files[&name];
+            let mut at = 0;
+            while at + FRAME_BYTES <= f.len {
+                let b = f.read(at, FRAME_BYTES);
+                let Some(h) = decode_frame(&b[..FRAME_SIZE], first + at) else {
+                    break;
+                };
+                if last.replace(h.first_lsn) != Some(h.first_lsn) {
+                    groups.push(false);
+                }
+                let same = now
+                    .files
+                    .get(&name)
+                    .is_some_and(|n| n.len >= at + FRAME_BYTES && n.read(at, FRAME_BYTES) == b);
+                *groups.last_mut().expect("a group") |= !same;
+                at += FRAME_BYTES;
+            }
+        }
+        groups.iter().rev().take_while(|d| **d).count()
     }
 }
 
@@ -1215,7 +1247,7 @@ fn detected(rng: &mut ChaCha8Rng, w: &World) -> Case {
             f.write(at, &vec![0; len as usize]);
             (
                 format!("{name}: zeros from {at} to the end"),
-                Rule::Prefix(usize::MAX),
+                Rule::Prefix(m.image.damaged_tail(&image)),
                 false,
             )
         } else {
@@ -1237,7 +1269,11 @@ fn detected(rng: &mut ChaCha8Rng, w: &World) -> Case {
             let to = (end + 2 * FRAME_BYTES).min(f.len);
             let what = hurt(rng, f, (from, to), stale, foreign);
             // A closed database needs nothing of its log.
-            let rule = if clean { Rule::Exact } else { Rule::Prefix(1) };
+            let rule = if clean {
+                Rule::Exact
+            } else {
+                Rule::Prefix(m.image.damaged_tail(&image))
+            };
             (format!("{name}: {what}"), rule, false)
         }
     } else {
@@ -1566,6 +1602,10 @@ fn campaign(ctx: &mut TestContext, cases: usize, make: fn(&mut ChaCha8Rng, &Worl
         });
         match r {
             Ok(end) => *ends.entry(end).or_default() += 1,
+            // The scan checks stay on beside other tests of this process.
+            Err(e) if !alone && e.contains("scan check:") => {
+                *ends.entry(End::ReadFailed).or_default() += 1;
+            }
             Err(e) => {
                 let e: String = e.chars().take(1500).collect();
                 failures.push(format!("case {i}: {}: {e}", case.what));

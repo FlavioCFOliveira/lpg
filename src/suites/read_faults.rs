@@ -29,7 +29,7 @@ use rand::rngs::ChaCha8Rng;
 
 use crate::ops::bulk::{ExportScope, Format};
 use crate::storage::engine::{Engine, Tuning};
-use crate::storage::fault::{Fault, FaultStorage, Kind};
+use crate::storage::fault::{Crash, Fault, FaultStorage, Kind};
 use crate::storage::sort::MIN_MEMORY;
 use crate::storage::{Storage, StorageFile, StorageLock};
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -330,6 +330,18 @@ impl Bed {
         self.queries = q;
     }
 
+    /// A new fault storage over the same files, once every database is
+    /// closed. The old one keeps the bytes of each removed spill file until
+    /// its directory is synced, which lpg never does: 1.8 GB after 80 s of
+    /// cases.
+    fn renew(&mut self) {
+        self.fault
+            .crash(Crash::KeepAll)
+            .expect("apply what is unsynced");
+        self.fault = Arc::new(FaultStorage::new(Box::new(NoFlush)));
+        self.fault.skip_device_sync();
+    }
+
     fn open(&self) -> Result<Database, String> {
         let storage = Arc::new(Spoil {
             inner: self.fault.clone(),
@@ -553,7 +565,7 @@ enum Harm {
 
 /// Runs `cases` cases; `spare` gives the number of the call that fails.
 async fn sweep(ctx: &mut TestContext, cases: usize) {
-    let b = bed(ctx).await;
+    let mut b = bed(ctx).await;
     let mut jobs: Vec<Job> = (0..b.queries.len())
         .flat_map(|q| [Job::Query(q, false), Job::Query(q, true)])
         .collect();
@@ -694,6 +706,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
         if wrong.len() > 12 {
             break;
         }
+        b.renew();
     }
     eprintln!(
         "NOTE: read faults: {cases} cases, {failed} errors, {whole} whole results, {struck} lies told"
