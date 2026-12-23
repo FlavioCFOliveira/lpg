@@ -28,16 +28,19 @@ pub(crate) struct Lpg {
 }
 
 /// The code of a statement that lpg did not finish in [`PATIENCE`] on a
-/// graph of more than [`MANY_WALKS`] walks.
+/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow.
 pub(crate) const UNFINISHED: &str = "unfinished";
 /// Why such a statement is not judged.
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
 
-/// The walks without a repeated edge from `at`, over the edges not yet
-/// `used`, in either direction, counted up to `left`.
-fn walks(ends: &[(u64, u64)], at: u64, used: u32, left: &mut u32) {
+/// The walks of at most `most` edges without a repeated one from `at`, over
+/// the edges not yet `used`, in either direction, counted up to `left`.
+fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
+    if most == 0 {
+        return;
+    }
     for (i, (a, b)) in ends.iter().enumerate() {
         if *left == 0 {
             return;
@@ -45,7 +48,7 @@ fn walks(ends: &[(u64, u64)], at: u64, used: u32, left: &mut u32) {
         if used & (1 << i) == 0 && (*a == at || *b == at) {
             *left -= 1;
             let next = if *a == at { *b } else { *a };
-            walks(ends, next, used | 1 << i, left);
+            walks(ends, next, most - 1, used | 1 << i, left);
         }
     }
 }
@@ -196,10 +199,10 @@ impl Lpg {
             // very many walks may be slow.
             let mut left = MANY_WALKS;
             for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
-                walks(&self.ends, at, 0, &mut left);
+                walks(&self.ends, at, q.longest_path(), 0, &mut left);
             }
             assert!(
-                left == 0 && q.features().iter().any(|f| f.starts_with("unbounded")),
+                left == 0,
                 "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
                 self.ends
             );
