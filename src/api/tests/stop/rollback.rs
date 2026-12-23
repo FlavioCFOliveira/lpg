@@ -25,7 +25,10 @@ fn rollbacks(sink: &HookSink) -> Arc<AtomicU64> {
 }
 
 /// A transaction of `s` with a write, stopped by `how` with no statement
-/// running.
+/// running. The thread of the time limits may still undo the writes of one
+/// that timed out: a request that ends it then leaves the end to that thread
+/// ([`Txs::abandon`](crate::api::database::Txs::abandon)), so it is not
+/// listed any more soon after, not at once.
 async fn stopped(f: &Fixture, s: &Session, how: &str) -> Transaction {
     s.set_limits(Limits {
         time: (how == "timed out").then_some(ms(100)),
@@ -83,8 +86,10 @@ fn a_rollback_of_a_stopped_transaction_succeeds() {
                 assert_eq!(st.next().await.unwrap(), None);
                 let summary = st.summary().expect("the statement has ended");
                 assert_eq!(summary.gqlstatus.code(), "00001");
+                f.none_listed_within(ms(5000)).await;
+                // It is counted just after it leaves the list.
+                until("the rollback is counted", || n.load(Ordering::SeqCst) > 0).await;
                 assert_eq!(n.load(Ordering::SeqCst), 1, "{how}, {text:?}");
-                assert_eq!(f.listed().await, 0, "{how}, {text:?}");
                 assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
                 assert_eq!(t.rollback().await.unwrap_err().code(), "2D000");
                 assert_eq!(n.load(Ordering::SeqCst), 1, "{how}, {text:?}");
@@ -118,12 +123,20 @@ fn only_a_rollback_of_a_stopped_transaction_succeeds() {
                 let e = error(&s, text).await;
                 assert_eq!(e.code(), "25N14", "{how}, {text}: {e}");
                 assert!(e.message().contains(how), "{text}: {e}");
-                assert_eq!(f.listed().await, 0, "{how}, {text}");
+                f.none_listed_within(ms(5000)).await;
                 assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
                 assert_eq!(int(&s, READ).await, 0, "{how}, {text}");
             }
             stopped(&f, &s, how).await;
-            s.explain("ROLLBACK", Parameters::new()).await.unwrap();
+            // While the thread that stopped the transaction undoes its writes,
+            // there is none to plan in, and `explain` says that it is stopped.
+            let mut waits = 0;
+            while let Err(e) = s.explain("ROLLBACK", Parameters::new()).await {
+                assert_eq!(e.code(), "25N14", "{how}: {e}");
+                waits += 1;
+                assert!(waits < 5_000, "{how}: {e}");
+                tokio::time::sleep(ms(1)).await;
+            }
             assert_eq!(f.listed().await, 1);
             rows(&s, "ROLLBACK").await;
             assert_eq!(f.listed().await, 0);
