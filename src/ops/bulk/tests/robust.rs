@@ -4595,8 +4595,24 @@ lpg_test! {
                     }
                 })
                 .collect();
+            // One round of each outcome holds for every seed, added after its
+            // draws: round 2, GraphML, repeats an identifier in two graphs;
+            // round 0, CSV, has an edge between two valid nodes of
+            // identifiers that no other node draws.
+            let fixed: &[(usize, u64)] = match round {
+                0 => &[(0, 1000), (0, 1001)],
+                2 => &[(0, 1), (1, 1)],
+                _ => &[],
+            };
+            nodes.extend((count..).zip(fixed).map(|(uid, &(part, id))| DrawnNode {
+                uid,
+                part,
+                id: Some(id),
+                how: Drawn::Valid,
+                u: None,
+            }));
             nodes.sort_by_key(|n| n.part);
-            let edges: Vec<DrawnEdge> = (0..40)
+            let mut edges: Vec<DrawnEdge> = (0..40)
                 .map(|eid| DrawnEdge {
                     eid,
                     ends: [0, 1].map(|_| {
@@ -4607,6 +4623,13 @@ lpg_test! {
                     valid: rng.random_bool(0.9),
                 })
                 .collect();
+            if round == 0 {
+                edges.push(DrawnEdge {
+                    eid: 40,
+                    ends: [(0, 1000), (0, 1001)],
+                    valid: true,
+                });
+            }
             let spaces = pick(rng, &[["", "", ""], ["P", "C", "P"], ["", "P", "C"]]);
             let ids = pick(rng, &[IdType::String, IdType::Integer]);
             let place = |part: usize| match format {

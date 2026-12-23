@@ -529,6 +529,69 @@ fn heap_post_processing_streams_the_recording() {
     );
 }
 
+/// The post-processing keeps a run's name and times, not its results line
+/// (rmp #488: the parsed lines of 732 269 runs, 1.5 GB of text, passed an
+/// 8 GiB cap and the hot spot report was lost). Both readers of the results
+/// file, the CPU pass and the report, must attribute a file of 800 000
+/// runs with a heap peak under 200 bytes per run.
+#[test]
+fn post_processing_drops_the_results_lines_it_read() {
+    use std::io::Write as _;
+    let dir = Scratch::disk("b488-lines");
+    let runs = 800_000u64;
+    let t0 = 1_000_000_000_000u64; // 1000 s, CLOCK_MONOTONIC ns
+    {
+        let f = std::fs::File::create(dir.path().join("results.jsonl")).unwrap();
+        let mut w = std::io::BufWriter::new(f);
+        // The run i takes the i-th microsecond; the last has its own name.
+        for i in 0..runs {
+            let (start, name) = (t0 + i * 1000, if i + 1 < runs { "Op" } else { "Last" });
+            writeln!(
+                w,
+                "{{\"type\":\"task_stat\",\"run\":{i},\"name\":\"{name}\",\"mono_start_ns\":{start},\"mono_end_ns\":{}}}",
+                start + 999
+            )
+            .unwrap();
+        }
+        writeln!(
+            w,
+            "{{\"type\":\"attribution\",\"opportunities\":[{{\"task\":\"Last\",\"cost_ns\":7,\"facts\":[\"a planted fact\"]}}]}}"
+        )
+        .unwrap();
+        w.flush().unwrap();
+    }
+    let limit = 200 * runs;
+
+    // The CPU pass reads the runs first; there is no recording to go on with.
+    let window = mod_alloc::Profiler::start();
+    lpg_bench::attrib::hot::stream_cpu_profile(dir.path()).unwrap_err();
+    let peak = window.stop().peak_bytes;
+    assert!(
+        peak < limit,
+        "CPU pass: heap peak {peak} B (limit {limit} B)"
+    );
+
+    // The markers of the last run around one allocation of 64 bytes, under
+    // Rust's global allocator.
+    let marker = lpg_bench::ext::MARKER_BASE as u64 + 2 * (runs - 1);
+    std::fs::write(
+        dir.path().join("heaptrack.test"),
+        format!(
+            "s 9 lpg-bench\ns 11 lpg::walk::site_a\ns c __rust_alloc\n\
+             i 55d0c00010 1 3\ni 55d0c00020 1 2\nt 2 0\nt 1 1\n\
+             a {marker:x} 1\na {:x} 1\na 40 2\n+ 0\n+ 2\n+ 1\n",
+            marker + 1
+        ),
+    )
+    .unwrap();
+    let window = mod_alloc::Profiler::start();
+    let out = lpg_bench::attrib::hot::post_process(dir.path(), true).unwrap();
+    let peak = window.stop().peak_bytes;
+    assert!(out.contains("Last: 1 allocations, 64 B"), "{out}");
+    assert!(out.contains("a planted fact"), "{out}");
+    assert!(peak < limit, "report: heap peak {peak} B (limit {limit} B)");
+}
+
 /// A kernel frame perf could not symbolise is named as a kernel frame,
 /// not `[unknown] [unknown]` (long-run step 3: 49.4 % of Portal PageRank's
 /// self samples, kernel time inside `pread`, were printed as unknown).
