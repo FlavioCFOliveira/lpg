@@ -675,6 +675,16 @@ impl Binder<'_> {
             unbound.retain(|s| !own.contains(s));
             self.finish_build(&mut s.0, start_slot, &unbound)?;
         }
+        // A node bound before may be NULL, which no pattern matches (rmp
+        // #482). An edge pattern fails on it; a node alone has no operator.
+        for b in std::iter::once(&mut main).chain(searches.iter_mut().map(|s| &mut s.0)) {
+            for (i, n) in b.nodes.iter().enumerate() {
+                if n.slot < start_slot && !b.edges.iter().any(|e| e.src == i || e.dst == i) {
+                    b.predicates
+                        .push(Expr::IsNull(Box::new(Expr::Slot(n.slot)), true));
+                }
+            }
+        }
         // The graph pattern's `WHERE`: a conjunct that reads an element
         // inside a selective path pattern, other than its end nodes, or
         // its path, is evaluated after the selection; any other is a

@@ -607,6 +607,42 @@ fn a_subquery_reads_the_elements_of_a_selective_pattern() {
     );
 }
 
+/// rmp #482: a node pattern matches no NULL, so a variable that an
+/// `OPTIONAL MATCH` left NULL gives no row, and no write. The expected rows
+/// are those of Neo4j 2026.09.0 (`VALUE` as `COUNT { … }`).
+#[test]
+fn a_node_pattern_matches_no_null() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (a:A {uid: 0}), (b:B {uid: 1}), (a)-[:S]->(b)");
+    for text in [
+        "MATCH (n) RETURN n.uid AS u",
+        "RETURN n NEXT MATCH (n) RETURN n.uid AS u",
+        "MATCH (n), (m) RETURN m.uid AS v",
+        "MATCH ANY (n) RETURN 1 AS x",
+        "MATCH (n), ANY (a)-[]->(b) RETURN 1 AS x",
+        "MATCH ANY (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH p = (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH p = ANY (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH (n) INSERT (:Made)",
+    ] {
+        let text = format!("OPTIONAL MATCH (n:Nope) {text}");
+        assert_eq!(rows(&e, &text), Vec::<Vec<Value>>::new(), "{text}");
+    }
+    let one = |text: &str| rows(&e, text).remove(0);
+    assert_eq!(one("MATCH (m:Made) RETURN COUNT(*) AS c"), [Value::Int(0)]);
+    assert_eq!(
+        one("OPTIONAL MATCH (n:Nope) RETURN EXISTS { MATCH (n) } AS e, \
+             VALUE { MATCH (n) RETURN COUNT(*) AS c } AS c"),
+        [Value::Bool(false), Value::Int(0)]
+    );
+    let text = "OPTIONAL MATCH (n:Nope) OPTIONAL MATCH (n), (m) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Null, Value::Null]]);
+    // A node that is there still matches.
+    let text = "OPTIONAL MATCH (n:A) MATCH (n), (m:B) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Int(0), Value::Int(1)]]);
+}
+
 /// rmp #201 AC 1 and 2: `PATH_LENGTH` and `ELEMENTS` of a one-edge path;
 /// paths of a shortest path search carry their nodes and edges; path
 /// equality compares element sequences, and `<` on paths is UNKNOWN;
