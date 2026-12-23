@@ -611,7 +611,7 @@ fn calls(g: &mut RandomGraph) -> Vec<Call> {
 /// The digests of `random_digests.txt`, by graph number.
 fn recorded() -> std::collections::BTreeMap<u64, u64> {
     std::fs::read_to_string(expected_dir().join("random_digests.txt"))
-        .unwrap_or_default()
+        .expect("the digests of the random graphs")
         .lines()
         .map(|l| {
             let (i, d) = l.split_once(' ').expect("a graph and a digest");

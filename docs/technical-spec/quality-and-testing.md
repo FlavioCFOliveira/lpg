@@ -800,7 +800,7 @@ The tests of the graph algorithms ([TS-25](algorithms.md#ts-25-graph-algorithms)
 - **Recorded results.** Three files under `src/algo/testdata/expected/` hold results that lpg produced:
   - `stream_digests.txt`: one digest per call of the algorithm tests (`src/algo/oracle.rs`);
   - `trace_a.json`, `trace_b.json`, `trace_c.json`: the steps and rows of 352 calls (`src/algo/tests_trace_{a,b,c}.rs`);
-  - `random_digests.txt`: one digest per random graph (`src/algo/tests_random.rs`).
+  - `random_digests.txt`: one digest per random graph (`src/algo/tests_random.rs`), except the graphs with a call that the check did not accept.
 - **Rule.** A recorded result changes only after `docs/evidence/golden-validation/run.sh` accepted the new one. It repeats every call on GDS or MAGE in a container, on NetworkX or scikit-learn, or checks it against the definition, under the rule of its entry ([Verification](algorithm-entries.md#verification)). `LPG_ALGO_ORACLE_DUMP=<directory>` makes the tests write the calls it reads. A difference passes only with a reason from `docs/evidence/golden-validation/reasons.py`, which cites the document that states it.
 - **Not validated.** The steps in the trace files have no counterpart in another program; the rows of the same calls do. The [evidence](../evidence/golden-validation/README.md) lists the entries and calls without an outside reference.
 - **Random graphs** (`tests_random`). 240 numbered graphs of 0 to 14 nodes with self-loops, parallel edges, separate parts, nodes without labels or properties, and weights that are tied, zero, negative, missing, NaN, infinite or of extreme size. Graph *i* depends on *i* only, so a digest stays valid under any `LPG_TEST_SEED`; `LPG_ALGO_RANDOM=<first>..<end>` runs others.
