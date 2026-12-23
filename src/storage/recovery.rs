@@ -3,7 +3,8 @@
 //! ([`crate::tx::mvcc::Mvcc`]); loading the statistics comes with them
 //! (rmp #32). Step 8 (the open checkpoint) runs in [`super::engine`].
 //!
-//! - **Step 4** ([`scan`]). The segments of the generation are checked
+//! - **Step 4** ([`scan`]). The segments of the generation must name the
+//!   database of `CONTROL` ([`wal::check_database`]) and are checked
 //!   against the redo point R: the segment holding R exists unless the log
 //!   is empty after a clean shutdown; segments from there on form one
 //!   chain; and the last frame position of the newest segment holds no
@@ -169,8 +170,8 @@ impl Reader<'_> {
 ///
 /// # Errors
 ///
-/// [`Error::Corruption`] for a missing segment or one of a wrong length
-/// (step 4) or a corrupt WAL (step 5); [`Error::Io`].
+/// [`Error::Corruption`] for a missing segment, one of a wrong length or
+/// one of another database (step 4) or a corrupt WAL (step 5); [`Error::Io`].
 pub(crate) fn scan(
     storage: &dyn Storage,
     location: &Path,
@@ -196,6 +197,7 @@ pub(crate) fn scan(
                     wal::SEGMENT_SIZE
                 )));
             }
+            wal::check_database(&*file, &wal::segment_name(generation, lsn), &control.uuid)?;
             segments.insert(lsn, file);
         }
     }

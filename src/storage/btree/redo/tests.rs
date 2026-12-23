@@ -152,6 +152,7 @@ lpg_test! {
                 free_pages: rng.random(),
                 next_tree_id: rng.random(),
                 page_count: rng.random_range(1..1 << 40),
+                uuid: rng.random(),
             };
             let mut before = vec![0u8; PAGE_SIZE];
             h.encode(&mut before);

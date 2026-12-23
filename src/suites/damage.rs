@@ -45,7 +45,9 @@ use crate::ops::bulk::{ExportScope, Format, ImportMode, ImportRequest, ImportTar
 use crate::storage::control::{self, SLOT_SIZE};
 use crate::storage::engine::{CONTROL, Engine, LOCK, Tuning, data_name};
 use crate::storage::page::{self, PAGE_BYTES, PAGE_SIZE};
-use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, decode_frame, parse_segment_name};
+use crate::storage::wal::{
+    FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, decode_frame, parse_segment_name, segment_name,
+};
 use crate::sync::Arc;
 use crate::test_support::algo::AllowAll;
 use crate::test_support::env::NullSink;
@@ -387,18 +389,6 @@ fn scratch(_: &mut TestContext) -> tempfile::TempDir {
     tempfile::tempdir_in(&dirs[0].1).expect("a directory for a case")
 }
 
-/// The commit timestamp in the valid `CONTROL` slot with the higher
-/// sequence number.
-fn stamp(image: &Image) -> u64 {
-    let f = &image.files[CONTROL];
-    (0..2)
-        .filter_map(|i| control::decode(&f.read(i * SLOT_SIZE as u64, SLOT_SIZE as u64)))
-        .max_by_key(|(_, sequence)| *sequence)
-        .expect("a valid slot")
-        .0
-        .commit_ts
-}
-
 async fn build(ctx: &mut TestContext, commits: usize) -> World {
     let rng = &mut ctx.stream("damage-work");
     let dir = scratch(ctx);
@@ -457,27 +447,13 @@ async fn build(ctx: &mut TestContext, commits: usize) -> World {
     index(&db, &schema2).await;
     fill(&db, rng, &mut schema2, &mut model, &mut states).await;
     work(&db, rng, &mut schema2, &mut model, &mut states, commits).await;
-    // rmp #489: a data file of another database with the same commit
-    // timestamp opens, since nothing in it names its database. Until it
-    // does, the other database gets one commit more than a tie.
-    let late_closed = closed(ctx, &late);
-    let ties = [stamp(&late.image), stamp(&late_closed.image)];
-    let mut m = moment(&db, &states);
-    let mut other = closed(ctx, &m);
-    while ties.contains(&stamp(&other.image)) {
-        let s = session(&db).await;
-        rows(&s, "INSERT (:Tie)", Parameters::new())
-            .await
-            .expect("one commit more");
-        m = moment(&db, &states);
-        other = closed(ctx, &m);
-    }
+    let other = closed(ctx, &moment(&db, &states));
     let other_backup = scratch(ctx);
     db.backup(other_backup.path()).await.expect("backup");
     db.close().await.expect("close");
     World {
         early_closed: closed(ctx, &early),
-        late_closed,
+        late_closed: closed(ctx, &late),
         other,
         early,
         late,
@@ -859,6 +835,8 @@ enum Rule {
     Prefix(usize),
     /// An error, or the integrity check reports what the reads show.
     Reported,
+    /// The open is refused.
+    Refused,
 }
 
 /// How a case ended, for the counts of the run.
@@ -920,6 +898,9 @@ fn judge(rule: Rule, states: &[DbState], seen: &Seen, by_model: bool) -> Result<
     if seen.refused.is_some() {
         return Ok(End::Refused);
     }
+    if rule == Rule::Refused {
+        return Err("it is not refused".to_owned());
+    }
     let Some(Ok(got)) = &seen.state else {
         return Ok(End::ReadFailed);
     };
@@ -940,7 +921,7 @@ fn judge(rule: Rule, states: &[DbState], seen: &Seen, by_model: bool) -> Result<
     let found = (0..=last).rev().find(|&i| differs(&states[i]).is_none());
     let lost = match rule {
         Rule::Prefix(n) => n,
-        Rule::Exact | Rule::Reported => 0,
+        Rule::Exact | Rule::Reported | Rule::Refused => 0,
     };
     if let Some(i) = found
         && last - i <= lost
@@ -1384,7 +1365,10 @@ fn mixed(rng: &mut ChaCha8Rng, w: &World) -> Case {
             } else {
                 "another database"
             };
-            let rule = if is_log {
+            // Every file names its database (rmp #489).
+            let rule = if k == 2 {
+                Rule::Refused
+            } else if is_log {
                 Rule::Prefix(usize::MAX)
             } else {
                 Rule::Exact
@@ -1753,4 +1737,100 @@ fn a_data_file_of_another_moment_or_database_is_refused() {
     }
     std::fs::write(a.join(&data), sound).expect("write");
     reopen(&a).expect("the sound file opens");
+}
+
+/// The commit timestamp in the valid `CONTROL` slot with the higher
+/// sequence number.
+fn stamp(image: &Image) -> u64 {
+    let f = &image.files[CONTROL];
+    (0..2)
+        .filter_map(|i| control::decode(&f.read(i * SLOT_SIZE as u64, SLOT_SIZE as u64)))
+        .max_by_key(|(_, sequence)| *sequence)
+        .expect("a valid slot")
+        .0
+        .commit_ts
+}
+
+/// rmp #489: the data file or the log of another database with the same
+/// commit timestamp and the same log positions, as one script gives two
+/// databases, is refused before anything is written, replayed or removed;
+/// after a clean close and after a crash, and also when page 0 is torn.
+#[test]
+fn files_of_a_database_with_the_same_commits_are_refused() {
+    use crate::query::exec::tests::support::rows;
+    let base = tempfile::tempdir_in(crate::test_support::graph_base()).expect("a directory");
+    let tuned = |dir: &Path| Engine::open_tuned(dir, no_flush(), CAP, sink(), tuning());
+    // The files after a crash and after a clean close.
+    let make = |name: &str| -> [Image; 2] {
+        let dir = base.path().join(name);
+        std::fs::create_dir(&dir).expect("a directory");
+        let e = Engine::create_tuned(&dir, no_flush(), CAP, OWNER, sink(), tuning());
+        let e = e.expect("create");
+        crate::tx::tests::pause_gc(&e);
+        rows(&e, &format!("INSERT (:{name} {{uid: 1}})"));
+        e.checkpoint().expect("checkpoint");
+        // Changes page 0 after the checkpoint.
+        rows(&e, "CREATE GRAPH g ANY");
+        rows(&e, &format!("INSERT (:{name} {{uid: 2}})"));
+        let crashed = Image::of(&dir);
+        e.close().expect("close");
+        [crashed, Image::of(&dir)]
+    };
+    let (a, b) = (make("A"), make("B"));
+    let (data, log) = (data_name(1), segment_name(1, 0));
+    for (a, b) in a.iter().zip(&b) {
+        assert_eq!(stamp(a), stamp(b), "precondition: equal timestamps");
+    }
+    let sets: [&[&str]; 3] = [&[&data], &[&log], &[&data, &log]];
+    let torn = |image: &mut Image| {
+        let f = image.files.get_mut(&data).expect("the data file");
+        f.write(SECTOR, &vec![0; (PAGE_BYTES - SECTOR) as usize]);
+    };
+    let mut wrong = Vec::new();
+    let mut n = 0;
+    let mut place = |image: &Image| {
+        n += 1;
+        let dir = base.path().join(format!("case-{n}"));
+        std::fs::create_dir(&dir).expect("a directory");
+        image.save_database(&dir);
+        dir
+    };
+    for (state, a) in ["crashed", "closed"].into_iter().zip(&a) {
+        for (from, b) in ["crashed", "closed"].into_iter().zip(&b) {
+            for names in sets {
+                for tear in [false, true] {
+                    let mut image = a.clone();
+                    for &name in names {
+                        image.files.insert(name.to_owned(), b.files[name].clone());
+                    }
+                    if tear {
+                        torn(&mut image);
+                    }
+                    let dir = place(&image);
+                    // A successful open would remove it.
+                    std::fs::write(dir.join("data-9"), b"").expect("a leftover");
+                    let before = crate::test_support::snapshot(&dir);
+                    let what = format!("A {state}, {names:?} of B {from}, torn page 0: {tear}");
+                    match tuned(&dir) {
+                        Err(crate::storage::error::Error::Corruption(e))
+                            if e.contains("belongs to another database") => {}
+                        r => wrong.push(format!("{what}: {:?}", r.map(drop))),
+                    }
+                    if crate::test_support::snapshot(&dir) != before {
+                        wrong.push(format!("{what}: the open changed the files"));
+                    }
+                    std::fs::remove_dir_all(&dir).expect("remove a case");
+                }
+            }
+        }
+        // Its own files open, page 0 torn by the crash too.
+        let mut own = a.clone();
+        if state == "crashed" {
+            torn(&mut own);
+        }
+        let e = tuned(&place(&own)).expect("its own files open");
+        assert_eq!(rows(&e, "MATCH (n:A) RETURN n").len(), 2, "{state}");
+        e.close().expect("close");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
