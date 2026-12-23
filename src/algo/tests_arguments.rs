@@ -519,6 +519,39 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #480: a misspelt `objective` is refused, as GDS refuses it, and
+    /// does not give the minimum tree.
+    fn an_unknown_objective_is_refused(_ctx) {
+        current(async {
+            let g = Graph::new().await;
+            let source = nodes(&g, "A").await.remove(0);
+            for (objective, wrong) in
+                [("max", true), ("", true), ("Maximum", false), ("minimum", false)]
+            {
+                let want = wrong.then_some("22N11");
+                let config = [
+                    ("orientation", txt("UNDIRECTED")),
+                    ("sourceNode", source.clone()),
+                    ("objective", txt(objective)),
+                ];
+                let got = stream(&g, "spanningTree", &config).await;
+                assert_eq!(got.err().as_deref(), want, "{objective}");
+                let mut config = config.to_vec();
+                config.extend([("k", int(2)), ("writeProperty", txt("tree"))]);
+                let call = Call {
+                    alg: 0,
+                    proc: "gds.kSpanningTree.write",
+                    args: Vec::new(),
+                    config: None,
+                };
+                let got = outcome(&g, &call, Some(&record(&config))).await;
+                assert_eq!(got.err().map(|e| e.code()), want, "k {objective}");
+            }
+        });
+    }
+}
+
+lpg_test! {
     /// rmp #481: capacities and costs that are no numbers, or have no sum,
     /// and wrong ends are refused.
     fn invalid_flows_are_refused(_ctx) {

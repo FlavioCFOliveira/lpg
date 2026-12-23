@@ -250,10 +250,15 @@ pub(crate) struct Tree {
 }
 
 /// Whether the run maximises.
-fn maximise(r: &Run<'_, '_>) -> bool {
-    r.cfg
-        .str("objective")
-        .is_some_and(|o| o.eq_ignore_ascii_case("maximum"))
+fn maximise(r: &Run<'_, '_>) -> Result<bool, Error> {
+    match r.cfg.str("objective") {
+        Some(o) if o.eq_ignore_ascii_case("maximum") => Ok(true),
+        Some(o) if !o.eq_ignore_ascii_case("minimum") => Err(Error::new(
+            codes::C22N11,
+            "invalid argument: objective must be minimum or maximum",
+        )),
+        _ => Ok(false),
+    }
 }
 
 /// The edges of `v` in GDS's adjacency order, by target, then edge, with
@@ -378,7 +383,7 @@ fn spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
         p,
         source,
         r.cfg.has("relationshipWeightProperty"),
-        maximise(r),
+        maximise(r)?,
         &mut Pace::new(r.sched),
     )?;
     let with_root = r.mode == super::AlgoMode::Stream;
@@ -525,7 +530,7 @@ fn k_spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
         // The tree beside Prim's state, then beside the child lists, their
         // counts, a second heap and the flags (up to 113 B a node).
         .grow(n * 128 + p.edge_count() * 32 + widest_row(p))?;
-    let max = maximise(r);
+    let max = maximise(r)?;
     let mut pace = Pace::new(r.sched);
     let weighted = r.cfg.has("relationshipWeightProperty");
     super::paths::numeric(p, weighted)?;
