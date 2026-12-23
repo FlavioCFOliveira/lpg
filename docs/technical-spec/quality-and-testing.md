@@ -663,7 +663,7 @@ related:
         | Items of a `SET` on several variables: Neo4j carries out the first for every row, then the second; lpg goes row by row | Items of one row, [TS-20](query-engine.md). Neo4j's result then depends on the order of its rows: 40 runs of `MATCH ()-[e]->(n)<-[]-() SET n.du = e.du, e = {du: NULL}` gave two results, under each runtime and with `updateStrategy=eager` |
         | Dates outside the years -9999 to 9999 | Range of lpg's temporal types, [TS-21](values-and-types.md) |
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |
-        | `=` of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater |
+        | `=`, `DISTINCT` and grouping of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater; they are an hour apart |
         | Neo4j orders -0.0 before 0.0 with `<`, `<=`, `>` and `>=`, and finds them equal with `=` | IEEE 754 comparison |
         | `DISTINCT` and grouping of several NaN: one value in lpg; in Neo4j, two stored NaN are two values and two NaN of one constant are one | openCypher, CIP2016-06-14: any two NaN are equivalent, and `DISTINCT` and grouping use equivalence; [TS-21](values-and-types.md). Not compared |
         | The least integer and the float equal to it | Neo4j finds the two properties equal and the float the less |

@@ -560,11 +560,22 @@ lpg_test! {
         let db = rt.block_on(ctx.new_database());
         let mut lpg = Lpg::new(&rt, db, &Graph::default());
         index_everything(&rt, &lpg.db, &lpg);
-        let g = graph(ctx.rng());
-        lpg.load(&rt, &g);
+        let missing = |all: &[&str], seen: &BTreeMap<String, usize>| -> Vec<String> {
+            let all = all.iter().filter(|x| !seen.contains_key(**x));
+            all.map(|x| (*x).to_owned()).collect()
+        };
         let mut constructs: BTreeMap<String, usize> = BTreeMap::new();
         let mut operators: BTreeMap<String, usize> = BTreeMap::new();
-        for _ in 0..1_500 {
+        for n in 0..15_000 {
+            // The planner may use no index at all on one graph.
+            if n % 250 == 0 {
+                let all_seen = missing(CONSTRUCTS, &constructs).is_empty()
+                    && missing(OPERATORS, &operators).is_empty();
+                if n >= 1_500 && all_seen {
+                    break;
+                }
+                lpg.load(&rt, &graph(ctx.rng()));
+            }
             let s = any(ctx.rng());
             for f in s.query.features() {
                 *constructs.entry(f).or_default() += 1;
@@ -577,10 +588,6 @@ lpg_test! {
             }
         }
         println!("{constructs:#?}{operators:#?}");
-        let missing = |all: &[&str], seen: &BTreeMap<String, usize>| -> Vec<String> {
-            let all = all.iter().filter(|x| !seen.contains_key(**x));
-            all.map(|x| (*x).to_owned()).collect()
-        };
         assert_eq!(missing(CONSTRUCTS, &constructs), Vec::<String>::new());
         assert_eq!(missing(OPERATORS, &operators), Vec::<String>::new());
         finish(ctx, &rt, lpg);
