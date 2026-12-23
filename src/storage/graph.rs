@@ -74,6 +74,7 @@ use crate::types::record;
 #[cfg(test)]
 mod check_tests;
 pub(crate) mod degree;
+pub(crate) mod elements;
 #[cfg(test)]
 mod tests;
 
@@ -1521,6 +1522,18 @@ impl Problems {
             self.0.push(msg);
         }
     }
+
+    /// Reports the corruption that ended a part of the check, so that the
+    /// other parts still run; any other error is the caller's.
+    fn corruption(&mut self, r: Result<()>) -> Result<()> {
+        match r {
+            Err(Error::Corruption(m)) => {
+                self.push(m);
+                Ok(())
+            }
+            r => r,
+        }
+    }
 }
 
 /// Whether a node with stamps `node` (`None`: absent) may be an endpoint
@@ -1755,6 +1768,9 @@ impl Engine {
     /// - each adjacency entry belongs to an edge record that it matches;
     /// - a live edge's endpoints are live nodes of the graph; a deleted
     ///   edge's endpoint, if present, was not deleted before it;
+    /// - each record decodes, its identifier was given out and is that of
+    ///   one element, its names exist, and it satisfies the constraints
+    ///   ([`elements::check`]);
     /// - each node's degree entries match its adjacency entries, and a
     ///   node without them is below the threshold ([`degree::check`]);
     /// - the catalog cache equals the catalog tree's latest committed
@@ -1847,12 +1863,18 @@ impl Engine {
                 degree: d.degree,
             };
             pause(core, Phase::CheckingGraph);
-            check_graph(&store, gid, &g, &mut p)?;
+            let next = core.ids.current().next_element_id;
+            let r = elements::check(core, &store, &g, next, &mut |m| p.push(m));
+            p.corruption(r)?;
+            let r = check_graph(&store, gid, &g, &mut p);
+            p.corruption(r)?;
             pause(core, Phase::CheckingDegrees);
-            degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m))?;
+            let r = degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m));
+            p.corruption(r)?;
         }
         pause(core, Phase::CheckingIndexes);
-        crate::index::check(core, &store, &mut |m| p.push(m))?;
+        let r = crate::index::check(core, &store, &mut |m| p.push(m));
+        p.corruption(r)?;
         pause(core, Phase::Recounting);
         match recount(core, &store) {
             Ok(want) => {

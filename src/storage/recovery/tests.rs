@@ -477,7 +477,6 @@ fn counters_are_the_maximum_of_control_and_the_commit_frames() {
     for slot in [0, 1] {
         patch_slot(&d.join(CONTROL), slot, |c| {
             c.next_catalog_id = 70;
-            c.commit_ts = 1;
         });
     }
     let e = Engine::open(d, fs(), CAP, sink()).unwrap();

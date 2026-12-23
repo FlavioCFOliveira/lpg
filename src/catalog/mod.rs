@@ -1100,13 +1100,14 @@ pub(crate) fn check(
 /// TS-13 step 7 for the catalog, at open, before any transaction: loads
 /// the tokens and the catalog cache from the latest committed entries, and
 /// the statistics from the statistics tree, to which it adds `replay`, the
-/// `STATS_DELTA` records recovery collected (TS-17; no recount).
+/// `STATS_DELTA` records recovery collected (TS-17; no recount), having
+/// compared it with `checkpoint`, the commit timestamp of `CONTROL`.
 ///
 /// # Errors
 ///
 /// [`Error::Corruption`] for a malformed entry, a missing tree, or a
 /// statistics tree that contradicts `replay`; storage errors.
-pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
+pub(crate) fn open(core: &Core, replay: stats::Replay, checkpoint: u64) -> Result<()> {
     let store = core.store();
     let tree = catalog_tree(&store)?;
     let defs = definitions(&store, tree)?;
@@ -1137,7 +1138,9 @@ pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     *core.catalog.objects() = objects;
     *core.catalog.schema() = schema;
     let mut st = stats::load(core)?;
-    replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
+    replay
+        .apply(&mut st, checkpoint)
+        .map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
     // The loaded structures are charged once, all together; a refusal
     // fails the open (TS-08 Caches).
