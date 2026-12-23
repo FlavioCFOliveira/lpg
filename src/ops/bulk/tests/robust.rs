@@ -282,7 +282,11 @@ fn a_record_beyond_the_cap_fails_with_51n72_within_the_cap() {
         ),
         (
             Format::GraphMl,
-            format!("<graphml>{}", format!("<{}>", &long[..1 << 20]).repeat(100)),
+            // Elements of another namespace, which are read at any depth.
+            format!(
+                "<graphml xmlns:y=\"urn:y\">{}",
+                format!("<y:{}>", &long[..1 << 20]).repeat(100)
+            ),
             "GraphML open elements",
         ),
     ];
@@ -3780,4 +3784,234 @@ fn a_misplaced_or_malformed_xml_declaration_is_refused() {
     // Other processing instructions stay ignored.
     let sheet = format!("<?xml-stylesheet href=\"s\"?>{body}<?end?>");
     graphml_gives(&sheet, &["", " a=String(\"\u{e9}\")"], &[]);
+}
+
+// ---------------------------------------------------------------------------
+// rmp #464: what a GraphML document says and the import would leave out.
+
+/// The document of [`graphml`] with `from` replaced by `to`, which must be
+/// in it.
+fn graphml_with(body: &str, from: &str, to: &str) -> String {
+    let whole = graphml("", body);
+    assert!(whole.contains(from), "{from}");
+    whole.replacen(from, to, 1)
+}
+
+/// The defaults that an internal DTD subset declares would be lost. A
+/// declaration without one says nothing of the graph.
+#[test]
+fn a_graphml_document_with_an_internal_dtd_subset_is_refused() {
+    let edge = "<edge source=\"1\" target=\"1\"><data key=\"label\">R</data></edge>";
+    let body = graphml("", edge);
+    for subset in [
+        "graphml [<!ATTLIST edge directed CDATA \"false\">]",
+        "graphml [<!ATTLIST node labels CDATA \":A\">]",
+        "graphml[]",
+        "graphml SYSTEM \"graphml.dtd\" [ <!-- > --> ] ",
+        "graphml PUBLIC \"-//G//DTD X\" 'x]' [<!ENTITY e \"]>\">]",
+    ] {
+        let text = format!("<!DOCTYPE {subset}>{body}");
+        let names = ["\"in\"", "internal subset"];
+        assert!(file_refused(Format::GraphMl, text.as_bytes(), &names).is_empty());
+    }
+    for plain in [
+        "graphml",
+        "graphml SYSTEM \"http://graphml.graphdrawing.org/dtds/1.0rc/graphml.dtd\"",
+        "graphml SYSTEM 'a\"[b]>c'",
+        "graphml PUBLIC \"-//GraphML//DTD graphml//EN\" \"a'[b\"",
+    ] {
+        let text = format!("<?xml version=\"1.0\"?>\n<!DOCTYPE {plain}>\n{body}");
+        graphml_gives(&text, &[""], &["1-R-1"]);
+    }
+}
+
+/// An element where GraphML has none, or that lpg does not know, holds a
+/// part of the graph that would be lost, or read as a part of another.
+#[test]
+fn a_misplaced_or_unknown_graphml_element_is_refused() {
+    const END: &str = "</graph></graphml>";
+    let whole = graphml("", "");
+    for (from, to) in [
+        // After the root, or in another graph.
+        (END, "</graph></graphml><node id=\"9\"/>"),
+        (END, "</graph></graphml><graph><node id=\"9\"/></graph>"),
+        (END, "</graph></graphml><graphml/>"),
+        (END, "</graph><graphml><graph/></graphml></graphml>"),
+        (END, "<graph edgedefault=\"undirected\"/></graph></graphml>"),
+        // A graph elsewhere, and parts of one.
+        (END, "<locator/></graph></graphml>"),
+        (END, "</graph><locator/></graphml>"),
+        (END, "<port name=\"p\"/></graph></graphml>"),
+        (END, "<endpoint node=\"1\"/></graph></graphml>"),
+        (END, "</graph><default>1</default></graphml>"),
+        (END, "<Node id=\"2\"/></graph></graphml>"),
+        (END, "<nodes><node id=\"2\"/></nodes></graph></graphml>"),
+        (END, "<node/id=\"2\"></node/id=\"2\"></graph></graphml>"),
+        // A comment that is not closed hides the elements up to the next.
+        (END, "<!-- a <node id=\"2\"/> <!-- b --></graph></graphml>"),
+        (END, "<!--><node id=\"2\"/><!-- --></graph></graphml>"),
+        // The nodes and edges before a key lose its default, or take
+        // another key's name.
+        (
+            END,
+            "<key id=\"z\" attr.name=\"z\"><default>1</default></key></graph></graphml>",
+        ),
+        (
+            END,
+            "</graph><key id=\"w\" for=\"node\" attr.name=\"z\"/></graphml>",
+        ),
+        // The elements it names are none, and the default is lost.
+        (
+            "<graph>",
+            "<key id=\"z\" for=\"nodes\" attr.name=\"z\"><default>1</default></key><graph>",
+        ),
+        ("<graph>", "<key id=\"z\" for=\"\" attr.name=\"z\"/><graph>"),
+    ] {
+        let text = whole.replacen(from, to, 1);
+        assert_ne!(text, whole, "{from}");
+        assert!(file_refused(Format::GraphMl, text.as_bytes(), &[]).is_empty());
+    }
+    // The data of the graph holds nothing of it.
+    let data = "<data key=\"a\"><node id=\"3\"/></data><node id=\"2\"/>";
+    graphml_gives(&graphml("", data), &["", ""], &[]);
+    // Comments and instructions are no part of a text or of the graph.
+    let node = "<!-- <node id=\"3\"/> > --><?p <node/> ?><node id=\"2\">\
+                <data key=\"a\">x<!-- c -->y<?p a>b?>z<![CDATA[<&amp;]]>&#13;\r\n</data></node>";
+    let want = ["", &format!(" a={:?}", Value::string("xyz<&amp;\r\n"))];
+    graphml_gives(&graphml("", node), &want, &[]);
+}
+
+/// A text outside a `data` element would be lost.
+#[test]
+fn a_graphml_text_outside_the_data_is_refused() {
+    for text in ["Ann", "<![CDATA[Ann]]>", "&#65;", "\u{a0}"] {
+        for (from, to) in [
+            ("</graph>", format!("{text}</graph>")),
+            ("</graph>", format!("</graph>{text}")),
+            ("</graphml>", format!("</graphml>{text}")),
+            ("<graphml", format!("{text}<graphml")),
+            ("attr.name=\"a\"/>", format!("attr.name=\"a\">{text}</key>")),
+        ] {
+            let text = graphml_with("", from, &to);
+            assert!(file_refused(Format::GraphMl, text.as_bytes(), &[]).is_empty());
+        }
+        for body in [
+            format!("<node id=\"2\">{text}</node>"),
+            format!("<edge source=\"1\" target=\"1\"><data key=\"label\">R</data>{text}</edge>"),
+        ] {
+            refused_at(Format::GraphMl, &graphml("", &body), "22N05", 2);
+        }
+    }
+    let spaced = "\r\n&#32;<node id=\"2\">\t<desc>Ann</desc>\n<y:x xmlns:y=\"urn:y\">Ann</y:x> \
+                  <data key=\"a\"> 1 </data></node>\n";
+    graphml_gives(&graphml("", spaced), &["", " a=String(\" 1 \")"], &[]);
+}
+
+/// GraphML's elements are in the namespace of the root, its attributes in
+/// none, and lpg's namespace has one attribute, on a key and on a data. Any
+/// other use of the two, and a namespace name written with references, which
+/// the reader does not resolve, was taken for another tool's or for nothing.
+#[test]
+fn a_graphml_name_in_the_wrong_namespace_is_refused() {
+    const G: &str = "http://graphml.graphdrawing.org/xmlns";
+    const L: &str = "https://crates.io/crates/lpg/graphml";
+    const R: &str = "<data key=\"label\">R</data>";
+    let written = |ns: &str| ns.replacen("//", "&#47;/", 1);
+    for body in [
+        "<node id=\"2\" xmlns=\"\"/>".to_owned(),
+        "<node id=\"2\"><data key=\"a\" xmlns=\"\">1</data></node>".to_owned(),
+        format!("<node id=\"2\" xmlns:g=\"{G}\" g:labels=\":A\"/>"),
+        format!("<edge xmlns:g=\"{G}\" g:directed=\"false\" source=\"1\" target=\"1\">{R}</edge>"),
+        format!("<node id=\"2\" xmlns:l=\"{L}\" l:type=\"INTEGER\"/>"),
+        format!("<node id=\"2\"><data key=\"a\" xmlns:l=\"{L}\" l:typ=\"INTEGER\">1</data></node>"),
+        format!(
+            "<node id=\"2\"><data key=\"a\" xmlns:l=\"{}\" l:type=\"INTEGER\">1</data></node>",
+            written(L)
+        ),
+        format!(
+            "<node id=\"2\"><g:data xmlns:g=\"{}\" key=\"a\">1</g:data></node>",
+            written(G)
+        ),
+    ] {
+        refused_at(Format::GraphMl, &graphml("", &body), "22N05", 2);
+    }
+    let node = "<node id=\"2\"/>";
+    let default =
+        format!("attr.name=\"a\"><default xmlns:l=\"{L}\" l:type=\"INTEGER\">1</default></key>");
+    for text in [
+        graphml_with(
+            node,
+            node,
+            &format!("<g:node xmlns:g=\"{}\" id=\"2\"/>", written(G)),
+        ),
+        graphml_with(node, "<graph>", "<graph xmlns=\"\">"),
+        graphml_with(node, "attr.name=\"a\"/>", &default),
+        graphml_with(node, &format!(" xmlns=\"{G}\""), "").replacen(
+            "<node id=\"1\"",
+            &format!("<g:desc xmlns:g=\"{G}\"/><node id=\"1\""),
+            1,
+        ),
+    ] {
+        assert!(file_refused(Format::GraphMl, text.as_bytes(), &["namespace"]).is_empty());
+    }
+    // A prefix has the namespace of the nearest declaration.
+    let nested = format!(
+        "<y:node xmlns:y=\"{G}\" id=\"2\"/><y:node xmlns:y=\"urn:y\" id=\"3\"/>\
+         <node xmlns=\"urn:y\" id=\"4\"/>"
+    );
+    graphml_gives(&graphml("", &nested), &["", ""], &[]);
+}
+
+/// The keys `labels` and `label` are those of that identifier and of that
+/// name; lpg's type attribute on them is read or refused, not left out.
+#[test]
+fn a_graphml_label_key_is_read_as_it_is_declared() {
+    let node = "<node id=\"2\"><data key=\"labels\">x</data></node>";
+    let city = graphml_with(node, "attr.name=\"labels\"", "attr.name=\"city\"");
+    graphml_gives(&city, &["", " city=String(\"x\")"], &[]);
+    let city = city.replacen(
+        "attr.name=\"city\"/>",
+        "attr.name=\"city\"><default>y</default></key>",
+        1,
+    );
+    graphml_gives(&city, &[" city=String(\"y\")", " city=String(\"x\")"], &[]);
+    let edge = "<edge source=\"1\" target=\"1\"><data key=\"label\">R</data></edge>";
+    let colour = graphml_with(edge, "attr.name=\"label\"", "attr.name=\"colour\"");
+    refused_at(Format::GraphMl, &colour, "22N05", 2);
+
+    let ty = "xmlns:l=\"https://crates.io/crates/lpg/graphml\" l:type=\"LIST&lt;STRING>\"";
+    let list = "<node id=\"2\" labels=\"['A:B']\"><data key=\"labels\">['A:B']</data></node>";
+    let typed = graphml_with(
+        list,
+        "attr.name=\"labels\"",
+        &format!("attr.name=\"labels\" {ty}"),
+    );
+    graphml_gives(&typed, &["", "A:B|B']|['A"], &[]);
+    let typed = typed
+        .replacen("<data key=\"labels\">['A:B']</data>", "", 1)
+        .replacen(
+            &format!("{ty}/>"),
+            &format!("{ty}><default>['C:D']</default></key>"),
+            1,
+        );
+    let typed = typed.replacen(" labels=\"['A:B']\"", "", 1);
+    graphml_gives(&typed, &["C:D", "C:D"], &[]);
+    for text in [
+        graphml_with(
+            edge,
+            "attr.name=\"label\"",
+            &format!("attr.name=\"label\" {ty}"),
+        ),
+        graphml_with(
+            edge,
+            "<data key=\"label\"",
+            &format!("<data key=\"label\" {ty}"),
+        ),
+    ] {
+        refused_at(Format::GraphMl, &text, "22N05", 2);
+    }
+    for port in ["sourceport", "targetport"] {
+        let text = graphml_with(edge, " target=", &format!(" {port}=\"p\" target="));
+        refused_at(Format::GraphMl, &text, "22N05", 2);
+    }
 }

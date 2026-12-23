@@ -71,7 +71,10 @@
 //! invalid record, as is an element with two values of one property. A
 //! document that nests a graph, or holds a hyperedge, a port, markup inside
 //! a `<data>` or two keys of one identifier, or that ends early, fails the
-//! import, as does one whose root is no `graphml` element.
+//! import, as does one whose root is no `graphml` element. So does whatever
+//! else would be left out without notice: an element GraphML does not have
+//! there, a text outside the data, a key after its use, an internal DTD
+//! subset (rmp #464). TS-26 lists what is ignored.
 //!
 //! The file is read twice, nodes first, then edges: GraphML allows an edge
 //! before its nodes, and NetworkX reads every node before any edge
@@ -728,6 +731,25 @@ fn edge_fault(attribute: Option<&str>, by_default: bool) -> Option<&'static str>
 /// Why an element with an undeclared prefix is refused.
 const UNDECLARED: &str = "a namespace prefix that is not declared";
 
+/// Why an element that is, or has an attribute, where no reader of
+/// namespaces looks for GraphML's or lpg's is refused (rmp #464).
+const MISNAMED: &str = "an element or attribute whose namespace is not the one of its name";
+
+/// Whether the document type declaration `d` has an internal subset, `[`
+/// outside the quoted identifiers (XML 1.0 §2.8). `quick_xml` does not read
+/// it, so the attribute defaults it declares would be lost (rmp #464).
+fn has_internal_subset(d: &str) -> bool {
+    let mut quote = None;
+    d.bytes().any(|b| {
+        match quote {
+            Some(q) if q == b => quote = None,
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            _ => {}
+        }
+        quote.is_none() && b == b'['
+    })
+}
+
 fn parse_document(
     r: impl BufRead,
     name: &str,
@@ -737,12 +759,15 @@ fn parse_document(
 ) -> Result<(), Error> {
     let mut reader = quick_xml::NsReader::from_reader(Metered::new(r, pool));
     reader.config_mut().expand_empty_elements = true;
+    // `<!-- a <node/> <!-- b -->` is no comment, and would hide the node.
+    reader.config_mut().check_comments = true;
     let mut buf = Vec::new();
     let mut keys = Keys::default();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
-    // Whether the root element was read.
+    // Whether the root element was read, and is in a namespace.
     let mut root = false;
+    let mut bound = false;
     // Whether nothing was read yet but a byte order mark, which the reader
     // takes away.
     let mut start = true;
@@ -766,7 +791,9 @@ fn parse_document(
             .read_resolved_event_into(&mut buf)
             .map_err(xml_error)?;
         let in_graphml = graphml(&ns);
-        let mut undeclared = matches!(ns, ResolveResult::Unknown(_));
+        let in_none = matches!(ns, ResolveResult::Unbound);
+        // Why the element cannot be read.
+        let mut bad = matches!(ns, ResolveResult::Unknown(_)).then_some(UNDECLARED);
         // It borrows the reader.
         drop(ns);
         match ev {
@@ -781,7 +808,17 @@ fn parse_document(
                 if !root && !(in_graphml && e.local_name().as_ref() == "graphml") {
                     return Err(not_graphml(name));
                 }
-                root = true;
+                if !root {
+                    root = true;
+                    bound = !in_none;
+                } else if open.is_empty() {
+                    return Err(malformed("an element after the root"));
+                }
+                // Whether the element is one of GraphML's that is read.
+                let ours = in_graphml && passed == 0;
+                if ours && in_none == bound {
+                    bad = Some(MISNAMED);
+                }
                 let m = reader.get_mut();
                 if e.len() > SMALL_TEXT {
                     // An attribute's entry in the table below.
@@ -806,24 +843,42 @@ fn parse_document(
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(xml_error)?
                         .into_owned();
+                    // `quick_xml` compares the name of a namespace as it is
+                    // written, without its references.
+                    if passed == 0
+                        && a.key.as_namespace_binding().is_some()
+                        && *a.value != *v
+                        && [GRAPHML_NS, LPG_NS].contains(&&*v)
+                    {
+                        bad.get_or_insert(MISNAMED);
+                    }
                     match reader.resolver().resolve_attribute(a.key) {
                         (ResolveResult::Unbound, an) => {
                             attrs.insert(an.as_ref().to_owned(), v);
                         }
                         (ResolveResult::Bound(n), an)
-                            if n.as_ref() == LPG_NS && an.as_ref() == "type" =>
+                            if n.as_ref() == LPG_NS
+                                && an.as_ref() == "type"
+                                && matches!(local, "key" | "data") =>
                         {
                             // Two prefixes of one namespace.
                             if lpg.replace(v).is_some() {
                                 return Err(malformed("an attribute twice"));
                             }
                         }
+                        // GraphML's own have no namespace, and lpg has no
+                        // other.
+                        (ResolveResult::Bound(n), _)
+                            if ours && [GRAPHML_NS, LPG_NS].contains(&n.as_ref()) =>
+                        {
+                            bad.get_or_insert(MISNAMED);
+                        }
                         (ResolveResult::Bound(_), _) => {}
-                        (ResolveResult::Unknown(_), _) => undeclared = true,
+                        (ResolveResult::Unknown(_), _) => bad = Some(UNDECLARED),
                     }
                 }
                 let get = |k: &str| attrs.get(k).cloned();
-                let element = in_graphml && matches!(local, "node" | "edge") && passed == 0;
+                let element = ours && matches!(local, "node" | "edge");
                 inside = match (inside, in_graphml, local) {
                     (Inside::Data(..) | Inside::Default(..), _, _) => {
                         return Err(super::invalid_input(
@@ -831,13 +886,13 @@ fn parse_document(
                         ));
                     }
                     // No reader can tell what it is (rmp #460, #461).
-                    (Inside::Element(mut el), _, _) if undeclared => {
-                        el.fault.get_or_insert(UNDECLARED);
+                    (Inside::Element(mut el), _, _) if bad.is_some() => {
+                        el.fault = el.fault.or(bad);
                         passed += 1;
                         Inside::Element(el)
                     }
-                    _ if undeclared && !element => {
-                        return Err(super::invalid_input(UNDECLARED));
+                    _ if bad.is_some() && !element => {
+                        return Err(super::invalid_input(bad.unwrap_or(UNDECLARED)));
                     }
                     // A description, or an element of another namespace,
                     // which is another tool's extension: neither is read,
@@ -845,6 +900,12 @@ fn parse_document(
                     (other, _, _) if passed > 0 || !in_graphml || local == "desc" => {
                         passed += 1;
                         other
+                    }
+                    // The elements before it had no use of it (rmp #464).
+                    (Inside::Nothing, true, "key") if ordinal > 0 => {
+                        return Err(super::invalid_input(
+                            "a GraphML key after a node or an edge",
+                        ));
                     }
                     (Inside::Nothing, true, "key") => {
                         let id = get("id").ok_or_else(|| malformed("key without id"))?;
@@ -867,7 +928,10 @@ fn parse_document(
                                     None | Some("all") => [true, true],
                                     Some("node") => [true, false],
                                     Some("edge") => [false, true],
-                                    Some(_) => [false, false],
+                                    Some(
+                                        "graphml" | "graph" | "hyperedge" | "port" | "endpoint",
+                                    ) => [false, false],
+                                    Some(_) => return Err(malformed("for")),
                                 },
                             },
                         )
@@ -875,7 +939,7 @@ fn parse_document(
                     (Inside::Key(id, k), true, "default") if k.default.is_none() => {
                         Inside::Default(id, k, String::new())
                     }
-                    (Inside::Key(..), true, _) => {
+                    (Inside::Key(..), _, _) => {
                         return Err(super::invalid_input(
                             "a GraphML key with two defaults or another element",
                         ));
@@ -883,12 +947,15 @@ fn parse_document(
                     (Inside::Nothing, true, "node" | "edge") => {
                         ordinal += 1;
                         let edge = local == "edge";
-                        let fault = if undeclared {
-                            Some(UNDECLARED)
-                        } else if edge {
-                            edge_fault(get("directed").as_deref(), edges_directed)
+                        let fault = if bad.is_some() || !edge {
+                            bad
+                        } else if ["sourceport", "targetport"]
+                            .iter()
+                            .any(|p| attrs.contains_key(*p))
+                        {
+                            Some("an edge of a port, which lpg cannot store")
                         } else {
-                            None
+                            edge_fault(get("directed").as_deref(), edges_directed)
                         };
                         Inside::Element(Element {
                             edge,
@@ -906,7 +973,8 @@ fn parse_document(
                         let key = get("key").ok_or_else(|| malformed("data without key"))?;
                         Inside::Data(el, key, lpg, String::new())
                     }
-                    (Inside::Nothing, true, "graph") => {
+                    // The graph in a graph would end with its directedness.
+                    (Inside::Nothing, true, "graph") if open.len() == 2 => {
                         edges_directed = match get("edgedefault").as_deref() {
                             None | Some("directed") => true,
                             Some("undirected") => false,
@@ -925,8 +993,19 @@ fn parse_document(
                     (Inside::Nothing, true, "hyperedge") => {
                         return Err(super::invalid_input("a GraphML hyperedge"));
                     }
-                    // The document, and any other element, is passed through.
-                    (other, _, _) => other,
+                    // The root.
+                    (Inside::Nothing, true, "graphml") if open.len() == 1 => Inside::Nothing,
+                    // The data of the graph or of the document (TS-26).
+                    (Inside::Nothing, true, "data") => {
+                        passed += 1;
+                        Inside::Nothing
+                    }
+                    // A locator names the graph's content elsewhere.
+                    (Inside::Nothing, _, _) => {
+                        return Err(super::invalid_input(
+                            "a GraphML graph in a graph, a locator, a port or an unknown element",
+                        ));
+                    }
                 };
             }
             Event::Decl(d) if start => check_declaration(name, &d)?,
@@ -936,8 +1015,14 @@ fn parse_document(
             Event::PI(p) if p.target().eq_ignore_ascii_case("xml") => {
                 return Err(malformed("a processing instruction named xml"));
             }
-            Event::Text(t) => append(&mut inside, &t.xml10_content()),
-            Event::CData(t) => append(&mut inside, &t.xml10_content()),
+            Event::DocType(d) if has_internal_subset(&d) => {
+                return Err(super::invalid_input(&format!(
+                    "the document type declaration of {name:?} has an internal subset, which lpg \
+                     does not read"
+                )));
+            }
+            Event::Text(t) => text_of(&t.xml10_content(), passed, &mut inside)?,
+            Event::CData(t) => text_of(&t.xml10_content(), passed, &mut inside)?,
             Event::GeneralRef(r) => {
                 let s = match r.resolve_char_ref().map_err(xml_error)? {
                     Some(c) => c.to_string(),
@@ -950,7 +1035,7 @@ fn parse_document(
                         _ => return Err(malformed("an unknown entity")),
                     },
                 };
-                append(&mut inside, &s);
+                text_of(&s, passed, &mut inside)?;
             }
             Event::End(e) => {
                 let m = reader.get_mut();
@@ -1028,11 +1113,24 @@ fn parse_document(
     }
 }
 
-fn append(inside: &mut Inside, s: &str) {
+/// Adds the text `s` to the data it is of. White space is no text anywhere
+/// else, and nothing is in an element that is passed over.
+///
+/// # Errors
+///
+/// 22N05 for a text outside the elements, or in one that holds none (rmp
+/// #464); in a node or an edge it is the element's fault.
+fn text_of(s: &str, passed: u64, inside: &mut Inside) -> Result<(), Error> {
+    const STRAY: &str = "a text outside the GraphML data and default elements";
     match inside {
         Inside::Default(_, _, t) | Inside::Data(_, _, _, t) => t.push_str(s),
-        _ => {}
+        _ if passed > 0 || s.bytes().all(|b| b" \t\r\n".contains(&b)) => {}
+        Inside::Element(el) => {
+            el.fault.get_or_insert(STRAY);
+        }
+        _ => return Err(super::invalid_input(STRAY)),
     }
+    Ok(())
 }
 
 /// The value of `text` under key `k`, with the data's own lpg type
@@ -1087,6 +1185,21 @@ fn read_labels(lpg: Option<&str>, text: &str) -> Result<Vec<String>, Error> {
     }
 }
 
+/// The edge type that a `label` data holds: its text, which has no type of
+/// lpg's.
+///
+/// # Errors
+///
+/// 22N05 for one with the type attribute `lpg`.
+fn edge_type(lpg: Option<&str>, text: &str) -> Result<String, Error> {
+    match lpg {
+        None => Ok(text.to_owned()),
+        Some(_) => Err(super::invalid_input(
+            "an edge type with an lpg type attribute",
+        )),
+    }
+}
+
 /// The type and properties of element `el` under `keys`: the special keys
 /// `labels` (nodes) and `label` (edges), the other keys by name, and each
 /// key's default for an element without that data. The labels of a node are
@@ -1100,7 +1213,11 @@ fn read_labels(lpg: Option<&str>, text: &str) -> Result<Vec<String>, Error> {
 /// element's.
 fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error> {
     let twice = || super::invalid_input("an element with two values of one key or property");
-    let special = |id: &str| id == if el.edge { "label" } else { "labels" };
+    // By its name too: another key may have the identifier (rmp #464).
+    let label = if el.edge { "label" } else { "labels" };
+    let special = |id: &str, k: &Key| id == label && k.name == label;
+    // The labels as the data writes them, without a type.
+    let mut plain = None;
     let mut labels = None;
     let mut ty = None;
     let mut props: Vec<(String, Value)> = Vec::new();
@@ -1112,13 +1229,15 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
         let k = keys
             .get(id, el.edge)
             .ok_or_else(|| super::invalid_input("a data element of no declared key"))?;
-        let first = if !special(id) {
+        let ty_of = lpg.as_deref().or(k.lpg.as_deref());
+        let first = if !special(id, k) {
             props.push((k.name.clone(), data_value(k, lpg.as_deref(), text)?));
             named.insert(&k.name)
         } else if el.edge {
-            ty.replace(text.clone()).is_none()
+            ty.replace(edge_type(ty_of, text)?).is_none()
         } else {
-            labels.replace(read_labels(lpg.as_deref(), text)?).is_none()
+            plain = ty_of.is_none().then_some(text);
+            labels.replace(read_labels(ty_of, text)?).is_none()
         };
         if !first {
             return Err(twice());
@@ -1127,9 +1246,8 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
     let given = named;
     // APOC writes the labels in this attribute and in the data, and reads
     // both (rmp #459). Most often the two are one text.
-    let data = el.data.iter().find(|(id, ..)| special(id));
     if let Some(text) = &el.labels
-        && !data.is_some_and(|(_, lpg, d)| lpg.is_none() && attribute_is(text, d))
+        && !plain.is_some_and(|d| attribute_is(text, d))
     {
         let mut more = read_labels(None, text)?;
         let own = labels.get_or_insert_default();
@@ -1148,11 +1266,11 @@ fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error>
         if i % CHECK_EVERY == CHECK_EVERY - 1 {
             check()?;
         }
-        if special(id) {
+        if special(id, k) {
             if el.edge {
-                ty = Some(text.to_owned());
+                ty = Some(edge_type(k.lpg.as_deref(), text)?);
             } else if labels.is_none() {
-                labels = Some(read_labels(None, text)?);
+                labels = Some(read_labels(k.lpg.as_deref(), text)?);
             }
         } else if !given.contains(&*k.name) {
             if !defaulted.insert(&k.name) {
