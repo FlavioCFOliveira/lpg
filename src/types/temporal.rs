@@ -25,19 +25,16 @@
 //!   ([`ZonedDateTime::stored`]): the value reads back the same on a host
 //!   that lacks the zone or whose rules give another offset.
 //! - **Lexical forms** (TS-21): ISO 8601 text; a named zone in brackets
-//!   after the offset (RFC 9557, `jiff`'s format); durations as ISO 8601
-//!   durations (`P1Y2M`, `P3DT4H5M6.5S`), negative ones with a leading
-//!   minus sign (ISO 8601-2). The readers are written here: jiff's skip the
-//!   offset and the zone of a text read as a local value, read second 60 as
-//!   59, and accept durations that are not ISO 8601 (rmp #436).
-
-use std::fmt::Write as _;
+//!   after the offset (RFC 9557, `jiff`'s format); durations as
+//!   [`super::duration`] says. The readers are written here: jiff's skip
+//!   the offset and the zone of a text read as a local value and read
+//!   second 60 as 59 (rmp #436).
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use jiff::{Timestamp, Unit};
 
-use super::{DayToSecond, Value, ZonedDateTime, ZonedTime};
+use super::{IsoDuration, Value, ZonedDateTime, ZonedTime};
 
 /// The zone named `name` from the operating system's IANA database
 /// (FR-TYPE-007), or `None` if it has no such zone.
@@ -80,26 +77,7 @@ pub(crate) fn format(v: &Value) -> Option<String> {
                 offset_text(z.zoned.offset().seconds())
             ),
         },
-        Value::YearToMonth(m) => {
-            let sign = if *m < 0 { "-" } else { "" };
-            let m = m.unsigned_abs();
-            format!("{sign}P{}Y{}M", m / 12, m % 12)
-        }
-        Value::DayToSecond(d) => {
-            let total = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
-            let sign = if total < 0 { "-" } else { "" };
-            let total = total.unsigned_abs();
-            let (secs, nanos) = (total / 1_000_000_000, total % 1_000_000_000);
-            let (days, rest) = (secs / 86_400, secs % 86_400);
-            let (h, m, s) = (rest / 3600, rest % 3600 / 60, rest % 60);
-            let mut out = format!("{sign}P{days}DT{h}H{m}M{s}");
-            if nanos != 0 {
-                let frac = format!("{nanos:09}");
-                let _ = write!(out, ".{}", frac.trim_end_matches('0'));
-            }
-            out.push('S');
-            out
-        }
+        Value::Duration(d) => d.text(),
         _ => return None,
     })
 }
@@ -127,7 +105,7 @@ fn two(b: &[u8]) -> Option<i8> {
 /// The hours, minutes and seconds of `hh`, `hh:mm`, `hh:mm:ss`, `hhmm` or
 /// `hhmmss`, each of two digits, the omitted ones `None`. The ranges are
 /// the caller's.
-fn clock(text: &str) -> Option<(i8, Option<i8>, Option<i8>)> {
+pub(super) fn clock(text: &str) -> Option<(i8, Option<i8>, Option<i8>)> {
     Some(match text.as_bytes() {
         h @ [_, _] => (two(h)?, None, None),
         [h @ .., b':', a, b] if h.len() == 2 => (two(h)?, Some(two(&[*a, *b])?), None),
@@ -143,7 +121,7 @@ fn clock(text: &str) -> Option<(i8, Option<i8>, Option<i8>)> {
 }
 
 /// The billionths in the 1 to 9 digits `text` after a decimal mark.
-fn billionths(text: &str) -> Option<i32> {
+pub(super) fn billionths(text: &str) -> Option<i32> {
     if !(1..=9).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -350,90 +328,6 @@ fn zone_offset(tz: &TimeZone, dt: DateTime, given: Offset) -> Option<Offset> {
         .copied()
 }
 
-/// The components of a duration in their order: the designator, whether it
-/// follows `T`, and its size, in months for the first two and in seconds
-/// for the others.
-const COMPONENTS: [(u8, bool, i128); 7] = [
-    (b'Y', false, 12),
-    (b'M', false, 1),
-    (b'W', false, 7 * 86_400),
-    (b'D', false, 86_400),
-    (b'H', true, 3_600),
-    (b'M', true, 60),
-    (b'S', true, 1),
-];
-
-/// A duration from its ISO 8601 text (TS-21): an optional sign, `P`, then
-/// at least one of `<n>Y<n>M<n>W<n>D` and, after `T`, `<n>H<n>M<n>S`, in
-/// this order. Each `<n>` is digits, with an optional `-` that applies to
-/// that component alone (ISO/IEC 39075, `<iso8601 sint>`); the last one,
-/// if it is of hours, minutes or seconds, may have a fraction of 1 to 9
-/// digits after `.` or `,`, which has the sign of its component.
-///
-/// Years and months give a `DURATION(YEAR TO MONTH)`, the others a
-/// `DURATION(DAY TO SECOND)`. A text with both kinds is `None`, unless one
-/// of them is zero; so is one past the range of its type.
-pub(crate) fn parse_duration(text: &str) -> Option<Value> {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let mut rest = unsigned.strip_prefix(['P', 'p'])?;
-    let (mut months, mut nanos) = (None::<i128>, None::<i128>);
-    let (mut time, mut next, mut last) = (false, 0, false);
-    loop {
-        if let Some(r) = rest.strip_prefix(['T', 't']).filter(|_| !time) {
-            // `T` is followed by a component: `rest` cannot be empty.
-            (rest, time) = (r, true);
-        } else if rest.is_empty() {
-            break;
-        }
-        let (minus, r) = rest.strip_prefix('-').map_or((false, rest), |r| (true, r));
-        let n = r.bytes().take_while(u8::is_ascii_digit).count();
-        // No digits is not a number, so an empty `r` ends here too.
-        let mut whole: i128 = r[..n].parse().ok()?;
-        let mut r = &r[n..];
-        let mut part = 0;
-        if let Some(f) = r.strip_prefix(['.', ',']) {
-            let n = f.bytes().take_while(u8::is_ascii_digit).count();
-            part = i128::from(billionths(&f[..n])?);
-            r = &f[n..];
-            last = true;
-        }
-        let unit = r.as_bytes().first()?.to_ascii_uppercase();
-        let i = next
-            + COMPONENTS[next..]
-                .iter()
-                .position(|(u, t, _)| (*u, *t) == (unit, time))?;
-        // The designator is one ASCII letter.
-        rest = &r[1..];
-        next = i + 1;
-        if last && (!time || !rest.is_empty()) {
-            return None;
-        }
-        let size = COMPONENTS[i].2;
-        let sum = if i < 2 {
-            &mut months
-        } else {
-            whole = whole.checked_mul(1_000_000_000)?.checked_add(part)?;
-            &mut nanos
-        };
-        let amount = whole.checked_mul(if minus { -size } else { size })?;
-        *sum = Some(sum.unwrap_or(0).checked_add(amount)?);
-    }
-    let sign = if text.starts_with('-') { -1 } else { 1 };
-    match (months, nanos) {
-        (None, None) => None,
-        (Some(m), None | Some(0)) if m != 0 || nanos.is_none() => {
-            i64::try_from(sign * m).ok().map(Value::YearToMonth)
-        }
-        (None | Some(0), Some(n)) => {
-            let n = sign * n;
-            let seconds = i64::try_from(n.div_euclid(1_000_000_000)).ok()?;
-            let d = DayToSecond::new(seconds, n.rem_euclid(1_000_000_000) as i64)?;
-            Some(Value::DayToSecond(d))
-        }
-        _ => None,
-    }
-}
-
 /// Parses the lexical form of a value of the same kind as `like` (TS-21).
 /// `None` if `text` is not one, or states a value of another kind: a text
 /// with an offset is not a local value (rmp #436).
@@ -442,7 +336,7 @@ pub(crate) fn parse(like: &Value, text: &str) -> Option<Value> {
         Value::Date(_) => Value::Date(parse_date(text)?),
         Value::LocalTime(_) | Value::ZonedTime(_) => parse_time(text)?,
         Value::LocalDateTime(_) | Value::ZonedDateTime(_) => parse_datetime(text)?,
-        Value::YearToMonth(_) | Value::DayToSecond(_) => parse_duration(text)?,
+        Value::Duration(_) => IsoDuration::parse(text)?.into(),
         _ => return None,
     };
     (std::mem::discriminant(&v) == std::mem::discriminant(like)).then_some(v)

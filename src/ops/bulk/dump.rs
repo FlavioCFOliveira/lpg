@@ -548,7 +548,9 @@ pub(crate) fn verify<'f>(
     }
     let version = u32::from_le_bytes(h[8..12].try_into().expect("4 bytes"));
     let format = u32::from_le_bytes(h[13..17].try_into().expect("4 bytes"));
-    if version != VERSION || format != FORMAT_VERSION {
+    // The records of format version 2 are readable: version 3 added a form
+    // of a duration and kept the two before it (rmp #451).
+    if version != VERSION || !(2..=FORMAT_VERSION).contains(&format) {
         return Err(damaged("another dump or crate format version"));
     }
     let scope = match h[12] {

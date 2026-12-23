@@ -738,7 +738,7 @@ pub(crate) fn lexical_error(t: &crate::types::lexical::TypeName) -> Error {
             codes::C22007,
             "invalid datetime format: a text that is not a lexical form of its type",
         ),
-        T::YearToMonth | T::DayToSecond => Error::new(
+        T::Duration | T::YearToMonth | T::DayToSecond => Error::new(
             codes::C22G0H,
             "invalid duration format: a text that is not a lexical form of its type",
         ),

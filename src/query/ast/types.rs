@@ -198,6 +198,10 @@ pub(crate) enum TemporalKind {
     DurationYearToMonth,
     /// `DURATION(DAY TO SECOND)`.
     DurationDayToSecond,
+    /// `DURATION`: every duration. It is not in `GQL.g4`: the one
+    /// recorded exception to standard GQL syntax (user decision of
+    /// 2026-12-22, rmp #451).
+    Duration,
 }
 
 /// `listValueTypeNameSynonym`.

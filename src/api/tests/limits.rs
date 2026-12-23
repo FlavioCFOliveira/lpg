@@ -529,7 +529,7 @@ fn a_principal_sees_its_own_transactions_and_others_with_consent() {
         assert_eq!(p1_row[0], string(&format!("transaction-{}", t1.id())));
         assert!(matches!(p1_row[3], Value::ZonedDateTime(_)));
         assert_eq!(p1_row[4], string("Running"));
-        assert!(matches!(p1_row[5], Value::DayToSecond(_)));
+        assert!(matches!(p1_row[5], Value::Duration(_)));
         assert_eq!(
             p1_row[6],
             Value::Record(vec![(Arc::from("app"), string("a1"))].into())

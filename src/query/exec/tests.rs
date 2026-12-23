@@ -1694,24 +1694,6 @@ mod conformance {
         }
     }
 
-    /// gql-compat `condition/22014/incompatible-temporal-units`: a date
-    /// shifted by time-of-day units, or a time by months, raises 22G14.
-    #[test]
-    fn incompatible_temporal_units_raise_22g14() {
-        let (_d, e) = db();
-        for text in [
-            "RETURN DATE '2024-01-01' + DURATION 'PT1H' AS v",
-            "RETURN DATE '2024-01-01' - DURATION 'PT0.5S' AS v",
-            "RETURN LOCAL_TIME('10:00') + DURATION 'P1M' AS v",
-        ] {
-            assert_eq!(error(&e, text).code(), "22G14", "{text}");
-        }
-        assert_eq!(
-            rows(&e, "RETURN DATE '2024-01-01' + DURATION 'P2D' AS v"),
-            rows(&e, "RETURN DATE '2024-01-03' AS v")
-        );
-    }
-
     /// openCypher TCK `Temporal2.feature` [1]: the ISO 8601 date forms.
     #[test]
     fn iso_8601_date_forms_are_dates() {

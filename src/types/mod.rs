@@ -2,9 +2,8 @@
 //!
 //! - [`Value`]: the 24-byte runtime value. Inline: null, boolean, `i64`,
 //!   `f64`, node and edge identifiers, date, local time, local date-time,
-//!   zoned time and both duration types. Reference-counted slices: strings,
-//!   byte strings, lists, records, paths. Boxed: zoned date-times and
-//!   points.
+//!   zoned time. Reference-counted slices: strings, byte strings, lists,
+//!   records, paths. Boxed: zoned date-times, durations and points.
 //! - Numbers are INT64 and FLOAT64 only (BR-GQL-002, user decision
 //!   2026-10-07): the other numeric types of features GV11, GV13-GV17,
 //!   GV20, GV25 and GV26 are not supported; the record encoding reserves a
@@ -14,9 +13,10 @@
 //!   strings in that order; [`record`] encodes the labels and properties of
 //!   node and edge records.
 //! - [`temporal`]: zones from the operating system through `jiff`, the
-//!   system clock, lexical forms; [`spatial`]: points, distance and Hilbert
-//!   keys.
+//!   system clock, lexical forms; [`duration`]: durations, their arithmetic
+//!   and their lexical form; [`spatial`]: points, distance and Hilbert keys.
 
+pub(crate) mod duration;
 pub(crate) mod key;
 pub(crate) mod lexical;
 pub(crate) mod limits;
@@ -35,6 +35,7 @@ use jiff::civil::{Date, DateTime, Time};
 
 use crate::sync::Arc;
 
+pub use duration::IsoDuration;
 pub use spatial::{Point, Srid};
 
 /// A runtime value (TS-21): what parameters, properties and result
@@ -64,11 +65,9 @@ pub enum Value {
     ZonedTime(ZonedTime),
     /// A zoned date-time with a named zone or an offset (GV40).
     ZonedDateTime(Box<ZonedDateTime>),
-    /// A duration of years and months, `DURATION(YEAR TO MONTH)` (GV41).
-    YearToMonth(i64),
-    /// A duration of days to fractions of seconds, `DURATION(DAY TO
-    /// SECOND)` (GV41), as seconds and nanoseconds: a day is 86 400 s.
-    DayToSecond(DayToSecond),
+    /// A duration of months, days, seconds and nanoseconds (GV41). It is
+    /// boxed: its components do not fit the 24 bytes of a value.
+    Duration(Box<IsoDuration>),
     /// A character string.
     String(Arc<str>),
     /// A byte string (GV31).
@@ -191,42 +190,6 @@ impl ZonedDateTime {
     }
 }
 
-/// A `DURATION(DAY TO SECOND)`: whole seconds and nanoseconds `0..1e9`,
-/// the nanoseconds of the same sign as the total or zero after
-/// normalisation by [`DayToSecond::new`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DayToSecond {
-    /// Whole seconds.
-    pub(crate) seconds: i64,
-    /// Nanoseconds, `0..1_000_000_000`.
-    pub(crate) nanos: u32,
-}
-
-impl DayToSecond {
-    /// Whole seconds.
-    #[must_use]
-    pub fn seconds(&self) -> i64 {
-        self.seconds
-    }
-
-    /// Nanoseconds, `0..1_000_000_000`.
-    #[must_use]
-    pub fn nanos(&self) -> u32 {
-        self.nanos
-    }
-
-    /// The duration of `seconds` and `nanos` nanoseconds, normalised so
-    /// that the nanoseconds are in `0..1e9` (Neo4j `DurationValue` keeps
-    /// them so). `None` if the normalised seconds overflow `i64`.
-    pub(crate) fn new(seconds: i64, nanos: i64) -> Option<DayToSecond> {
-        let total = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
-        Some(DayToSecond {
-            seconds: i64::try_from(total.div_euclid(1_000_000_000)).ok()?,
-            nanos: total.rem_euclid(1_000_000_000) as u32,
-        })
-    }
-}
-
 /// Nanoseconds since midnight of `t`.
 pub(crate) fn nanos_of_day(t: Time) -> i64 {
     ((i64::from(t.hour()) * 60 + i64::from(t.minute())) * 60 + i64::from(t.second()))
@@ -271,7 +234,7 @@ impl Value {
             Value::LocalDateTime(_) => Group::LocalDateTime,
             Value::ZonedTime(_) => Group::ZonedTime,
             Value::ZonedDateTime(_) => Group::ZonedDateTime,
-            Value::YearToMonth(_) | Value::DayToSecond(_) => Group::Duration,
+            Value::Duration(_) => Group::Duration,
             Value::String(_) => Group::String,
             Value::Bytes(_) => Group::Bytes,
             Value::List(_) => Group::List,
@@ -288,19 +251,9 @@ impl Value {
     }
 }
 
-/// The parts Neo4j compares durations by (R-NEO
-/// `storable/DurationValue.java:86-93`, studied only): the average length
-/// in seconds (months × 2 629 746 + days × 86 400 + seconds), then
-/// nanoseconds, months, days and seconds. A `DAY TO SECOND` duration keeps
-/// its days in its seconds.
-pub(crate) fn duration_parts(v: &Value) -> Option<(i128, u32, i64, i64, i64)> {
-    const AVG_SECONDS_PER_MONTH: i128 = 2_629_746;
-    match *v {
-        Value::YearToMonth(months) => {
-            Some((i128::from(months) * AVG_SECONDS_PER_MONTH, 0, months, 0, 0))
-        }
-        Value::DayToSecond(d) => Some((i128::from(d.seconds), d.nanos, 0, 0, d.seconds)),
-        _ => None,
+impl From<IsoDuration> for Value {
+    fn from(d: IsoDuration) -> Value {
+        Value::Duration(Box::new(d))
     }
 }
 
@@ -373,7 +326,7 @@ fn int_float_cmp(i: i64, f: f64) -> Ordering {
 /// - temporal values chronologically; zoned date-times by instant, then
 ///   offset, then offset-only before named zones, then normalised zone
 ///   names ([`temporal::normalize_zone`]); zoned times by UTC time of day,
-///   then offset; durations as [`duration_parts`].
+///   then offset; durations as [`IsoDuration::order_parts`].
 pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
     let g = a.group().cmp(&b.group());
     if g != Ordering::Equal {
@@ -392,9 +345,7 @@ pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
             .cmp(&y.nanos_of_day_utc())
             .then(x.offset.cmp(&y.offset)),
         (Value::ZonedDateTime(x), Value::ZonedDateTime(y)) => zoned_cmp(x, y),
-        (Value::YearToMonth(_) | Value::DayToSecond(_), _) => {
-            duration_parts(a).cmp(&duration_parts(b))
-        }
+        (Value::Duration(x), Value::Duration(y)) => x.order_parts().cmp(&y.order_parts()),
         (Value::String(x), Value::String(y)) => x.as_bytes().cmp(y.as_bytes()),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::List(x), Value::List(y)) => {

@@ -36,7 +36,7 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 
-use super::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
+use super::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
 use crate::storage::btree::node;
 use crate::sync::Arc;
 
@@ -56,8 +56,12 @@ const LOCAL_TIME: u8 = 12;
 const LOCAL_DATE_TIME: u8 = 13;
 const ZONED_TIME: u8 = 14;
 const ZONED_DATE_TIME: u8 = 15;
-const YEAR_TO_MONTH: u8 = 16;
-const DAY_TO_SECOND: u8 = 17;
+/// A duration of months alone, as format version 2 wrote it: read, never
+/// written (rmp #451).
+const MONTHS: u8 = 16;
+/// A duration: class 1 is every component, the form written; class 0 is
+/// seconds and nanoseconds alone, as format version 2 wrote it.
+const DURATION: u8 = 17;
 const POINT: u8 = 18;
 
 /// Tags reserved for the numeric types not supported (BR-GQL-002): UINT64
@@ -155,6 +159,22 @@ fn put_len(out: &mut impl Out, header: u8, n: usize) -> Result<(), TooLarge> {
     out.byte(header << 3 | class);
     put_uint(out, u64::from(n), class);
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread writes durations as format version 2 did.
+    static FORMAT_2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the durations that this thread encodes in the forms of
+/// format version 2, for the tests of its migration.
+#[cfg(test)]
+pub(crate) fn with_format_2<T>(f: impl FnOnce() -> T) -> T {
+    FORMAT_2.set(true);
+    let r = f();
+    FORMAT_2.set(false);
+    r
 }
 
 /// Appends a value as header byte and payload.
@@ -271,17 +291,25 @@ fn put_value<O: Out>(out: &mut O, v: &Value) -> Result<(), TooLarge> {
             }
             put_varint(out, zigzag(i64::from(z.zoned.offset().seconds())));
         }
-        Value::YearToMonth(m) => {
-            head(out, YEAR_TO_MONTH, 0);
-            put_varint(out, zigzag(*m));
-        }
-        Value::DayToSecond(d) => {
-            if d.nanos >= 1_000_000_000 {
-                return Err(TooLarge::Range);
+        #[cfg(test)]
+        Value::Duration(d) if FORMAT_2.get() => {
+            assert_eq!(d.days(), 0, "format version 2 has no days");
+            if d.months() != 0 {
+                assert_eq!((d.seconds(), d.nanos()), (0, 0), "months alone");
+                head(out, MONTHS, 0);
+                put_varint(out, zigzag(d.months()));
+            } else {
+                head(out, DURATION, 0);
+                put_varint(out, zigzag(d.seconds()));
+                put_varint(out, u64::from(d.nanos()));
             }
-            head(out, DAY_TO_SECOND, 0);
-            put_varint(out, zigzag(d.seconds));
-            put_varint(out, u64::from(d.nanos));
+        }
+        Value::Duration(d) => {
+            head(out, DURATION, 1);
+            for n in [d.months(), d.days(), d.seconds()] {
+                put_varint(out, zigzag(n));
+            }
+            put_varint(out, u64::from(d.nanos()));
         }
         Value::Point(p) => {
             head(out, POINT, 0);
@@ -553,14 +581,16 @@ impl Reader<'_> {
                 };
                 Value::ZonedDateTime(Box::new(z))
             }
-            YEAR_TO_MONTH if class == 0 => Value::YearToMonth(unzigzag(self.varint()?)),
-            DAY_TO_SECOND if class == 0 => {
+            MONTHS if class == 0 => IsoDuration::stored(unzigzag(self.varint()?), 0, 0, 0)?.into(),
+            DURATION if class <= 1 => {
+                let (mut months, mut days) = (0, 0);
+                if class == 1 {
+                    months = unzigzag(self.varint()?);
+                    days = unzigzag(self.varint()?);
+                }
                 let seconds = unzigzag(self.varint()?);
                 let nanos = u32::try_from(self.varint()?).ok()?;
-                if nanos >= 1_000_000_000 {
-                    return None;
-                }
-                Value::DayToSecond(DayToSecond { seconds, nanos })
+                IsoDuration::stored(months, days, seconds, nanos)?.into()
             }
             POINT if class == 0 => {
                 let srid = Srid::from_code(u32::try_from(self.varint()?).ok()?)?;
@@ -676,11 +706,14 @@ impl Reader<'_> {
                 // `ZonedDateTime::stored` and `with_offset` cannot fail.
                 Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
             }
-            YEAR_TO_MONTH if class == 0 => {
+            MONTHS if class == 0 => {
                 self.varint()?;
             }
-            DAY_TO_SECOND if class == 0 => {
-                self.varint()?;
+            DURATION if class <= 1 => {
+                // The months and days of class 1, then the seconds.
+                for _ in 0..=2 * class {
+                    self.varint()?;
+                }
                 if u32::try_from(self.varint()?).ok()? >= 1_000_000_000 {
                     return None;
                 }
@@ -765,7 +798,7 @@ impl Reader<'_> {
                 self.skip(h, depth, false)?;
                 // As `query::exec::value_bytes` counts them.
                 s.bytes += match tag {
-                    POINT => 32,
+                    MONTHS | DURATION | POINT => 32,
                     ZONED_DATE_TIME => 96,
                     _ => 0,
                 };

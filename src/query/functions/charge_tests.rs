@@ -3,12 +3,13 @@
 
 use rand::RngExt;
 
-use super::{ArithOp, Builds, DayToSecond, Func, TABLE, call_in, temporal_arith};
+use super::{ArithOp, Builds, Func, IsoDuration, TABLE, call_in, temporal_arith};
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::query::expr::Env;
 use crate::test_support::lpg_test;
 use crate::types::Value;
+use crate::types::duration::tests::dur;
 
 /// An environment that records what is charged.
 #[derive(Default)]
@@ -137,69 +138,93 @@ fn near(rng: &mut impl RngExt) -> i64 {
     }
 }
 
-/// The duration of `s` seconds and `n` nanoseconds in `0..1e9`, or 22015
-/// when `s` passes `i64`: the oracle's result.
-fn exact(s: i128, n: i128) -> Result<Value, String> {
-    let s = s + n.div_euclid(1_000_000_000);
-    i64::try_from(s)
-        .map(|seconds| {
-            Value::DayToSecond(DayToSecond {
-                seconds,
-                nanos: n.rem_euclid(1_000_000_000) as u32,
-            })
-        })
-        .map_err(|_| "22015".to_string())
+/// The duration of these components, or 22015 when one of them, one of the
+/// terms of the average length, or that length is outside `i64`: the
+/// oracle's result, which nothing passes in `i128`.
+fn exact([m, d, s, n]: [i128; 4]) -> Result<Value, String> {
+    let carried = s + n.div_euclid(1_000_000_000);
+    let (months, days) = (m * 2_629_746, d * 86_400);
+    let sums = [months + days, months + days + s, months + days + carried];
+    let fits = |x: &i128| i64::try_from(*x).is_ok();
+    if ![m, d, s, n, carried, months, days]
+        .iter()
+        .chain(&sums)
+        .all(fits)
+    {
+        return Err("22015".to_string());
+    }
+    let nanos = n.rem_euclid(1_000_000_000) as i64;
+    Ok(dur(m as i64, d as i64, carried as i64, nanos))
 }
 
 lpg_test! {
-    /// rmp #421: adding, subtracting, multiplying and dividing durations
-    /// near the limits gives the exact result or 22015. The oracle keeps
-    /// seconds and nanoseconds apart, so that nothing passes `i128`.
+    /// rmp #421, #451: adding, subtracting and multiplying durations near
+    /// the limits gives the exact components or 22015; a quotient times its
+    /// divisor has the average length of the dividend, as near as `FLOAT64`
+    /// and a truncated nanosecond allow.
     fn duration_arithmetic_is_exact_or_overflows(ctx) {
         let rng = &mut ctx.stream("durations");
         let run = |op, a: &Value, b: &Value| {
             temporal_arith(op, a, b).map_err(|e| e.code().to_string())
         };
+        let parts = |v: &Value| match v {
+            Value::Duration(d) => [
+                i128::from(d.months()),
+                i128::from(d.days()),
+                i128::from(d.seconds()),
+                i128::from(d.nanos()),
+            ],
+            other => panic!("{other:?}"),
+        };
+        let mut overflows = 0;
         for _ in 0..20_000 {
-            let mut d = || DayToSecond {
-                seconds: near(rng),
-                nanos: match rng.random_range(0..3) {
+            let mut d = || loop {
+                let mut part = |shift: u32| match rng.random_range(0..3) {
                     0 => 0,
-                    1 => 999_999_999,
-                    _ => rng.random_range(0..1_000_000_000),
-                },
+                    1 => near(rng) >> shift,
+                    _ => rng.random_range(-100..100),
+                };
+                let (m, d, s) = (part(22), part(17), part(0));
+                let n = [0, 999_999_999, rng.random_range(0..1_000_000_000)];
+                let n = n[rng.random_range(0..3)];
+                if let Some(d) = IsoDuration::new(m, d, s, n) {
+                    break Value::from(d);
+                }
             };
             let (x, y) = (d(), d());
-            let k = near(rng);
-            let (vx, vy, vk) = (Value::DayToSecond(x), Value::DayToSecond(y), Value::Int(k));
-            let parts = |d: DayToSecond| (i128::from(d.seconds), i128::from(d.nanos));
-            let ((xs, xn), (ys, yn), kk) = (parts(x), parts(y), i128::from(k));
-            assert_eq!(run(ArithOp::Add, &vx, &vy), exact(xs + ys, xn + yn), "{x:?} + {y:?}");
-            assert_eq!(run(ArithOp::Sub, &vx, &vy), exact(xs - ys, xn - yn), "{x:?} - {y:?}");
-            let product = exact(xs * kk, xn * kk);
-            assert_eq!(run(ArithOp::Mul, &vx, &vk), product, "{x:?} * {k}");
-            assert_eq!(run(ArithOp::Mul, &vk, &vx), product, "{k} * {x:?}");
-            let total = xs * 1_000_000_000 + xn;
-            match run(ArithOp::Div, &vx, &vk) {
+            let k = near(rng) >> [0, 0, 32, 55][rng.random_range(0..4)];
+            let (px, py, vk) = (parts(&x), parts(&y), Value::Int(k));
+            let zip = |f: fn(i128, i128) -> i128| std::array::from_fn(|i| f(px[i], py[i]));
+            assert_eq!(run(ArithOp::Add, &x, &y), exact(zip(|a, b| a + b)), "{x:?} + {y:?}");
+            assert_eq!(run(ArithOp::Sub, &x, &y), exact(zip(|a, b| a - b)), "{x:?} - {y:?}");
+            let product = exact(px.map(|p| p * i128::from(k)));
+            overflows += usize::from(product.is_err());
+            assert_eq!(run(ArithOp::Mul, &x, &vk), product, "{x:?} * {k}");
+            assert_eq!(run(ArithOp::Mul, &vk, &x), product, "{k} * {x:?}");
+            let length = |p: [i128; 4]| {
+                (p[0] * 2_629_746 + p[1] * 86_400 + p[2]) as f64 + p[3] as f64 / 1e9
+            };
+            match run(ArithOp::Div, &x, &vk) {
                 Err(code) if k == 0 => assert_eq!(code, "22012"),
                 Err(code) => {
-                    // Only the least duration by -1 has no result.
+                    // Only the limits by 1 and -1 have no result.
                     assert_eq!(code, "22015", "{x:?} / {k}");
-                    assert!(k == -1 && xs == i128::from(i64::MIN), "{x:?} / {k}");
+                    assert!(k.abs() == 1, "{x:?} / {k}");
                 }
-                Ok(Value::DayToSecond(q)) => {
-                    let q = i128::from(q.seconds) * 1_000_000_000 + i128::from(q.nanos);
-                    let rest = total - q * kk;
+                Ok(q) => {
+                    let largest = px.map(|p| p.abs());
+                    let scale = length(largest).max(1.0);
+                    let error = (length(parts(&q)) * k as f64 - length(px)).abs();
                     assert!(
-                        rest.abs() < kk.abs() && rest.signum() * total.signum() >= 0,
-                        "{x:?} / {k} = {q} ns"
+                        error <= scale * 1e-12 + (k as f64).abs() * 1e-6,
+                        "{x:?} / {k} = {q:?}: {error}"
                     );
                 }
-                Ok(other) => panic!("{x:?} / {k} = {other:?}"),
             }
         }
-        // The reported case, in both orders.
-        let d = Value::DayToSecond(DayToSecond { seconds: 1 << 62, nanos: 0 });
+        assert!((1_000..19_000).contains(&overflows), "{overflows} overflows");
+        // The case of rmp #421, in both orders.
+        let d = dur(0, 0, 1 << 62, 0);
         let k = Value::Int(1 << 57);
         for (a, b) in [(&d, &k), (&k, &d)] {
             assert_eq!(run(ArithOp::Mul, a, b), Err("22015".to_string()));

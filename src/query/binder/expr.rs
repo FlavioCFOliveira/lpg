@@ -14,7 +14,7 @@ use crate::query::features::{gate, unsupported};
 use crate::query::functions::Func;
 use crate::query::span::Spanned;
 use crate::sync::Arc;
-use crate::types::{Value, temporal};
+use crate::types::{IsoDuration, Value, temporal};
 
 /// Where an expression is bound: whether aggregates may appear, and the
 /// aggregates found so far.
@@ -604,10 +604,10 @@ impl Binder<'_> {
                 year_to_month,
             } => {
                 gate("GV41")?;
-                let func = if *year_to_month == Some(true) {
-                    Func::DurationBetweenMonths
-                } else {
-                    Func::DurationBetween
+                let func = match year_to_month {
+                    None => Func::DurationBetween,
+                    Some(true) => Func::DurationBetweenMonths,
+                    Some(false) => Func::DurationBetweenSeconds,
                 };
                 Expr::Call(func, vec![*self.sub(left, ctx)?, *self.sub(right, ctx)?])
             }
@@ -644,7 +644,7 @@ impl Binder<'_> {
             L::Duration(value) => {
                 gate("GV41")?;
                 let s = &value.0.value;
-                temporal::parse_duration(s).ok_or_else(|| {
+                IsoDuration::parse(s).map(Value::from).ok_or_else(|| {
                     Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
                 })?
             }

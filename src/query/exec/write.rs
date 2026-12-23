@@ -174,8 +174,7 @@ fn property_value(v: &Value) -> Result<(), Error> {
                 | Value::LocalDateTime(_)
                 | Value::ZonedTime(_)
                 | Value::ZonedDateTime(_)
-                | Value::YearToMonth(_)
-                | Value::DayToSecond(_)
+                | Value::Duration(_)
                 | Value::Point(_)
         )
     };

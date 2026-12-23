@@ -87,7 +87,7 @@ impl crate::obs::MetricsSink for NoMetrics {
 
 /// The type names the `lexical_parse` target picks from by its first
 /// byte when its input holds no line feed.
-const TYPE_NAMES: [&str; 22] = [
+const TYPE_NAMES: [&str; 23] = [
     "NULL",
     "BOOLEAN",
     "INTEGER",
@@ -110,6 +110,7 @@ const TYPE_NAMES: [&str; 22] = [
     "RELATIONSHIP",
     "PATH",
     "LIST<DATE>",
+    "DURATION",
 ];
 
 /// Reads `data` as a type name and a lexical form (rmp #56): the text

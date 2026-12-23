@@ -67,6 +67,7 @@ pub(crate) enum PropType {
     ZonedDateTime = 9,
     YearToMonth = 10,
     DayToSecond = 11,
+    Duration = 12,
 }
 
 impl PropType {
@@ -84,6 +85,7 @@ impl PropType {
             9 => P::ZonedDateTime,
             10 => P::YearToMonth,
             11 => P::DayToSecond,
+            12 => P::Duration,
             _ => return None,
         })
     }
@@ -91,21 +93,26 @@ impl PropType {
     /// Whether a value of the property may be `v`.
     pub(crate) fn accepts(self, v: &Value) -> bool {
         use PropType as P;
-        matches!(
-            (self, v),
-            (_, Value::Null)
-                | (P::Bool, Value::Bool(_))
-                | (P::Int, Value::Int(_))
-                | (P::Float, Value::Float(_))
-                | (P::String, Value::String(_))
-                | (P::Date, Value::Date(_))
-                | (P::LocalTime, Value::LocalTime(_))
-                | (P::ZonedTime, Value::ZonedTime(_))
-                | (P::LocalDateTime, Value::LocalDateTime(_))
-                | (P::ZonedDateTime, Value::ZonedDateTime(_))
-                | (P::YearToMonth, Value::YearToMonth(_))
-                | (P::DayToSecond, Value::DayToSecond(_))
-        )
+        match (self, v) {
+            // The two GQL types are the durations of one half of the
+            // components (rmp #451).
+            (P::YearToMonth, Value::Duration(d)) => (d.days(), d.seconds(), d.nanos()) == (0, 0, 0),
+            (P::DayToSecond, Value::Duration(d)) => d.months() == 0,
+            _ => matches!(
+                (self, v),
+                (_, Value::Null)
+                    | (P::Bool, Value::Bool(_))
+                    | (P::Int, Value::Int(_))
+                    | (P::Float, Value::Float(_))
+                    | (P::String, Value::String(_))
+                    | (P::Date, Value::Date(_))
+                    | (P::LocalTime, Value::LocalTime(_))
+                    | (P::ZonedTime, Value::ZonedTime(_))
+                    | (P::LocalDateTime, Value::LocalDateTime(_))
+                    | (P::ZonedDateTime, Value::ZonedDateTime(_))
+                    | (P::Duration, Value::Duration(_))
+            ),
+        }
     }
 }
 

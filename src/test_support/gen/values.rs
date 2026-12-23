@@ -21,7 +21,7 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use crate::sync::Arc;
-use crate::types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
+use crate::types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 /// A zoned date-time with the named zone of `text`.
 pub(crate) fn zoned(text: &str) -> Value {
@@ -149,11 +149,22 @@ fn zoned_date_time(rng: &mut ChaCha8Rng) -> Value {
 }
 
 fn year_to_month(rng: &mut ChaCha8Rng) -> Value {
-    Value::YearToMonth(small(rng) * [1, 13][rng.random_range(0..2)])
+    let months = small(rng) * [1, 13][rng.random_range(0..2)];
+    IsoDuration::new(months, 0, 0, 0).unwrap().into()
 }
 
+/// A duration of seconds, half of the time with months and days too: a
+/// month has the average length of twice 1 314 873 s, so different
+/// durations of one length are frequent.
 fn day_to_second(rng: &mut ChaCha8Rng) -> Value {
-    Value::DayToSecond(DayToSecond::new(small(rng) * 1_314_873, small(rng) * 500_000_000).unwrap())
+    let (mut months, mut days) = (0, 0);
+    if rng.random_bool(0.5) {
+        (months, days) = (small(rng), small(rng));
+    }
+    let (seconds, nanos) = (small(rng) * 1_314_873, small(rng) * 500_000_000);
+    IsoDuration::new(months, days, seconds, nanos)
+        .unwrap()
+        .into()
 }
 
 fn point_value(rng: &mut ChaCha8Rng) -> Value {

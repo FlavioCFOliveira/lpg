@@ -41,9 +41,9 @@ pub enum Scalar {
     ZonedTime,
     /// An offset-only zoned date-time, offset within ±14 h.
     ZonedDateTime,
-    /// `DURATION(YEAR TO MONTH)`, 0 to 1 199 months.
+    /// A duration of 0 to 1 199 months.
     YearToMonth,
-    /// `DURATION(DAY TO SECOND)`, up to 100 days.
+    /// A duration of seconds, up to 100 days of them.
     DayToSecond,
     /// A cartesian 2D point with coordinates in `[0, 1)`.
     Point,
@@ -169,12 +169,17 @@ fn scalar(s: Scalar, h: u64) -> Result<Value, String> {
                 jiff::tz::Offset::from_seconds(offset(h)).map_err(|e| bad("zoned date-time", e))?;
             lpg::bench::values::zoned_datetime(ts, off)
         }
-        Scalar::YearToMonth => Value::YearToMonth((h % 1200) as i64),
-        Scalar::DayToSecond => lpg::bench::values::day_to_second(
+        Scalar::YearToMonth => lpg::IsoDuration::new((h % 1200) as i64, 0, 0, 0)
+            .ok_or_else(|| bad("duration of months", "out of range"))?
+            .into(),
+        Scalar::DayToSecond => lpg::IsoDuration::new(
+            0,
+            0,
             (h % 8_640_000) as i64,
             ((h >> 32) % 1_000_000_000) as i64,
         )
-        .ok_or_else(|| bad("day-to-second duration", "out of range"))?,
+        .ok_or_else(|| bad("duration of seconds", "out of range"))?
+        .into(),
         #[allow(clippy::cast_precision_loss)]
         Scalar::Point => {
             let x = (h >> 40) as f64 / (1u64 << 24) as f64;

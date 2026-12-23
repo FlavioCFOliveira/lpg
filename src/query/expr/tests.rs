@@ -4,11 +4,12 @@
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
-use jiff::{SignedDuration, Span, Timestamp, Unit};
+use jiff::{SignedDuration, Span, Timestamp};
 
 use super::*;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::functions::{Func, TABLE};
+use crate::types::duration::tests::dur;
 use crate::types::{ZonedDateTime, ZonedTime};
 
 fn now() -> Timestamp {
@@ -88,8 +89,8 @@ fn sample(f: Func) -> Vec<Value> {
     // A valid argument list of each arity-1 or arity-2 function.
     match f {
         Func::Left | Func::Right => vec![Value::string("abc"), Value::Int(1)],
-        Func::Abs => vec![Value::YearToMonth(-3)],
-        Func::DurationBetween | Func::DurationBetweenMonths => vec![
+        Func::Abs => vec![dur(-3, 0, 0, 0)],
+        Func::DurationBetween | Func::DurationBetweenMonths | Func::DurationBetweenSeconds => vec![
             Value::Date(Date::constant(2020, 1, 1)),
             Value::Date(Date::constant(2021, 3, 1)),
         ],
@@ -293,8 +294,8 @@ fn integer_overflow_and_division_by_zero_fail_with_class_22_codes() {
     assert_eq!(
         code(a(
             ArithOp::Add,
-            Value::YearToMonth(i64::MAX),
-            Value::YearToMonth(1)
+            dur(i64::MAX / 2_629_746, 0, 0, 0),
+            dur(1, 0, 0, 0)
         )),
         "22015"
     );
@@ -417,45 +418,30 @@ fn temporal_functions_return_what_jiff_computes() {
     // Durations.
     assert_eq!(
         call(Func::Duration, vec![Value::string("P1Y2M")]),
-        Value::YearToMonth(14)
+        dur(14, 0, 0, 0)
     );
     assert_eq!(
         call(Func::Duration, vec![Value::string("PT36H")]),
-        Value::DayToSecond(DayToSecond::new(36 * 3600, 0).unwrap())
+        dur(0, 0, 36 * 3600, 0)
     );
     assert_eq!(
         call(Func::Duration, vec![record(&[("days", 1), ("hours", 2)])]),
-        Value::DayToSecond(DayToSecond::new(SignedDuration::from_hours(26).as_secs(), 0).unwrap())
+        dur(0, 1, 7_200, 0)
     );
     let (a, b) = (Date::constant(2020, 1, 31), Date::constant(2021, 3, 1));
-    let jd = b
-        .to_datetime(Time::midnight())
-        .duration_since(a.to_datetime(Time::midnight()));
-    assert_eq!(
-        call(Func::DurationBetween, vec![Value::Date(a), Value::Date(b)]),
-        Value::DayToSecond(DayToSecond::new(jd.as_secs(), i64::from(jd.subsec_nanos())).unwrap())
-    );
-    let months = a
-        .to_datetime(Time::midnight())
-        .until((Unit::Month, b.to_datetime(Time::midnight())))
-        .unwrap()
-        .get_months();
-    assert_eq!(
-        call(
-            Func::DurationBetweenMonths,
-            vec![Value::Date(a), Value::Date(b)]
-        ),
-        Value::YearToMonth(i64::from(months))
-    );
-    assert_eq!(
-        call(Func::Abs, vec![Value::YearToMonth(-5)]),
-        Value::YearToMonth(5)
-    );
+    for (f, want) in [
+        (Func::DurationBetween, dur(13, 1, 0, 0)),
+        (Func::DurationBetweenMonths, dur(13, 0, 0, 0)),
+        (Func::DurationBetweenSeconds, dur(0, 0, 395 * 86_400, 0)),
+    ] {
+        assert_eq!(call(f, vec![Value::Date(a), Value::Date(b)]), want, "{f:?}");
+    }
+    assert_eq!(call(Func::Abs, vec![dur(-5, 0, 0, 0)]), dur(5, 0, 0, 0));
     // Instant ± duration.
     let plus = ev(&Expr::Arith(
         ArithOp::Add,
         lit(Value::Date(Date::constant(2024, 1, 31))),
-        lit(Value::YearToMonth(1)),
+        lit(dur(1, 0, 0, 0)),
     ))
     .unwrap();
     assert_eq!(
@@ -467,29 +453,23 @@ fn temporal_functions_return_what_jiff_computes() {
         )
     );
     let zdt = Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(now(), Offset::UTC)));
-    match ev(&Expr::Arith(
-        ArithOp::Sub,
-        lit(zdt),
-        lit(Value::DayToSecond(DayToSecond::new(90, 0).unwrap())),
-    ))
-    .unwrap()
-    {
+    match ev(&Expr::Arith(ArithOp::Sub, lit(zdt), lit(dur(0, 0, 90, 0)))).unwrap() {
         Value::ZonedDateTime(z) => assert_eq!(
             z.zoned.timestamp(),
             now().checked_sub(SignedDuration::from_secs(90)).unwrap()
         ),
         other => panic!("{other:?}"),
     }
-    let d2 = |s: i64| Value::DayToSecond(DayToSecond::new(s, 0).unwrap());
+    let d2 = |s: i64| dur(0, 0, s, 0);
     assert_eq!(
         ev(&Expr::Arith(ArithOp::Add, lit(d2(90)), lit(d2(30)))).unwrap(),
-        Value::DayToSecond(DayToSecond::new(SignedDuration::from_secs(120).as_secs(), 0).unwrap())
+        dur(0, 0, SignedDuration::from_secs(120).as_secs(), 0)
     );
     // Errors.
     let late = ev(&Expr::Arith(
         ArithOp::Add,
         lit(Value::Date(Date::MAX)),
-        lit(Value::YearToMonth(12)),
+        lit(dur(12, 0, 0, 0)),
     ))
     .unwrap_err();
     assert_eq!(late.code(), "22008");
@@ -626,13 +606,8 @@ fn accumulators_ignore_nulls_widen_sums_and_deduplicate() {
     }
     assert_eq!(agg(AggKind::Count, false, &[]).unwrap(), Value::Int(0));
     assert_eq!(
-        agg(
-            AggKind::Sum,
-            false,
-            &[Value::YearToMonth(1), Value::YearToMonth(2)]
-        )
-        .unwrap(),
-        Value::YearToMonth(3)
+        agg(AggKind::Sum, false, &[dur(1, 0, 0, 0), dur(2, 0, 0, 0)]).unwrap(),
+        dur(3, 0, 0, 0)
     );
     assert_eq!(
         agg(AggKind::Sum, false, &[Value::Int(1), Value::string("a")])

@@ -38,7 +38,7 @@
 
 use std::fmt::{self, Write as _};
 
-use super::{Point, Value, temporal};
+use super::{IsoDuration, Point, Value, temporal};
 use crate::sync::Arc;
 
 /// The deepest nesting of lists and records the reader accepts, in a
@@ -61,6 +61,12 @@ pub(crate) enum TypeName {
     ZonedTime,
     LocalDateTime,
     ZonedDateTime,
+    Duration,
+    /// `DURATION(YEAR TO MONTH)` and `DURATION(DAY TO SECOND)`, the names
+    /// that exports of format version 2 hold: read, never written. A day of
+    /// the second is 86 400 s, as in the values it was written from, so an
+    /// import gives the values that a migration of the database keeps (rmp
+    /// #451).
     YearToMonth,
     DayToSecond,
     Point,
@@ -89,8 +95,7 @@ impl TypeName {
             Value::ZonedTime(_) => TypeName::ZonedTime,
             Value::LocalDateTime(_) => TypeName::LocalDateTime,
             Value::ZonedDateTime(_) => TypeName::ZonedDateTime,
-            Value::YearToMonth(_) => TypeName::YearToMonth,
-            Value::DayToSecond(_) => TypeName::DayToSecond,
+            Value::Duration(_) => TypeName::Duration,
             Value::Point(_) => TypeName::Point,
             Value::List(items) => {
                 let mut it = items.iter().map(TypeName::of);
@@ -130,6 +135,7 @@ impl TypeName {
             "ZONED TIME" => TypeName::ZonedTime,
             "LOCAL DATETIME" => TypeName::LocalDateTime,
             "ZONED DATETIME" => TypeName::ZonedDateTime,
+            "DURATION" => TypeName::Duration,
             "DURATION(YEAR TO MONTH)" => TypeName::YearToMonth,
             "DURATION(DAY TO SECOND)" => TypeName::DayToSecond,
             "POINT" => TypeName::Point,
@@ -180,6 +186,7 @@ impl fmt::Display for TypeName {
             TypeName::ZonedTime => "ZONED TIME",
             TypeName::LocalDateTime => "LOCAL DATETIME",
             TypeName::ZonedDateTime => "ZONED DATETIME",
+            TypeName::Duration => "DURATION",
             TypeName::YearToMonth => "DURATION(YEAR TO MONTH)",
             TypeName::DayToSecond => "DURATION(DAY TO SECOND)",
             TypeName::Point => "POINT",
@@ -311,8 +318,7 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
         | Value::LocalDateTime(_)
         | Value::ZonedTime(_)
         | Value::ZonedDateTime(_)
-        | Value::YearToMonth(_)
-        | Value::DayToSecond(_) => {
+        | Value::Duration(_) => {
             out.push_str(&temporal::format(v).expect("a temporal value"));
         }
         Value::Point(p) => out.push_str(&p.lexical()),
@@ -480,14 +486,22 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
             )));
             temporal::parse(&like, text)?
         }
-        TypeName::YearToMonth => temporal::parse(&Value::YearToMonth(0), text)?,
-        TypeName::DayToSecond => temporal::parse(
-            &Value::DayToSecond(super::DayToSecond {
-                seconds: 0,
-                nanos: 0,
-            }),
-            text,
-        )?,
+        TypeName::Duration => IsoDuration::parse(text)?.into(),
+        TypeName::YearToMonth => {
+            let d = IsoDuration::parse(text)?;
+            if (d.days(), d.seconds(), d.nanos()) != (0, 0, 0) {
+                return None;
+            }
+            d.into()
+        }
+        TypeName::DayToSecond => {
+            let d = IsoDuration::parse(text)?;
+            if d.months() != 0 {
+                return None;
+            }
+            let seconds = d.days().checked_mul(86_400)?.checked_add(d.seconds())?;
+            IsoDuration::new(0, 0, seconds, i64::from(d.nanos()))?.into()
+        }
         TypeName::Point => Value::Point(Box::new(Point::parse(text)?)),
         TypeName::String
         | TypeName::Bytes
@@ -840,8 +854,7 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         | Value::LocalDateTime(_)
         | Value::ZonedTime(_)
         | Value::ZonedDateTime(_)
-        | Value::YearToMonth(_)
-        | Value::DayToSecond(_)
+        | Value::Duration(_)
         | Value::Point(_) => true,
         Value::List(items) => items
             .iter()

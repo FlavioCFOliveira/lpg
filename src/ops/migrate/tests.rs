@@ -337,3 +337,136 @@ fn audit_the_leftovers_of_an_interrupted_migration_are_removed_before_the_space_
     let e = Engine::open(d, no_flush(), CAP, sink()).unwrap();
     assert!(entries(&e, tree) == m);
 }
+
+/// rmp #451: a database of format version 2, whose records hold durations
+/// in the two forms of that version, opens after its migration with the
+/// same durations, answers and order, found by the same index and unique
+/// constraint; what is written next has all four components.
+#[test]
+fn a_format_2_database_keeps_its_durations() {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::query::exec::tests::support::{error, rows};
+    use crate::types::record;
+
+    let (d, e) = crate::tx::tests::db();
+    let of = |name| e.token(TokenKind::Label, name).unwrap();
+    let key = e.token(TokenKind::PropertyKey, "d").unwrap();
+    let ix = e
+        .create_index(
+            DEFAULT_GRAPH_ID,
+            SchemaKind::Range,
+            Entity::Node,
+            of("T"),
+            &[key],
+        )
+        .unwrap();
+    e.wait_index(ix).unwrap();
+    e.create_constraint(
+        DEFAULT_GRAPH_ID,
+        SchemaKind::Unique,
+        Entity::Node,
+        of("U"),
+        &[key],
+    )
+    .unwrap();
+    // What version 2 stored for `P1D` is `PT24H`.
+    let texts = [
+        "PT24H",
+        "PT0S",
+        "P1M",
+        "PT720H",
+        "P1Y",
+        "PT-24H",
+        "P-1M",
+        "PT0.5S",
+        "PT-0.5S",
+        "PT26H3M4.5S",
+        "P90001M",
+        "PT23H59M59.999999999S",
+    ];
+    record::with_format_2(|| {
+        for (k, t) in texts.iter().enumerate() {
+            rows(&e, &format!("INSERT (:T {{k: {k}, d: DURATION '{t}'}})"));
+        }
+        rows(
+            &e,
+            "INSERT (:U {d: DURATION 'PT24H'}), (:U {d: DURATION 'P1M'})",
+        );
+    });
+    let ask = |e: &Engine| -> Vec<Vec<Vec<crate::types::Value>>> {
+        let mut out = vec![
+            rows(e, "MATCH (n:T) RETURN n.k AS k, n.d AS d ORDER BY k"),
+            rows(e, "MATCH (n:T) RETURN n.k AS k, n.d AS d ORDER BY d"),
+            rows(
+                e,
+                "MATCH (n:T) RETURN DATE '2020-01-31' + n.d AS x, n.k AS k ORDER BY k",
+            ),
+        ];
+        for t in texts {
+            let seek = format!("MATCH (n:T) WHERE n.d = DURATION '{t}' RETURN n.k AS k");
+            out.push(rows(e, &seek));
+        }
+        out
+    };
+    let before = ask(&e);
+    assert!(before[3..].iter().all(|r| r.len() == 1), "{before:?}");
+    // The records written are those of version 2.
+    let stored = |e: &Engine, form: &[u8]| {
+        let mut tx = e.begin(crate::tx::Isolation::Snapshot).unwrap();
+        let nodes = tx.graph(DEFAULT_GRAPH_ID).unwrap().nodes;
+        let mut n = 0;
+        tx.scan_prefix(nodes, b"", |_, v| {
+            // A one-byte key follows the header byte (TS-21).
+            let found = |w: &[u8]| w[0] == form[0] && w[2..] == form[1..];
+            n += usize::from(v.windows(form.len() + 1).any(found));
+            true
+        })
+        .unwrap();
+        n
+    };
+    let months = crate::types::duration::tests::dur(90_001, 0, 0, 0);
+    let mut old = Vec::new();
+    record::with_format_2(|| record::encode_value(&months, &mut old)).unwrap();
+    assert_eq!(stored(&e, &old), 1, "a record of version 2");
+    e.close().unwrap();
+
+    super::format0::downgrade_to_2(d.path(), &FsStorage).unwrap();
+    let r = Engine::open(d.path(), no_flush(), CAP, sink());
+    let e = r.err().expect("version 2 is not opened");
+    assert!(
+        matches!(
+            e,
+            Error::MigrationRequired {
+                found: 2,
+                required: 3
+            }
+        ),
+        "{e:?}"
+    );
+    let done = migrate(d.path(), &FsStorage).unwrap().unwrap();
+    assert_eq!((done.from, done.generation), (2, 2));
+    assert!(migrate(d.path(), &FsStorage).unwrap().is_none());
+
+    let e = Engine::open(d.path(), no_flush(), CAP, sink()).unwrap();
+    assert_eq!(ask(&e), before);
+    assert_eq!(stored(&e, &old), 1, "no record is rewritten");
+    // A range keeps the equal values alone, whatever the index holds.
+    for (range, want) in [("<= DURATION 'PT24H'", 1), (">= DURATION 'P1D'", 0)] {
+        let q = format!("MATCH (n:T) WHERE n.d {range} RETURN n.k AS k");
+        assert_eq!(rows(&e, &q).len(), want, "{q}");
+    }
+    let twice = error(&e, "INSERT (:U {d: DURATION 'PT86400S'})");
+    assert_eq!(twice.code(), "22N79");
+    rows(
+        &e,
+        "INSERT (:U {d: DURATION 'P1D'}), (:U {d: DURATION 'P1M1D'})",
+    );
+    assert_eq!(
+        rows(&e, "MATCH (n:U {d: DURATION 'P1M1D'}) RETURN n.d AS d").len(),
+        1
+    );
+    let r = e.store().check().unwrap();
+    assert!(r.is_ok(), "{:?}", r.problems);
+    e.close().unwrap();
+}

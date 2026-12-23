@@ -34,8 +34,9 @@ use crate::test_support::r#gen::values::random_value;
 use crate::test_support::{OWNER, lpg_test};
 use crate::tx::Isolation;
 use crate::tx::tests::db_with_cap;
+use crate::types::duration::tests::dur;
 use crate::types::tests::{codec_edge_values, every_type};
-use crate::types::{DayToSecond, Value, record};
+use crate::types::{Value, record};
 use support_spill::*;
 
 /// Helpers of the spill tests.
@@ -484,10 +485,12 @@ fn agg_rows(rng: &mut ChaCha8Rng, n: usize, groups: i64) -> Vec<Vec<(&'static st
                 0 => big(rng.random_range(0..1000)),
                 _ => random_value(rng, 0),
             };
-            let d = Value::YearToMonth(rng.random_range(-50..50));
-            let t = Value::DayToSecond(
-                DayToSecond::new(rng.random_range(-5..5), rng.random_range(0..1_000_000_000))
-                    .unwrap(),
+            let d = dur(rng.random_range(-50..50), 0, 0, 0);
+            let t = dur(
+                0,
+                0,
+                rng.random_range(-5..5),
+                rng.random_range(0..1_000_000_000),
             );
             vec![
                 ("g", g),
@@ -668,10 +671,10 @@ lpg_test! {
                         (0..40)
                             .map(|_| Value::Float(floats[rng.random_range(0..floats.len())]))
                             .collect(),
-                        vec![Value::YearToMonth(3), Value::YearToMonth(-9)],
+                        vec![dur(3, 0, 0, 0), dur(-9, 2, 0, 7)],
                         vec![
-                            Value::DayToSecond(DayToSecond::new(1, 5).unwrap()),
-                            Value::DayToSecond(DayToSecond::new(-3, 999_999_999).unwrap()),
+                            dur(0, 0, 1, 5),
+                            dur(0, 0, -3, 999_999_999),
                         ],
                     ],
                     AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => vec![

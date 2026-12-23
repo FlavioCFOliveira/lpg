@@ -69,7 +69,7 @@ fn create_then_open_round_trip() {
             ["CONTROL", "LOCK", "data-1", "tmp", "wal-1-0000000000000000"]
         );
         let c = *e.control().lock().unwrap().current();
-        assert_eq!((c.format_version, c.page_size, c.generation), (2, 8192, 1));
+        assert_eq!((c.format_version, c.page_size, c.generation), (3, 8192, 1));
         assert_eq!(c.uuid[6] >> 4, 4, "version 4 UUID");
         assert_eq!(e.data().reserved_pages(), MIN_EXTENT_PAGES);
         let m = s.snapshot();
@@ -248,7 +248,7 @@ fn page_zero_version_differing_from_control_is_corruption() {
         patch_header(d, |h| h.format_version = FORMAT_VERSION + 1);
         let err = open(d).err().unwrap();
         assert!(matches!(err, Error::Corruption(_)), "{err}");
-        assert!(err.to_string().contains("format version 3"), "{err}");
+        assert!(err.to_string().contains("format version 4"), "{err}");
     }
 }
 
@@ -283,8 +283,8 @@ fn newer_format_fails_and_changes_nothing() {
             matches!(
                 err,
                 Error::NewerFormat {
-                    found: 3,
-                    supported: 2
+                    found: 4,
+                    supported: 3
                 }
             ),
             "{err}"
@@ -318,7 +318,7 @@ fn a_format_1_database_is_refused_and_left_byte_for_byte_unchanged() {
                 err,
                 Error::MigrationRequired {
                     found: 1,
-                    required: 2
+                    required: 3
                 }
             ),
             "{err}"
