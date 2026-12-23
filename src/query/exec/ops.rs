@@ -1338,10 +1338,54 @@ fn entered_sorted_mode() {
 }
 
 /// Empties the encoding buffer `b`, freeing it when a large value filled
-/// it: its charge ends with the row ([`Cx::scratch`]).
-fn fresh(b: &mut Vec<u8>) {
+/// it: its charge ends with the row ([`Cx::room`]).
+pub(super) fn fresh(b: &mut Vec<u8>) {
     b.clear();
     b.shrink_to(SCRATCH as usize);
+}
+
+/// Ends a row: frees the large ones of its encoding buffers `bufs`, then ends
+/// the charge of what was built since `mark`.
+fn end_row<const N: usize>(cx: &mut Cx<'_>, mark: u64, bufs: [&mut Vec<u8>; N]) {
+    for b in bufs {
+        fresh(b);
+    }
+    cx.forget(mark);
+}
+
+/// Makes `out` the sort key of `row`, input row `seq`: the order key of each
+/// of `keys`, then `BE64(seq)` (TS-20 Sort). `values` is empty before and
+/// after, and holds the values of the keys meanwhile.
+fn sort_key(
+    keys: &[(Expr, bool)],
+    row: &[Value],
+    seq: u64,
+    values: &mut Vec<Value>,
+    out: &mut Vec<u8>,
+    cx: &mut Cx<'_>,
+) -> Result<(), Error> {
+    for (e, _) in keys {
+        values.push(eval(e, row, cx)?);
+    }
+    cx.room(out, key::size(values) + 8)?;
+    for (v, (_, desc)) in values.iter().zip(keys) {
+        key::encode_order(v, *desc, out);
+    }
+    out.extend_from_slice(&seq.to_be_bytes());
+    values.clear();
+    Ok(())
+}
+
+/// The key encoding of `values` ([`key::encode_all`]), with room for `more`
+/// bytes after it, charged first when it is large.
+fn group_key(values: &[Value], more: u64, cx: &mut Cx<'_>) -> Result<Vec<u8>, Error> {
+    let bytes = key::size(values) + more;
+    cx.exact(bytes)?;
+    let mut out = Vec::with_capacity(bytes as usize);
+    for v in values {
+        key::encode(v, &mut out);
+    }
+    Ok(out)
 }
 
 /// The error of a row that the row codec cannot encode.
@@ -1608,8 +1652,7 @@ impl Aggregate {
                 for (_, e) in &self.keys {
                     kv.push(eval(e, row, cx)?);
                 }
-                cx.scratch(&kv)?;
-                let k = key::encode_all(&kv);
+                let k = group_key(&kv, 0, cx)?;
                 // The first aggregate whose input of this row goes to the
                 // sorted mode: 0 unless the switch comes in the middle of
                 // the row.
@@ -1648,9 +1691,14 @@ impl Aggregate {
                         // before it keep this row's input in the state and
                         // the row's other inputs go to the sorted mode.
                         let mut split = None;
-                        for (i, (_, _, _, e)) in self.aggs.iter().enumerate() {
+                        for (i, (_, kind, d, e)) in self.aggs.iter().enumerate() {
+                            let before = cx.mark();
                             let v = eval(e, row, cx)?;
-                            cx.scratch(std::slice::from_ref(&v))?;
+                            cx.walked(value_size(&v))?;
+                            if kind.dedupes(*d) {
+                                // `growth` and `update` each encode its key.
+                                cx.growing(key::size(std::slice::from_ref(&v)))?;
+                            }
                             let acc = &mut groups[at].accs[i];
                             let g = acc.growth(&v);
                             if g > 0 && !self.ws.try_grow(cx, g)? {
@@ -1658,6 +1706,9 @@ impl Aggregate {
                                 break;
                             }
                             acc.update(&v)?;
+                            // What the accumulator keeps is in the workspace.
+                            drop(v);
+                            cx.forget(before);
                         }
                         let Some(i) = split else {
                             continue;
@@ -1673,16 +1724,13 @@ impl Aggregate {
                 let extra = s.wa.reserved() + s.wb.reserved();
                 self.sample(extra);
             }
+            cx.forget(mark);
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
         match spill {
-            Some(s) => {
-                cx.forget(mark);
-                self.finish_sorted(cx, s)
-            }
+            Some(s) => self.finish_sorted(cx, s),
             None => {
-                cx.forget(mark);
                 self.finish_hash(cx, groups);
                 Ok(())
             }
@@ -1820,14 +1868,14 @@ impl Aggregate {
                 if v.is_null() {
                     continue;
                 }
-                cx.scratch(std::slice::from_ref(&v))?;
-                let size = value_size(&v);
-                cx.build(2 * key_bytes + size)?;
+                cx.room(buf, key_bytes + key::size(std::slice::from_ref(&v)) + 12)?;
+                let size = klen.len() as u64 + value_size(&v);
+                cx.build(size)?;
                 buf.extend_from_slice(gk);
                 put_be32(buf, i)?;
                 key::encode(&v, buf);
                 buf.extend_from_slice(&seq.to_be_bytes());
-                let mut val = Vec::with_capacity(klen.len() + size as usize);
+                let mut val = Vec::with_capacity(size as usize);
                 val.extend_from_slice(&klen);
                 encode_value(&v, &mut val).map_err(too_large)?;
                 s.a.push_in(buf, &val, &mut s.wa.budget(cx))?;
@@ -1837,15 +1885,14 @@ impl Aggregate {
                 inputs.push(v);
             }
         }
-        let size = kv.iter().chain(&inputs).map(value_size).sum::<u64>();
-        cx.build(key_bytes + size)?;
-        fresh(buf);
-        buf.reserve_exact(gk.len() + 12);
+        // The tag, two lengths and two slot counts besides the values.
+        let size = 32 + kv.iter().chain(&inputs).map(value_size).sum::<u64>();
+        cx.build(size)?;
+        cx.room(buf, key_bytes + 12)?;
         buf.extend_from_slice(gk);
         put_be32(buf, 0)?;
         buf.extend_from_slice(&seq.to_be_bytes());
-        // The tag, two lengths and two slot counts besides the values.
-        let mut val = Vec::with_capacity(32 + size as usize);
+        let mut val = Vec::with_capacity(size as usize);
         val.push(ROW);
         put_row(&mut val, kv)?;
         val.extend_from_slice(&u32::try_from(from).map_err(|_| corrupt())?.to_le_bytes());
@@ -2068,12 +2115,10 @@ impl Aggregate {
         // The caller's charge of the group's values lasts until its row is
         // written.
         if let Some(row) = self.output(g.kv, &g.accs, base, true, cx)? {
-            cx.scratch(&row)?;
-            fresh(buf);
-            encode_row(&row, buf).map_err(too_large)?;
+            cx.encode(&row, buf)?;
             c.push_in(&first.to_be_bytes(), buf, &mut wc.budget(cx))?;
         }
-        cx.forget(mark);
+        end_row(cx, mark, [buf]);
         Ok(())
     }
 }
@@ -2223,13 +2268,11 @@ impl Distinct {
         let mut rec = Vec::new();
         let mark = cx.mark();
         for row in b.rows() {
-            cx.forget(mark);
-            cx.scratch(row)?;
+            end_row(cx, mark, [&mut rec]);
             cx.st.tick()?;
             self.seq += 1;
             let vals: Vec<Value> = self.slots.iter().map(|s| row[*s].clone()).collect();
-            cx.scratch(&vals)?;
-            let mut k = key::encode_all(&vals);
+            let mut k = group_key(&vals, 8, cx)?;
             if matches!(self.phase, DistinctPhase::Hash) {
                 if forced(self.seq) {
                     self.switch(cx)?;
@@ -2245,12 +2288,11 @@ impl Distinct {
             }
             if let DistinctPhase::Spill(p) = &mut self.phase {
                 k.extend_from_slice(&self.seq.to_be_bytes());
-                fresh(&mut rec);
-                encode_row(row, &mut rec).map_err(too_large)?;
+                cx.encode(row, &mut rec)?;
                 p.a.push_in(&k, &rec, &mut p.wa.budget(cx))?;
             }
         }
-        cx.forget(mark);
+        end_row(cx, mark, [&mut rec]);
         if let DistinctPhase::Spill(p) = &self.phase {
             self.peak = self.peak.max(p.wa.reserved() + p.wb.reserved());
         }
@@ -2333,28 +2375,20 @@ impl Sort {
         let mut seq = 0u64;
         let mut k = Vec::new();
         let mut v = Vec::new();
+        let mut values = Vec::with_capacity(self.keys.len());
         let mark = cx.mark();
         while let Some(b) = next {
             for row in b.rows() {
-                cx.forget(mark);
-                cx.scratch(row)?;
                 cx.st.tick()?;
-                fresh(&mut k);
-                for (e, desc) in &self.keys {
-                    let x = eval(e, row, cx)?;
-                    cx.scratch(std::slice::from_ref(&x))?;
-                    key::encode_order(&x, *desc, &mut k);
-                }
-                k.extend_from_slice(&seq.to_be_bytes());
+                sort_key(&self.keys, row, seq, &mut values, &mut k, cx)?;
                 seq += 1;
-                fresh(&mut v);
-                encode_row(row, &mut v).map_err(too_large)?;
+                cx.encode(row, &mut v)?;
                 sorter.push_in(&k, &v, &mut self.ws.budget(cx))?;
+                end_row(cx, mark, [&mut k, &mut v]);
             }
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
-        cx.forget(mark);
         self.sorted = Some(finish_sort(sorter, &mut self.ws, cx)?);
         Ok(())
     }
@@ -2709,23 +2743,16 @@ impl Top {
         let mut seq = 0u64;
         let mut key = Vec::new();
         let mut v = Vec::new();
+        let mut values = Vec::with_capacity(self.keys.len());
         let mark = cx.mark();
         while let Some(b) = next {
             for row in b.rows() {
-                cx.forget(mark);
-                cx.scratch(row)?;
+                end_row(cx, mark, [&mut key, &mut v]);
                 cx.st.tick()?;
-                fresh(&mut key);
-                for (e, desc) in &self.keys {
-                    let x = eval(e, row, cx)?;
-                    cx.scratch(std::slice::from_ref(&x))?;
-                    key::encode_order(&x, *desc, &mut key);
-                }
-                key.extend_from_slice(&seq.to_be_bytes());
+                sort_key(&self.keys, row, seq, &mut values, &mut key, cx)?;
                 seq += 1;
                 if let Some(s) = &mut sorter {
-                    fresh(&mut v);
-                    encode_row(row, &mut v).map_err(too_large)?;
+                    cx.encode(row, &mut v)?;
                     s.push_in(&key, &v, &mut self.ws.budget(cx))?;
                     continue;
                 }
@@ -2754,21 +2781,21 @@ impl Top {
                 #[cfg(test)]
                 spy::TOP_SPILLS.with(|c| c.set(c.get() + 1));
                 let mut s = cx.tx.engine().op_sorter();
+                let before = cx.mark();
                 for r in heap.drain() {
                     self.ws.give_back(r.bytes);
-                    fresh(&mut v);
-                    encode_row(&r.row, &mut v).map_err(too_large)?;
+                    cx.encode(&r.row, &mut v)?;
                     s.push_in(&r.key, &v, &mut self.ws.budget(cx))?;
+                    end_row(cx, before, [&mut v]);
                 }
-                fresh(&mut v);
-                encode_row(row, &mut v).map_err(too_large)?;
+                cx.encode(row, &mut v)?;
                 s.push_in(&key, &v, &mut self.ws.budget(cx))?;
                 sorter = Some(s);
             }
+            end_row(cx, mark, [&mut key, &mut v]);
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
-        cx.forget(mark);
         if let Some(s) = sorter {
             let sorted = finish_sort(s, &mut self.ws, cx)?;
             return Ok(TopOut::Sorted(Box::new(sorted), skip, limit));

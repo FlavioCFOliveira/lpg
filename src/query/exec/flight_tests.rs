@@ -17,6 +17,7 @@ use crate::storage::engine::Engine;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::tx::Isolation;
+use crate::tx::tests::db_with_cap;
 use crate::types::Value;
 use crate::types::spatial::{Point, Srid};
 
@@ -796,4 +797,142 @@ fn ended_charges_leave_their_memory_to_a_workspace() {
     ws.trim();
     assert_eq!(ws.reserved(), 100 << 10);
     cx.build(700 << 10).unwrap();
+}
+
+/// rmp #433: large lists of small integers pass through the operators that
+/// encode their rows. The sort's list takes three tenths of the limit
+/// decoded, near the most that its read-back, charged at three times the
+/// list, allows. The other two were refused with 51N73 from 280 000 and
+/// 230 000 integers on: the buffers of the row and of the key were each
+/// charged at twice the decoded size.
+#[test]
+fn lists_of_small_integers_are_charged_as_they_are_encoded() {
+    isolated(
+        "query::exec::flight_tests::lists_of_small_integers_are_charged_as_they_are_encoded",
+        || {
+            let (_d, e) = chain(0);
+            let mut failures = Vec::new();
+            for (text, n, rows) in [
+                (
+                    "FOR i IN [3, 1, 2] RETURN i, $p || [i] AS x ORDER BY i",
+                    420_000,
+                    3,
+                ),
+                (
+                    "FOR i IN [3, 1, 2] RETURN DISTINCT $p || [i] AS x",
+                    380_000,
+                    3,
+                ),
+                (
+                    "FOR i IN [3, 1, 2] RETURN COUNT(DISTINCT $p || [i]) AS c",
+                    330_000,
+                    1,
+                ),
+            ] {
+                let list = (0..n).map(|i| Value::Int(i % 100)).collect();
+                let p = Params::from([("p".to_string(), Value::List(list))]);
+                match bounded(&e, &format!("{text}, {n} integers"), text, &p) {
+                    Ok(n) => assert_eq!(n, rows, "{text}"),
+                    Err(err) => failures.push(format!("{text}: {err}")),
+                }
+            }
+            assert!(failures.is_empty(), "{failures:?}");
+        },
+    );
+}
+
+/// The bytes the probe of [`most_uncharged`] allocates when nothing is
+/// charged: more than a statement of these tests holds.
+const PROBE: u64 = 1 << 30;
+
+/// The most heap that `text` holds at a status check beyond what it has
+/// reserved from the cap. Each check allocates, for a moment, [`PROBE`] less
+/// the bytes reserved, so the peak passes [`PROBE`] by what is held and not
+/// reserved.
+fn most_uncharged(e: &Engine, text: &str, params: &Params) -> u64 {
+    e.core().asserting_ops.store(false, Ordering::Relaxed);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let accountant = e.core().accountant.clone();
+    let before = accountant.used();
+    let check: Check = Arc::new(move |_| {
+        let reserved = accountant.used().saturating_sub(before);
+        let probe = Vec::<u8>::with_capacity((PROBE - reserved) as usize);
+        std::hint::black_box(&probe);
+        Ok(())
+    });
+    let heap = allocation_counter::measure(|| {
+        let mut c = run(text, &mut tx, &session(), params).unwrap();
+        c.set_check(check);
+        while c.next_batch(&mut tx).unwrap().is_some() {}
+    });
+    heap.bytes_max.saturating_sub(PROBE)
+}
+
+/// rmp #433: the buffers that hold the encoding of a row of 8 MiB are freed
+/// before their charge ends. `Top`, `Distinct` and the sorted aggregation
+/// kept them, uncharged, into the next rows. Those are large enough for a
+/// status check each, where the probe measures.
+#[test]
+fn a_large_row_leaves_no_uncharged_buffer() {
+    let (_d, e) = db_with_cap(256 << 20);
+    *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+    // The first row holds `bytes`, the others 1.5 MiB.
+    let first = |bytes| {
+        Params::from([
+            ("l".to_string(), Value::string(&"a".repeat(bytes))),
+            ("m".to_string(), Value::string(&"b".repeat(3 << 19))),
+        ])
+    };
+    let rows = "FOR i IN [1, 2, 3, 4] LET x = CASE WHEN i = 1 THEN $l ELSE $m END ";
+    let mut failures = Vec::new();
+    for (name, tail) in [
+        ("sort", "RETURN i, x ORDER BY x"),
+        ("top", "RETURN i, x ORDER BY x LIMIT 3"),
+        ("distinct", "RETURN DISTINCT i, x"),
+        ("aggregation", "RETURN x, i, COUNT(*) AS c"),
+        (
+            "aggregation of distinct values",
+            "RETURN i, COUNT(DISTINCT x) AS c",
+        ),
+        ("aggregation of a minimum", "RETURN i, MIN(x) AS c"),
+    ] {
+        let text = format!("{rows}{tail}");
+        let usual = most_uncharged(&e, &text, &first(3 << 19));
+        let bytes = most_uncharged(&e, &text, &first(8 << 20));
+        println!("{name}: {bytes} B held and not reserved, {usual} B without the large row");
+        // What a statement holds besides its buffers is the same in both.
+        if usual > 256 << 10 || bytes > usual + (64 << 10) {
+            failures.push((name, bytes, usual));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// rmp #433: an enumeration makes the row of a path from the path itself.
+/// It made one more copy of the path first, only to drop it. The paths
+/// of a chain of `n` edges have `n * n` elements together, 8 bytes each;
+/// what a run allocates besides grows with `n`.
+#[test]
+fn the_row_of_a_path_is_made_from_the_path() {
+    let total = |n: usize| {
+        let (_d, e) = chain(n);
+        e.core().asserting_ops.store(false, Ordering::Relaxed);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let mut rows = 0;
+        let heap = allocation_counter::measure(|| {
+            let text = "MATCH p = (a:Z {i: 0})-[:K]->{1,}(b) RETURN p";
+            let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+            while let Some(b) = c.next_batch(&mut tx).unwrap() {
+                rows += b.len();
+            }
+        });
+        assert_eq!(rows, n);
+        heap.bytes_total
+    };
+    let n = 600;
+    let (one, two) = (total(n), total(2 * n));
+    // What grows with `n` goes, and `4 n^2 - 2 n^2` elements stay.
+    let copies = (two - 2 * one) as f64 / (16 * n * n) as f64;
+    println!("{one} B, {two} B: {copies:.2} copies of each path");
+    assert!(copies < 4.4, "{copies:.2} copies of each path");
 }

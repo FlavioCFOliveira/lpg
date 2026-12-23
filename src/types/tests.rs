@@ -1163,6 +1163,9 @@ lpg_test! {
             let mut b = Vec::new();
             record::encode_value(v, &mut b).unwrap();
             assert_eq!(record::value_size(v), b.len() as u64, "{v:?}");
+            let mut k = Vec::new();
+            key::encode(v, &mut k);
+            assert_eq!(key::size(std::slice::from_ref(v)), k.len() as u64, "{v:?}");
             let (built, n) = record::value_built(&b).unwrap();
             assert_eq!(n, b.len(), "{v:?}");
             let held = crate::query::exec::value_bytes(v) as u64;

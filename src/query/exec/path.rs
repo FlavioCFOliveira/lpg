@@ -86,7 +86,7 @@
 use std::collections::HashSet;
 
 use super::charge::Charge;
-use super::ops::{Queue, corrupt, too_large};
+use super::ops::{Queue, corrupt};
 use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -95,7 +95,6 @@ use crate::query::expr::{Env, Expr, Slot, eval, internal, invalid_type, type_nam
 use crate::query::plan::RepeatOp;
 use crate::storage::spill::{Budget, OP_KIND, RowSpool, SpillMap};
 use crate::types::Value;
-use crate::types::record::{encode_row, value_size};
 
 /// One iteration from a node: the node it reaches, its elements after the
 /// start node in traversal order (edges and nodes alternating, ending with
@@ -300,16 +299,20 @@ impl Sink {
         }
     }
 
-    /// Pushes `row` in the row codec.
+    /// Pushes `row` in the row codec, its record charged while it is held.
     fn push_row(
         &mut self,
         row: &[Value],
         ws: &mut Workspace,
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
+        let mark = cx.mark();
         let mut rec = Vec::new();
-        encode_row(row, &mut rec).map_err(too_large)?;
-        self.push(&rec, ws, cx)
+        cx.encode(row, &mut rec)?;
+        self.push(&rec, ws, cx)?;
+        drop(rec);
+        cx.forget(mark);
+        Ok(())
     }
 
     /// Moves every record of `self` to the end of `dst`.
@@ -402,8 +405,9 @@ impl Side {
         let to = h.to;
         let mut row = vec![Value::Node(u)];
         h.put(&mut row);
+        let mark = cx.mark();
         let mut rec = Vec::new();
-        encode_row(&row, &mut rec).map_err(too_large)?;
+        cx.encode(&row, &mut rec)?;
         self.arrivals += 1;
         let Side {
             map,
@@ -415,7 +419,10 @@ impl Side {
             &node_key(to, *arrivals),
             &rec,
             &mut counted(ws, cx, granted),
-        )
+        )?;
+        drop(rec);
+        cx.forget(mark);
+        Ok(())
     }
 
     /// Drops the side, its files included, and gives its grants back.
@@ -662,8 +669,6 @@ impl Repeat {
         // The row is made from a copy of the path.
         cx.build(2 * f.bytes())?;
         let row = row_of(&self.spec, base, f);
-        // Its record grows to up to twice its bytes.
-        cx.build(2 * row.iter().map(value_size).sum::<u64>())?;
         dst.push_row(&row, &mut self.ws, cx)?;
         cx.forget(mark);
         Ok(())
@@ -759,12 +764,12 @@ impl Repeat {
             for h in f.hops.into_iter().skip(f.next) {
                 h.put(&mut row);
             }
+            // Both are held until the record is written.
             let mut rec = Vec::new();
-            encode_row(&row, &mut rec).map_err(too_large)?;
+            cx.encode(&row, &mut rec)?;
             drop(row);
             self.ws.give_back(f.bytes);
-            cx.forget(mark);
-            cx.build(rec.capacity() as u64)?;
+            cx.uncharge((size_of::<Value>() * slots) as u64);
             let map = w
                 .frames
                 .get_or_insert_with(|| SpillMap::new(cx.tx.engine().spill_dir(OP_KIND)));
@@ -911,8 +916,7 @@ impl Repeat {
             w.applied.push(h);
             let depth = w.applied.len() as u64;
             if depth >= self.spec.min && w.target.is_none_or(|t| t == end) {
-                let f = w.found.clone();
-                self.emit(cx, &w.base, &f)?;
+                self.emit(cx, &w.base, &w.found)?;
             }
             if self.spec.max.is_none_or(|m| depth < m) {
                 let hops = self.hops(cx, &w.base, end, rev)?;

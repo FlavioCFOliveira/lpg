@@ -1374,12 +1374,13 @@ fn large_degree_calls_stay_within_their_reservations() {
 
 /// The host of the bench API's two steps (rmp #196): an application
 /// procedure that projects the requested call once and computes on it
-/// twice, keeping the rows of both computations.
+/// twice, or once if `once`, keeping the rows of each computation.
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct TwoStep {
     request: std::sync::Mutex<Option<(&'static str, Parameters)>>,
     out: std::sync::Mutex<Vec<Vec<Vec<Value>>>>,
+    once: bool,
 }
 
 #[cfg(feature = "bench")]
@@ -1405,7 +1406,7 @@ impl crate::proc::ReadProcedure for TwoStep {
         let (proc, params) = self.take();
         let mut p = crate::bench::algo::project(cx, proc, params)?;
         assert!(p.phase().is_some());
-        for _ in 0..2 {
+        for _ in 0..if self.once { 1 } else { 2 } {
             let (rows, _) = crate::bench::algo::compute(cx, &mut p)?;
             self.keep(rows)?;
         }
@@ -1422,7 +1423,7 @@ impl crate::proc::WriteProcedure for TwoStep {
     ) -> Result<crate::proc::Rows, crate::error::Error> {
         let (proc, params) = self.take();
         let mut p = crate::bench::algo::project(&mut cx.read, proc, params)?;
-        for _ in 0..2 {
+        for _ in 0..if self.once { 1 } else { 2 } {
             let (rows, _) = crate::bench::algo::compute_write(cx, &mut p)?;
             self.keep(rows)?;
         }
@@ -1621,9 +1622,9 @@ impl crate::proc::WriteProcedure for Steps {
 /// sets, adopted by the scheduler's workers), so their page hits are
 /// accounted as those of the equivalent GQL `CALL`s. Each scenario runs on
 /// a cold pool (the database reopened); the counts are printed
-/// (`--nocapture`) for the task's log. Misses are not compared: one page
-/// read outside the algorithm moves between statements from run to run
-/// (measured 2026-12-14).
+/// (`--nocapture`) for the task's log. The counts are those of the whole
+/// pool, so the garbage collector is paused: every commit wakes it, a
+/// read's too, and its page reads fell into the next statement (rmp #254).
 #[cfg(feature = "bench")]
 #[test]
 fn bench_steps_account_page_hits_as_a_call_statement() {
@@ -1653,6 +1654,7 @@ fn bench_steps_account_page_hits_as_a_call_statement() {
             )
             .await
             .expect("open");
+            crate::tx::tests::pause_gc(&db.engine_handle());
             let s = db.session(OWNER, None, None).await.expect("session");
             let host = Arc::new(Steps::default());
             db.register_procedure(
@@ -1798,5 +1800,132 @@ fn bench_steps_account_page_hits_as_a_call_statement() {
             let (h1, m1, _) = steps(first)[0];
             assert_eq!(steps(second)[0], (h1 + m1, 0, 0), "write {write}");
         }
+    });
+}
+
+/// rmp #254 (TS-25 Retry on disk): under a cap where the computation on the
+/// arrays in memory fails for memory and a `CALL` runs again on disk, the
+/// bench API's steps do too, and return the rows of the `CALL`, twice from
+/// one projection. They failed with 51N72. Two projection phases show that a
+/// `CALL`, or the steps, ran again.
+#[cfg(feature = "bench")]
+#[test]
+fn the_two_step_path_retries_on_disk_as_call_does() {
+    use crate::obs::names::algorithms::PROJECTION_DURATION;
+    use crate::obs::recording::RecordingSink;
+    current(async {
+        let dir = graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let options = || Options::new(Arc::new(AllowAll)).with_metrics(sink.clone());
+        let db = Database::create(dir.path(), no_flush(), 64 << 20, OWNER, options())
+            .await
+            .expect("create");
+        let s = db.session(OWNER, None, None).await.expect("session");
+        let ints = |n: i64| {
+            let mut p = Parameters::new();
+            p.insert(
+                "p".to_string(),
+                Value::List((0..n).map(Value::Int).collect()),
+            );
+            p
+        };
+        // One node with 40 000 edges to 100 others, and 10 000 without any:
+        // the state for the neighbours of one node does not fit beside the
+        // arrays.
+        for (text, n) in [
+            ("INSERT (:V&H {exit: 0})", 0),
+            ("FOR i IN $p INSERT (:V&L {exit: 0})", 100),
+            ("FOR i IN $p INSERT (:V {exit: 0})", 10_000),
+            ("MATCH (h:H), (l:L) FOR i IN $p INSERT (h)-[:E]->(l)", 400),
+        ] {
+            rows(&s, text, if n == 0 { Parameters::new() } else { ints(n) })
+                .await
+                .expect(text);
+        }
+        drop(s);
+        db.close().await.unwrap();
+
+        let mut repeated = [0, 0];
+        for cap in (12..=32).map(|i| i << 18) {
+            for write in [false, true] {
+                let db = Database::open(dir.path(), no_flush(), cap, options())
+                    .await
+                    .expect("open");
+                // What a second computation of a write mode finds in the
+                // transaction, the writes of the first, a `CALL` does not.
+                let host = Arc::new(TwoStep {
+                    once: write,
+                    ..TwoStep::default()
+                });
+                let sig = |name| crate::proc::Signature::new(name, vec![], &[]);
+                db.register_procedure(sig("test.two_step_read"), host.clone())
+                    .unwrap();
+                db.register_write_procedure(sig("test.two_step_write"), host.clone())
+                    .unwrap();
+                let s = db.session(OWNER, None, None).await.expect("session");
+                let mut config = vec![("maxIterations", int(3)), ("concurrency", int(1))];
+                let (proc, steps) = if write {
+                    config.push(("writeProperty", txt("exit")));
+                    ("gds.labelPropagation.write", "CALL test.two_step_write()")
+                } else {
+                    ("gds.labelPropagation.stream", "CALL test.two_step_read()")
+                };
+                let config = record(&config);
+                let projections = |base| {
+                    sink.snapshot()
+                        .since(base)
+                        .samples(PROJECTION_DURATION)
+                        .len()
+                };
+                let base = sink.snapshot();
+                let tx = s.begin(TransactionOptions::default()).await.unwrap();
+                let (text, ps) = call_text(proc, &[], &config);
+                let by_call = match tx.execute(&text, ps).await {
+                    Ok(r) => drain(r).await,
+                    Err(e) => Err(e),
+                };
+                let _ = tx.rollback().await;
+                let n = projections(&base);
+                let base = sink.snapshot();
+                let mut ps = Parameters::new();
+                ps.insert("configuration".to_string(), config);
+                *host.request.lock().unwrap() = Some((proc, ps));
+                let tx = s.begin(TransactionOptions::default()).await.unwrap();
+                let by_steps = match tx.execute(steps, Parameters::new()).await {
+                    Ok(r) => drain(r).await,
+                    Err(e) => Err(e),
+                };
+                let _ = tx.rollback().await;
+                println!(
+                    "cap {} KiB, {proc}: CALL {:?} rows, {n} projections; steps {:?}, {}",
+                    cap >> 10,
+                    by_call
+                        .as_ref()
+                        .map(Vec::len)
+                        .map_err(|e| e.code().to_string()),
+                    by_steps.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+                    projections(&base)
+                );
+                let outs = std::mem::take(&mut *host.out.lock().unwrap());
+                if let (Ok(by_call), 2) = (&by_call, n) {
+                    by_steps.unwrap_or_else(|e| panic!("cap {cap}, {proc}: {e}"));
+                    assert_eq!(outs.len(), if write { 1 } else { 2 });
+                    for rows in &outs {
+                        if write {
+                            // The columns hold the times of the phases.
+                            assert_eq!(rows.len(), by_call.len());
+                        } else {
+                            assert_eq!(first_difference(by_call, rows), None, "cap {cap}");
+                        }
+                    }
+                    // Near the cap where both fit, the steps may fit alone.
+                    repeated[usize::from(write)] += usize::from(projections(&base) == 2);
+                }
+                drop(s);
+                db.close().await.unwrap();
+            }
+        }
+        println!("{repeated:?} calls and steps both ran again on disk");
+        assert!(repeated.iter().all(|n| *n > 0), "{repeated:?}");
     });
 }
