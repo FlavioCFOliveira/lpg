@@ -110,7 +110,8 @@ impl Point {
     /// height in metres in a geographic system.
     ///
     /// A longitude outside −180 to 180 is replaced by the longitude of the
-    /// same meridian inside it: 181 becomes −179. `None` if the number of
+    /// same meridian inside it: 181 becomes −179. A longitude of −0.0
+    /// becomes 0.0. `None` if the number of
     /// coordinates does not match the system, if one is NaN or infinite, or
     /// if a latitude is outside −90 to 90. These are Neo4j's rules.
     #[must_use]
@@ -129,6 +130,10 @@ impl Point {
                 if lon.abs() > 180.0 {
                     *lon -= 360.0_f64.copysign(*lon);
                 }
+            }
+            if *lon == 0.0 {
+                // One meridian, one value: -0.0, or -360 above.
+                *lon = 0.0;
             }
         }
         Some(p)

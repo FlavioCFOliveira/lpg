@@ -1,0 +1,28 @@
+//! Oracles of query results (rmp #467, #468): a campaign that hunts wrong
+//! data, that is a wrong row or a wrong stored value without an error.
+//!
+//! * [`ast`]: statements as trees, printed as GQL and as Cypher 25.
+//! * [`gen`]: a seeded, typed generator of graphs and statements.
+//! * [`value`], [`eval`]: a naive reference evaluator, independent of
+//!   `src/query`.
+//! * [`run`], [`shrink`]: a statement on lpg, the verdict, and the smallest
+//!   form of a failing one.
+//! * [`relations`], [`settings`], [`laws`]: metamorphic relations, one
+//!   statement under many settings, laws of the comparisons of values.
+//! * [`differential`], [`neo4j`]: the same statements on Neo4j.
+//!
+//! The design and the sources are in `docs/technical-spec/quality-and-testing.md`
+//! (TS-30, "Statement oracles").
+
+mod ast;
+mod differential;
+mod eval;
+mod r#gen;
+mod laws;
+mod neo4j;
+mod relations;
+mod run;
+mod settings;
+mod shrink;
+mod tests;
+mod value;

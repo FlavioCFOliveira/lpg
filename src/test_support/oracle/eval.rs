@@ -1,0 +1,1596 @@
+//! The naive reference evaluator (rmp #467): nested loops over the graph in
+//! memory, no planner, no index, no shared code with `src/query`.
+//!
+//! The rules are those of TS-20 and TS-21; the differential runner (rmp
+//! #468) compares its answers with Neo4j's, so that the evaluator is itself
+//! validated by an engine that is not lpg.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use rand::SeedableRng;
+use rand::rngs::ChaCha8Rng;
+use rand::seq::SliceRandom;
+
+use super::ast::{
+    Agg, Clause, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
+    Return, Select, SetItem, Step, Truth, When,
+};
+pub(crate) use super::value::Fault;
+use super::value::{
+    Eval, ExactSum, OVERFLOW, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
+    finite, list, negate, neo4j, normal, not_distinct, same, total,
+};
+use crate::types::{IsoDuration, Value};
+
+/// A node of the model graph.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Node {
+    pub(crate) labels: BTreeSet<String>,
+    pub(crate) props: BTreeMap<String, Value>,
+}
+
+/// An edge of the model graph.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Edge {
+    pub(crate) label: String,
+    pub(crate) from: u64,
+    pub(crate) to: u64,
+    pub(crate) props: BTreeMap<String, Value>,
+}
+
+/// The model graph, by element identifier.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Graph {
+    pub(crate) nodes: BTreeMap<u64, Node>,
+    pub(crate) edges: BTreeMap<u64, Edge>,
+}
+
+/// The variables in scope.
+pub(crate) type Env = BTreeMap<String, Value>;
+
+/// What the result must be at one place.
+#[derive(Debug, Clone)]
+pub(crate) enum Cell {
+    /// This value, bit for bit.
+    Exact(Value),
+    /// One of these: the specification makes them equal and does not say
+    /// which one stands for them (`DISTINCT`, grouping, `MIN`, `MAX`).
+    OneOf(Vec<Value>),
+    /// A list of these elements in any order, each one of its alternatives
+    /// (`COLLECT_LIST` without an order).
+    Bag(Vec<Vec<Value>>),
+    /// A float aggregate: the exact result, to one rounding, and the bound
+    /// of the rounding errors of any order of evaluation. With an integer,
+    /// that integer is right too (a `SUM` whose partial sums leave `INT64`
+    /// in some orders only).
+    Near(f64, f64, Option<i64>),
+    /// The mean of numbers whose sum no order of addition rounds: this
+    /// float, bit for bit, where the mean is the sum over the count; the
+    /// bound is for an engine that updates a mean.
+    Mean(f64, f64),
+    /// The mean of durations: its average length in nanoseconds and the
+    /// bound of the error.
+    Length(f64, f64),
+}
+
+impl Cell {
+    fn exact(&self) -> Option<&Value> {
+        match self {
+            Cell::Exact(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// A value to sort and group by.
+    fn key(&self) -> &Value {
+        match self {
+            Cell::Exact(v) => v,
+            Cell::OneOf(v) => &v[0],
+            _ => &Value::Null,
+        }
+    }
+
+    /// Whether `v` is right here. `slack` widens the bounds of the float
+    /// aggregates, for an engine with another algorithm.
+    pub(crate) fn accepts(&self, v: &Value, slack: f64) -> bool {
+        match self {
+            Cell::Exact(x) => same(x, v),
+            Cell::OneOf(xs) => xs.iter().any(|x| same(x, v)),
+            Cell::Bag(xs) => {
+                let Value::List(l) = v else { return false };
+                let mut left: Vec<&Vec<Value>> = xs.iter().collect();
+                l.len() == left.len()
+                    && l.iter().all(|v| {
+                        left.iter()
+                            .position(|xs| xs.iter().any(|x| same(x, v)))
+                            .map(|i| left.swap_remove(i))
+                            .is_some()
+                    })
+            }
+            Cell::Near(x, bound, int) => match v {
+                Value::Int(i) => *int == Some(*i),
+                Value::Float(f) => (f - x).abs() <= bound * slack,
+                _ => false,
+            },
+            Cell::Mean(x, bound) => match v {
+                Value::Float(f) if slack <= 1.0 => f.to_bits() == x.to_bits(),
+                Value::Float(f) => (f - x).abs() <= bound * slack,
+                _ => false,
+            },
+            Cell::Length(x, bound) => match v {
+                Value::Duration(d) => (length(d) - x).abs() <= bound * slack,
+                _ => false,
+            },
+        }
+    }
+}
+
+/// The average length of a duration in nanoseconds.
+fn length(d: &IsoDuration) -> f64 {
+    (d.months() as f64 * 2_629_746.0 + d.days() as f64 * 86_400.0 + d.seconds() as f64) * 1e9
+        + f64::from(d.nanos())
+}
+
+/// The rows a statement must return.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Answer {
+    pub(crate) columns: Vec<String>,
+    /// The rows before `OFFSET` and `LIMIT`, in order when there are keys.
+    pub(crate) rows: Vec<Vec<Cell>>,
+    /// The columns of the final `ORDER BY`, with their directions.
+    pub(crate) keys: Vec<(usize, bool)>,
+    pub(crate) offset: usize,
+    pub(crate) limit: Option<usize>,
+}
+
+impl Answer {
+    /// What is wrong with `got`, `None` when it is a right answer.
+    pub(crate) fn wrong(&self, got: &[Vec<Value>], slack: f64) -> Option<String> {
+        let all = self.rows.len().saturating_sub(self.offset);
+        let want = self.limit.map_or(all, |l| l.min(all));
+        if got.len() != want {
+            return Some(format!("{} rows instead of {want}", got.len()));
+        }
+        // The keys at each place are fixed even when the rows are not.
+        for (i, row) in got.iter().enumerate() {
+            for (c, _) in &self.keys {
+                let key = self.rows[self.offset + i][*c].key();
+                if total(key, &row[*c]).is_ne() {
+                    return Some(format!("row {i} has the key {:?}, not {key:?}", row[*c]));
+                }
+            }
+        }
+        // Every row is one of the expected ones, each used once.
+        let mut left: Vec<&Vec<Cell>> = self.rows.iter().collect();
+        for row in got {
+            let at = left.iter().position(|want| {
+                want.len() == row.len() && want.iter().zip(row).all(|(c, v)| c.accepts(v, slack))
+            });
+            match at {
+                Some(at) => {
+                    left.swap_remove(at);
+                }
+                None => return Some(format!("the row {row:?} is not expected")),
+            }
+        }
+        None
+    }
+}
+
+/// A statement with a variable that nothing binds: only a shrunk one.
+pub(crate) const UNBOUND: Fault = Fault::Skip("an unbound variable");
+
+fn get(env: &Env, v: &str) -> Eval<Value> {
+    env.get(v).cloned().ok_or(UNBOUND)
+}
+
+/// What [`NewEnd`] stands for in one row.
+enum End {
+    Bound(Option<u64>),
+    New(Node),
+}
+
+/// The state of an evaluation: the graph, and the work left before the
+/// reference gives up.
+pub(crate) struct Reference {
+    pub(crate) graph: Graph,
+    /// Whether `SET` takes its rows from the last to the first: a result
+    /// that depends on it is not determined.
+    pub(crate) reversed: bool,
+    /// How many rows `SET` moves from the start to the end.
+    pub(crate) rotated: usize,
+    /// The seed by which `SET` shuffles its rows.
+    pub(crate) shuffled: Option<u64>,
+    /// The most rows a `SET` had.
+    pub(crate) set_rows: usize,
+    fuel: u32,
+    /// Identifiers for inserted elements, above those of the graph.
+    next: u64,
+    /// The elements this statement deleted.
+    dead: BTreeSet<(bool, u64)>,
+    /// The aggregates of the group an expression is evaluated for.
+    group: Option<Vec<Env>>,
+}
+
+type Used = BTreeSet<u64>;
+/// A partial match: the variables, the edges the graph pattern used, and
+/// the elements of the current path.
+type Partial = (Env, Used, Vec<u64>);
+
+impl Reference {
+    pub(crate) fn new(graph: Graph) -> Reference {
+        Reference {
+            graph,
+            reversed: false,
+            rotated: 0,
+            shuffled: None,
+            set_rows: 0,
+            fuel: 400_000,
+            next: 1 << 40,
+            dead: BTreeSet::new(),
+            group: None,
+        }
+    }
+
+    /// The values a `SET` item assigns.
+    fn item_values(&mut self, i: &SetItem, env: &Env) -> Eval<Vec<(String, Value)>> {
+        match i {
+            SetItem::Prop(_, k, e) => Ok(vec![(k.clone(), self.expr(e, env)?)]),
+            SetItem::All(_, fs) => fs
+                .iter()
+                .map(|(k, e)| Ok((k.clone(), self.expr(e, env)?)))
+                .collect(),
+            SetItem::Label(..) => Ok(Vec::new()),
+        }
+    }
+
+    fn burn(&mut self) -> Eval<()> {
+        self.fuel = self.fuel.checked_sub(1).ok_or(Fault::Skip("too large"))?;
+        Ok(())
+    }
+
+    /// Runs `q` and returns its answer; writes change `self.graph`.
+    pub(crate) fn run(&mut self, q: &Query) -> Eval<Answer> {
+        self.query(q, Env::new())
+    }
+
+    fn query(&mut self, q: &Query, outer: Env) -> Eval<Answer> {
+        let mut rows = vec![outer.clone()];
+        let mut answer = Answer::default();
+        for (i, c) in q.clauses.iter().enumerate() {
+            match c {
+                Clause::Match {
+                    optional,
+                    paths,
+                    cond,
+                } => {
+                    let mut out = Vec::new();
+                    for env in rows {
+                        let found = self.matches(paths, cond.as_ref(), &env)?;
+                        if found.is_empty() && *optional {
+                            let mut env = env;
+                            // Neo4j gives a path of one bound node also
+                            // when its pattern fails (observed: another
+                            // variable of the pattern is NULL then).
+                            for p in paths.iter().filter(|p| neo4j() && p.steps.is_empty()) {
+                                if let (Some(v), Some(n)) = (&p.var, &p.start.var)
+                                    && let Some(Value::Node(id)) = env.get(n)
+                                {
+                                    let path = Value::Path(vec![*id].into());
+                                    env.insert(v.clone(), path);
+                                }
+                            }
+                            for v in pattern_variables(paths) {
+                                env.entry(v).or_insert(Value::Null);
+                            }
+                            out.push(env);
+                        } else {
+                            out.extend(found);
+                        }
+                    }
+                    rows = out;
+                }
+                Clause::Let(defs) => {
+                    for env in &mut rows {
+                        let mut new = Vec::new();
+                        for (v, e) in defs {
+                            new.push((v.clone(), self.expr(e, env)?));
+                        }
+                        env.extend(new);
+                    }
+                }
+                Clause::Filter(e) => {
+                    let mut out = Vec::new();
+                    for env in rows {
+                        if self.holds(e, &env)? {
+                            out.push(env);
+                        }
+                    }
+                    rows = out;
+                }
+                Clause::For(v, e) => {
+                    let mut out = Vec::new();
+                    for env in rows {
+                        match self.expr(e, &env)? {
+                            Value::Null => {}
+                            Value::List(l) => {
+                                for x in l.iter() {
+                                    self.burn()?;
+                                    let mut env = env.clone();
+                                    env.insert(v.clone(), x.clone());
+                                    out.push(env);
+                                }
+                            }
+                            _ => return Err(TYPE),
+                        }
+                    }
+                    rows = out;
+                }
+                Clause::Order(p) => rows = page(rows, p)?,
+                Clause::Return(r) => {
+                    answer = self.result(r, rows)?;
+                    rows = Vec::new();
+                    if i + 1 < q.clauses.len() {
+                        rows = settled(&answer)?
+                            .into_iter()
+                            .map(|row| {
+                                let mut env = outer.clone();
+                                env.extend(answer.columns.iter().cloned().zip(row));
+                                env
+                            })
+                            .collect();
+                    }
+                }
+                Clause::Next(None) => {}
+                Clause::Next(Some(names)) => {
+                    for env in &mut rows {
+                        let mut new = outer.clone();
+                        for (n, a) in names {
+                            new.insert(a.clone(), get(env, n)?);
+                        }
+                        *env = new;
+                    }
+                }
+                Clause::Insert(..) | Clause::Set(_) | Clause::Remove(_) | Clause::Delete(..) => {
+                    self.write(c, &rows)?;
+                }
+            }
+            if rows.len() > 20_000 {
+                return Err(Fault::Skip("too large"));
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Whether every conjunct of `e` is TRUE. The conjuncts have no order
+    /// (TS-20, predicate pushdown): one that is not TRUE drops the row even
+    /// when another one fails.
+    fn holds(&mut self, e: &Expr, env: &Env) -> Eval<bool> {
+        if let Expr::And(a, b) = e {
+            let a = self.holds(a, env);
+            if a == Ok(false) {
+                return a;
+            }
+            return match (a, self.holds(b, env)) {
+                (_, Ok(false)) => Ok(false),
+                (Err(f), _) | (_, Err(f)) => Err(f),
+                _ => Ok(true),
+            };
+        }
+        match self.expr(e, env)? {
+            Value::Bool(b) => Ok(b),
+            Value::Null => Ok(false),
+            _ => Err(TYPE),
+        }
+    }
+
+    // Patterns.
+
+    fn matches(&mut self, paths: &[Path], cond: Option<&Expr>, env: &Env) -> Eval<Vec<Env>> {
+        let mut found: Vec<(Env, Used)> = vec![(env.clone(), Used::new())];
+        for p in paths {
+            let mut out = Vec::new();
+            for (env, used) in found {
+                let walks = match p.select {
+                    // The selection sees its own path pattern alone; an
+                    // edge of another one is refused after it.
+                    Some(s) => {
+                        let mut walks = select(self.path(p, env, Used::new())?, s);
+                        walks.retain(|(_, own, _)| own.is_disjoint(&used));
+                        for (_, own, _) in &mut walks {
+                            own.extend(&used);
+                        }
+                        walks
+                    }
+                    None => self.path(p, env, used)?,
+                };
+                for (mut env, used, walk) in walks {
+                    if let Some(v) = &p.var {
+                        env.insert(v.clone(), Value::Path(walk.into()));
+                    }
+                    out.push((env, used));
+                }
+            }
+            found = out;
+        }
+        let mut out = Vec::new();
+        for (env, _) in found {
+            let keep = match cond {
+                Some(c) => self.holds(c, &env)?,
+                None => true,
+            };
+            if keep {
+                out.push(env);
+            }
+        }
+        Ok(out)
+    }
+
+    fn path(&mut self, p: &Path, env: Env, used: Used) -> Eval<Vec<Partial>> {
+        let mut found = Vec::new();
+        for id in self.graph.nodes.keys().copied().collect::<Vec<_>>() {
+            if let Some(env) = self.node(&p.start, id, &env)? {
+                found.push((env, used.clone(), vec![id]));
+            }
+        }
+        for s in &p.steps {
+            let mut out = Vec::new();
+            for partial in found {
+                match s {
+                    Step::Edge(e, d, None, n) => {
+                        for (env, used, walk) in self.hop(e, *d, partial)? {
+                            if let Some(env) = self.node(n, walk[walk.len() - 1], &env)? {
+                                out.push((env, used, walk));
+                            }
+                        }
+                    }
+                    Step::Edge(e, d, Some(q), n) => {
+                        let any = Element::default();
+                        let hops = [(e.clone(), *d, any.clone())];
+                        self.repeat(&any, &hops, *q, n, partial, &mut out)?;
+                    }
+                    Step::Group(first, hops, q, n) => {
+                        self.repeat(first, hops, *q, n, partial, &mut out)?;
+                    }
+                }
+            }
+            found = out;
+        }
+        Ok(found)
+    }
+
+    /// `env` with the node `id` bound to the element `e`, when it matches.
+    fn node(&mut self, e: &Element, id: u64, env: &Env) -> Eval<Option<Env>> {
+        self.burn()?;
+        let labels = self.graph.nodes[&id].labels.clone();
+        if !e.label.as_ref().is_none_or(|l| has(l, &labels)) {
+            return Ok(None);
+        }
+        self.element(e, Value::Node(id), env)
+    }
+
+    fn element(&mut self, e: &Element, v: Value, env: &Env) -> Eval<Option<Env>> {
+        let mut env = env.clone();
+        if let Some(name) = &e.var {
+            match env.get(name) {
+                Some(bound) if !same(bound, &v) => return Ok(None),
+                _ => env.insert(name.clone(), v.clone()),
+            };
+        }
+        let mut fault = None;
+        for (k, x) in &e.props {
+            let is = self.property(&v, k)?;
+            match self.expr(x, &env) {
+                Ok(want) if equal(&is, &want) != Some(true) => return Ok(None),
+                Ok(_) => {}
+                Err(f) => fault = Some(f),
+            }
+        }
+        if let Some(f) = fault {
+            return Err(f);
+        }
+        if let Some(c) = &e.cond
+            && !self.holds(c, &env)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(env))
+    }
+
+    /// The matches of one edge pattern from the end of a walk.
+    fn hop(&mut self, e: &Element, d: Dir, (env, used, walk): Partial) -> Eval<Vec<Partial>> {
+        let at = walk[walk.len() - 1];
+        let mut out = Vec::new();
+        for (id, edge) in self.graph.edges.clone() {
+            self.burn()?;
+            if used.contains(&id) || edge_label(e, &edge.label) {
+                continue;
+            }
+            // A self-loop is one match in every direction.
+            let to = match d {
+                Dir::Right if edge.from == at => edge.to,
+                Dir::Left if edge.to == at => edge.from,
+                Dir::Either | Dir::Any if edge.from == at => edge.to,
+                Dir::Either | Dir::Any if edge.to == at => edge.from,
+                _ => continue,
+            };
+            if let Some(env) = self.element(e, Value::Edge(id), &env)? {
+                let mut used = used.clone();
+                used.insert(id);
+                let mut walk = walk.clone();
+                walk.extend([id, to]);
+                out.push((env, used, walk));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every walk of `q` iterations of `(first) hops` from the end of
+    /// `partial`, then the node `n`. The variables of the body become lists
+    /// with one element per iteration.
+    fn repeat(
+        &mut self,
+        first: &Element,
+        hops: &[(Element, Dir, Element)],
+        q: Quant,
+        n: &Element,
+        (outer, used, walk): Partial,
+        out: &mut Vec<Partial>,
+    ) -> Eval<()> {
+        let mut vars: Vec<String> = Vec::new();
+        for e in std::iter::once(first).chain(hops.iter().flat_map(|(e, _, m)| [e, m])) {
+            if let Some(v) = &e.var
+                && !vars.contains(v)
+            {
+                vars.push(v.clone());
+            }
+        }
+        // (rows of group values, edges used, walk)
+        let mut level = vec![(Vec::<Vec<Value>>::new(), used, walk)];
+        let mut depth = 0;
+        loop {
+            if depth >= q.min {
+                for (lists, used, walk) in &level {
+                    let mut env = outer.clone();
+                    for (i, v) in vars.iter().enumerate() {
+                        env.insert(
+                            v.clone(),
+                            list(lists.iter().map(|row| row[i].clone()).collect()),
+                        );
+                    }
+                    if let Some(env) = self.node(n, walk[walk.len() - 1], &env)? {
+                        out.push((env, used.clone(), walk.clone()));
+                    }
+                }
+            }
+            if q.max.is_some_and(|m| depth >= m) || level.is_empty() {
+                return Ok(());
+            }
+            let mut next = Vec::new();
+            for (lists, used, walk) in level {
+                let Some(env) = self.node(first, walk[walk.len() - 1], &outer)? else {
+                    continue;
+                };
+                let mut found = vec![(env, used, walk)];
+                for (e, d, m) in hops {
+                    let mut stepped = Vec::new();
+                    for p in found {
+                        for (env, used, walk) in self.hop(e, *d, p)? {
+                            if let Some(env) = self.node(m, walk[walk.len() - 1], &env)? {
+                                stepped.push((env, used, walk));
+                            }
+                        }
+                    }
+                    found = stepped;
+                }
+                for (env, used, walk) in found {
+                    let mut lists = lists.clone();
+                    lists.push(vars.iter().map(|v| env[v].clone()).collect());
+                    next.push((lists, used, walk));
+                }
+            }
+            level = next;
+            depth += 1;
+        }
+    }
+
+    fn property(&self, v: &Value, k: &str) -> Eval<Value> {
+        let (node, id) = match v {
+            Value::Node(id) => (true, *id),
+            Value::Edge(id) => (false, *id),
+            other => return component(other, k),
+        };
+        if self.dead.contains(&(node, id)) {
+            return Err(Fault::Code("22G11"));
+        }
+        let props = if node {
+            &self.graph.nodes[&id].props
+        } else {
+            &self.graph.edges[&id].props
+        };
+        Ok(props.get(k).cloned().unwrap_or(Value::Null))
+    }
+
+    // Expressions.
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn expr(&mut self, e: &Expr, env: &Env) -> Eval<Value> {
+        self.burn()?;
+        Ok(match e {
+            Expr::Lit(v, _) => v.clone(),
+            Expr::Var(v) => get(env, v)?,
+            Expr::Prop(x, k) => {
+                let x = self.expr(x, env)?;
+                self.property(&x, k)?
+            }
+            Expr::Not(x) => truth(self.boolean(x, env)?.map(|b| !b)),
+            Expr::And(a, b) => {
+                let (a, b) = (self.boolean(a, env), self.boolean(b, env));
+                match (a, b) {
+                    (Ok(Some(false)), _) | (_, Ok(Some(false))) => Value::Bool(false),
+                    (Err(f), _) | (_, Err(f)) => return Err(f),
+                    (Ok(Some(_)), Ok(Some(_))) => Value::Bool(true),
+                    _ => Value::Null,
+                }
+            }
+            Expr::Or(a, b) => {
+                let (a, b) = (self.boolean(a, env), self.boolean(b, env));
+                match (a, b) {
+                    (Ok(Some(true)), _) | (_, Ok(Some(true))) => Value::Bool(true),
+                    (Err(f), _) | (_, Err(f)) => return Err(f),
+                    (Ok(Some(_)), Ok(Some(_))) => Value::Bool(false),
+                    _ => Value::Null,
+                }
+            }
+            Expr::IsTruth(x, not, t) => {
+                let is = self.boolean(x, env)?
+                    == match t {
+                        Truth::True => Some(true),
+                        Truth::False => Some(false),
+                        Truth::Unknown => None,
+                    };
+                Value::Bool(is != *not)
+            }
+            Expr::IsNull(x, not) => Value::Bool(matches!(self.expr(x, env)?, Value::Null) != *not),
+            Expr::IsNormalized(x, not, f) => match self.expr(x, env)? {
+                Value::Null => Value::Null,
+                Value::String(s) => Value::Bool((normal(&s, *f) == *s) != *not),
+                _ => return Err(TYPE),
+            },
+            Expr::Cmp(op, a, b) => {
+                let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                truth(compare(*op, &a, &b))
+            }
+            Expr::Arith(op, a, b) => {
+                let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                arithmetic(*op, &a, &b)?
+            }
+            Expr::Neg(x) => negate(&self.expr(x, env)?)?,
+            Expr::Concat(a, b) => {
+                let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                concat(&a, &b)?
+            }
+            Expr::Call(Fun::Size | Fun::Cardinality, xs) if self.group.is_some() => {
+                match self.cell(&xs[0], env)? {
+                    Cell::Bag(l) => Value::Int(l.len() as i64),
+                    Cell::Exact(v) => call(Fun::Size, &[v])?,
+                    _ => return Err(TYPE),
+                }
+            }
+            Expr::Call(f, xs) => {
+                let mut args = Vec::new();
+                for x in xs {
+                    args.push(self.expr(x, env)?);
+                }
+                call(*f, &args)?
+            }
+            Expr::List(xs) => {
+                let mut out = Vec::new();
+                for x in xs {
+                    out.push(self.expr(x, env)?);
+                }
+                list(out)
+            }
+            Expr::Case(ws, other) => {
+                for (c, r) in ws {
+                    if self.boolean(c, env)? == Some(true) {
+                        return self.expr(r, env);
+                    }
+                }
+                match other {
+                    Some(x) => self.expr(x, env)?,
+                    None => Value::Null,
+                }
+            }
+            Expr::Switch(x, ws, other) => {
+                let x = self.expr(x, env)?;
+                for (tests, r) in ws {
+                    for t in tests {
+                        let holds = match t {
+                            When::IsNull(not) => matches!(x, Value::Null) != *not,
+                            When::Cmp(op, y) => compare(*op, &x, &self.expr(y, env)?) == Some(true),
+                        };
+                        if holds {
+                            return self.expr(r, env);
+                        }
+                    }
+                }
+                match other {
+                    Some(x) => self.expr(x, env)?,
+                    None => Value::Null,
+                }
+            }
+            Expr::Coalesce(xs) => {
+                for x in xs {
+                    let v = self.expr(x, env)?;
+                    if !matches!(v, Value::Null) {
+                        return Ok(v);
+                    }
+                }
+                Value::Null
+            }
+            Expr::NullIf(a, b) => {
+                let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                if equal(&a, &b) == Some(true) {
+                    Value::Null
+                } else {
+                    a
+                }
+            }
+            Expr::Exists(q) => {
+                let group = self.group.take();
+                let rows = self.query(&closed(q), env.clone());
+                self.group = group;
+                Value::Bool(!rows?.rows.is_empty())
+            }
+            Expr::Scalar(q) => {
+                let group = self.group.take();
+                let answer = self.query(q, env.clone());
+                self.group = group;
+                let mut rows = settled(&answer?)?;
+                if rows.len() > 1 {
+                    return Err(Fault::Code("22000"));
+                }
+                rows.pop().map_or(Value::Null, |mut r| r.remove(0))
+            }
+            Expr::PathOf(vars) => {
+                let mut walk = Vec::new();
+                for v in vars {
+                    match get(env, v)? {
+                        Value::Node(id) | Value::Edge(id) => walk.push(id),
+                        Value::Null => return Ok(Value::Null),
+                        _ => return Err(TYPE),
+                    }
+                }
+                Value::Path(walk.into())
+            }
+            Expr::Agg(..) => match self.cell(e, env)? {
+                Cell::Exact(v) => v,
+                _ => return Err(Fault::Skip("an open aggregate inside an expression")),
+            },
+        })
+    }
+
+    fn boolean(&mut self, e: &Expr, env: &Env) -> Eval<Option<bool>> {
+        match self.expr(e, env)? {
+            Value::Bool(b) => Ok(Some(b)),
+            Value::Null => Ok(None),
+            _ => Err(TYPE),
+        }
+    }
+
+    /// What an item of a grouped result must be.
+    fn cell(&mut self, e: &Expr, env: &Env) -> Eval<Cell> {
+        let Expr::Agg(kind, distinct, x) = e else {
+            return self.expr(e, env).map(Cell::Exact);
+        };
+        let rows = self.group.take().expect("an aggregate outside a group");
+        let out = self.aggregate(*kind, *distinct, x, &rows);
+        self.group = Some(rows);
+        out
+    }
+
+    fn aggregate(&mut self, kind: Agg, distinct: bool, x: &Expr, rows: &[Env]) -> Eval<Cell> {
+        if kind == Agg::CountStar {
+            return Ok(Cell::Exact(Value::Int(rows.len() as i64)));
+        }
+        let mut values: Vec<Vec<Value>> = Vec::new();
+        for env in rows {
+            let v = self.expr(x, env)?;
+            if matches!(v, Value::Null) {
+                continue;
+            }
+            match values
+                .iter_mut()
+                .find(|m| distinct && not_distinct([(&m[0], &v)]))
+            {
+                Some(m) => {
+                    if !m.iter().any(|x| same(x, &v)) {
+                        m.push(v);
+                    }
+                }
+                None => values.push(vec![v]),
+            }
+        }
+        let open = values.iter().any(|m| m.len() > 1);
+        let all: Vec<Value> = values.iter().map(|m| m[0].clone()).collect();
+        Ok(match kind {
+            Agg::CountStar | Agg::Count => Cell::Exact(Value::Int(all.len() as i64)),
+            Agg::Collect if all.len() < 2 && !open => Cell::Exact(list(all)),
+            Agg::Collect => Cell::Bag(values),
+            _ if all.is_empty() => Cell::Exact(Value::Null),
+            Agg::Min | Agg::Max => {
+                let better = |a: &Value, b: &Value| match kind {
+                    Agg::Min => total(a, b).is_lt(),
+                    _ => total(a, b).is_gt(),
+                };
+                let mut best: Vec<Value> = Vec::new();
+                for v in values.into_iter().flatten() {
+                    if best.first().is_none_or(|b| better(&v, b)) {
+                        best = vec![v];
+                    } else if total(&v, &best[0]).is_eq() && !best.iter().any(|b| same(b, &v)) {
+                        best.push(v);
+                    }
+                }
+                if best.len() == 1 {
+                    Cell::Exact(best.remove(0))
+                } else {
+                    Cell::OneOf(best)
+                }
+            }
+            // The numeric functions see equal numbers alike, but for the
+            // type of an all-integer sum.
+            _ if open && kind == Agg::Sum => {
+                return Err(Fault::Skip("a sum over an open representative"));
+            }
+            _ => numeric(kind, &all)?,
+        })
+    }
+
+    // Results.
+
+    fn result(&mut self, r: &Return, rows: Vec<Env>) -> Eval<Answer> {
+        let grouped = r.items.iter().any(|(e, _)| e.aggregates())
+            || r.having.as_ref().is_some_and(Expr::aggregates);
+        let mut out: Vec<Vec<Cell>> = Vec::new();
+        if grouped {
+            // The items without an aggregate are the grouping keys.
+            let keys: Vec<usize> = (0..r.items.len())
+                .filter(|i| !r.items[*i].0.aggregates())
+                .collect();
+            let mut groups: Vec<(Vec<Vec<Value>>, Vec<Env>)> = Vec::new();
+            for env in rows {
+                let mut key = Vec::new();
+                for k in &keys {
+                    key.push(self.expr(&r.items[*k].0, &env)?);
+                }
+                match groups
+                    .iter_mut()
+                    .find(|(g, _)| not_distinct(g.iter().map(|a| &a[0]).zip(&key)))
+                {
+                    Some((g, members)) => {
+                        for (alternatives, v) in g.iter_mut().zip(key) {
+                            if !alternatives.iter().any(|a| same(a, &v)) {
+                                alternatives.push(v);
+                            }
+                        }
+                        members.push(env);
+                    }
+                    None => groups.push((key.into_iter().map(|v| vec![v]).collect(), vec![env])),
+                }
+            }
+            if groups.is_empty() && keys.is_empty() {
+                groups.push((Vec::new(), Vec::new()));
+            }
+            for (key, members) in groups {
+                let env = members.first().cloned().unwrap_or_default();
+                let outer = self.group.replace(members);
+                let row = self.grouped_row(r, key, &env);
+                self.group = outer;
+                out.extend(row?);
+            }
+        } else {
+            for env in rows {
+                let mut row = Vec::new();
+                for (e, _) in &r.items {
+                    row.push(Cell::Exact(self.expr(e, &env)?));
+                }
+                if let Some(h) = &r.having
+                    && !self.holds(h, &env)?
+                {
+                    continue;
+                }
+                out.push(row);
+            }
+        }
+        if r.distinct {
+            out = distinct(out)?;
+        }
+        let columns: Vec<String> = r.items.iter().map(|(_, a)| a.clone()).collect();
+        let keys: Vec<(usize, bool)> = r
+            .page
+            .keys
+            .iter()
+            .map(|(v, d)| Ok((columns.iter().position(|c| c == v).ok_or(UNBOUND)?, *d)))
+            .collect::<Eval<_>>()?;
+        for (k, _) in &keys {
+            if out
+                .iter()
+                .any(|row| !matches!(row[*k], Cell::Exact(_) | Cell::OneOf(_)))
+            {
+                return Err(Fault::Skip("an order by an open aggregate"));
+            }
+        }
+        out.sort_by(|a, b| by_keys(&keys, |i| a[i].key(), |i| b[i].key()));
+        Ok(Answer {
+            columns,
+            rows: out,
+            keys,
+            offset: r.page.offset.unwrap_or(0) as usize,
+            limit: r.page.limit.map(|l| l as usize),
+        })
+    }
+
+    /// The row of a group, `None` when `HAVING` drops it.
+    fn grouped_row(
+        &mut self,
+        r: &Return,
+        key: Vec<Vec<Value>>,
+        env: &Env,
+    ) -> Eval<Option<Vec<Cell>>> {
+        if let Some(h) = &r.having
+            && !self.holds(h, env)?
+        {
+            return Ok(None);
+        }
+        let mut key = key.into_iter();
+        let mut row = Vec::new();
+        for (e, _) in &r.items {
+            row.push(if e.aggregates() {
+                self.cell(e, env)?
+            } else {
+                let mut v = key.next().expect("a key");
+                if v.len() == 1 {
+                    Cell::Exact(v.remove(0))
+                } else {
+                    Cell::OneOf(v)
+                }
+            });
+        }
+        Ok(Some(row))
+    }
+
+    // Writes. The input is read whole before the first change (TS-20).
+
+    fn write(&mut self, c: &Clause, rows: &[Env]) -> Eval<()> {
+        match c {
+            Clause::Insert(a, rest) => {
+                // Every row reads the graph before the first insert (#486).
+                let mut new = Vec::new();
+                for env in rows {
+                    let from = self.end(a, env)?;
+                    let edge = match rest {
+                        Some((ty, props, b)) => {
+                            let to = self.end(b, env)?;
+                            Some((ty, self.fields(props, env)?, to))
+                        }
+                        None => None,
+                    };
+                    new.push((from, edge));
+                }
+                for (from, edge) in new {
+                    let from = self.insert(from);
+                    if let Some((ty, props, to)) = edge {
+                        let to = self.insert(to);
+                        let (Some(from), Some(to)) = (from, to) else {
+                            return Err(Fault::Skip("an edge with a null end"));
+                        };
+                        self.next += 1;
+                        self.graph.edges.insert(
+                            self.next,
+                            Edge {
+                                label: ty.clone(),
+                                from,
+                                to,
+                                props,
+                            },
+                        );
+                    }
+                }
+            }
+            Clause::Set(items) => {
+                // Row by row and item by item: an item reads what the ones
+                // before it wrote (TS-20, "Items of one row"). A second
+                // assignment to a property in a row is an error, and
+                // `v = {…}` assigns all of them (IA017).
+                self.set_rows = self.set_rows.max(rows.len());
+                let mut rows: Vec<&Env> = rows.iter().collect();
+                if self.reversed {
+                    rows.reverse();
+                }
+                if !rows.is_empty() {
+                    let by = self.rotated % rows.len();
+                    rows.rotate_left(by);
+                }
+                if let Some(seed) = self.shuffled {
+                    rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
+                }
+                for env in rows {
+                    let mut assigned: Vec<(Value, Option<String>)> = Vec::new();
+                    let mut ready: VecDeque<Vec<(String, Value)>> = VecDeque::new();
+                    for (at, i) in items.iter().enumerate() {
+                        let v = i.variable();
+                        if ready.is_empty() {
+                            // Neo4j reads the values of consecutive items
+                            // of one variable before it writes the first.
+                            let together = items[at..].iter().take_while(|i| i.variable() == v);
+                            let n = if neo4j() { together.count() } else { 1 };
+                            for i in &items[at..at + n] {
+                                ready.push_back(self.item_values(i, env)?);
+                            }
+                        }
+                        let fields = ready.pop_front().unwrap();
+                        let target = get(env, v)?;
+                        if matches!(target, Value::Null) {
+                            continue;
+                        }
+                        let key = match i {
+                            SetItem::Prop(_, k, _) => Some(k.clone()),
+                            _ => None,
+                        };
+                        // IA017. Neo4j carries the items out one by one.
+                        if !matches!(i, SetItem::Label(..)) && !neo4j() {
+                            if assigned.iter().any(|(t, name)| {
+                                same(t, &target)
+                                    && (name.is_none() || key.is_none() || *name == key)
+                            }) {
+                                return Err(Fault::Code("22G0M"));
+                            }
+                            assigned.push((target.clone(), key));
+                        }
+                        self.set(&target, i, fields);
+                    }
+                }
+            }
+            Clause::Remove(items) => {
+                for env in rows {
+                    for i in items {
+                        match i {
+                            RemoveItem::Prop(v, k) => {
+                                if let Some(p) = self.props(&get(env, v)?) {
+                                    p.remove(k);
+                                }
+                            }
+                            RemoveItem::Label(v, l) => {
+                                if let Value::Node(id) = get(env, v)? {
+                                    self.graph.nodes.get_mut(&id).unwrap().labels.remove(l);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Clause::Delete(detach, items) => {
+                // Every row reads the graph before the first delete (#486).
+                let mut gone = Vec::new();
+                for env in rows {
+                    for x in items {
+                        gone.push(self.expr(x, env)?);
+                    }
+                }
+                let mut nodes = BTreeSet::new();
+                for v in gone {
+                    match v {
+                        Value::Node(id) => {
+                            nodes.insert(id);
+                        }
+                        Value::Edge(id) => {
+                            self.graph.edges.remove(&id);
+                            self.dead.insert((false, id));
+                        }
+                        Value::Null => {}
+                        _ => return Err(Fault::Code("22G03")),
+                    }
+                }
+                let attached: Vec<u64> = self
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|(_, e)| nodes.contains(&e.from) || nodes.contains(&e.to))
+                    .map(|(id, _)| *id)
+                    .collect();
+                if !detach && !attached.is_empty() {
+                    return Err(Fault::Code("G1001"));
+                }
+                for id in attached {
+                    self.graph.edges.remove(&id);
+                    self.dead.insert((false, id));
+                }
+                for id in nodes {
+                    self.graph.nodes.remove(&id);
+                    self.dead.insert((true, id));
+                }
+            }
+            _ => unreachable!("a read clause"),
+        }
+        Ok(())
+    }
+
+    fn fields(&mut self, fs: &[(String, Expr)], env: &Env) -> Eval<BTreeMap<String, Value>> {
+        let mut out = BTreeMap::new();
+        for (k, e) in fs {
+            let v = self.expr(e, env)?;
+            if !matches!(v, Value::Null) {
+                out.insert(k.clone(), v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// An end of an inserted edge: a bound node, or the content of a new
+    /// one.
+    fn end(&mut self, e: &NewEnd, env: &Env) -> Eval<End> {
+        Ok(match e {
+            NewEnd::Bound(v) => End::Bound(match get(env, v)? {
+                Value::Node(id) => Some(id),
+                _ => None,
+            }),
+            NewEnd::New(labels, props) => End::New(Node {
+                labels: labels.iter().cloned().collect(),
+                props: self.fields(props, env)?,
+            }),
+        })
+    }
+
+    fn insert(&mut self, end: End) -> Option<u64> {
+        match end {
+            End::Bound(id) => id,
+            End::New(node) => {
+                self.next += 1;
+                self.graph.nodes.insert(self.next, node);
+                Some(self.next)
+            }
+        }
+    }
+
+    fn props(&mut self, v: &Value) -> Option<&mut BTreeMap<String, Value>> {
+        match v {
+            Value::Node(id) => self.graph.nodes.get_mut(id).map(|n| &mut n.props),
+            Value::Edge(id) => self.graph.edges.get_mut(id).map(|e| &mut e.props),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, target: &Value, item: &SetItem, fields: Vec<(String, Value)>) {
+        if let (SetItem::Label(_, l), Value::Node(id)) = (item, target) {
+            self.graph
+                .nodes
+                .get_mut(id)
+                .unwrap()
+                .labels
+                .insert(l.clone());
+            return;
+        }
+        let Some(props) = self.props(target) else {
+            return;
+        };
+        if matches!(item, SetItem::All(..)) {
+            props.clear();
+        }
+        for (k, v) in fields {
+            if matches!(v, Value::Null) {
+                props.remove(&k);
+            } else {
+                props.insert(k, v);
+            }
+        }
+    }
+}
+
+/// `q` with a result, as `EXISTS { MATCH … }` has none.
+fn closed(q: &Query) -> Query {
+    let mut q = q.clone();
+    if !matches!(q.clauses.last(), Some(Clause::Return(_))) {
+        q.clauses.push(Clause::Return(Return {
+            distinct: false,
+            items: vec![(Expr::Lit(Value::Int(1), false), "one".to_owned())],
+            having: None,
+            select: false,
+            page: Page::default(),
+        }));
+    }
+    q
+}
+
+fn truth(t: Option<bool>) -> Value {
+    t.map_or(Value::Null, Value::Bool)
+}
+
+fn has(l: &Label, labels: &BTreeSet<String>) -> bool {
+    match l {
+        Label::Is(n) => labels.contains(n),
+        Label::Not(x) => !has(x, labels),
+        Label::And(a, b) => has(a, labels) && has(b, labels),
+        Label::Or(a, b) => has(a, labels) || has(b, labels),
+    }
+}
+
+/// Whether the label expression of `e` refuses the edge type.
+fn edge_label(e: &Element, ty: &str) -> bool {
+    let labels = BTreeSet::from([ty.to_owned()]);
+    !e.label.as_ref().is_none_or(|l| has(l, &labels))
+}
+
+/// The variables a graph pattern binds.
+pub(crate) fn pattern_variables(paths: &[Path]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in paths {
+        out.extend(p.var.clone());
+        for e in p.clone().elements_mut() {
+            out.extend(e.var.clone());
+        }
+    }
+    out
+}
+
+/// The walks `s` keeps of each pair of end nodes. Where any would do, the
+/// first found are kept: the generator projects only what does not depend
+/// on the choice.
+fn select(walks: Vec<Partial>, s: Select) -> Vec<Partial> {
+    let mut pairs: BTreeMap<(u64, u64), Vec<Partial>> = BTreeMap::new();
+    for w in walks {
+        let ends = (w.2[0], w.2[w.2.len() - 1]);
+        pairs.entry(ends).or_default().push(w);
+    }
+    let mut out = Vec::new();
+    for mut group in pairs.into_values() {
+        if !matches!(s, Select::All | Select::Any(_)) {
+            group.sort_by_key(|w| w.2.len());
+        }
+        let mut lengths = BTreeSet::new();
+        for (i, w) in group.into_iter().enumerate() {
+            lengths.insert(w.2.len());
+            let keep = match s {
+                Select::All => true,
+                Select::Any(k) | Select::Shortest(k) => i < k as usize,
+                Select::AnyShortest => i == 0,
+                Select::AllShortest => lengths.len() == 1,
+                Select::Groups(k) => lengths.len() <= k as usize,
+            };
+            if keep {
+                out.push(w);
+            }
+        }
+    }
+    out
+}
+
+/// The order of two rows by `keys`, NULL last ascending and first
+/// descending.
+fn by_keys<'a>(
+    keys: &[(usize, bool)],
+    a: impl Fn(usize) -> &'a Value,
+    b: impl Fn(usize) -> &'a Value,
+) -> Ordering {
+    keys.iter()
+        .map(|(i, desc)| {
+            let o = total(a(*i), b(*i));
+            if *desc { o.reverse() } else { o }
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// Whether `v` is or holds an element or a path, whose order is that of the
+/// engine's own identifiers.
+pub(crate) fn holds_element(v: &Value) -> bool {
+    match v {
+        Value::Node(_) | Value::Edge(_) | Value::Path(_) => true,
+        Value::List(l) => l.iter().any(holds_element),
+        _ => false,
+    }
+}
+
+/// Refuses the page `from..to` of the sorted `rows` when rows that are not
+/// the same tie across one of its ends: which of them it holds is open.
+fn cuts<R>(
+    rows: &[R],
+    from: usize,
+    to: usize,
+    by_elements: bool,
+    order: impl Fn(&R, &R) -> Ordering,
+    same: impl Fn(&R, &R) -> bool,
+) -> Eval<()> {
+    for cut in [from, to] {
+        if from == to || cut == 0 || cut == rows.len() {
+            continue;
+        }
+        if neo4j() && by_elements {
+            return Err(Fault::Skip("a page in the order of the elements"));
+        }
+        let tied = |r: &&R| order(r, &rows[cut]).is_eq();
+        if order(&rows[cut - 1], &rows[cut]).is_eq()
+            && !rows.iter().filter(tied).all(|r| same(r, &rows[cut]))
+        {
+            return Err(Fault::Skip("a tie at the end of a page"));
+        }
+    }
+    Ok(())
+}
+
+/// The rows after an `ORDER BY` and page statement.
+fn page(mut rows: Vec<Env>, p: &Page) -> Eval<Vec<Env>> {
+    let keys: Vec<(usize, bool)> = p.keys.iter().enumerate().map(|(i, k)| (i, k.1)).collect();
+    if let Some(env) = rows.first() {
+        for (v, _) in &p.keys {
+            get(env, v)?;
+        }
+    }
+    let order = |a: &Env, b: &Env| by_keys(&keys, |i| &a[&p.keys[i].0], |i| &b[&p.keys[i].0]);
+    rows.sort_by(order);
+    let from = (p.offset.unwrap_or(0) as usize).min(rows.len());
+    let to = p
+        .limit
+        .map_or(rows.len(), |l| (from + l as usize).min(rows.len()));
+    let by_elements = (rows.iter()).any(|r| p.keys.iter().any(|(k, _)| holds_element(&r[k])));
+    cuts(&rows, from, to, by_elements, order, |a, b| {
+        a.iter().zip(b).all(|(a, b)| same(a.1, b.1))
+    })?;
+    Ok(rows.drain(from..to).collect())
+}
+
+/// The rows of an answer that another clause reads: only when they are
+/// determined.
+fn settled(a: &Answer) -> Eval<Vec<Vec<Value>>> {
+    let a_keys = a.keys.clone();
+    let mut out = Vec::new();
+    for row in &a.rows {
+        let row: Option<Vec<Value>> = row.iter().map(|c| c.exact().cloned()).collect();
+        out.push(row.ok_or(Fault::Skip("an open value inside a statement"))?);
+    }
+    let from = a.offset.min(out.len());
+    let to = a.limit.map_or(out.len(), |l| (from + l).min(out.len()));
+    let order = |a: &Vec<Value>, b: &Vec<Value>| by_keys(&a_keys, |i| &a[i], |i| &b[i]);
+    let by_elements = (out.iter()).any(|r| a_keys.iter().any(|(k, _)| holds_element(&r[*k])));
+    cuts(&out, from, to, by_elements, order, |a, b| {
+        a.iter().zip(b).all(|(x, y)| same(x, y))
+    })?;
+    Ok(out.drain(from..to).collect())
+}
+
+/// One row of each set of equal rows.
+fn distinct(rows: Vec<Vec<Cell>>) -> Eval<Vec<Vec<Cell>>> {
+    let mut out: Vec<Vec<Vec<Value>>> = Vec::new();
+    let single = rows.len() < 2;
+    if single {
+        return Ok(rows);
+    }
+    for row in rows {
+        let mut alternatives = Vec::new();
+        for c in row {
+            alternatives.push(match c {
+                Cell::Exact(v) => vec![v],
+                Cell::OneOf(v) => v,
+                _ => return Err(Fault::Skip("DISTINCT over an open aggregate")),
+            });
+        }
+        match out
+            .iter_mut()
+            .find(|r| not_distinct(r.iter().zip(&alternatives).map(|(a, b)| (&a[0], &b[0]))))
+        {
+            Some(r) => {
+                for (a, b) in r.iter_mut().zip(alternatives) {
+                    for v in b {
+                        if !a.iter().any(|x| same(x, &v)) {
+                            a.push(v);
+                        }
+                    }
+                }
+            }
+            None => out.push(alternatives),
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|mut a| {
+                    if a.len() == 1 {
+                        Cell::Exact(a.remove(0))
+                    } else {
+                        Cell::OneOf(a)
+                    }
+                })
+                .collect()
+        })
+        .collect())
+}
+
+/// `SUM`, `AVG` and the standard deviations of non-null values.
+fn numeric(kind: Agg, all: &[Value]) -> Eval<Cell> {
+    let n = all.len();
+    if all.iter().any(|v| matches!(v, Value::Duration(_))) {
+        return durations(kind, all);
+    }
+    let floats: Option<Vec<f64>> = all.iter().map(as_float).collect();
+    let floats = floats.ok_or(TYPE)?;
+    let ints: Option<Vec<i64>> = all
+        .iter()
+        .map(|v| match v {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    if matches!(kind, Agg::StddevSamp) && n < 2 {
+        return Ok(Cell::Exact(Value::Null));
+    }
+    if floats.iter().any(|f| !f.is_finite()) {
+        if neo4j() {
+            return Err(Fault::Skip("an aggregate of NaN or infinity"));
+        }
+        return Err(OVERFLOW);
+    }
+    // Any order of adding n numbers is within (n - 1)·u·Σ|x| of the exact
+    // sum, to first order (Higham, "The Accuracy of Floating Point
+    // Summation", 1993, eq. 2.6); one more u per number for an integer that
+    // a float does not hold.
+    let size: f64 = floats.iter().map(|f| f.abs()).sum();
+    if !size.is_finite() {
+        return Err(Fault::Skip("a sum that overflows in some orders"));
+    }
+    let bound = n as f64 * f64::EPSILON / 2.0 * size * 1.01;
+    let mut exact = ExactSum::default();
+    match &ints {
+        Some(v) => v.iter().for_each(|i| {
+            // High and low halves are exact floats.
+            exact.add((i >> 32) as f64 * 4_294_967_296.0);
+            exact.add((i & 0xFFFF_FFFF) as f64);
+        }),
+        None => all.iter().for_each(|v| match v {
+            Value::Int(i) => {
+                exact.add((i >> 32) as f64 * 4_294_967_296.0);
+                exact.add((i & 0xFFFF_FFFF) as f64);
+            }
+            _ => exact.add(as_float(v).unwrap()),
+        }),
+    }
+    let exact = exact.value();
+    // Multiples of 1/1024 below 2^40 in all: no partial sum rounds.
+    let dyadic = size < 1_099_511_627_776.0 && floats.iter().all(|f| (f * 1024.0).fract() == 0.0);
+    Ok(match kind {
+        Agg::Sum => {
+            if let Some(v) = ints {
+                let sum: i128 = v.iter().map(|i| i128::from(*i)).sum();
+                let up: i128 = v.iter().map(|i| i128::from(*i).max(0)).sum();
+                let down: i128 = v.iter().map(|i| i128::from(*i).min(0)).sum();
+                if up <= i64::MAX.into() && down >= i64::MIN.into() {
+                    Cell::Exact(Value::Int(sum as i64))
+                } else {
+                    Cell::Near(exact, bound, i64::try_from(sum).ok())
+                }
+            } else if dyadic {
+                Cell::Exact(finite(if exact == 0.0 { 0.0 } else { exact })?)
+            } else {
+                Cell::Near(exact, bound, None)
+            }
+        }
+        Agg::Avg if dyadic => {
+            let sum = if exact == 0.0 { 0.0 } else { exact };
+            Cell::Mean(sum / n as f64, bound)
+        }
+        Agg::Avg => Cell::Near(
+            exact / n as f64,
+            (bound + f64::EPSILON * size) / n as f64,
+            None,
+        ),
+        _ => {
+            if !dyadic || floats.iter().any(|f| f.abs() > 1e6) {
+                return Err(Fault::Skip("a deviation of wild numbers"));
+            }
+            // n·Σx² − (Σx)² is exact in integers of 1/1024.
+            let scaled: Vec<i128> = floats.iter().map(|f| (f * 1024.0) as i128).collect();
+            let sum: i128 = scaled.iter().sum();
+            let squares: i128 = scaled.iter().map(|x| x * x).sum();
+            let m = n as i128;
+            let spread = m * squares - sum * sum;
+            if spread == 0 {
+                return Ok(Cell::Exact(Value::Float(0.0)));
+            }
+            let over = if matches!(kind, Agg::StddevSamp) {
+                m - 1
+            } else {
+                m
+            };
+            let deviation = (spread as f64 / (m * over) as f64).sqrt() / 1024.0;
+            // The relative error of an updating variance is n·u·κ (Chan,
+            // Golub and LeVeque, "Algorithms for Computing the Sample
+            // Variance", 1983, table 2), κ² = m·Σx² / spread.
+            let kappa = (m as f64 * squares as f64 / spread as f64).sqrt();
+            Cell::Near(
+                deviation,
+                deviation * (n as f64 + 4.0) * f64::EPSILON * kappa,
+                None,
+            )
+        }
+    })
+}
+
+fn durations(kind: Agg, all: &[Value]) -> Eval<Cell> {
+    let ds: Option<Vec<&IsoDuration>> = all
+        .iter()
+        .map(|v| match v {
+            Value::Duration(d) => Some(&**d),
+            _ => None,
+        })
+        .collect();
+    let ds = ds.ok_or(TYPE)?;
+    match kind {
+        Agg::Sum => {
+            let mut sum = all[0].clone();
+            for v in &all[1..] {
+                sum = arithmetic(super::ast::Op::Add, &sum, v)?;
+            }
+            Ok(Cell::Exact(sum))
+        }
+        Agg::Avg => {
+            let n = ds.len() as f64;
+            let sum: f64 = ds.iter().map(|d| length(d)).sum();
+            let size: f64 = ds
+                .iter()
+                .map(|d| {
+                    (d.months().unsigned_abs() as f64 * 2_629_746.0
+                        + d.days().unsigned_abs() as f64 * 86_400.0
+                        + d.seconds().unsigned_abs() as f64
+                        + 1.0)
+                        * 1e9
+                })
+                .sum();
+            // Each fraction carried down is cut at one nanosecond.
+            Ok(Cell::Length(sum / n, 4.0 + 8.0 * f64::EPSILON * size))
+        }
+        _ => Err(TYPE),
+    }
+}
+
+/// Whether `q` can only fail with one of these codes: what the statement
+/// computes with, whether or not a row gets there (an engine may evaluate a
+/// predicate on rows that another one drops).
+pub(crate) fn risks(q: &Query) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    let mut numeric = |codes: &[&'static str]| out.extend(codes.iter().copied());
+    q.walk(&mut |e| match e {
+        Expr::Arith(op, ..) => {
+            numeric(&["22003", "22015", "22008", "22G03"]);
+            if *op == super::ast::Op::Div {
+                numeric(&["22012"]);
+            }
+        }
+        Expr::Neg(_) => numeric(&["22003", "22015", "22G03"]),
+        Expr::Agg(Agg::Sum | Agg::Avg | Agg::StddevSamp | Agg::StddevPop, ..) => {
+            numeric(&["22003", "22015", "22G03"]);
+        }
+        Expr::Call(Fun::Left | Fun::Right, _) => numeric(&["22011"]),
+        Expr::Call(Fun::TrimList, _) => numeric(&["22G0C"]),
+        Expr::Call(Fun::AbsDuration, _) => numeric(&["22015"]),
+        Expr::Call(Fun::Between | Fun::BetweenMonths | Fun::BetweenSeconds, _) => {
+            numeric(&["22G14", "22008"])
+        }
+        Expr::Scalar(_) => numeric(&["22000"]),
+        Expr::Concat(..) => numeric(&["22G0Z"]),
+        _ => {}
+    });
+    if q.clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Delete(false, _)))
+    {
+        out.insert("G1001");
+    }
+    if q.clauses.iter().any(|c| matches!(c, Clause::Set(_))) {
+        out.insert("22G0M");
+    }
+    if q.clauses.iter().any(|c| matches!(c, Clause::Delete(..))) {
+        out.insert("22G11");
+    }
+    out
+}

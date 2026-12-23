@@ -2059,3 +2059,19 @@ fn an_impossible_point_is_not_made_but_decodes() {
         [-190.5, 91.0]
     );
 }
+
+/// A longitude of zero has no sign, as in Neo4j; the other coordinates keep
+/// theirs (rmp #491).
+#[test]
+fn a_longitude_of_zero_has_no_sign() {
+    for srid in [Srid::Wgs84_2D, Srid::Wgs84_3D] {
+        for lon in [-0.0, 0.0, -360.0, 360.0, -720.0] {
+            let c = [lon, -0.0, -0.0];
+            let p = Point::new(srid, &c[..srid.dims()]).unwrap();
+            assert_eq!(p.coords()[0].to_bits(), 0.0f64.to_bits(), "{srid:?} {lon}");
+            assert!(p.coords()[1..].iter().all(|x| x.is_sign_negative()));
+        }
+    }
+    let p = Point::new(Srid::Cartesian2D, &[-0.0, -0.0]).unwrap();
+    assert!(p.coords().iter().all(|x| x.is_sign_negative()));
+}

@@ -20,6 +20,8 @@ pub(crate) mod generator;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;
+#[cfg(test)]
+mod oracle;
 pub(crate) mod random;
 pub(crate) mod runner;
 pub(crate) mod storage;

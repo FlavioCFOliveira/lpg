@@ -1346,7 +1346,7 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    /// The properties of an inserted element, or of `SET v = {…}`; 22G0M
+    /// The properties given to an element by `INSERT` or `SET v = {…}`; 22G0M
     /// for a key given twice.
     pub(super) fn insert_props(
         &mut self,
@@ -1369,6 +1369,21 @@ impl Binder<'_> {
             }
             let v = self.at(*span, |b| b.bind_value(&kv.value))?;
             out.push((key, v));
+        }
+        Ok(out)
+    }
+
+    /// The properties of an element that `INSERT` creates; a value with a
+    /// subquery is computed before the statement writes.
+    fn new_props(
+        &mut self,
+        props: Option<&Vec<Spanned<ast::PropertyKeyValuePair>>>,
+    ) -> Result<Vec<(Name, Expr)>, Error> {
+        let mut out = self.insert_props(props)?;
+        for (_, e) in &mut out {
+            if e.has_subquery() {
+                *e = self.before_writing(e.clone());
+            }
         }
         Ok(out)
     }
@@ -1420,7 +1435,7 @@ impl Binder<'_> {
             .flat_map(|Spanned(ls, _)| ls.iter())
             .map(|Spanned(l, _)| self.label(l, false))
             .collect();
-        let props = self.insert_props(n.properties.as_ref())?;
+        let props = self.new_props(n.properties.as_ref())?;
         let slot = match &n.variable {
             Some(Spanned(name, _)) => {
                 let s = self.slot(name, VarKind::Node, Ty::Node, Some(graph));
@@ -1467,7 +1482,7 @@ impl Binder<'_> {
                 ));
             }
         };
-        let props = self.insert_props(e.properties.as_ref())?;
+        let props = self.new_props(e.properties.as_ref())?;
         let slot = match &e.variable {
             Some(Spanned(name, _)) => {
                 if self.lookup(name).is_some() || new_names.iter().any(|(n, _)| n == name) {
