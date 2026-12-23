@@ -290,9 +290,13 @@ fn apply(
                         None => cx.tx.token(TokenKind::Label, &l.name)?,
                     });
                 }
+                // The record holds a label once, in any order.
+                labels.sort_unstable();
+                labels.dedup();
                 let props = eval_props(cx, &n.props, &row)?;
                 let id = cx.tx.create_node(g, &labels, &props)?;
                 cx.st.counters.nodes_created += 1;
+                cx.st.counters.labels_added += labels.len() as u64;
                 cx.st.counters.properties_set += props.len() as u64;
                 row[n.slot] = Value::Node(id);
                 written.push(cx, &Value::Node(id))?;

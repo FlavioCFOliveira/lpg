@@ -927,3 +927,23 @@ fn the_changed_properties_are_counted_as_neo4j_counts_them() {
         tx.commit().unwrap();
     }
 }
+
+/// rmp #475: an inserted node adds its distinct labels. Each count was
+/// measured on Neo4j 2026.09.0 (2026-12-23), not taken from lpg.
+#[test]
+fn the_labels_of_inserted_nodes_are_counted_as_neo4j_counts_them() {
+    for (text, want) in [
+        ("INSERT (:A), (:A&B), ()", 3),
+        ("INSERT (:A&A)", 1),
+        ("INSERT ()", 0),
+        ("INSERT (:A&B)-[:R]->(:A)", 3),
+        ("FOR i IN [1, 2] INSERT (:A)", 2),
+    ] {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+        collect(&mut c, &mut tx).unwrap();
+        assert_eq!(c.counters().labels_added, want, "{text}");
+        tx.commit().unwrap();
+    }
+}
