@@ -336,6 +336,12 @@ fn hardware_counter_residual_is_disclosed() {
                 "{}",
                 r.all()
             );
+            assert!(
+                r.stdout.contains("a task's own execution")
+                    && r.stdout.contains("cause not established"),
+                "{}",
+                r.all()
+            );
         }
         None => assert!(cal["unavailable"].is_string(), "{cal}"),
     }

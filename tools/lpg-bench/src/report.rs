@@ -1002,6 +1002,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     out.push('\n');
     out.push_str(&run.framework_runs().text());
     out.push('\n');
+    out.push_str(&run.framework_runs().edge_gap_text());
+    out.push('\n');
     if r.reported == 0 {
         out.push_str("No Matching Entries Were Found!\n");
         return out;
@@ -1057,9 +1059,12 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
             "hardware counters: user space only (perf_event_attr.exclude_kernel = 1; perf's :u \
              modifier): kernel cycles and instructions are not counted; a count marked (x% on \
              PMU) ran that share of its enabled time and is the raw, unscaled count; each run's \
-             counts hold the probes' own work between the two counter readings, read next to \
-             the window's clock: {} per run (calibration median on empty intervals), shown, \
-             never subtracted (rmp #326)\n",
+             counts hold the probes' own work between the two counter readings, whose \
+             instructions do not depend on the threads alive (its cycles do vary: median 0.7 to \
+             4.2 % more with 15 threads and a database open than with 2 threads, over six rounds \
+             on an AMD Ryzen 9 5900HX, cause not established): {} per run (calibration on empty intervals, so a \
+             task's own execution, however short, is not in it), shown, never subtracted (rmp \
+             #326, #348)\n",
             run.calibration().hw_residual_text()
         ));
     }
@@ -1133,9 +1138,14 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          getrusage reading of the same runtime, in µs, rmp #296, else the running thread's \
          CLOCK_THREAD_CPUTIME_ID, rmp #284); user[ms] + sys[ms] = the process's \
          scheduler runtime (getrusage, read right after the CPU clock of every other live \
-         thread, which adds a running thread's runtime since its last scheduler tick: exact but \
-         for what the other threads run between those reads, rmp #340), split between user and sys \
-         in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \
+         thread, which adds a running thread's runtime since its last scheduler tick, rmp #340; \
+         a window holds, besides its own CPU, what each other thread running at an edge ran \
+         between its clock read and the window's clock, always too much and never too little, \
+         at most the time of the line \"other threads at the window edges\" per such thread, never \
+         subtracted, rmp #347; larger with perf.counters=true, whose counters are read in that \
+         time: median 24.0 µs per running thread against 7.9 µs without them, on an AMD Ryzen 9 \
+         5900HX, rmp #348), split between user \
+         and sys in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \
          st.read_bytes[B] and \
          st.write_bytes[B] = bytes lpg read and wrote through its Storage, all file kinds \
          (counting Storage, exact; rmp #270); metric[Δ] = a counter's increase, metric[end] = \

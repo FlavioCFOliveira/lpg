@@ -89,6 +89,17 @@ fn frame_geometry() {
     const { assert!(SEGMENT_SPAN <= SEGMENT_SIZE) };
 }
 
+/// rmp #320: a new segment is written from whole pages of zeros, wherever
+/// the linker places them, so that the cost of the kernel's copy does not
+/// change with code that is not lpg's.
+#[test]
+fn the_zeros_of_a_new_segment_start_at_a_page_boundary() {
+    assert_eq!(ZEROS.0.as_ptr().addr() % 4096, 0);
+    assert_eq!(size_of_val(&ZEROS), ZERO_CHUNK);
+    assert_eq!(SEGMENT_SIZE % ZERO_CHUNK as u64, 0);
+    assert!(ZEROS.0.iter().all(|&b| b == 0));
+}
+
 #[test]
 fn segment_names_round_trip_and_reject_near_misses() {
     let n = segment_name(3, 0x00FF_FF00);

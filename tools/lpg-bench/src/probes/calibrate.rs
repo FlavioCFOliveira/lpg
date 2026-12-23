@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use super::{Probes, mono_ns, procfs, rusage};
+use super::{Probes, SectionClock, mono_ns, procfs, rusage};
 
 /// Repetitions of the cheap measurements (the clock, `getrusage`, an
 /// allocation); costs are medians over them. They stay at 1001: a
@@ -65,13 +65,50 @@ pub struct Calibration {
     pub residual_rchar: u64,
     /// Median residual: read system calls.
     pub residual_syscr: u64,
-    /// Median residual of the hardware counters (user space): instructions
-    /// and cycles, or why they are not counted (rmp #326). The counters
-    /// are read next to the section clock ([`super`], Order); what remains
-    /// between their two readings (the later counters' reads, the section
-    /// clock, `getrusage`, the allocator window, the clock) is in every
-    /// window's counts, printed beside them and never subtracted.
-    pub residual_hw: Result<(u64, u64), String>,
+    /// Residual of the hardware counters (user space), or why they are not
+    /// counted (rmp #326). What lies between their two readings (the later
+    /// counters' reads, `getrusage`, the allocator window, the clocks;
+    /// [`super`], Order) is in every window's counts, whatever the number
+    /// of threads alive (rmp #348), printed beside them and never
+    /// subtracted.
+    pub residual_hw: Result<HwResidual, String>,
+}
+
+/// The median and the spread of a figure over the empty intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// 10th percentile.
+    pub p10: u64,
+    /// Median.
+    pub p50: u64,
+    /// 90th percentile.
+    pub p90: u64,
+}
+
+impl Spread {
+    /// Of `v`, which is not empty.
+    fn of(mut v: Vec<u64>) -> Spread {
+        v.sort_unstable();
+        let at = |tenths: usize| v[(v.len() - 1) * tenths / 10];
+        Spread {
+            p10: at(1),
+            p50: at(5),
+            p90: at(9),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "p10": self.p10, "p50": self.p50, "p90": self.p90 })
+    }
+}
+
+/// The hardware counters of an empty interval, user space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwResidual {
+    /// Instructions.
+    pub instructions: Spread,
+    /// Cycles.
+    pub cycles: Spread,
 }
 
 /// Pairs per batch of the overhead calibration on one thread, and batches
@@ -242,7 +279,7 @@ impl Calibration {
             // residual guards: a window of the thread's clock reads that
             // clock once more after its start `getrusage` (rmp #346; +0.5 µs
             // in its own CPU), and its process CPU is shared, never guarded.
-            let s = probes.start_with(super::SectionClock::Process);
+            let s = probes.start_with(SectionClock::Process);
             let t0 = s.t0;
             let e = probes.end(s);
             let (t1, r) = (e.t1, e.resources);
@@ -290,7 +327,10 @@ impl Calibration {
             residual_rchar: or0(rchar),
             residual_syscr: or0(syscr),
             residual_hw: match hw {
-                (i, c, None) if !i.is_empty() => Ok((median(i), median(c))),
+                (i, c, None) if !i.is_empty() => Ok(HwResidual {
+                    instructions: Spread::of(i),
+                    cycles: Spread::of(c),
+                }),
                 (_, _, e) => Err(e.unwrap_or_else(|| "no empty interval measured".to_owned())),
             },
         }
@@ -300,7 +340,13 @@ impl Calibration {
     #[must_use]
     pub fn hw_residual_text(&self) -> String {
         match &self.residual_hw {
-            Ok((i, c)) => format!("{i} instructions, {c} cycles"),
+            Ok(HwResidual {
+                instructions: i,
+                cycles: c,
+            }) => format!(
+                "{} instructions (p10 {}, p90 {}), {} cycles (p10 {}, p90 {})",
+                i.p50, i.p10, i.p90, c.p50, c.p10, c.p90
+            ),
             Err(e) => format!("n/a ({e})"),
         }
     }
@@ -422,7 +468,12 @@ impl Calibration {
                 "rchar": self.residual_rchar,
                 "syscr": self.residual_syscr,
                 "hw": match &self.residual_hw {
-                    Ok((i, c)) => serde_json::json!({ "instructions": i, "cycles": c }),
+                    Ok(h) => serde_json::json!({
+                        "instructions": h.instructions.p50,
+                        "cycles": h.cycles.p50,
+                        "instructions_spread": h.instructions.json(),
+                        "cycles_spread": h.cycles.json(),
+                    }),
                     Err(e) => serde_json::json!({ "unavailable": e }),
                 },
             },

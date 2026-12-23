@@ -8,15 +8,20 @@
 //! **Order.** Probe reads sit outside the measured interval where the
 //! source allows. At the start: per-thread CPU by name (optional),
 //! `/proc/self/status`, lpg metrics, `Storage` counters, thread creations,
-//! `/proc/self/io`, the threads' off-CPU readings, the hardware counters,
-//! the section clock (the calling thread's CPU clock; [`SectionClock`]),
-//! the process's `getrusage`, the allocator window, then the clock. At the
-//! end the reverse. The hardware counters are read next to the section
-//! clock (rmp #326), so that their interval holds no `/proc` read and no
-//! off-CPU listing: what remains in it (the other counters' reads, the
-//! clock and `getrusage` reads, the allocator window) is calibrated on
-//! empty intervals ([`calibrate::Calibration::residual_hw`]) and printed
-//! beside the counters, never subtracted. `/proc/self/io` is read outside the two process `getrusage`
+//! `/proc/self/io`, the listing of the threads for the off-CPU time, the
+//! section clock (the calling thread's CPU clock; [`SectionClock`]), the
+//! CPU clocks of the other threads, the hardware counters, the process's
+//! `getrusage`, the allocator window, then the clock. At the end: the
+//! clock, the allocator window, the calling thread's CPU clock, the
+//! hardware counters, the CPU clocks of the other threads, `getrusage`,
+//! the section clock, then the others in reverse. The hardware counters
+//! are read inside the other threads' clock reads, whose number follows
+//! the thread count (rmp #348), and every `/proc` read and listing (rmp
+//! #326): what remains in their interval (the other counters' reads, the
+//! clock and `getrusage` reads, the allocator window) does not depend on
+//! the threads alive, is calibrated on empty intervals
+//! ([`calibrate::Calibration::residual_hw`]) and printed beside the
+//! counters, never subtracted. `/proc/self/io` is read outside the two process `getrusage`
 //! readings, so that its reads add no CPU to the interval (rmp #272; rmp
 //! #259 FINDING FD5). What remains inside — the two clock reads, the
 //! allocator window, the parts of the `getrusage` reads that fall between
@@ -30,8 +35,19 @@
 //! running on another CPU counts only up to its last scheduler tick. At a
 //! window's start the reads come before `getrusage`, outside the window;
 //! at its end the window's reading is taken at the calling thread's clock
-//! read before them ([`rusage::read_ending`]), so that their CPU on this
-//! thread is not the window's either.
+//! read before them ([`rusage::read_ending_with`]), so that their CPU on
+//! this thread is not the window's either.
+//!
+//! **Other running threads at an edge** (rmp #347). A thread that runs
+//! across an edge adds to the window the CPU it ran between its clock read
+//! and the window's clock, always outside the window. The reads are
+//! therefore the last before `getrusage` at the start and the first after
+//! the calling thread's clock at the end ([`fold_ending`]), and each
+//! thread is read once per edge. What remains is at most the time from
+//! the first of those reads to the window's start clock and from its end
+//! clock to the last read: measured at every window
+//! ([`End::edge_gap_ns`]) and printed ([`FrameworkRuns::edge_gap_text`]),
+//! never subtracted, since no clock tells how much of it a thread ran.
 //!
 //! **One reading per edge** (rmp #296). When the section clock is the
 //! process's ([`SectionClock::Process`]), the window's own `getrusage`
@@ -113,6 +129,15 @@ pub fn thread_cpu_ns_of(tid: i32) -> Option<u64> {
     Some(ns)
 }
 
+/// The calling thread's id, read from the kernel once per thread.
+#[must_use]
+pub fn own_tid() -> i32 {
+    thread_local! {
+        static TID: i32 = rustix::thread::gettid().as_raw_nonzero().get();
+    }
+    TID.with(|t| *t)
+}
+
 /// Waits until the thread `tid` of this process, joined, is gone from
 /// `/proc/self/task`, at most `limit`; returns whether it is (rmp #346).
 ///
@@ -163,13 +188,15 @@ pub fn wait_released(tid: i32, limit: std::time::Duration) -> bool {
     }
 }
 
-/// The threads [`fold_running_threads`] reads: the kept `/proc/self/task`
-/// directory, the buffer its entries are read into, the thread ids it
-/// listed last and the directory's link count then.
+/// The threads [`fold_running_threads`] and [`fold_ending`] read: the kept
+/// `/proc/self/task` directory, the buffer its entries are read into, the
+/// thread ids it listed last, those it listed before ([`fold_ending`]) and
+/// the directory's link count then.
 struct Tasks {
     fd: rustix::fd::OwnedFd,
     buf: Vec<u8>,
     tids: Vec<i32>,
+    before: Vec<i32>,
     nlink: u64,
 }
 
@@ -196,6 +223,7 @@ impl Tasks {
             fd,
             buf: Vec::with_capacity(TASK_DIR_BUF),
             tids: Vec::with_capacity(TASKS_KEPT),
+            before: Vec::with_capacity(TASKS_KEPT),
             nlink: 0,
         };
         t.list()?;
@@ -231,17 +259,31 @@ impl Tasks {
         Ok(())
     }
 
-    /// Reads the CPU clock of every listed thread but `own`; `false` when
-    /// a read failed (the thread has ended).
-    fn read(&self, own: i32) -> bool {
+    /// Whether the number of threads has changed since the last listing.
+    fn changed(&self) -> bool {
+        rustix::fs::fstat(&self.fd).map_or(true, |st| st.st_nlink != self.nlink)
+    }
+
+    /// Reads the CPU clock of every listed thread but those `skip` names;
+    /// `false` when a read failed (the thread has ended).
+    fn read(&self, skip: impl Fn(i32) -> bool) -> bool {
         let mut all = true;
         for &tid in &self.tids {
-            if tid != own && thread_cpu_ns_of(tid).is_none() {
+            if !skip(tid) && thread_cpu_ns_of(tid).is_none() {
                 all = false;
             }
         }
         all
     }
+}
+
+/// The kept [`Tasks`], opened at the first call; `None` when the directory
+/// cannot be opened or listed.
+fn tasks(kept: &mut Option<Tasks>) -> Option<&mut Tasks> {
+    if kept.is_none() {
+        *kept = Tasks::open().ok();
+    }
+    kept.as_mut()
 }
 
 /// Makes every process CPU reading that follows hold the CPU of the
@@ -274,19 +316,35 @@ impl Tasks {
 /// nothing unless the process has more than 256 threads. A failure to open
 /// or list the directory leaves the readings as the kernel gives them.
 pub fn fold_running_threads() {
-    let own = rustix::thread::gettid().as_raw_nonzero().get();
+    let own = own_tid();
     let mut g = TASKS.lock().unwrap_or_else(PoisonError::into_inner);
-    if g.is_none() {
-        let Ok(t) = Tasks::open() else { return };
-        *g = Some(t);
-    }
-    let Some(t) = g.as_mut() else { return };
-    let changed = rustix::fs::fstat(&t.fd).map_or(true, |st| st.st_nlink != t.nlink);
-    if changed && t.list().is_err() {
+    let Some(t) = tasks(&mut g) else { return };
+    if t.changed() && t.list().is_err() {
         return;
     }
-    if !t.read(own) && t.list().is_ok() {
-        let _ = t.read(own);
+    if !t.read(|tid| tid == own) && t.list().is_ok() {
+        let _ = t.read(|tid| tid == own);
+    }
+}
+
+/// [`fold_running_threads`] at a window's end (rmp #347), where a running
+/// thread adds to the window what it runs until its clock is read: reads
+/// the threads listed last first, and only then checks the directory's
+/// link count; when it has changed, or a read failed, lists the threads
+/// again and reads those the first pass did not. A thread is never read
+/// twice, since the second read would add its CPU since the first; nor is
+/// one that `done` names, which the caller has read at this edge.
+pub fn fold_ending(done: impl Fn(i32) -> bool) {
+    let own = own_tid();
+    let mut g = TASKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(t) = tasks(&mut g) else { return };
+    let all = t.read(|tid| tid == own || done(tid));
+    if all && !t.changed() {
+        return;
+    }
+    std::mem::swap(&mut t.tids, &mut t.before);
+    if t.list().is_ok() {
+        let _ = t.read(|tid| tid == own || done(tid) || t.before.contains(&tid));
     }
 }
 
@@ -507,7 +565,8 @@ pub struct FrameworkWork {
     /// that each edge holds, besides the CPU between the two sections or
     /// between a section and a window, part of one clock read (the
     /// process clock's read and, before it, the fold of the other threads'
-    /// clocks, [`fold_running_threads`]). Never subtracted.
+    /// clocks, [`fold_running_threads`], with the hardware counters' reads
+    /// when they are open, rmp #348). Never subtracted.
     pub clock_edge_ns: u64,
     /// The time framework threads spent blocked (off CPU: each wait's
     /// elapsed time less the CPU its thread ran meanwhile, read by the
@@ -745,6 +804,9 @@ pub struct Start {
     /// start edge on this thread is from `section_cpu` to this reading,
     /// and the window's own CPU on this thread starts here.
     pub edge_end: Option<u64>,
+    /// `CLOCK_MONOTONIC` before the first of the other threads' clocks is
+    /// read, ns (rmp #347).
+    fold_start: u64,
     clock: SectionClock,
     cpu: Measure<Rusage>,
     io: Measure<Io>,
@@ -870,18 +932,21 @@ impl Probes {
         if let Some((m, _)) = markers {
             alloc::marker(m);
         }
-        // rmp #326: next to the section clock; allocates nothing.
-        let hw = self.read_hw();
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
         // rmp #340, #331: the off-CPU readings listed the threads; every
         // thread's clock is read here, the framework's then lpg's, as the
-        // last reads before `getrusage` and the window's start clock.
-        let cpu = if let Some(Ok(a)) = off_cpu.as_mut() {
+        // last reads before `getrusage` and the window's start clock but
+        // for the hardware counters'.
+        let fold_start = mono_ns();
+        if let Some(Ok(a)) = off_cpu.as_mut() {
             offcpu::read_start_clocks(a);
-            rusage::read_folded()
         } else {
-            rusage::read()
-        };
+            fold_running_threads();
+        }
+        // rmp #326, #348: after the other threads' clock reads, so that the
+        // counters hold none of them; allocates nothing.
+        let hw = self.read_hw();
+        let cpu = rusage::read_folded();
         // rmp #346: the end of the start edge read with two clocks.
         let edge_end = thread_cpu.map(|_| thread_cpu_ns());
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
@@ -896,6 +961,7 @@ impl Probes {
             off_cpu,
             section_cpu,
             edge_end,
+            fold_start,
             clock,
             cpu,
             io,
@@ -923,15 +989,20 @@ impl Probes {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
-        // rmp #331: lpg's threads' clocks first, next to the end clock.
-        let (cpu, thread_end) = match s.off_cpu.as_mut() {
-            Some(Ok(a)) => rusage::read_ending_with(|| offcpu::read_end_clocks(a)),
-            _ => rusage::read_ending(),
-        };
+        // rmp #348: the hardware counters before the other threads' clocks,
+        // as at the start; allocates nothing. rmp #331, #347: then lpg's
+        // threads' clocks, next to the end clock.
+        let mut hw = Err(String::new());
+        let rusage::Ending {
+            cpu,
+            thread_ns: thread_end,
+            folded_ns,
+        } = rusage::read_ending_with(
+            || hw = self.read_hw(),
+            s.off_cpu.as_mut().and_then(|a| a.as_mut().ok()),
+        );
         let process_end = cpu.as_ref().ok().map(Rusage::cpu_ns);
         let section_cpu = s.clock.at_edge(&cpu);
-        // rmp #326: next to the section clock; allocates nothing.
-        let hw = self.read_hw();
         // rmp #309: before every probe that allocates.
         if let Some(m) = s.end_marker {
             alloc::marker(m);
@@ -1010,6 +1081,7 @@ impl Probes {
         End {
             t1,
             resources: res,
+            edge_gap_ns: s.t0.saturating_sub(s.fold_start) + folded_ns.saturating_sub(t1),
             section_cpu,
             thread_end,
             process_end,
@@ -1023,6 +1095,11 @@ pub struct End {
     pub t1: u64,
     /// The resources of the interval.
     pub resources: Resources,
+    /// The most CPU another thread that ran across both edges adds to the
+    /// interval's process CPU beyond what it ran inside, ns (rmp #347): the
+    /// time from before the first read of the other threads' clocks to the
+    /// start clock, and from the end clock to after the last read.
+    pub edge_gap_ns: u64,
     /// The section clock of [`Probes::start_with`] at the window's end,
     /// ns: the start of the framework section after the window (rmp #272,
     /// #284, #291). The thread's clock is read after the process's
@@ -1030,7 +1107,7 @@ pub struct End {
     /// (rmp #296).
     pub section_cpu: u64,
     /// The calling thread's clock read before the window's end reading
-    /// and its fold ([`rusage::read_ending`]), ns.
+    /// and its fold ([`rusage::read_ending_with`]), ns.
     thread_end: u64,
     /// The process's CPU of the window's end reading itself, ns, when it
     /// was read.
@@ -1043,7 +1120,7 @@ impl End {
     /// that none of its CPU falls after the window, in the window edge's
     /// CPU that the enclosing run discloses as in no section. The
     /// process's clock is the end reading itself; the thread's, this
-    /// thread's clock read just before it ([`rusage::read_ending`]). A
+    /// thread's clock read just before it ([`rusage::read_ending_with`]). A
     /// process reading that failed is replaced by a reading now.
     #[must_use]
     pub fn section_end(&self, clock: SectionClock) -> u64 {
@@ -1079,10 +1156,13 @@ pub const RUSAGE_TRUNCATION_NS: u64 = 2_000;
 pub struct FrameworkRuns {
     elapsed_ns: hdrhistogram::Histogram<u64>,
     cpu_ns: hdrhistogram::Histogram<u64>,
+    /// [`End::edge_gap_ns`] of the runs' windows (rmp #347).
+    edge_gap_ns: hdrhistogram::Histogram<u64>,
     /// The exact largest values (rmp #274: a histogram's `max` is its
     /// bucket's highest equivalent value).
     max_elapsed_ns: u64,
     max_cpu_ns: u64,
+    max_edge_gap_ns: u64,
 }
 
 impl Default for FrameworkRuns {
@@ -1091,15 +1171,19 @@ impl Default for FrameworkRuns {
         FrameworkRuns {
             elapsed_ns: h(),
             cpu_ns: h(),
+            edge_gap_ns: h(),
             max_elapsed_ns: 0,
             max_cpu_ns: 0,
+            max_edge_gap_ns: 0,
         }
     }
 }
 
 impl FrameworkRuns {
-    /// Records one run's sections.
-    pub fn record(&mut self, w: &FrameworkWork) {
+    /// Records one run's sections and its window's [`End::edge_gap_ns`].
+    pub fn record(&mut self, w: &FrameworkWork, edge_gap_ns: u64) {
+        let _ = self.edge_gap_ns.record(edge_gap_ns);
+        self.max_edge_gap_ns = self.max_edge_gap_ns.max(edge_gap_ns);
         let _ = self.elapsed_ns.record(w.elapsed_ns);
         let _ = self.cpu_ns.record(w.cpu_ns);
         self.max_elapsed_ns = self.max_elapsed_ns.max(w.elapsed_ns);
@@ -1130,6 +1214,34 @@ impl FrameworkRuns {
     /// The CPU time at `q`, ns, at most the exact largest (rmp #292).
     fn cpu_at(&self, q: f64) -> u64 {
         self.cpu_ns.value_at_quantile(q).min(self.max_cpu_ns)
+    }
+
+    /// The edge gap at `q`, ns, at most the exact largest.
+    fn edge_gap_at(&self, q: f64) -> u64 {
+        self.edge_gap_ns
+            .value_at_quantile(q)
+            .min(self.max_edge_gap_ns)
+    }
+
+    /// The line of the report header on the other threads that run at a
+    /// window's edges (rmp #347).
+    #[must_use]
+    pub fn edge_gap_text(&self) -> String {
+        if self.runs() == 0 {
+            return "other threads at the window edges: no run recorded yet".to_owned();
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let us = |ns: u64| ns as f64 / 1e3;
+        format!(
+            "other threads at the window edges (measured, rmp #347): each thread that runs across \
+             both edges of a window adds to its user[ms] + sys[ms] the CPU it ran between its \
+             clock read and the window's clock: at most median +{:.1} µs per window (p90 {:.1}, \
+             max {:.1}) over {} windows, always too much, never subtracted",
+            us(self.edge_gap_at(0.5)),
+            us(self.edge_gap_at(0.9)),
+            us(self.max_edge_gap_ns),
+            self.runs(),
+        )
     }
 
     /// The line of the report header.
@@ -1170,6 +1282,8 @@ impl FrameworkRuns {
                 "p90": self.elapsed_at(0.9), "max": self.max_elapsed_ns },
             "cpu_ns": { "p50": self.cpu_at(0.5),
                 "p90": self.cpu_at(0.9), "max": self.max_cpu_ns },
+            "edge_gap_ns": { "p50": self.edge_gap_at(0.5),
+                "p90": self.edge_gap_at(0.9), "max": self.max_edge_gap_ns },
         })
     }
 }

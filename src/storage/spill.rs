@@ -86,6 +86,7 @@ use super::engine::Engine;
 use super::error::{Error, Result, is_no_space};
 use super::memory::Reservation;
 use super::pool::Pool;
+use super::wal::ZEROS;
 use super::{Storage, StorageFile};
 use temp::Tiers;
 
@@ -811,8 +812,6 @@ const PAD: u32 = u32::MAX;
 /// Bytes of a block-index entry on disk before its key: position,
 /// ordinal and key length.
 const INDEX_HEAD: usize = 8 + 8 + 2;
-/// Zero bytes the writer pads with.
-static ZEROS: [u8; PAYLOAD] = [0; PAYLOAD];
 
 /// Bits of a run's Bloom filter per key: LevelDB's recommended setting
 /// (R-LEVELDB @ `2946558` `include/leveldb/filter_policy.h`,
@@ -895,13 +894,13 @@ impl Bloom {
 fn pad(w: &mut SpillWriter, rest: usize) -> Result<()> {
     if rest < RECORD_HEAD {
         // Fewer bytes than a record header: skipped by rule.
-        return w.write(&ZEROS[..rest]);
+        return w.write(&ZEROS.0[..rest]);
     }
     let mut h = [0u8; RECORD_HEAD];
     h[..4].copy_from_slice(&PAD.to_le_bytes());
     h[4..].copy_from_slice(&((rest - RECORD_HEAD) as u32).to_le_bytes());
     w.write(&h)?;
-    w.write(&ZEROS[..rest - RECORD_HEAD])
+    w.write(&ZEROS.0[..rest - RECORD_HEAD])
 }
 
 /// Writes a run: records in strictly increasing key order.
