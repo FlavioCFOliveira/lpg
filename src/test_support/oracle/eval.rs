@@ -1016,16 +1016,27 @@ impl Reference {
                 if let Some(seed) = self.shuffled {
                     rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
                 }
-                for env in rows {
+                // Neo4j carries out consecutive items of one variable for
+                // every row before the items after them (an `Eager` between
+                // them, when one reads what the other writes), and reads
+                // the values of all of them before it writes the first.
+                let groups: Vec<&[SetItem]> = if neo4j() {
+                    items
+                        .chunk_by(|a, b| a.variable() == b.variable())
+                        .collect()
+                } else {
+                    vec![items.as_slice()]
+                };
+                for (items, env) in groups
+                    .iter()
+                    .flat_map(|g| rows.iter().map(move |r| (*g, *r)))
+                {
                     let mut assigned: Vec<(Value, Option<String>)> = Vec::new();
                     let mut ready: VecDeque<Vec<(String, Value)>> = VecDeque::new();
                     for (at, i) in items.iter().enumerate() {
                         let v = i.variable();
                         if ready.is_empty() {
-                            // Neo4j reads the values of consecutive items
-                            // of one variable before it writes the first.
-                            let together = items[at..].iter().take_while(|i| i.variable() == v);
-                            let n = if neo4j() { together.count() } else { 1 };
+                            let n = if neo4j() { items.len() } else { 1 };
                             for i in &items[at..at + n] {
                                 ready.push_back(self.item_values(i, env)?);
                             }
