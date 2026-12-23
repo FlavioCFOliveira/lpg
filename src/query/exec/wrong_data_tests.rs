@@ -889,7 +889,9 @@ fn an_integer_literal_with_a_leading_zero_is_refused() {
 }
 
 /// rmp #471: the count of changed properties is Neo4j's. Each count was
-/// measured on Neo4j 2026.09.0 (2026-12-23), not taken from lpg.
+/// measured on Neo4j 2026.09.0 (2026-12-23), not taken from lpg, except
+/// that of `{x: 1, y: NULL}`: Neo4j counts 4 there, the null included, and
+/// lpg the changed properties only (rmp #470).
 #[test]
 fn the_changed_properties_are_counted_as_neo4j_counts_them() {
     let node = "MATCH (n:P)";

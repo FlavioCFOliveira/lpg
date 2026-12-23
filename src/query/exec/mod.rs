@@ -1267,6 +1267,9 @@ pub(crate) struct Cursor {
     /// The statement's identifier, the thread's statement mark while it
     /// runs (TS-08 Reuse accounting).
     statement: u64,
+    /// The record of the statement for a comparison with Neo4j (rmp #470).
+    #[cfg(test)]
+    recording: Option<Box<crate::test_support::record::Recording>>,
 }
 
 impl std::fmt::Debug for Cursor {
@@ -1387,14 +1390,27 @@ impl Cursor {
                     let r: Vec<Value> = self.columns.iter().map(|(_, s)| row[*s].clone()).collect();
                     out.push_owned(r);
                 }
+                #[cfg(test)]
+                if let Some(r) = &mut self.recording {
+                    r.rows(out.rows());
+                }
                 Ok(Some(out))
             }
             Ok(None) => {
                 self.done = true;
+                #[cfg(test)]
+                if let Some(r) = self.recording.take() {
+                    let wrote = self.kind != StatementKind::Read;
+                    r.finish(tx, &self.columns(), self.st.counters, wrote);
+                }
                 Ok(None)
             }
             Err(e) => {
                 self.done = true;
+                #[cfg(test)]
+                if let Some(r) = self.recording.take() {
+                    r.failed(&e);
+                }
                 Err(fail(cx.tx, e))
             }
         }
@@ -1803,6 +1819,8 @@ fn start_prepared(
         control: p.control,
         done: false,
         statement: counters::statement_or_new(),
+        #[cfg(test)]
+        recording: None,
     })
 }
 
@@ -1820,7 +1838,34 @@ pub(crate) fn run(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Cursor, Error> {
-    start(text, tx, session, params, false).map_err(|e| fail(tx, e))
+    entry(text, tx, session, params, false)
+}
+
+/// [`start`] for a statement of the application: any failure aborts `tx`.
+/// In tests the statement is recorded (`test_support::record`).
+fn entry(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+    params: &Params,
+    profiling: bool,
+) -> Result<Cursor, Error> {
+    #[cfg(test)]
+    let recording = crate::test_support::record::Recording::begin(text, tx, session, params);
+    let r = start(text, tx, session, params, profiling).map_err(|e| fail(tx, e));
+    #[cfg(test)]
+    let r = match (r, recording) {
+        (Ok(mut c), recording) => {
+            c.recording = recording;
+            Ok(c)
+        }
+        (Err(e), Some(recording)) => {
+            recording.failed(&e);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    };
+    r
 }
 
 /// [`run`] with every operator measured (PROFILE).
@@ -1834,7 +1879,7 @@ pub(crate) fn profile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Cursor, Error> {
-    start(text, tx, session, params, true).map_err(|e| fail(tx, e))
+    entry(text, tx, session, params, true)
 }
 
 /// Asks every request of `p` ([`crate::auth::requests`]) through the host

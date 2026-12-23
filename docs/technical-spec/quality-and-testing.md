@@ -746,6 +746,12 @@ related:
       | 14 | Rule chain, temporary files, thread-leak control | `L/util/LuceneTestCase.java:338-504`, `L/util/TemporaryFilesSupplier.java`, `R/ThreadLeakControl.java` | Lifecycle rules; the temporary directory is removed after a failure too | rmp #99 |
       | 15 | `TestUtil` random values | `L/util/TestUtil.java` | Generators | rmp #103 |
       | 16 | `CheckHits` | `L/search/CheckHits.java` | Model oracle | rmp #105 |
+  - **Expected values** (rmp #470; `tools/expected-values/`). An expected value that the project wrote is validated by a program that is not lpg. Values from the TCKs, gql-compat, LDBC, Graphalytics and the ISO inserts are trusted as they are.
+    - **Recorder** (`src/test_support/record.rs`). With `LPG_STATEMENT_LOG=<directory>` set, the tests write every statement that they run, with its parameters, the graph before it, and its rows, counters and graph after it, or its error. `LPG_STATEMENTS=<file>` runs the statements of a file on an empty graph (test `record_the_statements_of_a_file`).
+    - **Comparison** (`compare.py`). Runs each recorded statement on Neo4j 2026.09.0 on the same graph, translated where Cypher 25 differs from GQL (`translate.py`), and compares columns, types, values, row order, counters, the stored graph and whether it fails. `reasons.json` holds the differences that lpg chose, each with its rule. Any other difference is a defect of lpg or a wrong expected value.
+    - **Other sources**: `grid.py` writes edge arguments of every function, operator and cast for the comparison; `ldbc.py` runs the published LDBC queries and lpg's texts on random graphs; `portal_base.py` recomputes the Portal BASE figures in Python and on Neo4j; `import_texts.py` asks `neo4j-admin database import` for the table `src/ops/bulk/tests/import-texts.tsv`; `values.py` checks distances, the order of values and the zone links.
+    - **Limits.** Neo4j Community has one graph and no graph types, records, byte strings or `IS TYPED`. Statements that need them, and the values that no other source gives, are listed as not validated in the [evidence](../evidence/expected-values/README.md).
+    - A test that adds or changes an expected value states its source. Run the recorder and the comparison when the values of many tests change.
 
 - **Satisfies**: NFR-VER-001, NFR-VER-002, NFR-VER-003, NFR-VER-004, NFR-VER-005, NFR-PLAT-004, NFR-DEP-002, FR-GQL-002, FR-LIM-003, NFR-PERF-002, NFR-PERF-003, NFR-PERF-005, NFR-PERF-006.
 - **Evidence**:

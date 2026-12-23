@@ -21,6 +21,8 @@ pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;
 pub(crate) mod random;
+#[cfg(test)]
+pub(crate) mod record;
 pub(crate) mod runner;
 pub(crate) mod storage;
 pub(crate) mod workload;
