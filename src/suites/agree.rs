@@ -452,6 +452,18 @@ async fn agree(db: &Database, what: &str) -> usize {
     used
 }
 
+/// Waits until every index is built and its count is published, which
+/// follows its state.
+fn online(e: &Engine) {
+    wait_until("the indexes are ONLINE", || {
+        let schema = e.core().catalog.schema();
+        schema.values().all(|d| d.state == State::Online)
+    });
+    // The commit that sets the state publishes the count under the commit
+    // latch.
+    drop(e.store().lock());
+}
+
 /// One database: random work of several writers, perhaps a crash, then the
 /// comparison; twice, the second time on the recovered files.
 fn churn(ctx: &mut TestContext, round: usize) -> (usize, usize) {
@@ -511,19 +523,16 @@ fn churn(ctx: &mut TestContext, round: usize) -> (usize, usize) {
             storage.crash(mode).expect("crash");
             storage.clear_faults();
         } else {
+            // A build that ends between two reads of the comparison would
+            // look like a missing count.
+            online(&old.engine_handle());
             used += rt.block_on(agree(&old, &what));
             rt.block_on(old.close()).expect("close");
         }
         let e = Engine::open_tuned(dir.path(), storage.clone(), CAP, sink(), tuning)
             .unwrap_or_else(|e| panic!("{what}: open: {e}"));
         // An index that was being built goes on after the open.
-        let core = e.core();
-        wait_until("the indexes are ONLINE", || {
-            core.catalog
-                .schema()
-                .values()
-                .all(|d| d.state == State::Online)
-        });
+        online(&e);
         db = Arc::new(Database::wrap(e, options()));
         used += rt.block_on(agree(&db, &format!("{what}, opened again")));
     }
