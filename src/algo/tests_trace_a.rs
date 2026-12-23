@@ -97,6 +97,7 @@ fn reference_traces() {
             if !name.starts_with(&filter) {
                 continue;
             }
+            super::oracle::case(&format!("trace_a {name}"));
             let gname = c["graph"].as_str().expect("graph").to_string();
             if !graphs.contains_key(&gname) {
                 graphs.insert(gname.clone(), build(&all["graphs"][&gname]).await);

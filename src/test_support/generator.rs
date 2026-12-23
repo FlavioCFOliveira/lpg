@@ -733,6 +733,12 @@ pub(crate) fn write_oracle(dir: &std::path::Path, g: &OracleGraph) {
         }
         nodes.push('\n');
     }
+    for (k, _) in g.edges.iter().flat_map(|e| &e.props) {
+        assert!(
+            EDGE_COLUMNS.contains(&k.as_str()),
+            "the file has no column for the edge property {k}"
+        );
+    }
     let columns: Vec<&str> = EDGE_COLUMNS
         .into_iter()
         .filter(|c| g.edges.iter().any(|e| e.props.iter().any(|(k, _)| k == c)))

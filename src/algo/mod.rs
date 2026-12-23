@@ -106,6 +106,8 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_arguments;
+#[cfg(test)]
 mod tests_bounds_a;
 #[cfg(test)]
 mod tests_bounds_b;
@@ -127,6 +129,8 @@ mod tests_limits;
 mod tests_parscan;
 #[cfg(test)]
 mod tests_paths;
+#[cfg(test)]
+mod tests_random;
 #[cfg(test)]
 mod tests_readconc;
 #[cfg(test)]
@@ -819,6 +823,37 @@ fn vector_names(cfg: &Config, key: &str) -> Vec<String> {
     }
 }
 
+/// Refuses a name that no element of the database ever had, as GDS's
+/// projection does: a misspelt label, edge type or property would
+/// otherwise select nothing, or read as NaN, without notice (rmp #480).
+///
+/// # Errors
+///
+/// 22N11 for an unknown name, without the name: no error shows what a
+/// configuration holds (FR-OBS-002).
+fn known<'a>(
+    mem: &Mem<'_>,
+    kind: TokenKind,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<(), Error> {
+    let what = match kind {
+        TokenKind::Label => "label",
+        TokenKind::EdgeType => "edge type",
+        _ => "property",
+    };
+    for name in names {
+        if mem.tx.engine().token_id(kind, name).is_none() {
+            return Err(Error::new(
+                codes::C22N11,
+                format!(
+                    "invalid argument: the configuration names a {what} that the database does not hold"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `None` for `["*"]`, else the names.
 fn filter(cfg: &Config, key: &str) -> Option<Vec<String>> {
     let names = cfg.names(key);
@@ -939,6 +974,8 @@ pub(crate) fn project(
     args: &[Value],
 ) -> Result<Projected, Error> {
     let ((cfg, graph, other), phase) = measure(mem, PhaseKind::Projection, |mem| {
+        #[cfg(test)]
+        oracle::note_graph(mem, g);
         let positional = &args[..e.args.len()];
         let mut cfg = Config::parse(&args[e.args.len()], &keys(e, mode))?;
         // ALG-121 with `semantics: 'GRAPHALYTICS'` is defined on directed
@@ -973,6 +1010,26 @@ pub(crate) fn project(
                 .flat_map(|k| vector_names(&cfg, k))
                 .collect(),
         };
+        let named = e.named_node_props;
+        known(mem, TokenKind::Label, spec.labels.iter().flatten())?;
+        known(mem, TokenKind::EdgeType, spec.types.iter().flatten())?;
+        known(
+            mem,
+            TokenKind::PropertyKey,
+            spec.edge_props
+                .iter()
+                // The name an entry takes by default is no misspelling.
+                .filter(|p| {
+                    let own = |a: &Arg| matches!(a.default, ArgDefault::Str(d) if d == p.as_str());
+                    !e.edge_args.iter().any(|i| own(&e.args[*i]))
+                })
+                .chain(&spec.vector_props)
+                .chain(
+                    spec.node_props
+                        .iter()
+                        .filter(|p| !named.contains(&p.as_str())),
+                ),
+        )?;
         let orientation = Orientation::of(cfg.str(ORIENTATION));
         // FR-ALG-008: the build's workers are `readConcurrency`'s, not
         // `concurrency`'s, which bounds the computation only.
@@ -984,6 +1041,8 @@ pub(crate) fn project(
                 types: filter(&cfg, "otherRelationshipTypes"),
                 ..Spec::default()
             };
+            known(mem, TokenKind::Label, other.labels.iter().flatten())?;
+            known(mem, TokenKind::EdgeType, other.types.iter().flatten())?;
             Some(projection::build(
                 mem,
                 g,
@@ -1277,11 +1336,13 @@ fn oracle_check(
         ^ other.map_or(0, |o| {
             with_projection!(o, p => p.fingerprint()).rotate_left(1)
         });
-    let key = oracle::key(e.stream, &cfg.record(), positional, fp);
+    let shown = oracle::shown(cfg);
+    let key = oracle::key(e.stream, &shown, positional, fp);
     let pool = mem.tx.engine().core_arc();
     match out {
         Ok(Output::Rows { rows, extra }) => {
             let all = rows.rows(&pool.pool);
+            oracle::dump(e.stream, key, &shown, positional, Ok(&all));
             oracle::check(e.stream, key, Ok(&all));
             let mut again = OutRows::new();
             for r in &all {
@@ -1300,6 +1361,7 @@ fn oracle_check(
                 .zip(&values)
                 .map(|(id, x)| vec![Value::Int(id.cast_signed()), Value::Float(*x)])
                 .collect();
+            oracle::dump(e.stream, key, &shown, positional, Ok(&rows));
             oracle::check(e.stream, key, Ok(&rows));
             Ok(Output::NodeFloats {
                 values,
@@ -1308,6 +1370,7 @@ fn oracle_check(
             })
         }
         Err(err) => {
+            oracle::dump(e.stream, key, &shown, positional, Err(&err));
             oracle::check(e.stream, key, Err(err.code()));
             Err(err)
         }

@@ -16,7 +16,8 @@
 //! * Jaccard `|A ∩ B| / |A ∪ B|` (weighted: `Σ min / Σ max`), overlap
 //!   `|A ∩ B| / min(|A|, |B|)` (weighted: `Σ min / min(Σ A, Σ B)`), cosine
 //!   `|A ∩ B| / √(|A| |B|)` (weighted: the cosine of the weight vectors).
-//!   A similarity below `similarityCutoff` is dropped.
+//!   A similarity below `similarityCutoff` is dropped, and so is that of
+//!   a pair with a missing weight (NaN), as in GDS (rmp #483).
 //! * Each source keeps its `topK` most similar targets, or its `bottomK`
 //!   least similar when `bottomK` is given (both given: 22N11); then
 //!   `topN` (or `bottomN`) keeps the most (least) similar pairs overall
@@ -73,6 +74,7 @@ use rand::RngExt;
 
 use super::config::{Def, Key, REL_WRITE, Ty};
 use super::derived::Derived;
+use super::kernels::node_index;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
 use super::sched::{Pace, Sched, rng};
 use super::{Entry, OutRows, Output, Run, WriteKind};
@@ -290,17 +292,18 @@ fn filter<I: Ix>(
     }
     match r.cfg.get(key) {
         Value::String(label) => {
-            if let Some(t) = r.token(TokenKind::Label, label) {
-                for (v, x) in ok.iter_mut().enumerate() {
-                    *x = p.labels_of(v).contains(&t);
-                }
+            let t = r.token(TokenKind::Label, label).ok_or_else(|| {
+                invalid(&format!(
+                    "{key} names a label that the database does not hold"
+                ))
+            })?;
+            for (v, x) in ok.iter_mut().enumerate() {
+                *x = p.labels_of(v).contains(&t);
             }
         }
         _ => {
             for id in r.cfg.nodes(key) {
-                if let Some(v) = p.dense(id) {
-                    ok[v] = true;
-                }
+                ok[node_index(p, &Value::Node(id), key)?] = true;
             }
         }
     }
@@ -325,6 +328,17 @@ enum Metric {
     Jaccard,
     Overlap,
     Cosine,
+}
+
+/// The smaller of two numbers, NaN when one is NaN: a missing weight
+/// leaves its pairs without a similarity, as in GDS, where `f64::min` would
+/// skip it (rmp #483).
+fn least(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
 }
 
 /// The similarity of two sorted vectors, with their weights when
@@ -369,11 +383,11 @@ fn similarity(m: Metric, a: &[usize], wa: &[f64], b: &[usize], wb: &[f64], weigh
                 let (w1, w2) = (wa[i], wb[j]);
                 match m {
                     Metric::Jaccard => {
-                        x += w1.min(w2);
-                        y += w1.max(w2);
+                        x += least(w1, w2);
+                        y += -least(-w1, -w2);
                     }
                     Metric::Overlap => {
-                        x += w1.min(w2);
+                        x += least(w1, w2);
                         y += w1;
                         z += w2;
                     }
@@ -404,7 +418,7 @@ fn similarity(m: Metric, a: &[usize], wa: &[f64], b: &[usize], wb: &[f64], weigh
     }
     match m {
         Metric::Jaccard => x / y,
-        Metric::Overlap => x / y.min(z),
+        Metric::Overlap => x / least(y, z),
         Metric::Cosine => x / (y * z).sqrt(),
     }
 }

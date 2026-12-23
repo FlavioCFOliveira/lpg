@@ -14,7 +14,11 @@
 //! * **035** (`betweenness/BetweennessCentrality.java`,
 //!   `UnweightedForwardTraverser.java`, `WeightedForwardTraverser.java`):
 //!   Brandes's accumulation from every source (or a sample), over
-//!   outgoing edges; a parallel edge is one more shortest path; each
+//!   outgoing edges; a parallel edge is one more shortest path; a weight
+//!   that is missing, negative or 0 fails with 22N11: at 0 the shortest
+//!   paths between two nodes cannot be counted as nodes are settled, and
+//!   GDS's figures depend on its queue's order (rmp #483); an edge of
+//!   weight `Infinity` leads nowhere, as in the path entries; each
 //!   dependency is halved in the `UNDIRECTED` orientation, as GDS halves
 //!   it on an undirected graph.
 //! * **038, 039** (`closeness/ClosenessCentrality.java`,
@@ -501,6 +505,13 @@ impl Brandes {
 fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.str("relationshipWeightProperty").is_some();
+    if weighted && p.edge_values(0).any(|w| w.is_nan() || w <= 0.0) {
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: the relationship weights of a betweenness run \
+             must be numbers greater than 0",
+        ));
+    }
     let size = match r.cfg.get("samplingSize") {
         Value::Int(i) => Some(usize::try_from(*i).unwrap_or(usize::MAX)),
         _ => None,
