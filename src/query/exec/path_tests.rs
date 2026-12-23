@@ -537,6 +537,112 @@ fn shortest_paths_on_fixed_graphs() {
     );
 }
 
+/// rmp #472: a predicate with a subquery beside a selective path pattern
+/// reads the elements the pattern bound. The expected rows are those of
+/// Neo4j 2026.09.0 for the same statements (`VALUE` as `head(COLLECT …)`).
+/// A predicate that would read an element matched later is refused.
+#[test]
+fn a_subquery_reads_the_elements_of_a_selective_pattern() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (a {uid: 0}), (b {uid: 1}), (c {uid: 2}), \
+         (a)-[:S]->(b), (b)-[:S]->(a), (a)-[:S]->(c)",
+    );
+    let cases: [(&str, &[&[i64]]); 4] = [
+        (
+            "MATCH ANY (n1)-[]->(n2) WHERE EXISTS { MATCH (n2)-[]->(n1) } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 1], &[1, 0]],
+        ),
+        (
+            "MATCH p = ANY SHORTEST (n1)-[]->+(n2) WHERE NOT EXISTS { MATCH (n2)-[]->() } \
+             RETURN n1.uid AS a, n2.uid AS b, PATH_LENGTH(p) AS l ORDER BY a",
+            &[&[0, 2, 1], &[1, 2, 2]],
+        ),
+        (
+            "MATCH ANY SHORTEST (n1)-[]->+(n2) \
+             WHERE n2.uid = VALUE { MATCH (q) WHERE q <> n1 RETURN MAX(q.uid) AS m } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 2], &[1, 2]],
+        ),
+        (
+            "MATCH ALL SHORTEST (n1)-[e]->+(n2) \
+             WHERE SIZE(e) = VALUE { MATCH (n1)-[]->() RETURN COUNT(*) AS c } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 0], &[1, 0]],
+        ),
+    ];
+    for (text, want) in cases {
+        let want: Vec<Vec<Value>> = want
+            .iter()
+            .map(|r| r.iter().map(|i| Value::Int(*i)).collect())
+            .collect();
+        assert_eq!(rows(&e, text), want, "{text}");
+    }
+    for text in [
+        "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) RETURN a",
+        "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a",
+        "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x",
+        "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a",
+        "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) RETURN a",
+        "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) })-[]->(b) \
+         RETURN a",
+    ] {
+        let e = error(&e, text);
+        assert_eq!(e.code(), "42001", "{text}");
+        assert!(e.to_string().contains("G041"), "{text}: {e}");
+    }
+    // An element matched before may be read, as may the element itself.
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (x), ANY (a {uid: x.uid})-[]->(b WHERE EXISTS { MATCH (b)-[]->() }) \
+             RETURN x.uid AS a, b.uid AS b ORDER BY a"
+        ),
+        vec![
+            vec![Value::Int(0), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(0)]
+        ]
+    );
+}
+
+/// rmp #482: a node pattern matches no NULL, so a variable that an
+/// `OPTIONAL MATCH` left NULL gives no row, and no write. The expected rows
+/// are those of Neo4j 2026.09.0 (`VALUE` as `COUNT { … }`).
+#[test]
+fn a_node_pattern_matches_no_null() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (a:A {uid: 0}), (b:B {uid: 1}), (a)-[:S]->(b)");
+    for text in [
+        "MATCH (n) RETURN n.uid AS u",
+        "RETURN n NEXT MATCH (n) RETURN n.uid AS u",
+        "MATCH (n), (m) RETURN m.uid AS v",
+        "MATCH ANY (n) RETURN 1 AS x",
+        "MATCH (n), ANY (a)-[]->(b) RETURN 1 AS x",
+        "MATCH ANY (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH p = (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH p = ANY (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH (n) INSERT (:Made)",
+    ] {
+        let text = format!("OPTIONAL MATCH (n:Nope) {text}");
+        assert_eq!(rows(&e, &text), Vec::<Vec<Value>>::new(), "{text}");
+    }
+    let one = |text: &str| rows(&e, text).remove(0);
+    assert_eq!(one("MATCH (m:Made) RETURN COUNT(*) AS c"), [Value::Int(0)]);
+    assert_eq!(
+        one("OPTIONAL MATCH (n:Nope) RETURN EXISTS { MATCH (n) } AS e, \
+             VALUE { MATCH (n) RETURN COUNT(*) AS c } AS c"),
+        [Value::Bool(false), Value::Int(0)]
+    );
+    let text = "OPTIONAL MATCH (n:Nope) OPTIONAL MATCH (n), (m) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Null, Value::Null]]);
+    // A node that is there still matches.
+    let text = "OPTIONAL MATCH (n:A) MATCH (n), (m:B) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Int(0), Value::Int(1)]]);
+}
+
 /// rmp #201 AC 1 and 2: `PATH_LENGTH` and `ELEMENTS` of a one-edge path;
 /// paths of a shortest path search carry their nodes and edges; path
 /// equality compares element sequences, and `<` on paths is UNKNOWN;

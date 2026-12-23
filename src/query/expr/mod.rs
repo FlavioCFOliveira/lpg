@@ -19,8 +19,9 @@
 //!   different type groups ([`crate::types::Group`]) are not comparable,
 //!   so `=` is FALSE and `<`, `<=`, `>`, `>=` are NULL; integers and floats
 //!   are one group and compare exactly. Within a group the order is
-//!   [`crate::types::total_cmp`]. NaN equals nothing and orders with
-//!   nothing (Neo4j: `NaN = NaN` is false).
+//!   [`crate::types::total_cmp`], except that nodes, edges and paths have
+//!   none, nor have two durations or two points unless they are equal (TS-21, "Order comparison within a group"; rmp #474). NaN
+//!   equals nothing and orders with nothing (Neo4j: `NaN = NaN` is false).
 //! * **Arithmetic** (IA010 "Erro sempre", IA011, ID063–ID067): exact
 //!   `INT64`; an overflow, `INT64` minimum ÷ −1 and an infinite or NaN
 //!   `FLOAT64` result raise 22003; a zero divisor raises 22012; integer
@@ -43,7 +44,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
-use crate::types::{Group, Value, limits, total_cmp};
+use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
@@ -508,72 +509,84 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// The order of two lists for `<`, `<=`, `>`, `>=`: element by element,
-/// the first pair that is not equal decides, and a proper prefix is less
-/// (Neo4j's list comparison; openCypher TCK @ `677cbaf`
-/// `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2] >= [3,
-/// null]` FALSE, `[1, 2] >= [1, null]` NULL). A deciding pair that is
-/// UNKNOWN or unordered makes the comparison so.
-fn list_order(a: &[Value], b: &[Value]) -> Option<Option<Ordering>> {
-    for (x, y) in a.iter().zip(b) {
+/// The order of `pairs`: the first pair that is not equal decides, `None`
+/// when that pair is UNKNOWN; without one, the order is `rest`.
+fn first_order<'v>(
+    pairs: impl Iterator<Item = (&'v Value, &'v Value)>,
+    rest: Ordering,
+) -> Option<Ordering> {
+    for (x, y) in pairs {
         match order(x, y)? {
-            Some(Ordering::Equal) => {}
+            Ordering::Equal => {}
             decided => return Some(decided),
         }
     }
-    Some(Some(a.len().cmp(&b.len())))
+    Some(rest)
 }
 
-/// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN.
-/// `Some(None)` when either is NaN: every such comparison is FALSE.
-fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
-    if a.is_null() || b.is_null() || a.group() != b.group() {
+/// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN
+/// (TS-21, "Order comparison within a group"; rmp #474).
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
+    if a.is_null() || b.is_null() || a.group() != b.group() || is_nan(a) || is_nan(b) {
         return None;
     }
     match (a, b) {
-        (Value::Float(x), _) | (_, Value::Float(x)) if x.is_nan() => Some(None),
-        // Two durations have no order, unless they are equal: a month has
-        // no fixed length (rmp #451).
-        (Value::Duration(x), Value::Duration(y)) => (x == y).then_some(Some(Ordering::Equal)),
-        _ => match a.group() {
-            Group::Number
-            | Group::String
-            | Group::Bytes
-            | Group::Boolean
-            | Group::Date
-            | Group::LocalTime
-            | Group::LocalDateTime
-            | Group::ZonedTime
-            | Group::ZonedDateTime => Some(Some(total_cmp(a, b))),
-            Group::List => match (a, b) {
-                (Value::List(x), Value::List(y)) => list_order(x, y),
-                _ => None,
-            },
-            _ => None,
-        },
+        // Two durations or two points have no order, unless they are
+        // equal: a month has no fixed length (rmp #451), a plane no order.
+        (Value::Duration(_), _) | (Value::Point(_), _) => {
+            (equals(a, b) == Some(true)).then_some(Ordering::Equal)
+        }
+        // A proper prefix is less (openCypher TCK @ `677cbaf`
+        // `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2]
+        // >= [3, null]` FALSE, `[1, 2] >= [1, null]` NULL).
+        (Value::List(x), Value::List(y)) => {
+            first_order(x.iter().zip(y.iter()), x.len().cmp(&y.len()))
+        }
+        // The number of fields, then their names, then their values.
+        (Value::Record(x), Value::Record(y)) => {
+            let (x, y) = (sorted_fields(x), sorted_fields(y));
+            let names = x.len().cmp(&y.len()).then_with(|| {
+                x.iter()
+                    .map(|f| f.0.as_bytes())
+                    .cmp(y.iter().map(|f| f.0.as_bytes()))
+            });
+            if names.is_ne() {
+                return Some(names);
+            }
+            first_order(x.iter().zip(&y).map(|(p, q)| (&p.1, &q.1)), Ordering::Equal)
+        }
+        // References have no order in a comparison (rmp #201).
+        (Value::Node(_) | Value::Edge(_) | Value::Path(_), _) => None,
+        _ => Some(total_cmp(a, b)),
     }
+}
+
+fn is_nan(v: &Value) -> bool {
+    matches!(v, Value::Float(f) if f.is_nan())
 }
 
 /// A comparison in three-valued logic.
 pub(crate) fn compare(op: CmpOp, a: &Value, b: &Value) -> Value {
-    let t = match op {
+    let test = |t: fn(Ordering) -> bool| {
+        // A NaN beside a number is FALSE; inside a list, UNKNOWN.
+        if (is_nan(a) || is_nan(b)) && a.group() == b.group() {
+            return Some(false);
+        }
+        order(a, b).map(t)
+    };
+    // UNKNOWN for equal values too, as openCypher and Neo4j have it.
+    let strict = |t| match a.group() {
+        Group::Duration | Group::Point => None,
+        _ => test(t),
+    };
+    of_truth(match op {
         CmpOp::Eq => equals(a, b),
         CmpOp::Ne => equals(a, b).map(|e| !e),
-        // UNKNOWN for equal durations too, as openCypher and Neo4j have it.
-        CmpOp::Lt | CmpOp::Gt if a.group() == Group::Duration && b.group() == Group::Duration => {
-            None
-        }
-        _ => order(a, b).map(|o| {
-            o.is_some_and(|o| match op {
-                CmpOp::Lt => o == Ordering::Less,
-                CmpOp::Le => o != Ordering::Greater,
-                CmpOp::Gt => o == Ordering::Greater,
-                CmpOp::Ge => o != Ordering::Less,
-                CmpOp::Eq | CmpOp::Ne => unreachable!("handled above"),
-            })
-        }),
-    };
-    of_truth(t)
+        CmpOp::Lt => strict(Ordering::is_lt),
+        CmpOp::Le => test(Ordering::is_le),
+        CmpOp::Gt => strict(Ordering::is_gt),
+        CmpOp::Ge => test(Ordering::is_ge),
+    })
 }
 
 /// A finite `FLOAT64` result, else 22003 (IA010: GA01 not supported).
