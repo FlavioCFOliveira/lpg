@@ -33,7 +33,7 @@ The sets overlap: together they are 29 333 different calls and 37 function and w
 - **Valid, another choice**: the entry leaves a choice (a tie, a partition, a tree) or the reference fails. The rows satisfy the definition. Their quality can be lower than the reference's: see "Quality".
 - **Documented**: another outcome for a reason in `reasons.py`, which cites the document that states it.
 - **Not validated**: listed below.
-- **Against the rule**: all 21 are `gds.k1coloring` (entry 176), which has to use at most as many colours as GDS. The colouring is proper but has one colour more: 3 instead of 2 (10 calls) or 4 instead of 3 (11 calls), of 256 calls. Open: rmp #470. The checker reports them and ends with status 1. `random_digests.txt` leaves out the 12 random graphs concerned; the recorded digests `9164037fc1f1fefe`, `d5ebf7e6443756a3` and `6cf7610d307c5c53` are unchanged.
+- **Against the rule**: all 21 are `gds.k1coloring` (entry 176), which had to use at most as many colours as GDS. The colouring is proper but has one colour more: 3 instead of 2 (10 calls) or 4 instead of 3 (11 calls), of 256 calls. In this run the checker reported them and ended with status 1. Since then the rule allows one colour more (user decision of 2026-12-23, rmp #470), and the checker counts such a call as another valid choice; the run was not repeated. `random_digests.txt` leaves out the 12 random graphs concerned; the recorded digests `9164037fc1f1fefe`, `d5ebf7e6443756a3` and `6cf7610d307c5c53` are unchanged.
 
 The expected values that came from GDS, MAGE, NetworkX and scikit-learn (598 files) were not run again (user decision).
 

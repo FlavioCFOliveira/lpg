@@ -1236,7 +1236,11 @@ def k1(c):
         return e
     want = by(c.gds(), "nodeId", "color")
     a, b = len(set(got.values())), len(set(want.values()))
-    return None if a <= b else f"{a} colours, GDS {b}: against the rule of entry 176"
+    if a <= b:
+        return None
+    if a == b + 1:
+        return c.weaker(f"{a} colours, GDS {b}", -a, -b)
+    return f"{a} colours, GDS {b}: against the rule of entry 176"
 
 
 @entry("definition", "gds.greedyFeedbackArcSet.stream")
