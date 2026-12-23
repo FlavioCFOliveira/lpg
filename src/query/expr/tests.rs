@@ -9,6 +9,8 @@ use jiff::{SignedDuration, Span, Timestamp};
 use super::*;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::functions::{Func, TABLE};
+use crate::test_support::r#gen::values::point;
+use crate::types::Srid;
 use crate::types::duration::tests::dur;
 use crate::types::{ZonedDateTime, ZonedTime};
 
@@ -201,6 +203,54 @@ fn each_operator_and_function_returns_null_for_a_null_argument() {
         ev(&Expr::IsTruth(null(), false, Truth::Unknown)).unwrap(),
         Value::Bool(true)
     );
+}
+
+/// rmp #474: `<`, `<=`, `>` and `>=` of two values of one group. Every
+/// expected row is Neo4j 2026.09.0's answer to the same comparisons.
+/// Nodes, edges and paths are left out: lpg gives them no order (rmp #201).
+#[test]
+fn values_of_one_group_compare_as_in_neo4j() {
+    let p = |y| point(Srid::Cartesian2D, &[1.0, y]);
+    let l = |v: &[Value]| Value::List(v.to_vec().into());
+    let r = |f: &[(&str, Value)]| {
+        Value::Record(f.iter().map(|(n, v)| ((*n).into(), v.clone())).collect())
+    };
+    let (i, nan) = (Value::Int, || Value::Float(f64::NAN));
+    let (t, f, u) = (Some(true), Some(false), None);
+    for (a, b, want) in [
+        (p(2.0), p(2.0), [u, t, u, t]),
+        (p(2.0), p(3.0), [u, u, u, u]),
+        (p(2.0), point(Srid::Wgs84_2D, &[1.0, 2.0]), [u, u, u, u]),
+        (l(&[p(2.0)]), l(&[p(2.0)]), [f, t, f, t]),
+        (l(&[p(2.0)]), l(&[p(3.0)]), [u, u, u, u]),
+        (nan(), i(1), [f, f, f, f]),
+        (nan(), nan(), [f, f, f, f]),
+        (l(&[nan()]), l(&[i(1)]), [u, u, u, u]),
+        (l(&[nan()]), l(&[nan()]), [u, u, u, u]),
+        (l(&[i(1), nan()]), l(&[i(2), nan()]), [t, t, f, f]),
+        (l(&[i(1), i(2)]), l(&[i(1), Value::Null]), [u, u, u, u]),
+        (l(&[]), l(&[Value::Null]), [t, t, f, f]),
+        (r(&[("x", i(1))]), r(&[("x", i(2))]), [t, t, f, f]),
+        (r(&[("x", i(2))]), r(&[("y", i(0))]), [t, t, f, f]),
+        (
+            r(&[("y", i(0))]),
+            r(&[("x", i(1)), ("y", i(1))]),
+            [t, t, f, f],
+        ),
+        (r(&[("x", i(1))]), r(&[("x", Value::Null)]), [u, u, u, u]),
+    ] {
+        for (op, want) in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge]
+            .into_iter()
+            .zip(want)
+        {
+            let got = compare(op, &a, &b);
+            assert_eq!(
+                got,
+                want.map_or(Value::Null, Value::Bool),
+                "{a:?} {op:?} {b:?}"
+            );
+        }
+    }
 }
 
 /// BR-GQL-002 acceptance: `1 = 1.0` is TRUE, `1 < 'a'` is NULL, NULL sorts

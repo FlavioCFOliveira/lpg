@@ -8,6 +8,7 @@ mod api;
 mod auth;
 mod authz;
 mod bulk;
+mod comparisons;
 mod durations;
 mod limits;
 mod nan_unique;
