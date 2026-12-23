@@ -478,6 +478,7 @@ Behaviours the signature does not show, with their evidence. The review that fou
 | 153 | A tie between two distances never replaces the parent of an earlier round, so edges of weight 0 close no cycle (rmp #485). |
 | 154 | The best node is detached from its parent before the other roots are pruned, so the result is the subtree of best value. GDS's `pruneUnnecessarySubTrees` prunes it with the root above it: on graph `pp`, GDS 2026.09.0 returns no node, lpg node 1, prize 10 (measured, [`gds-probes-71c.txt`](../evidence/lab-sprint-5/raw/gds-probes-71c.txt); #71 finding C4). |
 | 155, 157 | A capacity that is missing, negative or infinite, a cost that is missing or infinite, an empty or repeated list of ends, and a node that is both source and target fail with 22N11; capacities whose sum is no FLOAT fail with 22003. A negative cost counts, as in NetworkX. GDS refuses negative capacities and costs and wrong ends; it gives no flow for a missing capacity and never ends on a missing cost (measured, rmp #481). |
+| 176 | The number of colours depends on the order in which the nodes are visited, so lpg may use one colour more than GDS (user decision, rmp #470): 21 of 256 validated calls do, 3 instead of 2 (10 calls) or 4 instead of 3 (11 calls); no call uses two more ([V-ALGO](../evidence/golden-validation/README.md)). |
 | 178 | Classic greedy (Johnson 1974; Chvátal 1979), not MAGE's random order (rmp #68 DECISION 560; Verification, row 178). |
 
 ## Verification
@@ -577,7 +578,7 @@ Limitation. lpg's CSV import numbers nodes in the string order of `id:ID` (0, 1,
 | 171 | GDS | X |
 | 173 | NetworkX `greedy_color`, same strategy and node order | V: proper colouring; number of colours equal |
 | 174 | petgraph `dsatur_coloring` | V: proper colouring; number of colours equal |
-| 176 | GDS at `concurrency` 1 | Q: proper colouring with at most GDS's number of colours |
+| 176 | GDS at `concurrency` 1 | Q: proper colouring with at most one colour more than GDS |
 | 177 | petgraph `greedy_feedback_arc_set` | X; V: removing the arcs leaves a DAG |
 | 178 | classic greedy (Johnson 1974; Chvátal 1979) | V: a cover; size equal to the classic greedy's; equal to the exhaustive optimum on the fixtures where it is known. MAGE's `set_cover.greedy` picks sets in random order (6, 4, 7 sets in three runs; [lab report](../evidence/lab-sprint-5/report.md) §#67 and #68 and §#71, row 178) and is not an oracle (coordinator, rmp #71 DECISION, 2026-10-12) |
 | 180 | MAGE `cycles.get` | X (cycles as node sets) |
