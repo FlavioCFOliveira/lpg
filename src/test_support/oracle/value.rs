@@ -716,7 +716,19 @@ pub(crate) fn negate(v: &Value) -> Eval<Value> {
     }
 }
 
+/// The most bytes or elements of a concatenation: a statement may double a
+/// value once for each row.
+const LONGEST: usize = 1 << 20;
+
 pub(crate) fn concat(a: &Value, b: &Value) -> Eval<Value> {
+    let long = |v: &Value| match v {
+        Value::String(s) => s.len() > LONGEST,
+        Value::List(l) => l.len() > LONGEST,
+        _ => false,
+    };
+    if long(a) || long(b) {
+        return Err(Fault::Skip("too large"));
+    }
     Ok(match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Value::Null,
         (Value::String(x), Value::String(y)) => Value::string(&format!("{x}{y}")),

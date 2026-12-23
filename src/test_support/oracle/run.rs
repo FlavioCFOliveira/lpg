@@ -1,7 +1,7 @@
 //! Running a statement on lpg and judging its answer (rmp #467).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 
@@ -34,6 +34,16 @@ pub(crate) const UNFINISHED: &str = "unfinished";
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
+/// The MiB that one statement may add to the process.
+const MOST_MEMORY: u64 = 1024;
+
+/// The resident memory of this process, in MiB.
+fn resident() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kib / 1024
+}
 
 /// The walks of at most `most` edges without a repeated one from `at`, over
 /// the edges not yet `used`, in either direction, counted up to `left`.
@@ -193,8 +203,27 @@ impl Lpg {
     pub(crate) fn run(&self, rt: &Runtime, q: &Query) -> Outcome {
         let (text, params) = print(q, Dialect::Gql).unwrap();
         let shown = format!("{text}\n  with {params:?}");
+        let before = resident();
         let run = execute(&self.session, &text, params);
-        let Ok(rows) = rt.block_on(async { tokio::time::timeout(PATIENCE, run).await }) else {
+        let ended = rt.block_on(async {
+            tokio::pin!(run);
+            let start = Instant::now();
+            while start.elapsed() < PATIENCE {
+                let step = Duration::from_millis(50);
+                if let Ok(r) = tokio::time::timeout(step, &mut run).await {
+                    return Some(r);
+                }
+                let now = resident();
+                assert!(
+                    now.saturating_sub(before) < MOST_MEMORY,
+                    "lpg takes {} MiB, after {before} MiB before: {shown}\n  edges: {:?}",
+                    now,
+                    self.ends
+                );
+            }
+            None
+        });
+        let Some(rows) = ended else {
             // Slow, or without an end: only a statement that has to visit
             // very many walks may be slow.
             let mut left = MANY_WALKS;
