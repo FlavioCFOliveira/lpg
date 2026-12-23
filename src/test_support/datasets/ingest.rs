@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::super::r#gen::names::quote;
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
+use tokio::sync::RwLock;
 
 use super::super::random::{fmix64, murmur3};
 use super::super::{OWNER, TestContext};
@@ -69,9 +70,16 @@ use crate::types::lexical::{NoContents, annotated};
 use crate::{Database, Entity, IndexKind, Parameters, Session, Transaction, TransactionOptions};
 
 /// How many times a node part or an edge batch is run again after a
-/// concurrency abort before the parallel path fails: far above what *K* ≤ 8 sessions need,
-/// so only a livelock reaches it.
+/// concurrency abort before the parallel path fails: far above
+/// [`ALONE_AFTER`], after which no other session of the load is in its way.
 pub(crate) const MAX_RETRIES: u32 = 100;
+
+/// How many times it is run again beside the other sessions before it runs
+/// alone. Batches that take the locks of the same few nodes in different
+/// orders deadlock again and again, and FR-TX-007 aborts whichever request
+/// closes the cycle, so none is sure to get through: at *K* = 7 one batch of
+/// the LDBC SNB data lost more than 100 times (rmp #396).
+const ALONE_AFTER: u32 = 10;
 
 /// The import request of `set`'s files of `p`'s tables into the graph at
 /// `graph`, the report `report` in `reports`.
@@ -603,13 +611,23 @@ fn retry_rng(seed: u64, which: u64) -> ChaCha8Rng {
 /// Runs `attempt` until it succeeds, again after each concurrency abort,
 /// at most [`MAX_RETRIES`] times more, sleeping [`retry_delay`] before each
 /// retry; returns its result, the number of retries and the time slept.
+/// The sessions of a load share `gate`: an attempt runs beside theirs, and
+/// alone after [`ALONE_AFTER`] retries.
 async fn retrying<T, F: Future<Output = Result<T, Error>>>(
+    gate: &RwLock<()>,
     rng: &mut ChaCha8Rng,
     mut attempt: impl FnMut(u32) -> F,
 ) -> Result<(T, u64, std::time::Duration), Error> {
     let (mut retries, mut slept) = (0u64, std::time::Duration::ZERO);
     for n in 0..=MAX_RETRIES {
-        match attempt(n).await {
+        let result = if n > ALONE_AFTER {
+            let _alone = gate.write().await;
+            attempt(n).await
+        } else {
+            let _beside = gate.read().await;
+            attempt(n).await
+        };
+        match result {
             Ok(v) => return Ok((v, retries, slept)),
             Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => {
                 let d = retry_delay(n, rng);
@@ -655,6 +673,7 @@ pub(crate) async fn ingest_parallel(
         "K and the batch size are at least 1"
     );
     let failed = |e: String| crate::api::internal(&e);
+    let gate = Arc::new(RwLock::new(()));
     // Nodes: each session imports its contiguous share of the node chunks,
     // one transactional import per chunk; the sessions run at once.
     let node_rows: u64 = p
@@ -675,13 +694,13 @@ pub(crate) async fn ingest_parallel(
         let s = db.session(OWNER, None, None).await?;
         let (p, parts, graph) = (p.clone(), parts.clone(), graph.to_owned());
         let reports = reports.to_path_buf();
-        let seed = opts.retry_seed;
+        let (seed, gate) = (opts.retry_seed, gate.clone());
         set.spawn(async move {
             let (mut nodes, mut edges, mut retries) = (0u64, 0u64, 0u64);
             let mut slept = std::time::Duration::ZERO;
             for c in share(parts.len(), sessions, i) {
                 let mut rng = retry_rng(seed, c as u64);
-                let (sum, r, d) = retrying(&mut rng, |attempt| {
+                let (sum, r, d) = retrying(&gate, &mut rng, |attempt| {
                     let report =
                         format!("parallel-{}-c{c}-a{attempt}.jsonl", graph.replace('/', "_"));
                     let req = request(
@@ -765,6 +784,7 @@ pub(crate) async fn ingest_parallel(
         let s = db.session(OWNER, None, None).await?;
         let (reader, graph, fired) = (reader.clone(), graph.to_owned(), fired.clone());
         let (batch, interference, other) = (opts.batch, opts.interference.clone(), other.clone());
+        let gate = gate.clone();
         // Edge sessions' streams apart from the node parts'.
         let mut rng = retry_rng(opts.retry_seed, (1 << 63) | i as u64);
         set.spawn(async move {
@@ -793,7 +813,7 @@ pub(crate) async fn ingest_parallel(
                     // Every batch is read once the reader has hung up.
                     let Ok(chunk) = next else { break };
                     let chunk = chunk.map_err(|e| crate::api::internal(&e))?;
-                    let (n, r, d) = retrying(&mut rng, |_| {
+                    let (n, r, d) = retrying(&gate, &mut rng, |_| {
                         let interfere = match (&other, &interference) {
                             (Some(o), Some(f)) if !fired.swap(true, Ordering::Relaxed) => {
                                 Some((o, &**f))
