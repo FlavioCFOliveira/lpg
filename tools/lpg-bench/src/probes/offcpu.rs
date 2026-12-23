@@ -72,7 +72,7 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Measure, mono_ns, procfs, thread_cpu_ns, thread_cpu_ns_of};
+use super::{Measure, mono_ns, own_tid, procfs, thread_cpu_ns, thread_cpu_ns_of};
 
 /// The name prefix of lpg-bench's own helper threads (calibration, digest
 /// workers): framework threads that run outside every window, never
@@ -147,10 +147,6 @@ pub fn set_forks(s: std::sync::Arc<super::spawn::Spawns>) {
     let _ = FORKS.set(s);
 }
 
-fn gettid() -> i32 {
-    rustix::thread::gettid().as_raw_nonzero().get()
-}
-
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -158,7 +154,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Registers the calling thread as the framework's (the executor's main
 /// thread): never counted as lpg's thread.
 pub fn register_current() {
-    registry().live.insert(gettid());
+    registry().live.insert(own_tid());
 }
 
 /// The life of a thread that reports its own off-CPU time (module
@@ -189,7 +185,7 @@ impl Life {
         // Its reads are the framework's allocations (a task's own thread
         // starts it inside measured code).
         let _fw = super::alloc::framework();
-        let tid = gettid();
+        let tid = own_tid();
         registry().live.insert(tid);
         if let Some(t) = FORKS.get().and_then(|s| s.fork_time(tid)) {
             return Life {
@@ -362,10 +358,17 @@ impl OffCpu {
     }
 }
 
+impl Edge {
+    /// Whether [`read_end_clocks`] has read the clock of the thread `tid`.
+    pub(super) fn read_at_end(&self, tid: i32) -> bool {
+        self.at_end.iter().any(|c| c.tid == tid)
+    }
+}
+
 /// The threads of this process that are not the framework's; prunes the
 /// retired threads no longer listed.
 fn others() -> Result<Vec<i32>, String> {
-    let own = gettid();
+    let own = own_tid();
     let mut r = registry();
     if r.dir.is_none() {
         let fd = rustix::fs::open(
@@ -479,9 +482,10 @@ pub fn read_start() -> Measure<Edge> {
 /// thread that ended since the listing is left out. Allocates nothing.
 ///
 /// Reading them here, not at the listing, leaves between each read and
-/// the window's start clock only `getrusage` and the allocator window
-/// (rmp #331 FINDING: 4.8-11.1 µs of gap when read at the listing, before
-/// the heap marker, the hardware counters and the section clock).
+/// the window's start clock only the hardware counters' reads when they
+/// are open (rmp #348), `getrusage` and the allocator window (rmp #331
+/// FINDING: 4.8-11.1 µs of gap when read at the listing, before the heap
+/// marker and the section clock).
 pub fn read_start_clocks(start: &mut Edge) {
     read_framework_clocks();
     // A thread that ended since the listing is left out.
@@ -498,9 +502,10 @@ pub fn read_start_clocks(start: &mut Edge) {
 /// start, each with `CLOCK_MONOTONIC` after it: called first thing after
 /// the window's end clock (inside the process CPU reading's fold,
 /// [`super::rusage::read_ending_with`]), so that between the clock and
-/// each read lies only the allocator window's close (rmp #331 FINDING:
-/// 12.3-30.0 µs of gap when read after the hardware counters and the heap
-/// marker). [`read_end`] takes them. Allocates nothing.
+/// each read lie only the allocator window's close and the hardware
+/// counters' reads when they are open (rmp #348; rmp #331 FINDING:
+/// 12.3-30.0 µs of gap when read after `getrusage`, the counters and the
+/// heap marker). [`read_end`] takes them. Allocates nothing.
 pub fn read_end_clocks(start: &mut Edge) {
     let Edge { others, at_end, .. } = start;
     at_end.clear();
@@ -515,7 +520,7 @@ pub fn read_end_clocks(start: &mut Edge) {
 /// [`super::fold_running_threads`] without listing the threads again.
 /// Allocates nothing.
 pub fn read_framework_clocks() {
-    let own = gettid();
+    let own = own_tid();
     let r = registry();
     let helpers = r.helpers.iter().filter(|&(_, &h)| h).map(|(&t, _)| t);
     for tid in r

@@ -103,9 +103,9 @@ pub fn read() -> Result<Rusage, String> {
     of(UsageWho::RUSAGE_SELF)
 }
 
-/// Reads `getrusage(RUSAGE_SELF)` right after the calling code has read the
-/// CPU clock of every other live thread itself (rmp #340; a window's start
-/// edge with off-CPU readings, [`super::offcpu::read_framework_clocks`]).
+/// Reads `getrusage(RUSAGE_SELF)` after the calling code has read the CPU
+/// clock of every other live thread itself (rmp #340; a window's start
+/// edge, [`super::Probes::start_marked`]).
 ///
 /// # Errors
 ///
@@ -115,48 +115,59 @@ pub fn read_folded() -> Result<Rusage, String> {
 }
 
 /// Reads `getrusage(RUSAGE_SELF)` at a window's end (rmp #340): its
-/// sampling point is now, before [`super::fold_running_threads`]. The
-/// calling thread's clock is read before and after the fold; the CPU
-/// between those two reads (the fold, on this thread) is taken out of
+/// sampling point is now, before the other threads' clocks are read
+/// ([`super::offcpu::read_end_clocks`] for those `off_cpu` holds, then
+/// [`super::fold_ending`] for the rest, so that each is read once, as
+/// soon as possible; rmp #347). `first`, the read of the hardware
+/// counters, runs before them, so that their interval holds none of
+/// those reads (rmp #348). The
+/// calling thread's clock is read before and after all of it (the fold);
+/// the CPU between those two reads, on this thread, is taken out of
 /// `user + sys`, in proportion to the reading's split, so that a window
 /// that ends here does not hold the fold's CPU, which falls after its end
 /// with the framework's work. What remains between the second clock read
 /// and the reading's own sampling point (one system-call entry) stays in
 /// the window, with the other parts of the reads the calibration measures
 /// on an empty interval; the other threads' CPU in it runs up to their
-/// clock reads in the fold, at most the fold's duration after now.
+/// clock reads in the fold, so a thread that is running adds what it ran
+/// between now and its read (at most up to [`Ending::folded_ns`]).
 ///
-/// Also returns the calling thread's clock read before the fold, ns: this
-/// thread's CPU after it (the fold's) is taken out of the reading, so a
-/// section of this thread's clock that runs up to the window's end ends
-/// there, holding none of the reading's edge (rmp #343).
-///
-/// # Errors
-///
-/// The system call's error, in the first value.
-pub fn read_ending() -> (Result<Rusage, String>, u64) {
-    read_ending_with(|| {})
-}
-
-/// [`read_ending`], running `first` at the start of the fold, before the
-/// other threads' clocks are read: the off-CPU end edge reads lpg's
-/// threads' clocks there, next to the window's end clock
-/// ([`super::offcpu::read_end_clocks`], rmp #331). Its CPU on this thread
-/// is taken out with the fold's.
-///
-/// # Errors
-///
-/// The system call's error, in the first value.
-pub fn read_ending_with(first: impl FnOnce()) -> (Result<Rusage, String>, u64) {
+pub fn read_ending_with(first: impl FnOnce(), off_cpu: Option<&mut super::offcpu::Edge>) -> Ending {
     let c0 = super::thread_cpu_ns();
     first();
-    super::fold_running_threads();
+    match off_cpu {
+        Some(a) => {
+            super::offcpu::read_end_clocks(a);
+            super::fold_ending(|tid| a.read_at_end(tid));
+        }
+        None => super::fold_ending(|_| false),
+    }
+    let folded_ns = super::mono_ns();
     let c1 = super::thread_cpu_ns();
-    let r = of(UsageWho::RUSAGE_SELF).map(|mut r| {
+    let cpu = of(UsageWho::RUSAGE_SELF).map(|mut r| {
         r.take_out_us(c1.saturating_sub(c0) / 1_000);
         r
     });
-    (r, c0)
+    Ending {
+        cpu,
+        thread_ns: c0,
+        folded_ns,
+    }
+}
+
+/// The readings of [`read_ending_with`].
+#[derive(Debug)]
+pub struct Ending {
+    /// The process's reading, or the system call's error.
+    pub cpu: Result<Rusage, String>,
+    /// The calling thread's clock read before the fold, ns: this thread's
+    /// CPU after it (the fold's) is taken out of the reading, so a section
+    /// of this thread's clock that runs up to the window's end ends there,
+    /// holding none of the reading's edge (rmp #343).
+    pub thread_ns: u64,
+    /// `CLOCK_MONOTONIC` once the last of the other threads' clocks is
+    /// read, ns (rmp #347).
+    pub folded_ns: u64,
 }
 
 fn of(who: UsageWho) -> Result<Rusage, String> {

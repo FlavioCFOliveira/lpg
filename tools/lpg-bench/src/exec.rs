@@ -1343,6 +1343,8 @@ struct Marks {
     /// of a task window read with the thread's clock at both edges, ns
     /// ([`FrameworkWork::window_thread_ns`], rmp #341, #346).
     window_thread_ns: u64,
+    /// The window's [`crate::probes::End::edge_gap_ns`] (rmp #347).
+    edge_gap_ns: u64,
 }
 
 /// [`FrameworkWork::window_thread_ns`] of a run of `node` whose section
@@ -1456,8 +1458,8 @@ pub(crate) fn run_and_maybe_stats(
         mono: f1,
         cpu: c1,
     });
-    if marks.as_ref().is_some_and(|m| m.recorded) {
-        th.run.framework_runs().record(&w);
+    if let Some(m) = marks.as_ref().filter(|m| m.recorded) {
+        th.run.framework_runs().record(&w, m.edge_gap_ns);
     }
     framework_add(&w);
     r
@@ -1517,6 +1519,7 @@ fn run_inner(
                 clock_edges: 0,
                 clock_edge_ns: 0,
                 window_thread_ns: window_thread_ns(node, entry.clock, x.clock, cpu0, cpu1),
+                edge_gap_ns: 0,
             });
             *exit = Some(x);
         }
@@ -1691,6 +1694,7 @@ fn run_inner(
         clock_edge_ns,
         // rmp #346: between the thread readings just inside the edges.
         window_thread_ns: window_thread_ns(node, entry.clock, x.clock, edge_end, thread_end),
+        edge_gap_ns: end.edge_gap_ns,
     });
     *exit = Some(x);
     let extras = crate::ext::after_run(run, &th.path, hook);

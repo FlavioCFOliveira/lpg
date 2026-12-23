@@ -140,11 +140,18 @@ pub(crate) fn group_buffer_frames(cap: u64) -> usize {
 /// Bytes of the zero buffer a new segment is written from.
 const ZERO_CHUNK: usize = 1 << 20;
 
-/// The zeros a new segment is written from ([`Wal::create_segment`]). A
+/// A zero buffer that starts at a page boundary.
+#[repr(C, align(4096))]
+pub(crate) struct ZeroChunk(pub(crate) [u8; ZERO_CHUNK]);
+
+/// The zeros a new segment is written from ([`Wal::create_segment`]), and
+/// those a spill run is padded with (`spill::pad`). A
 /// zero-initialised static takes no heap and no charge: until then a 1 MiB
 /// `Vec` was allocated for each segment creation, outside the memory cap
 /// (design D13; rmp #88).
-static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
+// PERF: page-aligned, so that the cost of the kernel's copy does not depend
+// on where the linker places the static (rmp #320).
+pub(crate) static ZEROS: ZeroChunk = ZeroChunk([0; ZERO_CHUNK]);
 
 /// Name of a segment being created, before it is renamed to its segment
 /// name ([`Wal::create_segment`]). Not a segment name.
@@ -1329,7 +1336,7 @@ impl Wal {
         let mut at = 0;
         let mut r = Ok(());
         while at < SEGMENT_SIZE && r.is_ok() {
-            r = file.write_at(&ZEROS, at);
+            r = file.write_at(&ZEROS.0, at);
             at += ZERO_CHUNK as u64;
         }
         let r = r.and_then(|()| file.sync_data());
