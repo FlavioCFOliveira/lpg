@@ -93,7 +93,7 @@ fn value_variants(v: &Value, depth: u32, cov: &mut Coverage) {
 
 /// Every variant [`value_variants`] reports: the 19 runtime types and the
 /// edge cases of `values.rs`'s module documentation.
-const VALUE_VARIANTS: [&str; 35] = [
+const VALUE_VARIANTS: [&str; 34] = [
     "type NULL",
     "type BOOLEAN",
     "type INTEGER",
@@ -105,8 +105,7 @@ const VALUE_VARIANTS: [&str; 35] = [
     "type LOCAL DATETIME",
     "type ZONED TIME",
     "type ZONED DATETIME",
-    "type DURATION(YEAR TO MONTH)",
-    "type DURATION(DAY TO SECOND)",
+    "type DURATION",
     "type STRING",
     "type BYTES",
     "type PATH",
