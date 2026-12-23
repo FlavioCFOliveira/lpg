@@ -1300,6 +1300,7 @@ fn node_record(
         file: name.clone(),
         pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
+        space: String::new(),
         error: Box::new(e),
     };
     if let Some(why) = el.fault {
@@ -1344,6 +1345,7 @@ fn edge_record(
         file: name.clone(),
         pos: Pos::Ordinal(el.graph, el.ordinal),
         id: el.id.clone(),
+        space: String::new(),
         error: Box::new(e),
     };
     if let Some(why) = el.fault {

@@ -4061,7 +4061,7 @@ fn a_node_identifier_of_two_graphs_is_refused() {
         (graphs(&[n3, nameless]), 5, 2),
         // Twice in the earlier graph, valid or not.
         (graphs(&[&format!("{n3}{n3}"), n3]), 6, 2),
-        (graphs(&[&format!("{}{n3}", unread("3")), n3]), 6, 2),
+        (graphs(&[&format!("{}{n3}", unread("3")), n3]), 6, 3),
         // Beside the graph.
         (
             graphs(&[]).replacen("</graphml>", "<node id=\"1\"/></graphml>", 1),
@@ -4094,8 +4094,10 @@ fn a_node_identifier_of_two_graphs_is_refused() {
     }
 }
 
-/// Graphs of distinct identifiers are one graph after the import, and an
-/// identifier twice in one graph is an invalid record.
+/// Graphs of distinct identifiers are one graph after the import. An
+/// identifier twice in one graph is an invalid record, and is that of the
+/// first node, valid or not: the edges of an invalid one are invalid (rmp
+/// #466).
 #[test]
 fn graphs_of_distinct_node_identifiers_are_merged() {
     let more = format!(
@@ -4116,11 +4118,13 @@ fn graphs_of_distinct_node_identifiers_are_merged() {
         graphml("", &own),
         graphml("", &again),
     ] {
+        // Without the nodes `3`, their edge and the second graph's.
         let (nodes, record) = match text.contains("id=\"2\"") {
-            true => (3, 4),
-            false => (2, 2),
+            true => (2, 4),
+            false => (1, 2),
         };
-        let record = record + u64::from(!text.contains("none"));
+        let valid = u64::from(!text.contains("none"));
+        let record = record + valid;
         refused_at(Format::GraphMl, &text, "22N05", record);
         for mode in MODES {
             let (d, e) = crate::tx::tests::db();
@@ -4128,8 +4132,8 @@ fn graphs_of_distinct_node_identifiers_are_merged() {
             let mut req = write_input(&dir, Format::GraphMl, text.as_bytes(), mode);
             req.on_invalid = OnInvalid::Skip;
             let s = import(&e, &req).unwrap();
-            let edges = nodes - 1;
-            assert_eq!((s.nodes, s.edges, s.invalid), (nodes, edges, 1), "{text}");
+            let want = (nodes + valid, nodes - 1 + valid, 3 - 2 * valid);
+            assert_eq!((s.nodes, s.edges, s.invalid), want, "{text}");
             assert_eq!(report_lines(&dir, "r")[0]["record"], record, "{text}");
         }
     }
@@ -4168,5 +4172,448 @@ fn a_shared_identifier_is_found_within_the_cap() {
             let peak = e.accountant().peak();
             assert!(peak <= CAP, "{mode:?}: peak {peak}");
         }
+    }
+}
+
+// rmp #466: an identifier belongs to the first record that has it.
+
+/// A CSV import with skip of the node files `nodes` and the edge file
+/// `edges` in both modes: the nodes, edges and invalid records of each.
+fn csv_counts(nodes: &[&str], edges: &str, ids: IdType) -> [(u64, u64, u64); 2] {
+    MODES.map(|mode| {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let mut files = Vec::new();
+        for (i, text) in nodes.iter().enumerate() {
+            std::fs::write(dir.join(format!("n{i}")), text).unwrap();
+            files.push(InputFile::new(&format!("n{i}")));
+        }
+        std::fs::write(dir.join("e"), edges).unwrap();
+        let mut req =
+            ImportRequest::csv("/public/lpg", &dir, files, vec![InputFile::new("e")], "r");
+        req.mode = mode;
+        req.on_invalid = OnInvalid::Skip;
+        req.id_type = ids;
+        let s = import(&e, &req).unwrap();
+        assert_eq!(size(&e), (s.nodes, s.edges), "{nodes:?} {mode:?}");
+        (s.nodes, s.edges, s.invalid)
+    })
+}
+
+/// A later node does not take the identifier, and with it the edges, of an
+/// invalid CSV record, whatever is wrong with that record; it does take one
+/// that the record does not show or that another id space has.
+#[test]
+fn an_unreadable_csv_node_keeps_its_identifier() {
+    const E: &str = ":START_ID,:END_ID,:TYPE\n1,2,LIVES\n";
+    let paris = "id:ID,name\n1,paris\n";
+    let list = ":LABEL:lpg:LIST<STRING>";
+    for first in [
+        "id:ID,a:int\n1,x\n2,2\n",
+        "a:int,id:ID\nx,1\n2,2\n",
+        "id:ID,:LABEL\n1,A;;B\n2,A\n",
+        &format!("id:ID,{list}\n1,A\n2,['A']\n"),
+        &format!("{list},id:ID\nA,1\n['A'],2\n"),
+        "id:ID,a\n1,x,y\n2,b\n",
+        "id:ID,a\n1\n2,b\n",
+        "id:ID,a\n1,\"x\"y\n2,b\n",
+        "a,id:ID\n\"x\"y,1\nb,2\n",
+    ] {
+        let got = csv_counts(&[first, paris], E, IdType::String);
+        assert_eq!(got, [(1, 0, 3); 2], "{first}");
+    }
+    // As integers, two spellings are one identifier.
+    let text = "id:ID,a\n01,x,y\n2,b\n";
+    let got = csv_counts(&[text, paris], E, IdType::Integer);
+    assert_eq!(got, [(1, 0, 3); 2]);
+    let got = csv_counts(&[text, paris], E, IdType::String);
+    assert_eq!(got, [(2, 1, 1); 2]);
+    for first in ["id:ID,a\n\"1\"x,b\n2,b\n", "id:ID,a\n,x,y\n2,b\n"] {
+        let got = csv_counts(&[first, paris], E, IdType::String);
+        assert_eq!(got, [(2, 1, 1); 2], "{first}");
+    }
+    let spaces = ["id:ID(P),a:int\n1,x\n2,2\n", "id:ID(C),name\n1,paris\n"];
+    for (start, want) in [("P", (2, 0, 2)), ("C", (2, 1, 1))] {
+        let edges = format!(":START_ID({start}),:END_ID(P),:TYPE\n1,2,LIVES\n");
+        assert_eq!(csv_counts(&spaces, &edges, IdType::String), [want; 2]);
+    }
+}
+
+/// The same for a JSON line: only one that says once that it is a node, and
+/// once which, takes an identifier.
+#[test]
+fn an_unreadable_json_node_keeps_its_identifier() {
+    let rest = concat!(
+        "{\"type\":\"node\",\"id\":\"1\"}\n",
+        "{\"type\":\"node\",\"id\":\"2\"}\n",
+        "{\"type\":\"relationship\",\"label\":\"R\",",
+        "\"start\":{\"id\":\"1\"},\"end\":{\"id\":\"2\"}}\n"
+    );
+    let wide = "123456789012345678901234567890";
+    for (first, takes) in [
+        (r#"{"type":"node","id":"1","labels":"A"}"#.to_owned(), true),
+        (r#"{"type":"node","id":1,"labels":[""]}"#.into(), true),
+        (r#"{"type":"node","id":"1","name":"x"}"#.into(), true),
+        (
+            r#"{"type":"node","id":"1","labels":[],"labels":[]}"#.into(),
+            true,
+        ),
+        (
+            r#"{"properties":{"id":"2","id":"3","type":"x"},"\u0069d" : "\u0031", "type" :"node"}"#
+                .into(),
+            true,
+        ),
+        (
+            format!(r#"{{"type":"node","properties":{{"a":[{wide},"],}}"]}},"id":"1"}}"#),
+            true,
+        ),
+        (r#"{"type":"node","id":"1","id":"1"}"#.into(), false),
+        (r#"{"type":"node","type":"node","id":"1"}"#.into(), false),
+        (
+            r#"{"type":"relationship","id":"1","id2":1,"id2":1}"#.into(),
+            false,
+        ),
+        (r#"{"id":"1","labels":[]}"#.into(), false),
+        (r#"{"type":"node","id":["1"]}"#.into(), false),
+        (format!(r#"{{"type":"node","id":{wide}}}"#), false),
+        (r#"{"type":"node","id":"1","#.into(), false),
+    ] {
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            let text = format!("{first}\n{rest}");
+            let mut req = write_input(&dir, Format::JsonLines, text.as_bytes(), mode);
+            req.on_invalid = OnInvalid::Skip;
+            let s = import(&e, &req).unwrap();
+            let want = if takes { (1, 0, 3) } else { (2, 1, 1) };
+            assert_eq!((s.nodes, s.edges, s.invalid), want, "{first} {mode:?}");
+        }
+    }
+}
+
+/// How a drawn node record is written: valid, invalid with an identifier
+/// that can be read, or invalid without one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drawn {
+    Valid,
+    Bad(usize),
+    NoId,
+}
+
+/// A drawn node: its `uid`, its file, graph and id space, its identifier,
+/// and the value of the unique property `u`.
+#[derive(Debug, Clone)]
+struct DrawnNode {
+    uid: i64,
+    part: usize,
+    id: Option<u64>,
+    how: Drawn,
+    u: Option<u64>,
+}
+
+/// A drawn edge: its ends as (part, identifier), and whether it is valid
+/// but for them.
+#[derive(Debug, Clone)]
+struct DrawnEdge {
+    eid: i64,
+    ends: [(usize, u64); 2],
+    valid: bool,
+}
+
+/// What TS-26 says of the drawn records, with skip: the `uid`s of the nodes
+/// stored, the edges stored by `eid` and the `uid`s of their ends, and the
+/// number of invalid records; `None` if two graphs share an identifier.
+/// `space` gives the id space of a part.
+type Stored466 = (Vec<i64>, Vec<(i64, i64, i64)>, u64);
+fn expected(
+    nodes: &[DrawnNode],
+    edges: &[DrawnEdge],
+    space: impl Fn(usize) -> usize,
+    shared: bool,
+) -> Option<Stored466> {
+    let mut owners = std::collections::HashMap::new();
+    let mut taken = std::collections::HashSet::new();
+    let (mut stored, mut linked, mut invalid) = (Vec::new(), Vec::new(), 0);
+    for n in nodes {
+        let key =
+            n.id.filter(|_| n.how != Drawn::NoId)
+                .map(|i| (space(n.part), i));
+        if let Some((part, _)) = key.and_then(|k| owners.get(&k)) {
+            if shared && *part != n.part {
+                return None;
+            }
+            invalid += 1;
+            continue;
+        }
+        let ok = n.how == Drawn::Valid && n.u.is_none_or(|u| taken.insert(u));
+        if ok {
+            stored.push(n.uid);
+        } else {
+            invalid += 1;
+        }
+        if let Some(k) = key {
+            owners.insert(k, (n.part, ok.then_some(n.uid)));
+        }
+    }
+    for e in edges {
+        let [a, b] = e
+            .ends
+            .map(|(part, id)| owners.get(&(space(part), id)).and_then(|o| o.1));
+        match (a, b) {
+            (Some(a), Some(b)) if e.valid => linked.push((e.eid, a, b)),
+            _ => invalid += 1,
+        }
+    }
+    stored.sort_unstable();
+    linked.sort_unstable();
+    Some((stored, linked, invalid))
+}
+
+/// The drawn records as node files `n0` to `n2` and an edge file for each
+/// pair of them, in the id spaces `spaces`.
+fn drawn_csv(
+    dir: &Path,
+    nodes: &[DrawnNode],
+    edges: &[DrawnEdge],
+    spaces: [&str; 3],
+    ids: IdType,
+) -> ImportRequest {
+    // Two spellings of one integer.
+    let id = |i: u64, n: i64| match ids {
+        IdType::Integer if n % 2 == 0 => format!("0{i}"),
+        _ => i.to_string(),
+    };
+    let of = |s: &str| match s {
+        "" => String::new(),
+        s => format!("({s})"),
+    };
+    let (mut node_files, mut edge_files) = (Vec::new(), Vec::new());
+    for part in 0..3 {
+        // The identifier before the other columns, or between them.
+        let first = part != 1;
+        let mut text = match first {
+            true => format!(":ID{},:LABEL,uid:int,u:int,s\n", of(spaces[part])),
+            false => format!(":LABEL,uid:int,:ID{},u:int,s\n", of(spaces[part])),
+        };
+        for n in nodes.iter().filter(|n| n.part == part) {
+            let mut key = n.id.map_or(String::new(), |i| id(i, n.uid));
+            let (mut labels, mut u) = ("U", n.u.map_or(String::new(), |u| u.to_string()));
+            let mut s = "s";
+            match n.how {
+                Drawn::Valid => {}
+                Drawn::Bad(0) => labels = "A;;B",
+                Drawn::Bad(1) => u = "x".into(),
+                Drawn::Bad(2) => s = "s,more",
+                Drawn::Bad(_) => s = "\"s\"t",
+                Drawn::NoId => key = format!("\"{key}\"t"),
+            }
+            text.push_str(&match first {
+                true => format!("{key},{labels},{},{u},{s}\n", n.uid),
+                false => format!("{labels},{},{key},{u},{s}\n", n.uid),
+            });
+        }
+        std::fs::write(dir.join(format!("n{part}")), text).unwrap();
+        node_files.push(InputFile::new(&format!("n{part}")));
+        for to in 0..3 {
+            let name = format!("e{part}{to}");
+            let (from, end) = (of(spaces[part]), of(spaces[to]));
+            let mut text = format!(":START_ID{from},:END_ID{end},:TYPE,eid:int\n");
+            for e in edges {
+                if [e.ends[0].0, e.ends[1].0] == [part, to] {
+                    let [a, b] = [0, 1].map(|i| id(e.ends[i].1, e.eid + i as i64));
+                    let more = if e.valid { "" } else { ",more" };
+                    text.push_str(&format!("{a},{b},R,{}{more}\n", e.eid));
+                }
+            }
+            std::fs::write(dir.join(&name), text).unwrap();
+            edge_files.push(InputFile::new(&name));
+        }
+    }
+    let mut req = ImportRequest::csv("", dir, node_files, edge_files, "");
+    req.id_type = ids;
+    req
+}
+
+/// The drawn records as JSON lines, the edges among the nodes.
+fn drawn_json(nodes: &[DrawnNode], edges: &[DrawnEdge]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for n in nodes {
+        let id = n.id.map_or(String::new(), |i| format!(",\"id\":\"{i}\""));
+        let u = n.u.map_or(String::new(), |u| format!(",\"u\":{u}"));
+        let (label, more, props) = match n.how {
+            Drawn::Valid => ("U", "", ""),
+            Drawn::Bad(0) => ("", "", ""),
+            Drawn::Bad(1) => ("U", ",\"more\":1", ""),
+            Drawn::Bad(2) => ("U", "", ",\"a\":1,\"a\":1"),
+            Drawn::Bad(_) => ("U", "", ",\"a\":99999999999999999999"),
+            Drawn::NoId => ("U", ",\"id\":\"1\",\"id\":\"1\"", ""),
+        };
+        lines.push(format!(
+            "{{\"type\":\"node\"{id},\"labels\":[\"{label}\"],\
+             \"properties\":{{\"uid\":{}{u}{props}}}{more}}}\n",
+            n.uid
+        ));
+    }
+    for (i, e) in edges.iter().enumerate() {
+        let [a, b] = [e.ends[0].1, e.ends[1].1];
+        // The identifier of an invalid edge is not that of a node.
+        let more = if e.valid {
+            ""
+        } else {
+            ",\"more\":1,\"more\":1"
+        };
+        let line = format!(
+            "{{\"type\":\"relationship\",\"id\":\"{b}\",\"label\":\"R\",\
+             \"start\":{{\"id\":\"{a}\"}},\"end\":{{\"id\":\"{b}\"}},\
+             \"properties\":{{\"eid\":{}}}{more}}}\n",
+            e.eid
+        );
+        lines.insert((i * 7) % (lines.len() + 1), line);
+    }
+    lines.concat()
+}
+
+/// The drawn records as a GraphML document with a graph for each part.
+fn drawn_graphml(nodes: &[DrawnNode], edges: &[DrawnEdge]) -> String {
+    let mut text = String::from(
+        "<graphml><key id=\"uid\" for=\"node\" attr.name=\"uid\" attr.type=\"long\"/>\
+         <key id=\"u\" for=\"node\" attr.name=\"u\" attr.type=\"long\"/>\
+         <key id=\"eid\" for=\"edge\" attr.name=\"eid\" attr.type=\"long\"/>\
+         <key id=\"label\" for=\"edge\" attr.name=\"label\"/>",
+    );
+    for part in 0..3 {
+        text.push_str("<graph>");
+        for e in edges.iter().filter(|e| e.ends[0].0 == part) {
+            let more = if e.valid { "" } else { " directed=\"false\"" };
+            text.push_str(&format!(
+                "<edge source=\"{}\" target=\"{}\"{more}><data key=\"label\">R</data>\
+                 <data key=\"eid\">{}</data></edge>",
+                e.ends[0].1, e.ends[1].1, e.eid
+            ));
+        }
+        for n in nodes.iter().filter(|n| n.part == part) {
+            // A GraphML node of an unreadable identifier has none.
+            let id = n.id.filter(|_| n.how != Drawn::NoId);
+            let id = id.map_or(String::new(), |i| format!(" id=\"{i}\""));
+            let u =
+                n.u.map_or(String::new(), |u| format!("<data key=\"u\">{u}</data>"));
+            let (label, more) = match n.how {
+                Drawn::Valid => (":U", ""),
+                Drawn::Bad(0) => (":A::B", ""),
+                Drawn::Bad(1) => (":U", "<data key=\"uid\">1</data>"),
+                Drawn::Bad(_) | Drawn::NoId => (":U", "<data key=\"none\">1</data>"),
+            };
+            text.push_str(&format!(
+                "<node{id} labels=\"{label}\"><data key=\"uid\">{}</data>{u}{more}</node>",
+                n.uid
+            ));
+        }
+        text.push_str("</graph>");
+    }
+    text + "</graphml>"
+}
+
+lpg_test! {
+    /// rmp #466: both import modes store the same nodes and edges of drawn
+    /// inputs and report as many invalid records, those that TS-26 states:
+    /// identifiers repeated in one file or graph and in several, in one id
+    /// space and in several, by valid and by invalid records.
+    fn both_modes_skip_the_same_drawn_records(ctx) {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let label = e.token(TokenKind::Label, "U").unwrap();
+        let key = e.token(TokenKind::PropertyKey, "u").unwrap();
+        let (mut refused, mut stored) = (0, 0);
+        for round in 0..60 {
+            let rng = ctx.rng();
+            let format = TEXT_FORMATS[round % 3];
+            let count = rng.random_range(1..30);
+            // Few identifiers repeat often; many seldom.
+            let pool = rng.random_range(2..40u64);
+            let apart = rng.random_bool(0.7);
+            let mut nodes: Vec<DrawnNode> = (0..count)
+                .map(|uid| {
+                    let part = rng.random_range(0..3usize);
+                    // Most GraphML documents have distinct identifiers in
+                    // their graphs: the others are refused.
+                    let base = if apart { 100 * part as u64 } else { 0 };
+                    let some = rng.random_bool(0.95);
+                    DrawnNode {
+                        uid,
+                        part,
+                        id: some.then(|| base + rng.random_range(1..pool)),
+                        how: match rng.random_range(0..10) {
+                            0..=6 => Drawn::Valid,
+                            7 | 8 => Drawn::Bad(rng.random_range(0..4)),
+                            _ => Drawn::NoId,
+                        },
+                        u: rng.random_bool(0.4).then(|| rng.random_range(0..20)),
+                    }
+                })
+                .collect();
+            nodes.sort_by_key(|n| n.part);
+            let edges: Vec<DrawnEdge> = (0..40)
+                .map(|eid| DrawnEdge {
+                    eid,
+                    ends: [0, 1].map(|_| {
+                        let part = rng.random_range(0..3usize);
+                        let base = if apart { 100 * part as u64 } else { 0 };
+                        (part, base + rng.random_range(1..=pool))
+                    }),
+                    valid: rng.random_bool(0.9),
+                })
+                .collect();
+            let spaces = pick(rng, &[["", "", ""], ["P", "C", "P"], ["", "P", "C"]]);
+            let ids = pick(rng, &[IdType::String, IdType::Integer]);
+            let place = |part: usize| match format {
+                Format::Csv => spaces.iter().position(|s| *s == spaces[part]).unwrap(),
+                _ => 0,
+            };
+            let want = expected(&nodes, &edges, place, format == Format::GraphMl);
+            match &want {
+                None => refused += 1,
+                Some(w) => stored += w.1.len(),
+            }
+            for (i, mode) in MODES.into_iter().enumerate() {
+                let name = format!("g{round}m{i}");
+                let g = new_graph(&e, &name);
+                e.create_constraint(g, SchemaKind::Unique, Entity::Node, label, &[key])
+                    .unwrap();
+                let mut req = match format {
+                    Format::Csv => drawn_csv(&dir, &nodes, &edges, spaces, ids),
+                    Format::GraphMl => {
+                        let text = drawn_graphml(&nodes, &edges);
+                        write_input(&dir, format, text.as_bytes(), mode)
+                    }
+                    f => write_input(&dir, f, drawn_json(&nodes, &edges).as_bytes(), mode),
+                };
+                req.target = ImportTarget::Graph(format!("/public/{name}"));
+                req.report = format!("{name}.report");
+                req.mode = mode;
+                req.on_invalid = OnInvalid::Skip;
+                let what = format!(
+                    "round {round} of seed {} {format:?} {mode:?} {spaces:?} {ids:?}\n{nodes:?}\n{edges:?}",
+                    ctx.seed_text()
+                );
+                let got = import(&e, &req);
+                let c = content(&e, g);
+                let Some((want_nodes, want_edges, invalid)) = &want else {
+                    let err = got.expect_err(&what).to_string();
+                    assert!(err.contains("another graph"), "{err}: {what}");
+                    assert!(c.nodes.is_empty(), "{what}");
+                    continue;
+                };
+                let s = got.unwrap_or_else(|err| panic!("{err}: {what}"));
+                let c_nodes: Vec<i64> = c.nodes.iter().map(|n| n.0).collect();
+                let c_edges: Vec<(i64, i64, i64)> =
+                    c.edges.iter().map(|e| (e.0, e.1, e.2)).collect();
+                assert_eq!((&c_nodes, &c_edges), (want_nodes, want_edges), "{what}");
+                assert_eq!(s.invalid, *invalid, "{what}");
+                let lines = report_lines(&dir, &format!("{name}.report"));
+                assert_eq!(lines.len() as u64, *invalid, "{what}");
+            }
+        }
+        // The rounds held both outcomes, and edges.
+        assert!(refused > 0 && stored > 0, "{refused} refused, {stored} edges");
     }
 }

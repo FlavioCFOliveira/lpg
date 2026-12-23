@@ -52,7 +52,6 @@ use super::model::{
 };
 use super::{ExportSummary, ImportRequest, InputFile, invalid_argument, invalid_input};
 use crate::error::Error;
-use crate::gqlstatus::codes;
 use crate::storage::Storage;
 use crate::storage::engine::Engine;
 use crate::storage::graph::Graph;
@@ -741,7 +740,7 @@ pub(crate) fn read_file(
     let head = chunks.next()?;
     let fields = header(head.as_ref().map_or(&[], |c| &c.bytes), name, delimiter)?;
     while let Some(c) = chunks.next()? {
-        c.each(name, delimiter, fields.len(), |line, item| {
+        c.each(name, delimiter, &fields, |line, item| {
             f(&fields, line, item)
         })?;
     }
@@ -765,7 +764,7 @@ fn header(text: &[u8], name: &str, delimiter: u8) -> Result<Vec<Field_>, Error> 
         .next(usize::MAX)
         .ok_or_else(|| file_error(name, 1, "a file without a header"))?;
     let bad = |why: &str| file_error(name, line, &format!("in the header, {why}"));
-    item.map_err(bad)?
+    item.map_err(|(_, why)| bad(why))?
         .into_iter()
         .map(|raw| parse_field(&raw.unwrap_or_default()).map(Field_))
         .collect::<Result<_, _>>()
@@ -774,6 +773,10 @@ fn header(text: &[u8], name: &str, delimiter: u8) -> Result<Vec<Field_>, Error> 
 
 /// Why a record with an opening quote and no closing one is invalid.
 const UNCLOSED: &str = "a quote that is not closed";
+
+/// The fields of a record; for an invalid one, those that could be read, and
+/// why it is invalid.
+type RecordResult = Result<Values, (Values, &'static str)>;
 
 /// The records of CSV text that starts between two records: fields
 /// separated by the delimiter, records by `\n`, `\r` or `\r\n`, and quotes
@@ -803,9 +806,9 @@ impl<'b> Records<'b> {
         }
     }
 
-    /// The next record: its line, and its fields or why it is invalid.
+    /// The next record: its line and its fields, each at its place.
     /// `width` is the number of fields it must have, `usize::MAX` for any.
-    fn next(&mut self, width: usize) -> Option<(u64, Result<Values, &'static str>)> {
+    fn next(&mut self, width: usize) -> Option<(u64, RecordResult)> {
         // An empty line is no record.
         while let Some(b @ (b'\n' | b'\r')) = self.text.get(self.at) {
             self.lines += u64::from(*b == b'\n');
@@ -823,10 +826,12 @@ impl<'b> Records<'b> {
             count += 1;
             // More fields than the header has take no memory.
             if count <= width {
-                match String::from_utf8(text) {
-                    Ok(t) => values.push((quoted || !t.is_empty()).then_some(t)),
-                    Err(_) => utf8 = false,
-                }
+                let text = String::from_utf8(text);
+                utf8 &= text.is_ok();
+                values.push(
+                    text.ok()
+                        .filter(|t| why.is_none() && (quoted || !t.is_empty())),
+                );
             }
             let end = self.text.get(self.at).copied();
             self.at += usize::from(end.is_some());
@@ -843,7 +848,13 @@ impl<'b> Records<'b> {
             None if !utf8 => Some("a CSV record that is not UTF-8"),
             None => None,
         };
-        Some((line, fault.map_or(Ok(values), Err)))
+        Some((
+            line,
+            match fault {
+                None => Ok(values),
+                Some(why) => Err((values, why)),
+            },
+        ))
     }
 
     /// The text of the field at `at`, whether it is quoted, and what is
@@ -1018,7 +1029,7 @@ struct Chunk<'p> {
 
 impl Chunk<'_> {
     /// Hands each record of the chunk, of file `name`, to `f`: its line, and
-    /// its fields or an invalid record. A record has `width` fields.
+    /// its fields or an invalid record. A record has the fields `fields`.
     ///
     /// # Errors
     ///
@@ -1029,14 +1040,20 @@ impl Chunk<'_> {
         &self,
         name: &Arc<str>,
         delimiter: u8,
-        width: usize,
+        fields: &[Field_],
         mut f: impl FnMut(u64, Result<Values, Invalid>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut records = Records::new(&self.bytes, self.lines_before, delimiter);
-        while let Some((line, item)) = records.next(width) {
-            let item = item.map_err(|why| {
-                let reason = format!("input failed validation: {why}");
-                Invalid::new(name, Pos::Line(line), None, codes::C22N05, &reason)
+        while let Some((line, item)) = records.next(fields.len()) {
+            let item = item.map_err(|(values, why)| {
+                let (space, id) = id_field(fields, &values);
+                Invalid {
+                    file: name.clone(),
+                    pos: Pos::Line(line),
+                    id: id.cloned(),
+                    space: space.to_owned(),
+                    error: Box::new(invalid_input(why)),
+                }
             });
             f(line, item)?;
             if records.unclosed {
@@ -1286,7 +1303,6 @@ fn read_parallel<T: Send>(
     let extra = per_record(&fields) + RECORD_OVERHEAD + FIELD_OVERHEAD * fields.len() as u64;
     kept.need(held + extra)?;
     chunks.separators = Separators::of(&fields, array);
-    let width = fields.len();
     let fields = &fields;
     let mut checked = false;
     let chunk_charge = 2 * BATCH_BYTES as u64 + extra * BATCH_RECORDS as u64;
@@ -1308,7 +1324,7 @@ fn read_parallel<T: Send>(
         // One worker, or a cap that holds no window of chunks: the chunks
         // are read on this thread, one at a time.
         while let Some(c) = chunks.next()? {
-            c.each(name, delimiter, width, |line, item| {
+            c.each(name, delimiter, fields, |line, item| {
                 if !checked {
                     check(fields)?;
                     checked = true;
@@ -1342,7 +1358,7 @@ fn read_parallel<T: Send>(
             || rx.recv().ok().transpose(),
             |c: Chunk<'_>| {
                 let mut items: Vec<Result<T, Option<Invalid>>> = Vec::new();
-                let end = c.each(name, delimiter, width, |line, item| {
+                let end = c.each(name, delimiter, fields, |line, item| {
                     let item = item.and_then(|values| convert(fields, line, values));
                     items.push(item.map_err(Some));
                     Ok(())
@@ -1472,6 +1488,22 @@ fn id_value(v: &str, ids: super::IdType) -> Result<(String, Value), Error> {
     }
 }
 
+/// The id space and the text of the `:ID` field of a record with `values`
+/// under header `fields`; no text for a file without the field, or for a
+/// record whose field is absent or could not be read.
+fn id_field<'f, 'v>(
+    fields: &'f [Field_],
+    values: &'v [Option<String>],
+) -> (&'f str, Option<&'v String>) {
+    let at = fields.iter().zip(0..).find_map(|(f, i)| match &f.0 {
+        Field::Id(space, _) => Some((space, i)),
+        _ => None,
+    });
+    at.map_or(("", None), |(space, i): (_, usize)| {
+        (space, values.get(i).and_then(Option::as_ref))
+    })
+}
+
 /// The node record of `values` on `line` of file `file`. A named `:ID`
 /// column is also stored as a property of its name, typed by `id_type`
 /// (FR-IMP-005, TS-26 Named ID column; Neo4j's import tool stores named
@@ -1484,42 +1516,37 @@ pub(crate) fn node_record(
     values: &[Option<String>],
     o: Opts,
 ) -> Result<NodeIn, Invalid> {
-    let mut id = None;
-    let mut space = String::new();
     let mut labels = file.labels.clone();
     let mut named = None;
-    let invalid = |id: Option<String>, e: Error| Invalid {
+    let (space, written) = id_field(fields, values);
+    // No integer is written as an empty text.
+    let strings = o.ids == super::IdType::String;
+    let written = written.filter(|v| strings || !v.is_empty());
+    let invalid = |e: Error| Invalid {
         file: name.clone(),
         pos: Pos::Line(line),
-        id,
+        id: written.cloned(),
+        space: space.to_owned(),
         error: Box::new(e),
     };
+    let read = written.map(|v| id_value(v, o.ids)).transpose();
+    let (id, mut value) = read.map_err(invalid)?.unzip();
     for (f, v) in fields.iter().zip(values) {
         let text = v.as_deref().unwrap_or_default();
         match &f.0 {
-            Field::Id(s, prop) => {
-                space.clone_from(s);
-                // No integer is written as an empty text.
-                let strings = o.ids == super::IdType::String;
-                if let Some(v) = v.as_ref().filter(|v| strings || !v.is_empty()) {
-                    let (key, value) =
-                        id_value(v, o.ids).map_err(|e| invalid(Some(v.clone()), e))?;
-                    id = Some(key);
-                    if !prop.is_empty() {
-                        named = Some((prop.clone(), value));
-                    }
-                }
+            Field::Id(_, prop) if !prop.is_empty() => {
+                named = value.take().map(|v| (prop.clone(), v));
             }
             Field::Label(false) if !text.is_empty() => {
                 labels.extend(text.split(o.array).map(str::to_owned));
             }
             Field::Label(true) if !text.is_empty() => {
-                labels.extend(super::export::parse_labels(text).map_err(|e| invalid(None, e))?);
+                labels.extend(super::export::parse_labels(text).map_err(invalid)?);
             }
             _ => {}
         }
     }
-    let mut props = props(fields, values, o.array).map_err(|e| invalid(id.clone(), e))?;
+    let mut props = props(fields, values, o.array).map_err(invalid)?;
     if let Some(p) = named {
         props.push(p);
     }
@@ -1527,7 +1554,7 @@ pub(crate) fn node_record(
         file: name.clone(),
         pos: Pos::Line(line),
         id,
-        space,
+        space: space.to_owned(),
         labels,
         props,
     })
@@ -1546,6 +1573,7 @@ pub(crate) fn edge_record(
         file: name.clone(),
         pos: Pos::Line(line),
         id: None,
+        space: String::new(),
         error: Box::new(e),
     };
     // An absent identifier is not that of the node whose identifier is "".
@@ -1617,7 +1645,16 @@ impl Source for Input<'_> {
                 |fields| check_header(fields, false),
                 |fields| copied_names(fields, file),
                 |fields, line, values| node_record(file, &name, fields, line, &values, adelim),
-                f,
+                &mut |item| {
+                    f(item.map_err(|mut inv| {
+                        // As the identifiers of the valid records are.
+                        let read = inv.id.as_deref().map(|v| id_value(v, self.ids));
+                        if let Some(Ok((id, _))) = read {
+                            inv.id = Some(id);
+                        }
+                        inv
+                    }))
+                },
             )?;
         }
         Ok(())
@@ -1714,7 +1751,7 @@ pub(crate) fn read_whole_for_tests(
         lines_before: records.lines,
         _held: RecordMemory::new(None),
     };
-    rest.each(&name, b',', fields.len(), |line, item| {
+    rest.each(&name, b',', &fields, |line, item| {
         let (l, v) = test_item(item.map(|v| (line, v)).as_ref().map_err(Clone::clone));
         out(l, v);
         Ok(())

@@ -456,25 +456,86 @@ pub(crate) fn each_line(
         if long && let Ok(j) = &parsed {
             mem.need(memory + tagged_memory(j))?;
         }
-        let invalid = |e: Error| {
+        let invalid = |id: Option<String>, e: Error| {
             Err(Invalid {
                 file: name.clone(),
                 pos: Pos::Line(n),
-                id: None,
+                id,
+                space: String::new(),
                 error: Box::new(e),
             })
         };
         let shape = parsed.as_ref().map_or((0, false), shape_of);
         let item = match parsed {
-            Ok(Json::Object(_)) if shape.0 != fields => invalid(super::invalid_input(
-                "a line with a JSON object that holds one key twice",
-            )),
-            Ok(Json::Object(_)) if shape.1 && wide_integer(text) => invalid(wide()),
+            Ok(Json::Object(_)) if shape.0 != fields => invalid(
+                node_id(text),
+                super::invalid_input("a line with a JSON object that holds one key twice"),
+            ),
+            Ok(Json::Object(_)) if shape.1 && wide_integer(text) => invalid(node_id(text), wide()),
             Ok(Json::Object(m)) => Ok(m),
-            _ => invalid(super::invalid_input("a line that is not a JSON object")),
+            _ => invalid(
+                None,
+                super::invalid_input("a line that is not a JSON object"),
+            ),
         };
         f(n, item)?;
     }
+}
+
+/// The text of the value of `key` in the JSON object `text`, if the object
+/// itself holds the key exactly once. `None` for a text that is no object.
+fn only<'t>(text: &'t [u8], key: &str) -> Option<&'t [u8]> {
+    let (mut depth, mut at) = (0u32, 0);
+    // Where the value of the key starts, and the value once it has ended.
+    let (mut start, mut found) = (None, None);
+    while let Some(&b) = text.get(at) {
+        match b {
+            b'"' => {
+                let from = at;
+                at += 1;
+                while text.get(at).is_some_and(|b| *b != b'"') {
+                    at += if text[at] == b'\\' { 2 } else { 1 };
+                }
+                let rest = text.get(at + 1..)?;
+                let space = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
+                if depth == 1
+                    && rest.get(space) == Some(&b':')
+                    && serde_json::from_slice::<String>(&text[from..=at]).is_ok_and(|k| k == key)
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    at += space + 1;
+                    start = Some(at + 1);
+                }
+            }
+            b'{' | b'[' => depth += 1,
+            b',' | b'}' | b']' => {
+                if depth == 1
+                    && let Some(from) = start.take()
+                {
+                    found = Some(&text[from..at]);
+                }
+                depth = depth.saturating_sub(u32::from(b != b','));
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// The identifier of the node on the line `text`, a JSON object that is an
+/// invalid record: none if it does not say once that it is a node and once
+/// which, or if the identifier is an integer that serde_json
+/// rounds.
+fn node_id(text: &[u8]) -> Option<String> {
+    let ty = only(text, "type")?;
+    let id = only(text, "id").filter(|t| !wide_integer(t))?;
+    if serde_json::from_slice::<Json>(ty).ok()? != "node" {
+        return None;
+    }
+    id_of(serde_json::from_slice(id).ok().as_ref())
 }
 
 /// The identifier of a JSON `id` field: a string, or a number written as
@@ -520,6 +581,7 @@ pub(crate) fn node_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         file: name.clone(),
         pos: Pos::Line(n),
         id: id.clone(),
+        space: String::new(),
         error: Box::new(e),
     };
     check_keys(m, &["type", "id", "labels", "properties"]).map_err(bad)?;
@@ -555,6 +617,7 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         file: name.clone(),
         pos: Pos::Line(n),
         id: id.clone(),
+        space: String::new(),
         error: Box::new(e),
     };
     let keys = ["type", "id", "label", "properties", "start", "end"];

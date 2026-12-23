@@ -387,6 +387,7 @@ impl<'e> Load<'e, '_, '_> {
             file: self.files[m.file as usize].clone(),
             pos: m.pos,
             id: m.id.clone(),
+            space: String::new(),
             error: Box::new(e),
         };
         self.invalid_at(m.ord, inv)
@@ -402,6 +403,7 @@ impl<'e> Load<'e, '_, '_> {
                 file: self.files[m.file as usize].clone(),
                 pos: m.pos,
                 id: m.id.clone(),
+                space: String::new(),
                 error: Box::new(super::invalid_input(SHARED_ID)),
             };
             self.first = Some((m.ord, inv));
@@ -622,14 +624,13 @@ pub(crate) fn load(
     // PERF: the key and value buffers are reused across records (rmp
     // #216: an allocation and a free per record on the loading thread).
     let (mut key, mut v) = (Vec::new(), Vec::new());
-    // An invalid record of a document of several graphs goes to the sort
-    // too, without its labels and properties: its identifier may be that of
-    // a node of another graph.
-    let refused = |by_id: &mut Sorter, m: &Meta| -> Result<(), Error> {
-        let (Some(_), Some(id)) = (m.pos.graph(), &m.id) else {
+    // An invalid record goes to the sort too, without its labels and
+    // properties: its identifier is taken (rmp #466).
+    let refused = |by_id: &mut Sorter, m: &Meta, space: &str| -> Result<(), Error> {
+        let Some(id) = &m.id else {
             return Ok(());
         };
-        let mut key = id_key("", id);
+        let mut key = id_key(space, id);
         key.extend_from_slice(&m.ord.to_be_bytes());
         if key.len() <= MAX_KEY {
             let mut v = Vec::new();
@@ -649,7 +650,7 @@ pub(crate) fn load(
                     pos: inv.pos,
                     id: inv.id.clone(),
                 };
-                refused(&mut by_id, &m)?;
+                refused(&mut by_id, &m, &inv.space)?;
                 return l.invalid_at(ordinal, inv);
             }
         };
@@ -663,7 +664,7 @@ pub(crate) fn load(
             Ok(r) => r,
             Err((e, true)) => return Err(e),
             Err((e, false)) => {
-                refused(&mut by_id, &m)?;
+                refused(&mut by_id, &m, &n.space)?;
                 return l.invalid(&m, e);
             }
         };
@@ -682,7 +683,7 @@ pub(crate) fn load(
         v.clear();
         put_meta(&mut v, &m);
         if record::encode(&r.tokens, &r.props, &mut v).is_err() {
-            refused(&mut by_id, &m)?;
+            refused(&mut by_id, &m, &n.space)?;
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_id.push(&key, &v)?;
@@ -707,9 +708,8 @@ pub(crate) fn load(
     };
     {
         let mut sorted = l.records(by_id.finish()?);
-        // The last identifier: the graph of its first record, and whether a
-        // record that was read has it.
-        let mut last: Option<(Vec<u8>, Option<u64>, bool)> = None;
+        // The last identifier, and the graph of its first record.
+        let mut last: Option<(Vec<u8>, Option<u64>)> = None;
         let mut end = Vec::new();
         while let Some((k, v)) = sorted.next_record()? {
             let ident = &k[..k.len() - 8];
@@ -720,22 +720,22 @@ pub(crate) fn load(
             // A record that was read has at least its two counts; one
             // without them is reported already.
             let read = !rec.is_empty();
-            match &mut last {
-                Some((id, graph, taken)) if has_id && id.as_slice() == ident => {
+            if has_id {
+                if let Some((id, graph)) = &last
+                    && id.as_slice() == ident
+                {
                     if *graph != m.pos.graph() {
                         l.shared(&m);
-                        continue;
-                    }
-                    if read && *taken {
+                    } else if read {
                         l.invalid(&m, super::invalid_input(DUPLICATE_ID))?;
-                        continue;
                     }
-                    *taken |= read;
+                    continue;
                 }
-                _ if has_id => last = Some((ident.to_vec(), m.pos.graph(), read)),
-                _ => {}
+                last = Some((ident.to_vec(), m.pos.graph()));
             }
             if !read {
+                starts.push(ident, &u64::MAX.to_be_bytes())?;
+                ends.push(ident, &u64::MAX.to_be_bytes())?;
                 continue;
             }
             let (labels, props) = record::decode(rec).expect("encoded above");
@@ -1189,8 +1189,8 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<End>) -> Result<Op
 
 /// The node of input identifier key `ident` in the sorted identifier map
 /// `map`, merged in order: `cur` holds the map record read last. The map
-/// holds one record per identifier (the node, or `u64::MAX` for a node
-/// that failed a per-record check); the identifiers asked come in
+/// holds one record per identifier (the node, or `u64::MAX` for an invalid
+/// record); the identifiers asked come in
 /// ascending order.
 fn lookup(
     map: &mut Records,
