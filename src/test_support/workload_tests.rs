@@ -340,6 +340,70 @@ lpg_test! {
     }
 }
 
+/// rmp #396: the histories Elle has no verdict on are left out of a batch,
+/// and those with a dependency, or with a value of an aborted transaction,
+/// are not. Elle was asked about each of these but the last two.
+#[test]
+fn only_a_history_without_dependencies_is_left_out_of_an_elle_batch() {
+    use crate::test_support::history::{Event, History, Op};
+    let append = |key, value| Op::Append { key, value };
+    let read = |key, seen: &[i64]| Op::ReadList {
+        key,
+        result: Some(seen.to_vec()),
+    };
+    let get = |key, seen| Op::Read {
+        key,
+        result: Some(seen),
+    };
+    let set = |key, value| Op::Write { key, value };
+    let (ok, fail) = (Event::Ok, Event::Fail);
+    for (txs, tells) in [
+        // Only writers that rolled back; a write that no one reads.
+        (
+            vec![(fail, vec![append(0, 1)]), (ok, vec![read(0, &[])])],
+            false,
+        ),
+        (
+            vec![(ok, vec![append(0, 1)]), (ok, vec![read(1, &[])])],
+            false,
+        ),
+        (
+            vec![(fail, vec![set(0, 1)]), (ok, vec![get(0, None)])],
+            false,
+        ),
+        (vec![(ok, vec![set(0, 1)]), (ok, vec![get(1, None)])], false),
+        // A dependency.
+        (
+            vec![(ok, vec![read(0, &[])]), (ok, vec![append(0, 1)])],
+            true,
+        ),
+        (
+            vec![(ok, vec![append(0, 1)]), (ok, vec![read(0, &[1])])],
+            true,
+        ),
+        (vec![(ok, vec![get(0, None)]), (ok, vec![set(0, 1)])], true),
+        // A value of an aborted transaction (G1a).
+        (
+            vec![(fail, vec![append(0, 1)]), (ok, vec![read(0, &[1])])],
+            true,
+        ),
+        (
+            vec![(fail, vec![set(0, 1)]), (ok, vec![get(0, Some(1))])],
+            true,
+        ),
+        // A transaction that sees its own write only.
+        (vec![(ok, vec![append(0, 1), read(0, &[1])])], false),
+        (vec![(ok, vec![set(0, 1), get(0, Some(1))])], false),
+    ] {
+        let h = History::default();
+        for (process, (end, ops)) in txs.iter().enumerate() {
+            h.record(Event::Invoke, process, ops.clone());
+            h.record(*end, process, ops.clone());
+        }
+        assert_eq!(super::concurrent::tells(&h), tells, "{txs:?}");
+    }
+}
+
 /// rmp #106: with the planted lost-update defect (the write-write rule
 /// off) under snapshot isolation, four writers appending to one list
 /// lose updates: on each of 5 seeds Elle finds the list-append history
