@@ -2327,11 +2327,42 @@ impl SpillMap {
     ///
     /// As [`SpillMap::insert`].
     pub(crate) fn release<B: Budget>(&mut self, b: &mut B) -> std::result::Result<u64, B::Error> {
+        self.release_to(b, 0)
+    }
+
+    /// [`SpillMap::release`] for a user that goes on inserting: the grant
+    /// keeps what the map needs to take one more entry and to compact its
+    /// runs, so that memory given to others cannot leave it without that.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::insert`].
+    pub(crate) fn release_spare<B: Budget>(
+        &mut self,
+        b: &mut B,
+    ) -> std::result::Result<u64, B::Error> {
+        let runs = (MAX_RUNS + 1) * (2 * RUN_READER_MEMORY + RUN_KEY + self.longest);
+        let entry = (RUN_KEY + self.longest) as u64 + MAP_ENTRY + FILTER_KEY;
+        let keep = runs as u64 + entry + FREEZE;
+        // Another run would give nothing back.
+        if self.spilled() && self.granted <= self.accel() + keep {
+            return Ok(0);
+        }
+        self.release_to(b, keep)
+    }
+
+    /// Freezes the in-memory entries, and gives back the grant past what
+    /// the map holds then and past `keep` bytes.
+    fn release_to<B: Budget>(
+        &mut self,
+        b: &mut B,
+        keep: u64,
+    ) -> std::result::Result<u64, B::Error> {
         if !self.mem.is_empty() {
             self.freeze(b)?;
         }
-        let keep = self.used();
-        let freed = self.granted.saturating_sub(keep);
+        let keep = self.used().max(self.accel() + keep).min(self.granted);
+        let freed = self.granted - keep;
         self.granted = keep;
         Ok(freed)
     }

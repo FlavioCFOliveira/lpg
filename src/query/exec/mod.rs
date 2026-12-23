@@ -78,6 +78,8 @@ pub(crate) mod write;
 #[cfg(test)]
 mod write_delete_tests;
 #[cfg(test)]
+mod write_limit_tests;
+#[cfg(test)]
 mod wrong_data_tests;
 
 /// The operators' spill counters, for the RAM-bound test (rmp #96).
@@ -615,12 +617,15 @@ impl Held {
     /// covers them.
     ///
     /// A refusal of the pool first merges the transaction's read
-    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]):
-    /// rows held here have no spill to fall back on.
+    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]),
+    /// and one of the memory limit first writes the transaction's write set
+    /// out (rmp #455, [`crate::tx::Transaction::make_room`]): rows held here
+    /// have no spill to fall back on.
     ///
     /// # Errors
     ///
-    /// 51N72 when the memory cap refuses the reservation after the merges.
+    /// 51N72 when the memory cap refuses the reservation after the merges;
+    /// 51N73 when the memory limit refuses it after the spill.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
         // Saturating: a sum past `u64` is refused below, where a wrapped one
         // would be granted (rmp #416).
@@ -628,7 +633,7 @@ impl Held {
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
-            cx.tx.check_memory(need)?;
+            cx.tx.make_room(need)?;
             let r = cx.tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
@@ -778,12 +783,14 @@ impl Workspace {
 
     /// Reserves `need` more: first against the transaction's memory limit,
     /// then from the pool, which evicts before it refuses. With
-    /// `merge_reads`, a refusal first merges the transaction's read
-    /// intervals and tries again (rmp #156): [`Workspace::must_grow`] has no
-    /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
-    /// which keeps the read set exact.
+    /// `last_resort`, a refusal of the pool first merges the transaction's
+    /// read intervals and tries again (rmp #156), and one of the memory
+    /// limit first writes the transaction's write set out (rmp #455):
+    /// [`Workspace::must_grow`] has no spill to fall back on, while
+    /// [`Workspace::try_grow`] spills instead, which keeps the read set
+    /// exact and the write set in memory.
     ///
-    /// Before it, a refusal takes back what the statement's rows in flight no
+    /// Before them, a refusal takes back what the statement's rows in flight no
     /// longer use ([`Cx::trim`]): a row read back from a spill is charged
     /// there while it is decoded and here once it is kept, and both would
     /// count at once. Only [`Workspace::must_grow`] takes it: the next rows
@@ -793,14 +800,17 @@ impl Workspace {
         &mut self,
         cx: &mut Cx<'_>,
         need: u64,
-        merge_reads: bool,
+        last_resort: bool,
     ) -> Result<(), StorageError> {
-        if merge_reads && cx.tx.check_memory(need).is_err() {
-            cx.trim();
+        if last_resort {
+            if cx.tx.check_memory(need).is_err() {
+                cx.trim();
+            }
+            cx.tx.make_room(need)?;
         }
         cx.tx.check_memory(need)?;
         let r = match cx.tx.engine().core().pool.reserve(need) {
-            Err(StorageError::MemoryLimit { .. }) if merge_reads => {
+            Err(StorageError::MemoryLimit { .. }) if last_resort => {
                 cx.trim();
                 cx.tx.reserve_merging_reads(need)?
             }
