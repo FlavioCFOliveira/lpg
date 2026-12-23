@@ -221,6 +221,7 @@ Feature: Approved optional features without TCK coverage
       | +nodes         | 2 |
       | +relationships | 1 |
       | +properties    | 3 |
+      | +labels        | 1 |
 
   @GD01
   Scenario: [11] SET and REMOVE change the properties of a node
@@ -236,10 +237,14 @@ Feature: Approved optional features without TCK coverage
     Then the result should be, in order:
       | v | name |
       | 2 | null |
-    # Neo4j 2026.09.0 reports 2 properties set: one set, one removed.
+    # A changed value is one removal and one addition (openCypher TCK,
+    # README.adoc "Side effects of executing a query").
     And the side effects should be:
       | +properties | 1 |
-      | -properties | 1 |
+      | -properties | 2 |
+    # Neo4j 2026.09.0 reports 2 properties set: one set, one removed.
+    And the summary should be:
+      | properties_set | 2 |
 
   @GD01
   Scenario: [12] A returned node has its labels and properties

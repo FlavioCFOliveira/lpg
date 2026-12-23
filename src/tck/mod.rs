@@ -112,7 +112,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [condition/22g04/comparing-a-number-with-a-string] Comparing values of unrelated types raises values not comparable",
         "",
         Why::Divergence,
-        Instead::Succeeds,
+        Instead::Returns("null"),
         "`<` across type groups is NULL (IV002, IV010; user decision 2026-10-07); gql-compat expects 22G04",
     ),
     (
@@ -121,7 +121,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [condition/22014/incompatible-temporal-units] Adding hours to a date raises incompatible temporal instant unit groups",
         "",
         Why::Divergence,
-        Instead::Succeeds,
+        Instead::Returns("'2024-01-01'"),
         "a date takes the whole days of the seconds and ignores the rest, as Neo4j (user decision 2026-12-22, rmp #451); gql-compat expects 22G14",
     ),
     (
@@ -265,7 +265,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [1] Sum only non-null values",
         "",
         Why::Divergence,
-        Instead::Fails("42000"),
+        Instead::SetupFails("42000"),
         "defective upstream (DECISION 386 on rmp #52): its setup INSERTs give the bound 'p' labels, and its header names n.name, sum(n.num)",
     ),
     (
@@ -274,7 +274,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [4] Raise error condition creating a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
     (
@@ -292,7 +292,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [4] Raise error condition creating a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
     (
@@ -301,7 +301,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [3] Raise error condition dropping a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
 ];
