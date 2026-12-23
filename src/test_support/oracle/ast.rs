@@ -1215,7 +1215,12 @@ impl Query {
                                         None => {}
                                     }
                                 }
-                                Step::Group(..) => add("quantified path"),
+                                Step::Group(_, _, q, _) => {
+                                    add("quantified path");
+                                    if q.max.is_none() {
+                                        add("unbounded path");
+                                    }
+                                }
                             }
                         }
                         for e in p.clone().elements_mut() {

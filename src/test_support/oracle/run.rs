@@ -199,7 +199,7 @@ impl Lpg {
                 walks(&self.ends, at, 0, &mut left);
             }
             assert!(
-                left == 0 && q.features().contains("unbounded edge"),
+                left == 0 && q.features().iter().any(|f| f.starts_with("unbounded")),
                 "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
                 self.ends
             );

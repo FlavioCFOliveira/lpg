@@ -341,6 +341,16 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
+/// Neo4j takes `NOT (a < b)` for `a >= b`, also where `a < b` is NULL: for
+/// two equal durations or points, `NOT NULL` is then TRUE (observed; not
+/// when `a < b` has a name first).
+pub(crate) fn negated_order(a: &Value, b: &Value) {
+    let unordered = matches!(a, Value::Duration(_) | Value::Point(_));
+    if neo4j() && unordered && equal(a, b) == Some(true) {
+        NEO4J_OPEN.set(Some("a negated order of equal durations or points"));
+    }
+}
+
 /// `a op b`, `None` for UNKNOWN.
 pub(crate) fn compare(op: Cmp, a: &Value, b: &Value) -> Option<bool> {
     let unordered = matches!(a, Value::Duration(_) | Value::Point(_));

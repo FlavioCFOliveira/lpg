@@ -659,6 +659,7 @@ related:
         | Neo4j orders nodes, edges and paths by identifier with `<`; lpg gives NULL | Decision on rmp #201 |
         | Two assignments to one property in one row: Neo4j keeps the last, lpg fails with 22G0M | ISO/IEC 39075 (IA017) |
         | Neo4j evaluates consecutive items of one variable in a `SET` before it writes the first | Items of one row, [TS-20](query-engine.md); Neo4j reads the new value through another variable |
+        | `NOT (d < d)` of two equal durations or points: TRUE in Neo4j, NULL in lpg | `d < d` is NULL in both, and the negation of NULL is NULL (three-valued logic). Neo4j gives NULL too when `d < d` has a name first |
         | Items of a `SET` on several variables: Neo4j carries out the first for every row, then the second; lpg goes row by row | Items of one row, [TS-20](query-engine.md). Neo4j's result then depends on the order of its rows: 40 runs of `MATCH ()-[e]->(n)<-[]-() SET n.du = e.du, e = {du: NULL}` gave two results, under each runtime and with `updateStrategy=eager` |
         | Dates outside the years -9999 to 9999 | Range of lpg's temporal types, [TS-21](values-and-types.md) |
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |

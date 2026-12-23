@@ -13,13 +13,13 @@ use rand::rngs::ChaCha8Rng;
 use rand::seq::SliceRandom;
 
 use super::ast::{
-    Agg, Clause, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
+    Agg, Clause, Cmp, Dir, Element, Expr, Fun, Label, NewEnd, Page, Path, Quant, Query, RemoveItem,
     Return, Select, SetItem, Step, Truth, When,
 };
 pub(crate) use super::value::Fault;
 use super::value::{
     Eval, ExactSum, OVERFLOW, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
-    finite, list, negate, neo4j, normal, not_distinct, same, total,
+    finite, list, negate, negated_order, neo4j, normal, not_distinct, same, total,
 };
 use crate::types::{IsoDuration, Value};
 
@@ -205,6 +205,8 @@ pub(crate) struct Reference {
     /// The most rows a `SET` had.
     pub(crate) set_rows: usize,
     fuel: u32,
+    /// How many negations are around the expression.
+    negations: u32,
     /// Identifiers for inserted elements, above those of the graph.
     next: u64,
     /// The elements this statement deleted.
@@ -227,6 +229,7 @@ impl Reference {
             shuffled: None,
             set_rows: 0,
             fuel: 400_000,
+            negations: 0,
             next: 1 << 40,
             dead: BTreeSet::new(),
             group: None,
@@ -624,7 +627,12 @@ impl Reference {
                 let x = self.expr(x, env)?;
                 self.property(&x, k)?
             }
-            Expr::Not(x) => truth(self.boolean(x, env)?.map(|b| !b)),
+            Expr::Not(x) => {
+                self.negations += 1;
+                let b = self.boolean(x, env);
+                self.negations -= 1;
+                truth(b?.map(|b| !b))
+            }
             Expr::And(a, b) => {
                 let (a, b) = (self.boolean(a, env), self.boolean(b, env));
                 match (a, b) {
@@ -644,7 +652,12 @@ impl Reference {
                 }
             }
             Expr::IsTruth(x, not, t) => {
-                let is = self.boolean(x, env)?
+                // Cypher writes `IS FALSE` with a `NOT`.
+                let negations = u32::from(matches!(t, Truth::False));
+                self.negations += negations;
+                let b = self.boolean(x, env);
+                self.negations -= negations;
+                let is = b?
                     == match t {
                         Truth::True => Some(true),
                         Truth::False => Some(false),
@@ -660,6 +673,9 @@ impl Reference {
             },
             Expr::Cmp(op, a, b) => {
                 let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
+                if self.negations > 0 && !matches!(op, Cmp::Eq | Cmp::Ne) {
+                    negated_order(&a, &b);
+                }
                 truth(compare(*op, &a, &b))
             }
             Expr::Arith(op, a, b) => {

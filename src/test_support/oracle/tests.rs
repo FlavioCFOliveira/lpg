@@ -507,6 +507,7 @@ const CONSTRUCTS: &[&str] = &[
     "simple CASE",
     "unary minus",
     "unbounded edge",
+    "unbounded path",
     "variable",
 ];
 
