@@ -1055,11 +1055,12 @@ lpg_test! {
             names.push(name_of(&mut rng, class));
         }
         names.retain(|n| n != "uid");
-        // The dump of a database with a graph per name needs more than the
-        // smallest caps to be imported.
-        ctx.env().suppress(Suppress::CapBelow(64 << 20));
         names.sort();
         names.dedup();
+        // The import of a dump creates every graph in one commit, whose
+        // pages it reserves: here a graph per name.
+        let floor = (64 << 20).max(names.len() as u64 * (256 << 10));
+        ctx.env().suppress(Suppress::CapBelow(floor));
         let (db, s) = new_database(ctx).await;
         let mut wrong = Wrong::default();
         let mut want = ModelGraph::default();

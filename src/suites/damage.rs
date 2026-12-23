@@ -387,6 +387,18 @@ fn scratch(_: &mut TestContext) -> tempfile::TempDir {
     tempfile::tempdir_in(&dirs[0].1).expect("a directory for a case")
 }
 
+/// The commit timestamp in the valid `CONTROL` slot with the higher
+/// sequence number.
+fn stamp(image: &Image) -> u64 {
+    let f = &image.files[CONTROL];
+    (0..2)
+        .filter_map(|i| control::decode(&f.read(i * SLOT_SIZE as u64, SLOT_SIZE as u64)))
+        .max_by_key(|(_, sequence)| *sequence)
+        .expect("a valid slot")
+        .0
+        .commit_ts
+}
+
 async fn build(ctx: &mut TestContext, commits: usize) -> World {
     let rng = &mut ctx.stream("damage-work");
     let dir = scratch(ctx);
@@ -445,14 +457,28 @@ async fn build(ctx: &mut TestContext, commits: usize) -> World {
     index(&db, &schema2).await;
     fill(&db, rng, &mut schema2, &mut model, &mut states).await;
     work(&db, rng, &mut schema2, &mut model, &mut states, commits).await;
-    let m = moment(&db, &states);
+    // rmp #489: a data file of another database with the same commit
+    // timestamp opens, since nothing in it names its database. Until it
+    // does, the other database gets one commit more than a tie.
+    let late_closed = closed(ctx, &late);
+    let ties = [stamp(&late.image), stamp(&late_closed.image)];
+    let mut m = moment(&db, &states);
+    let mut other = closed(ctx, &m);
+    while ties.contains(&stamp(&other.image)) {
+        let s = session(&db).await;
+        rows(&s, "INSERT (:Tie)", Parameters::new())
+            .await
+            .expect("one commit more");
+        m = moment(&db, &states);
+        other = closed(ctx, &m);
+    }
     let other_backup = scratch(ctx);
     db.backup(other_backup.path()).await.expect("backup");
     db.close().await.expect("close");
     World {
         early_closed: closed(ctx, &early),
-        late_closed: closed(ctx, &late),
-        other: closed(ctx, &m),
+        late_closed,
+        other,
         early,
         late,
         backup: Image::of(backup.path()),
@@ -802,12 +828,20 @@ async fn examine(db: Database, schema: &GqlSchema, reopen: bool) -> Seen {
 fn after_write(before: &DbState, now: &Result<DbState, String>) -> Result<(), String> {
     let Ok(now) = now else { return Ok(()) };
     let mut now = now.clone();
-    let nodes = &mut now
-        .graphs
-        .get_mut(DEFAULT_GRAPH_PATH)
+    let written = |n: &crate::test_support::model::NodeRow| matches!(&n.2[..], [(k, Value::Int(WRITTEN))] if k == "uid");
+    // Damage may have changed a name in the path of the default graph; the
+    // graph is then the one that got the node.
+    let path = if before.graphs.contains_key(DEFAULT_GRAPH_PATH) {
+        Some(DEFAULT_GRAPH_PATH.to_owned())
+    } else {
+        let mut all = now.graphs.iter();
+        all.find(|(_, g)| g.0.iter().any(written))
+            .map(|(p, _)| p.clone())
+    };
+    let nodes = &mut path
+        .and_then(|p| now.graphs.get_mut(&p))
         .ok_or("the default graph is gone")?
         .0;
-    let written = |n: &crate::test_support::model::NodeRow| matches!(&n.2[..], [(k, Value::Int(WRITTEN))] if k == "uid");
     let n = nodes.len();
     nodes.retain(|n| !written(n));
     if nodes.len() + 1 != n {
@@ -839,32 +873,44 @@ enum End {
     Payload,
 }
 
-/// Whether `b` differs from `a` only in what has no second copy: names,
-/// the values of properties, and an edge's type name.
+/// Whether `b` differs from `a` only in what has no second copy: owners,
+/// property keys and values.
 fn payload_only(a: &DbState, b: &DbState) -> bool {
-    let ids = |s: &DbState| -> Vec<(u64, u64, crate::catalog::Kind)> {
-        s.objects.iter().map(|o| (o.0, o.1, o.3)).collect()
+    let ids = |s: &DbState| -> Vec<(u64, u64, String, crate::catalog::Kind)> {
+        let of = s.objects.iter();
+        of.map(|o| (o.0, o.1, o.2.clone(), o.3)).collect()
     };
     let defs = |s: &DbState| -> Vec<_> {
         s.schema
             .iter()
-            .map(|d| (d.id, d.kind, d.entity, d.link))
-            .collect()
-    };
-    type Shape = Vec<(Vec<(u64, usize)>, Vec<(u64, u64, u64)>)>;
-    let shape = |s: &DbState| -> Shape {
-        let mut v: Shape = s
-            .graphs
-            .values()
-            .map(|(n, e)| {
+            .map(|d| {
                 (
-                    n.iter().map(|n| (n.0, n.1.len())).collect(),
-                    e.iter().map(|e| (e.0, e.1, e.2)).collect(),
+                    d.id,
+                    d.kind,
+                    d.entity,
+                    d.link,
+                    d.label.clone(),
+                    d.props.clone(),
                 )
             })
-            .collect();
-        v.sort();
-        v
+            .collect()
+    };
+    type Shape = Vec<(
+        String,
+        Vec<(u64, Vec<String>)>,
+        Vec<(u64, u64, u64, String)>,
+    )>;
+    let shape = |s: &DbState| -> Shape {
+        s.graphs
+            .iter()
+            .map(|(path, (n, e))| {
+                (
+                    path.clone(),
+                    n.iter().map(|n| (n.0, n.1.clone())).collect(),
+                    e.iter().map(|e| (e.0, e.1, e.2, e.3.clone())).collect(),
+                )
+            })
+            .collect()
     };
     ids(a) == ids(b) && defs(a) == defs(b) && shape(a) == shape(b)
 }
