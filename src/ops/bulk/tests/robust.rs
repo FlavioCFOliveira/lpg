@@ -3645,3 +3645,139 @@ fn a_repeated_graphml_default_or_type_is_refused() {
         assert!(file_refused(Format::GraphMl, text.as_bytes(), &["GraphML"]).is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// rmp #463: the encoding of a GraphML document.
+
+/// `<?xml` `declaration` `?>` before a document whose node 2 has the bytes
+/// `C3 A9` as its property `a`: `\u{e9}` in UTF-8, two characters in
+/// ISO-8859-1.
+fn declared(declaration: &str) -> String {
+    let data = "<node id=\"2\"><data key=\"a\">\u{e9}</data></node>";
+    format!("<?xml{declaration}?>{}", graphml("", data))
+}
+
+/// A document in UTF-8 or US-ASCII is read, whether it says so or not, with
+/// a UTF-8 byte order mark or without. The export writes such a document.
+#[test]
+fn a_graphml_document_in_utf_8_is_read() {
+    let plain = declared("").replacen("<?xml?>", "", 1);
+    let mut texts = vec![plain];
+    for d in [
+        " version=\"1.0\"",
+        " version=\"1.0\" encoding=\"UTF-8\"",
+        " version='1.0' encoding='utf-8'",
+        " version=\"1.0\" encoding=\"utf-8\" standalone=\"no\" ",
+        "\n version = \"1.0\"\tstandalone='yes'",
+        " version=\"1.1\" encoding=\"UTF-8\"",
+    ] {
+        texts.push(declared(d));
+    }
+    for text in &texts {
+        for bom in ["", "\u{feff}"] {
+            let text = format!("{bom}{text}");
+            graphml_gives(&text, &["", " a=String(\"\u{e9}\")"], &[]);
+        }
+    }
+    for ascii in ["US-ASCII", "us-ascii"] {
+        let text = declared(&format!(" version=\"1.0\" encoding=\"{ascii}\""));
+        let text = text.replace('\u{e9}', "e&#233;");
+        graphml_gives(&text, &["", " a=String(\"e\u{e9}\")"], &[]);
+    }
+
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    import(
+        &e,
+        &write_input(&dir, Format::GraphMl, texts[0].as_bytes(), MODES[0]),
+    )
+    .unwrap();
+    let files = export_graph(&e, DEFAULT_GRAPH_ID, Format::GraphMl, &dir, "out");
+    assert_eq!(files.len(), 1);
+    let out = std::fs::read_to_string(dir.join(&files[0])).unwrap();
+    assert!(
+        out.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+        "{out}"
+    );
+    graphml_gives(&out, &["", " a=String(\"\u{e9}\")"], &[]);
+}
+
+/// The text of another encoding would be read as other text: `C3 A9` is two
+/// characters in ISO-8859-1. Such a document is refused, and so is one in
+/// UTF-16.
+#[test]
+fn a_graphml_document_in_another_encoding_is_refused() {
+    for encoding in [
+        "ISO-8859-1",
+        "iso-8859-1",
+        "windows-1252",
+        "Shift_JIS",
+        "UTF-16",
+        "UTF-7",
+        "UTF-8x",
+        "",
+    ] {
+        for bom in ["", "\u{feff}"] {
+            let text = declared(&format!(" version=\"1.0\" encoding=\"{encoding}\""));
+            let names = ["\"in\"", &format!("the encoding {encoding:?}")];
+            let text = format!("{bom}{text}");
+            assert!(file_refused(Format::GraphMl, text.as_bytes(), &names).is_empty());
+        }
+    }
+    for text in [
+        declared(" version=\"1.0\" encoding=\"UTF-16\""),
+        graphml("", ""),
+    ] {
+        for bom in ["", "\u{feff}"] {
+            let units: Vec<u16> = format!("{bom}{text}").encode_utf16().collect();
+            let le: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let be: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+            for bytes in [le, be] {
+                assert!(file_refused(Format::GraphMl, &bytes, &[]).is_empty());
+            }
+        }
+    }
+}
+
+/// A declaration that is not well-formed, or not at the start, may name an
+/// encoding that no reader sees.
+#[test]
+fn a_misplaced_or_malformed_xml_declaration_is_refused() {
+    const LATIN: &str = " version=\"1.0\" encoding=\"ISO-8859-1\"";
+    for d in [
+        "",
+        " encoding=\"UTF-8\"",
+        " version=\"1.0\" encoding=ISO-8859-1",
+        " version=\"1.0\" encoding",
+        " version=\"1.0\" encoding=\"UTF-8",
+        " version=\"1.0\" Encoding=\"ISO-8859-1\"",
+        " version=\"1.0\" charset=\"ISO-8859-1\"",
+        " version=\"1.0\" encoding=\"UTF-8\" encoding=\"ISO-8859-1\"",
+        " version=\"1.0\" standalone=\"yes\" encoding=\"ISO-8859-1\"",
+        " encoding=\"UTF-8\" version=\"1.0\"",
+        " version=\"2.0\"",
+        " version=\"1.\"",
+        " version=\"1.0\" standalone=\"maybe\"",
+    ] {
+        let text = declared(d);
+        assert!(file_refused(Format::GraphMl, text.as_bytes(), &["GraphML"]).is_empty());
+    }
+    let good = declared(LATIN);
+    let declaration = format!("<?xml{LATIN}?>");
+    let body = &good[declaration.len()..];
+    for text in [
+        format!("\n{good}"),
+        format!("<!-- c -->{good}"),
+        format!("\u{feff}\u{feff}{good}"),
+        format!("<?xml version=\"1.0\"?>{good}"),
+        good.replacen("<?xml", "<?XML", 1),
+        body.replacen("<graph>", &format!("<graph>{declaration}"), 1),
+        body.replacen("\u{e9}", &format!("{declaration}\u{e9}"), 1),
+        format!("{body}{declaration}"),
+    ] {
+        assert!(file_refused(Format::GraphMl, text.as_bytes(), &["GraphML"]).is_empty());
+    }
+    // Other processing instructions stay ignored.
+    let sheet = format!("<?xml-stylesheet href=\"s\"?>{body}<?end?>");
+    graphml_gives(&sheet, &["", " a=String(\"\u{e9}\")"], &[]);
+}

@@ -88,6 +88,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use quick_xml::events::Event;
+use quick_xml::events::attributes::Attributes;
 use quick_xml::name::ResolveResult;
 
 use super::ExportSummary;
@@ -625,6 +626,50 @@ fn not_graphml(name: &str) -> Error {
     ))
 }
 
+/// Checks the XML declaration `d` of file `name` (XML 1.0 §2.8). `quick_xml`
+/// reads every document as UTF-8 and gives the declaration as it is, so the
+/// text of another encoding would be read as other text (rmp #463).
+///
+/// # Errors
+///
+/// 22N05 for an encoding other than UTF-8 and US-ASCII, and for a
+/// declaration that is not well-formed.
+fn check_declaration(name: &str, d: &str) -> Result<(), Error> {
+    let bad = || malformed("the XML declaration");
+    let mut versioned = false;
+    // In this order, each at most once.
+    let mut parts = ["version", "encoding", "standalone"].into_iter();
+    for a in Attributes::new(d, "xml".len()) {
+        let a = a.map_err(malformed)?;
+        let v = &*a.value;
+        let ok = match parts.find(|p| *p == a.key.as_ref()) {
+            Some("version") => {
+                versioned = true;
+                v.strip_prefix("1.")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }
+            Some("encoding") => {
+                if !["UTF-8", "US-ASCII"]
+                    .iter()
+                    .any(|e| v.eq_ignore_ascii_case(e))
+                {
+                    let v: String = v.chars().take(40).collect();
+                    return Err(super::invalid_input(&format!(
+                        "the encoding {v:?} of {name:?} is not UTF-8 or US-ASCII"
+                    )));
+                }
+                true
+            }
+            Some(_) => matches!(v, "yes" | "no"),
+            None => false,
+        };
+        if !ok {
+            return Err(bad());
+        }
+    }
+    if versioned { Ok(()) } else { Err(bad()) }
+}
+
 /// The error of a failed `quick_xml` read: 50N00 for an I/O failure of
 /// the input, as for the other formats (TS-26: storage full or any other
 /// I/O failure), and 22N05 for every other kind, which the document's
@@ -698,6 +743,9 @@ fn parse_document(
     let mut ordinal = 0u64;
     // Whether the root element was read.
     let mut root = false;
+    // Whether nothing was read yet but a byte order mark, which the reader
+    // takes away.
+    let mut start = true;
     // The open elements that are not read, one inside the other.
     let mut passed = 0u64;
     // The graph's `edgedefault`. A graph without the attribute says nothing
@@ -881,6 +929,13 @@ fn parse_document(
                     (other, _, _) => other,
                 };
             }
+            Event::Decl(d) if start => check_declaration(name, &d)?,
+            // Anywhere else, or spelt otherwise, it is no declaration, and
+            // the name is reserved (XML 1.0 §2.6).
+            Event::Decl(_) => return Err(malformed("an XML declaration not at the start")),
+            Event::PI(p) if p.target().eq_ignore_ascii_case("xml") => {
+                return Err(malformed("a processing instruction named xml"));
+            }
             Event::Text(t) => append(&mut inside, &t.xml10_content()),
             Event::CData(t) => append(&mut inside, &t.xml10_content()),
             Event::GeneralRef(r) => {
@@ -962,6 +1017,7 @@ fn parse_document(
             }
             _ => {}
         }
+        start = false;
         buf.clear();
         if buf.capacity() > 2 * BUFFER {
             buf = Vec::new();
