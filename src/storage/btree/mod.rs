@@ -1252,6 +1252,9 @@ impl<'e> Store<'e> {
                 if refused {
                     return Ok(None);
                 }
+                if !node::links_agree(p) {
+                    return Err(self.corrupt(page_no, "malformed leaf"));
+                }
                 let right = node::right(p);
                 let hk = node::high_key(p);
                 // As [`Copied::take`]: no later leaf can hold a key of the
@@ -1773,7 +1776,9 @@ impl Copied {
     /// `prefix` and are at or above the scan position `from`, raises `from`
     /// to the leaf's high key, and returns the leaf to continue at: its
     /// right link, unless no later key can start with `prefix`. `None` on a
-    /// malformed leaf.
+    /// malformed leaf, which includes one whose links disagree: a leaf
+    /// without a high key does not move the position, so a right link of
+    /// its own would give its entries again without end (rmp #492).
     fn take(
         &mut self,
         p: &[u8],
@@ -1804,6 +1809,9 @@ impl Copied {
                 self.items.push((key, value, st));
                 true
             })?;
+        }
+        if !node::is_deleted(p) && !node::links_agree(p) {
+            return None;
         }
         let right = node::right(p);
         let hk = node::high_key(p);

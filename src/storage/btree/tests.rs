@@ -1725,6 +1725,50 @@ fn a_damaged_overflow_chain_is_corruption_in_bounded_memory() {
     }
 }
 
+/// rmp #492: a right-most leaf with a right link, here to itself, and a leaf
+/// with a high key and no right link are corruption for each way of reading
+/// a range. Before the fix a scan gave the entries of the first without end,
+/// and ended at the second without the entries after it.
+#[test]
+fn a_leaf_whose_links_disagree_is_corruption() {
+    for last in [true, false] {
+        for scan in [true, false] {
+            let what = format!("right-most {last}, scan {scan}");
+            let dir = crate::test_support::graph_dir();
+            let e = engine(dir.path(), 32 << 20);
+            crate::tx::tests::pause_gc(&e);
+            let s = e.store();
+            let tree = s.create_tree().unwrap();
+            let key = |i: u32| i.to_be_bytes();
+            let value = [7; 100];
+            let keys: Vec<_> = (0..1_000).map(key).collect();
+            for k in &keys {
+                put(&s, tree, k, &value);
+            }
+            let at = key(if last { 999 } else { 0 });
+            let page = s.at_leaf(tree, &at, |_, page| Ok(page)).unwrap();
+            {
+                let pin = e.pool().fetch(page).unwrap();
+                let mut g = pin.write().unwrap();
+                assert!(node::links_agree(&g));
+                node::set_right(&mut g, if last { page } else { node::NONE });
+            }
+            let mut n = 0;
+            let r = if scan {
+                s.scan_prefix(tree, b"", |_, _| {
+                    n += 1;
+                    n <= keys.len()
+                })
+            } else {
+                s.scan_leaf_visible(tree, b"", &at, None, u64::MAX - 1, |_| true)
+                    .map(drop)
+            };
+            assert!(matches!(r, Err(Error::Corruption(_))), "{what}: {n} {r:?}");
+            assert!(e.check().is_err(), "{what}: the database is still usable");
+        }
+    }
+}
+
 /// A source without entries.
 struct Nothing;
 
