@@ -172,7 +172,11 @@ fn unique(
             return true;
         }
         if !last.is_empty() && prefix_of(&last) == prefix_of(k) {
-            let id = &k[k.len() - 8..];
+            // Another tree's key, when a definition names the wrong tree.
+            let Some(id) = k.last_chunk::<8>() else {
+                push(format!("constraint {}: malformed index key {k:?}", d.id));
+                return true;
+            };
             let el = match store.get_stamped(elements, id, &mut v) {
                 Ok(s) => s.and_then(|_| crate::index::decode_element(d.entity, &v)),
                 Err(e) => {
