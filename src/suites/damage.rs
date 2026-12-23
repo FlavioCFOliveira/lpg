@@ -45,7 +45,7 @@ use crate::ops::bulk::{ExportScope, Format, ImportMode, ImportRequest, ImportTar
 use crate::storage::control::{self, SLOT_SIZE};
 use crate::storage::engine::{CONTROL, Engine, LOCK, Tuning, data_name};
 use crate::storage::page::{self, PAGE_BYTES, PAGE_SIZE};
-use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, decode_frame, parse_segment_name};
+use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, decode_frame, parse_segment_name};
 use crate::sync::Arc;
 use crate::test_support::algo::AllowAll;
 use crate::test_support::env::NullSink;
@@ -235,7 +235,7 @@ impl Image {
     fn damaged_tail(&self, now: &Image) -> usize {
         // Each group: whether it holds another byte.
         let mut groups: Vec<bool> = Vec::new();
-        let mut last = None;
+        let mut damaged = false;
         for name in self.segments() {
             let first = parse_segment_name(name.as_ref()).expect("a segment").1;
             let f = &self.files[&name];
@@ -245,14 +245,15 @@ impl Image {
                 let Some(h) = decode_frame(&b[..FRAME_SIZE], first + at) else {
                     break;
                 };
-                if last.replace(h.first_lsn) != Some(h.first_lsn) {
-                    groups.push(false);
-                }
                 let same = now
                     .files
                     .get(&name)
                     .is_some_and(|n| n.len >= at + FRAME_BYTES && n.read(at, FRAME_BYTES) == b);
-                *groups.last_mut().expect("a group") |= !same;
+                damaged |= !same;
+                // Its commit frame ends a group.
+                if h.kind == KIND_COMMIT {
+                    groups.push(std::mem::take(&mut damaged));
+                }
                 at += FRAME_BYTES;
             }
         }

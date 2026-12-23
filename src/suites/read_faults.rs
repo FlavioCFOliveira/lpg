@@ -651,6 +651,9 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
             }
         };
         let (job, (harm, n)) = (jobs[j], harm);
+        // Kept until the storage is renewed: a failed backup leaves files
+        // with unsynced writes, which the renewal applies.
+        let outs = [out(), out(), out()];
         let db = b.open().expect("open");
         let e = db.engine_handle();
         let told = b.plan.told.load(Ordering::Relaxed);
@@ -667,7 +670,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
                     .set_cranky(Some((1.0 / f64::from(one_in), rng)));
             }
         }
-        let r = b.run(&db, job, out().path()).await;
+        let r = b.run(&db, job, outs[0].path()).await;
         struck += b.plan.told.load(Ordering::Relaxed) - told;
         *b.plan.armed.lock().expect("the plan") = None;
         b.fault.clear_faults();
@@ -681,7 +684,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
         }
         // The same work without the fault, on the open database, or on a
         // reopened one when this one became unusable.
-        let again = b.run(&db, job, out().path()).await;
+        let again = b.run(&db, job, outs[1].path()).await;
         let usable = again.is_ok();
         if let Ok(Some(d)) = again {
             wrong.push(format!("{what}: then, without the fault: {d}"));
@@ -691,7 +694,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
             match b.open() {
                 Err(e) => wrong.push(format!("{what}: it does not open again: {e}")),
                 Ok(db) => {
-                    let r = b.run(&db, job, out().path()).await;
+                    let r = b.run(&db, job, outs[2].path()).await;
                     if r != Ok(None) {
                         wrong.push(format!("{what}: after a reopen: {r:?}"));
                     }
@@ -707,6 +710,7 @@ async fn sweep(ctx: &mut TestContext, cases: usize) {
             break;
         }
         b.renew();
+        drop(outs);
     }
     eprintln!(
         "NOTE: read faults: {cases} cases, {failed} errors, {whole} whole results, {struck} lies told"
