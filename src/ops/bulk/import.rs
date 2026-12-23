@@ -14,8 +14,7 @@
 //! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
 //! its records or none, and its writes with their old versions must fit
 //! the memory cap (FR-LIM-007). Its identifier map, its skipped
-//! identifiers, those of the records it could not read in a document of
-//! several graphs, and the uniqueness values it checks within the input are
+//! identifiers and the uniqueness values it checks within the input are
 //! one [`SpillMap`] each ([`ImportMap`]; design Q4 of M-S8Q, rmp #92),
 //! each with a workspace of its own ([`MapWorkspace`]): they spill to
 //! `tmp/` at its quota instead of failing at the cap. Each record is
@@ -509,11 +508,9 @@ struct State_<'r, 's> {
     /// `(space, id)` keys ([`super::fast::id_key`]) to nodes
     /// ([`TypeCheck::put_end`]), each followed by its [`graph_tag`].
     map: ImportMap,
-    /// The `(space, id)` keys of skipped nodes, with their [`graph_tag`]s.
+    /// The `(space, id)` keys of skipped nodes, those that the source could
+    /// not read included, with their [`graph_tag`]s.
     skipped: ImportMap,
-    /// Those of the invalid records that a source of several graphs could
-    /// not read. A later node of the same graph may have the identifier.
-    unread: ImportMap,
     /// The owned-index prefixes taken in this import, with empty values.
     unique: ImportMap,
 }
@@ -521,10 +518,10 @@ struct State_<'r, 's> {
 /// What an import knows of an input identifier.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seen {
-    /// No record has it, or only one that could not be read.
+    /// No record has it.
     No,
     /// A node of the import or a skipped one has it.
-    Node,
+    Taken,
     /// A record of another graph of the document has it ([`SHARED_ID`]).
     OtherGraph,
 }
@@ -545,17 +542,11 @@ impl State_<'_, '_> {
     fn seen(&mut self, k: &[u8], tag: &[u8]) -> Result<Seen, Error> {
         let of = |first: &[u8]| {
             if first == tag {
-                Seen::Node
+                Seen::Taken
             } else {
                 Seen::OtherGraph
             }
         };
-        if !tag.is_empty()
-            && let Some(first) = self.unread.get(k)?
-            && first != tag
-        {
-            return Ok(Seen::OtherGraph);
-        }
         let end = self.types.end_len();
         if let Some(v) = self.map.get(k)? {
             return Ok(of(&v[end..]));
@@ -576,6 +567,7 @@ impl State_<'_, '_> {
             file: file.clone(),
             pos,
             id: Some(id.to_owned()),
+            space: String::new(),
             error: Box::new(super::invalid_input(SHARED_ID)),
         })
     }
@@ -636,7 +628,6 @@ pub(crate) fn transactional(
         types: TypeCheck::of(tx, engine, graph)?,
         map: ImportMap::new(engine),
         skipped: ImportMap::new(engine),
-        unread: ImportMap::new(engine),
         unique: ImportMap::new(engine),
     };
     let (mut nodes, mut edges) = (0u64, 0u64);
@@ -645,15 +636,14 @@ pub(crate) fn transactional(
         let n = match item {
             Ok(n) => n,
             Err(inv) => {
-                let tag = graph_tag(inv.pos);
-                if !tag.is_empty()
-                    && let Some(id) = &inv.id
-                {
-                    let k = super::fast::id_key("", id);
-                    if st.seen(&k, &tag)? == Seen::OtherGraph {
-                        return Err(st.shared(&inv.file, inv.pos, id));
+                if let Some(id) = &inv.id {
+                    let k = super::fast::id_key(&inv.space, id);
+                    let tag = graph_tag(inv.pos);
+                    match st.seen(&k, &tag)? {
+                        Seen::No => st.skipped.insert(&k, &tag, tx)?,
+                        Seen::Taken => {}
+                        Seen::OtherGraph => return Err(st.shared(&inv.file, inv.pos, id)),
                     }
-                    st.unread.insert(&k, &tag, tx)?;
                 }
                 return st.invalid(inv);
             }
@@ -661,23 +651,21 @@ pub(crate) fn transactional(
         let tag = graph_tag(n.pos);
         let key = n.id.as_ref().map(|id| super::fast::id_key(&n.space, id));
         let fail = |st: &mut State_<'_, '_>, tx: &mut Transaction, e: Error| -> Result<(), Error> {
-            if let Some(k) = &key
-                && !st.map.contains(k)?
-                && !st.skipped.contains(k)?
-            {
+            if let Some(k) = &key {
                 st.skipped.insert(k, &tag, tx)?;
             }
             st.invalid(Invalid {
                 file: n.file.clone(),
                 pos: n.pos,
                 id: n.id.clone(),
+                space: n.space.clone(),
                 error: Box::new(e),
             })
         };
         if let (Some(k), Some(id)) = (&key, &n.id) {
             match st.seen(k, &tag)? {
                 Seen::No => {}
-                Seen::Node => {
+                Seen::Taken => {
                     return st.invalid(Invalid::new(
                         &n.file,
                         n.pos,
@@ -736,6 +724,7 @@ pub(crate) fn transactional(
                 file: e.file.clone(),
                 pos: e.pos,
                 id: e.id.clone(),
+                space: String::new(),
                 error: Box::new(err),
             })
         };

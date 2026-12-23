@@ -101,7 +101,12 @@ pub(crate) struct EdgeIn {
 pub(crate) struct Invalid {
     pub(crate) file: Arc<str>,
     pub(crate) pos: Pos,
+    /// Its input identifier, if it could be read. That of a node belongs to
+    /// the record from then on (TS-26 Invalid records), in the id space
+    /// `space`, so a reader finds it whatever else is wrong with the record.
     pub(crate) id: Option<String>,
+    /// The id space of a node's `id`; empty for the default space.
+    pub(crate) space: String,
     /// Its GQLSTATUS and reason, boxed: an invalid record is returned in
     /// the `Err` of every record reader, whose `Ok` it must not enlarge.
     pub(crate) error: Box<Error>,
@@ -120,6 +125,7 @@ impl Invalid {
             file: file.clone(),
             pos,
             id: id.map(str::to_owned),
+            space: String::new(),
             error: Box::new(Error::new(status, reason)),
         }
     }
@@ -821,7 +827,8 @@ impl Constraints {
     }
 }
 
-/// The reason of a duplicate input identifier (TS-26 Invalid records).
+/// The reason of a node whose input identifier an earlier record has, valid
+/// or not (TS-26 Invalid records).
 pub(crate) const DUPLICATE_ID: &str = "a duplicate input identifier in its id space";
 /// The reason of a node identifier that a node of another graph of the
 /// document has. It stops the import whichever option is set: skipping the
