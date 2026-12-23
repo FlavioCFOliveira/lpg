@@ -690,6 +690,11 @@ impl FaultStorage {
                     _ => {}
                 }
             }
+            // Closed before the next one is opened: a test may leave more
+            // unsynced files than one process may hold open.
+            if let Some(file) = st.files.get_mut(&key) {
+                file.inner = None;
+            }
         }
         // A prefix of the namespace changes survives: none, all or a seeded
         // one; the rest is undone, newest first.
@@ -1319,6 +1324,31 @@ mod tests {
                 drop(held);
                 assert!(storage.available_space(d).unwrap() > 0);
             }
+        }
+    }
+
+    /// A crash opens the closed files one at a time: eight files with
+    /// unsynced writes, under a limit of two wrapped handles.
+    #[test]
+    fn a_crash_does_not_hold_every_file_open() {
+        use crate::test_support::storage::{HandleTrackingStorage, Handles};
+        for mode in [
+            Crash::KeepAll,
+            Crash::KeepRandom { seed: 1 },
+            Crash::Tear { seed: 1 },
+        ] {
+            let dir = crate::test_support::graph_dir();
+            let handles = Arc::new(Handles::new(2));
+            let s = FaultStorage::new(Box::new(HandleTrackingStorage::new(
+                Box::new(FsStorage),
+                handles.clone(),
+            )));
+            for i in 0..8 {
+                let f = s.create(&dir.path().join(format!("f{i}"))).unwrap();
+                f.write_at(&[7; 1024], 0).unwrap();
+            }
+            s.crash(mode).unwrap();
+            assert_eq!(handles.count(), 0, "{mode:?}");
         }
     }
 
