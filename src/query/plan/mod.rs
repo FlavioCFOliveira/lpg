@@ -13,7 +13,8 @@
 //!   - **constant folding**: done by the binder ([`Expr::fold`]);
 //!   - **index selection** ([`TS-18`], FR-IDX-001): on ONLINE indexes only
 //!     (an index the snapshot sees POPULATING is ignored), an equality on
-//!     a leading prefix of a range index's properties, then a point index
+//!     a leading prefix of a range index's properties when the predicates
+//!     compare its other properties too (rmp #478), then a point index
 //!     for an equality with a point, then a range on a single-property
 //!     range index, then a label lookup index; the predicate stays as a
 //!     filter after the seek, so a seek only has to return a superset;
@@ -773,6 +774,12 @@ impl Planner<'_> {
             }
             match d.kind {
                 SchemaKind::Range => {
+                    // The index has no entry for an element without one of
+                    // its properties. A comparison with each of them drops
+                    // such an element; without it the seek would lose rows.
+                    if !d.props.iter().all(|p| cmps.iter().any(|c| c.0 == *p)) {
+                        continue;
+                    }
                     let mut eqs = Vec::new();
                     for &p in &d.props {
                         match cmps.iter().find(|(k, op, _)| *k == p && *op == CmpOp::Eq) {
