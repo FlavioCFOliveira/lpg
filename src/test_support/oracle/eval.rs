@@ -275,8 +275,15 @@ impl Reference {
                             let mut env = env;
                             // Neo4j gives a path of one bound node also
                             // when its pattern fails (observed: another
-                            // variable of the pattern is NULL then).
-                            for p in paths.iter().filter(|p| neo4j() && p.steps.is_empty()) {
+                            // variable of the pattern is NULL then), also
+                            // when only quantified paths of two or more
+                            // edges follow the node.
+                            let short = |p: &&Path| {
+                                (p.steps.iter()).all(
+                                    |s| matches!(s, Step::Group(_, inner, _, _) if inner.len() > 1),
+                                )
+                            };
+                            for p in paths.iter().filter(|p| neo4j() && short(p)) {
                                 if let (Some(v), Some(n)) = (&p.var, &p.start.var)
                                     && let Some(Value::Node(id)) = env.get(n)
                                 {
