@@ -89,7 +89,8 @@ const FILES: [(&str, &str); 3] = [
 /// The statements of the task file `FILES[file]`.
 fn statements(run: &PerfRunData, file: usize) -> Result<Gql, TaskError> {
     let (property, default) = FILES[file];
-    let name = run.config().get_str(property).unwrap_or(default);
+    let config = run.config();
+    let name = config.get_str(property).unwrap_or(default);
     Gql::read(&run.base_dir().join(name)).map_err(fatal)
 }
 
@@ -222,12 +223,13 @@ fn parameter_file(run: &PerfRunData, variant: &str) -> Result<PathBuf, TaskError
 }
 
 /// The directory of the extracted archive that holds `inserts` and
-/// `deletes`, at most four levels below its extraction.
+/// `deletes`: five levels below its extraction
+/// (`<archive>/graphs/csv/bi/composite-projected-fk`).
 fn batch_root(run: &PerfRunData) -> Result<PathBuf, TaskError> {
     let part = source_part(run, "snb-bi")?;
     let mut level = extract_dirs(run.datasets_dir());
     let mut found = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..=5 {
         let mut next = Vec::new();
         for d in level {
             if d.join("inserts/dynamic").is_dir() && d.join("deletes/dynamic").is_dir() {

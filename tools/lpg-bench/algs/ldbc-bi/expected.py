@@ -177,6 +177,8 @@ def plain(cell):
         return value
     if kind == "List":
         return [plain(v) for v in value]
+    if kind == "Map":
+        return {k: plain(v) for k, v in value.items()}
     if kind in ("OffsetDateTime", "ZonedDateTime"):
         at = datetime.datetime.fromisoformat(value.split("[")[0])
         return at.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")

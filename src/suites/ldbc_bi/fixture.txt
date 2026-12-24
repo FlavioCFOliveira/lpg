@@ -278,7 +278,7 @@ startDate:DATE|endDate:DATE
 == parameters/bi-10a.csv
 personId:ID|country:STRING|tagClass:STRING|minPathDistance:INT|maxPathDistance:INT
 2|Beta|Music|2|3
-2|Beta|Music|1|2
+5|Alpha|Music|2|3
 == parameters/bi-11.csv
 country:STRING|startDate:DATE|endDate:DATE
 Alpha|2010-01-01|2012-12-31

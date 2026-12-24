@@ -622,6 +622,7 @@ lpg_test! {
                 let e = r.map(|_| ()).expect_err("BI15 is not expressible");
                 assert_eq!(e.code(), "42001", "BI15: {e}");
                 let cause = e.cause().expect("the cause of 42001");
+                eprintln!("NOTE: ldbc-bi: BI15: {e}; {cause}");
                 assert_eq!(cause.code(), "51N26", "BI15: {cause}");
                 assert!(cause.message().contains("GV45"), "BI15: {cause}");
             } else {
@@ -653,6 +654,107 @@ lpg_test! {
             .map(|(i, q)| (format!("BI{}", i + 1), one_line(q)))
             .collect();
         assert_eq!(Statements::read("bi.tasks").list, want, "bi.tasks and the .gql files");
+        drop(s);
+        db.close().await.expect("close");
+    }
+}
+
+/// The constructs that the headers of the `.gql` files give as the reason of
+/// a rewrite: the queries, the construct written in GQL (or, where GQL has no
+/// form of it, as Cypher writes it) and the feature lpg names in its refusal;
+/// empty for a text that is no GQL.
+const REFUSED: &[(&str, &str, &str)] = &[
+    (
+        "BI1: IS LABELED",
+        "MATCH (n:Person) RETURN n IS LABELED Person AS p",
+        "G111",
+    ),
+    (
+        "BI1: CAST",
+        "MATCH (n:Person) RETURN CAST(n.id AS FLOAT64) AS f",
+        "GA05",
+    ),
+    (
+        "BI2: ABS on a number",
+        "MATCH (n:Person) RETURN ABS(COUNT(n) - 1) AS a",
+        "GF01",
+    ),
+    (
+        "BI4: UNION ALL",
+        "MATCH (n:Person) RETURN n.id AS id UNION ALL MATCH (n:Forum) RETURN n.id AS id",
+        "GQ03",
+    ),
+    (
+        "BI8: pattern comprehension",
+        "MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.id] AS ids",
+        "",
+    ),
+    (
+        "BI10: parameter as a quantifier bound",
+        "MATCH (a:Person)-[:KNOWS]->{1,$personIds}(b:Person) RETURN b.id AS id",
+        "",
+    ),
+    (
+        "BI14: list subscript",
+        "MATCH (n:Person) RETURN COLLECT_LIST(n.id)[0] AS id",
+        "",
+    ),
+    (
+        "BI14, BI15, BI16, BI19, BI20: record constructor",
+        "MATCH (n:Person) RETURN {id: n.id} AS r",
+        "GV45",
+    ),
+    (
+        "BI16: inline CALL",
+        "MATCH (n:Person) CALL (n) { MATCH (n)-[:KNOWS]->(m) RETURN m } RETURN m.id AS id",
+        "GP01",
+    ),
+    (
+        "every query: a sort key that is no result column",
+        "MATCH (n:Person) RETURN n.id AS id ORDER BY n.firstName",
+        "GQ14",
+    ),
+    (
+        "every query: IN on a list",
+        "MATCH (n:Person) WHERE n.id IN $personIds RETURN n.id AS id",
+        "",
+    ),
+];
+
+lpg_test! {
+    /// rmp #515: lpg refuses each construct that a rewrite replaces, with the
+    /// feature that the header of the query names.
+    async fn the_constructs_the_rewrites_replace_are_refused(ctx) {
+        ctx.env().suppress(Suppress::Cranky);
+        let db = ctx.new_database().await;
+        let s = db.session(OWNER, None, None).await.expect("a session");
+        let mut wrong = Vec::new();
+        for (what, gql, feature) in REFUSED {
+            let params = if gql.contains("$personIds") {
+                list("personIds", &[Value::Int(1)])
+            } else {
+                Parameters::new()
+            };
+            // Run, not only bound: a number whose type the binder does not know
+            // is refused when ABS is evaluated.
+            let run = async {
+                let mut rows = s.execute(&format!("USE {GRAPH} {gql}"), params).await?;
+                while rows.next().await?.is_some() {}
+                Ok::<_, crate::Error>(())
+            };
+            match run.await {
+                Ok(()) => wrong.push(format!("{what}: accepted")),
+                Err(e) => {
+                    let cause = e.cause().map(|c| format!("{} {}", c.code(), c.message()));
+                    eprintln!("NOTE: ldbc-bi: {what}: {} {e}; {cause:?}", e.code());
+                    let named = cause.is_some_and(|c| c.starts_with("51N26") && c.contains(feature));
+                    if e.code() != "42001" || named == feature.is_empty() {
+                        wrong.push(format!("{what}: {} {e}", e.code()));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         drop(s);
         db.close().await.expect("close");
     }

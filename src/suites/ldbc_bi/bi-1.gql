@@ -37,8 +37,8 @@ LET messageYear = message.creationDate.`year`,
 RETURN totalMessageCount, messageYear, isComment, lengthCategory,
        COUNT(message) AS messageCount, SUM(message.length) AS sumMessageLength
 NEXT
-RETURN messageYear AS `year`, isComment, lengthCategory, messageCount,
+RETURN messageYear, isComment, lengthCategory, messageCount,
        sumMessageLength * 1.0E0 / messageCount AS averageMessageLength,
        sumMessageLength,
        messageCount * 1.0E0 / totalMessageCount AS percentageOfMessages
-ORDER BY `year` DESC, isComment ASC, lengthCategory ASC
+ORDER BY messageYear DESC, isComment ASC, lengthCategory ASC

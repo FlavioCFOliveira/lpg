@@ -6,8 +6,9 @@
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
  * noted.
  * STATUS: translated
- * * `NOT (comment)-[:HAS_TAG]->(tag)` is NOT EXISTS. The result column
- *   `count` is delimited, because COUNT is a reserved word.
+ * * `NOT (comment)-[:HAS_TAG]->(tag)` is NOT EXISTS. The reference's column
+ *   `count` is named `commentCount`: COUNT is a reserved word, and a sort key
+ *   names a variable, which GQL does not let be a delimited identifier.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
  * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
  * a column that follows the columns of the reference is only a sort key,
@@ -18,6 +19,6 @@
 MATCH (tag:Tag {name: $tag})<-[:HAS_TAG]-(message:Message),
       (message)<-[:REPLY_OF]-(comment:Comment)-[:HAS_TAG]->(relatedTag:Tag)
 WHERE NOT EXISTS { (comment)-[:HAS_TAG]->(tag) }
-RETURN relatedTag.name AS relatedTagName, COUNT(DISTINCT comment) AS `count`
-ORDER BY `count` DESC, relatedTagName ASC
+RETURN relatedTag.name AS relatedTagName, COUNT(DISTINCT comment) AS commentCount
+ORDER BY commentCount DESC, relatedTagName ASC
 LIMIT 100

@@ -13,6 +13,10 @@
  * * The bounds of a GQL quantifier are literals, not parameters, so the
  *   pattern has no upper bound and FILTER applies both distances.
  * * The start person is excluded, as `minLevel: 1` excludes it.
+ * * With `$minPathDistance` 1 the reference returns no row: its first call
+ *   finds no person (`maxLevel: 0`), and the grouping of no row is no row.
+ *   This translation returns the persons. The parameter files always hold 3
+ *   and 4.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
  * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
  * a column that follows the columns of the reference is only a sort key,

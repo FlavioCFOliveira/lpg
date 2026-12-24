@@ -726,7 +726,7 @@ related:
         - **Fixture.** The default run executes every translated query on a hand-made network, before and after a batch of inserts and deletes, and compares it with `fixture.expected.jsonl`, computed by a program that shares no code with lpg.
         - **SF1.** `monster` tier. The expected rows are computed on Neo4j with the reference's Cypher, before and after the batch of 2012-11-29, and stay in the dataset cache. Rows are compared in order: integers, texts and dates exactly, floats within a relative 10⁻⁹.
         - **Empty results** are counted per query variant. A query with only empty results fails the suite: it was not tested.
-        - **State.** Not run yet: no result above is verified.
+        - **State** (2026-12-24). The fixture passes, and the reference's Cypher on Neo4j 2026.09.0 returns the same rows as `fixture.expected.jsonl` for all 54 results. SF1 has not been run: nothing is verified on it yet.
 
     - **Run profiles** (rmp #112, `.config/`). Each prints its root seed. They call `cargo`; on a shared machine the caller wraps them as any cargo run (`CLAUDE.md`).
 
