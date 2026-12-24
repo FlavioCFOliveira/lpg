@@ -254,7 +254,7 @@ fn a_uuid_is_read_from_6_1_only() {
     for version in Version::SUPPORTED.into_iter().filter(|v| *v < V61) {
         assert_eq!(
             decoded(&bytes, version),
-            Err(WireError::Malformed("a reserved marker"))
+            Err(WireError::Type("a reserved marker"))
         );
     }
 }
@@ -703,48 +703,62 @@ lpg_test! {
 #[test]
 fn malformed_values_are_refused() {
     let hour = "CB 00 00 03 46 30 B8 A0 00"; // 3 600 000 000 000
-    let cases: [(&str, &str); 24] = [
-        ("", "22G03"),
+    let cases: [(&str, &str); 27] = [
+        ("", "08N06>22G03"),
         // Go driver, lines 714 to 718: cut short, and sizes over the input.
-        ("D0 03 61 62", "22G03"),
-        ("CC 03 01 02", "22G03"),
-        ("D2 FF FF FF FF 61", "22N56"),
-        ("CE FF FF FF FF 01", "22N56"),
-        ("D2 7F FF FF FF 61", "22G03"),
-        ("D6 7F FF FF FF 01", "22G03"),
-        ("DA 7F FF FF FF 01", "22G03"),
-        ("92 01", "22G03"),
+        ("D0 03 61 62", "08N06>22G03"),
+        ("CC 03 01 02", "08N06>22G03"),
+        ("D2 FF FF FF FF 61", "08N06>22N56"),
+        ("CE FF FF FF FF 01", "08N06>22N56"),
+        ("D2 7F FF FF FF 61", "08N06>22G03"),
+        ("D6 7F FF FF FF 01", "08N06>22G03"),
+        ("DA 7F FF FF FF 01", "08N06>22G03"),
+        ("92 01", "08N06>22G03"),
         // Text that is not UTF-8, a key that is not a string, a key twice.
-        ("82 C3 28", "22G03"),
-        ("A1 01 01", "22G03"),
-        ("A2 81 61 01 81 61 02", "22N54"),
+        ("82 C3 28", "08N06>22G03"),
+        ("A1 01 01", "08N06>22G03>22N01"),
+        ("A2 81 61 01 81 61 02", "08N06>22N54"),
         // Bytes after the value.
-        ("01 02", "22G03"),
+        ("01 02", "08N06>22G03"),
         // Structures: an unknown tag, the date-time of Bolt 4, the wrong
         // number and types of fields.
-        ("B1 01 01", "22N00"),
-        ("B3 46 00 00 00", "22N00"),
-        ("B2 44 00 00", "22G03"),
-        ("B1 44 C1 00 00 00 00 00 00 00 00", "22G03"),
-        ("B3 58 C9 1C 23 01 02", "22G03"),
+        ("B1 01 01", "08N06>22N00>22N97"),
+        ("B3 46 00 00 00", "08N06>22N00>22N97"),
+        ("B2 44 00 00", "08N06>08N11>22N57"),
+        ("B1 44 C1 00 00 00 00 00 00 00 00", "08N06>22G03>22N01"),
+        ("B3 58 C9 1C 23 01 02", "08N06>22G03>22N01"),
         // Outside the range of the type: a date, a time, an offset, a zone,
         // a duration, an SRID.
-        ("B1 44 CB 7F FF FF FF FF FF FF FF", "22N11"),
-        ("B1 74 FF", "22N11"),
-        ("B2 54 00 CA 00 01 86 A0", "22N11"),
-        ("B3 69 00 00 85 4D 61 72 73 21", "22N11"),
-        ("B4 45 CB 7F FF FF FF FF FF FF FF 00 00 00", "22N11"),
+        ("B1 44 CB 7F FF FF FF FF FF FF FF", "08N06>22N11"),
+        ("B1 74 FF", "22007>22N11"),
+        ("B2 54 00 CA 00 01 86 A0", "08N06>08N06>22N15"),
+        ("B3 69 00 00 85 4D 61 72 73 21", "08N06>08N06>22NB5"),
+        ("B4 45 CB 7F FF FF FF FF FF FF FF 00 00 00", "22015>22N28"),
         (
             "B3 58 01 C1 00 00 00 00 00 00 00 00 C1 00 00 00 00 00 00 00 00",
-            "22N11",
+            "08N06>08N06>22000>22N21",
+        ),
+        // Coordinates that make no point: two in a system of three, one
+        // that is not a number, a latitude of 91.
+        (
+            "B3 58 C9 23 C5 C1 00 00 00 00 00 00 00 00 C1 00 00 00 00 00 00 00 00",
+            "08N06>08N06>22N24>22N20",
+        ),
+        (
+            "B3 58 C9 1C 23 C1 7F F8 00 00 00 00 00 00 C1 00 00 00 00 00 00 00 00",
+            "08N06>08N06>22N24>22000>22N24",
+        ),
+        (
+            "B3 58 C9 10 E6 C1 00 00 00 00 00 00 00 00 C1 40 56 C0 00 00 00 00 00",
+            "08N06>08N06>22N24>22000>22N23",
         ),
     ];
-    for (bytes, cause) in cases {
+    for (bytes, codes) in cases {
         for v in [V5, V61] {
             let e = parameter(&hex(bytes), v).expect_err(bytes);
             let e = Error::from(e);
-            let found = e.cause().map(Error::code);
-            assert_eq!((e.code(), found), ("08N06", Some(cause)), "{bytes}");
+            let chain = std::iter::successors(Some(&e), |e| e.cause()).map(Error::code);
+            assert_eq!(chain.collect::<Vec<_>>().join(">"), codes, "{bytes}");
         }
     }
     assert!(parameter(&hex(&format!("B1 74 {hour}")), V5).is_ok());
@@ -977,7 +991,7 @@ fn nested_lists_reserve_only_what_arrives() {
     };
     let info = allocation_counter::measure(|| {
         let mut r = Reader::new(&bytes, V5, limits);
-        assert_eq!(r.data(), Err(WireError::Malformed("a reserved marker")));
+        assert_eq!(r.data(), Err(WireError::Type("a reserved marker")));
     });
     assert!(info.bytes_max < 8 << 20, "{} bytes", info.bytes_max);
 }

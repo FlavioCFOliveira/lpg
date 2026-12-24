@@ -11,7 +11,7 @@ use crate::query::ast;
 use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::{gate, unsupported};
-use crate::query::span::Spanned;
+use crate::query::span::{Span, Spanned};
 
 /// A 42000 error: a syntax or access rule the statement breaks.
 pub(super) fn rule(what: &str) -> Error {
@@ -25,6 +25,8 @@ pub(super) fn rule(what: &str) -> Error {
 struct Item<'x> {
     name: Box<str>,
     src: Src<'x>,
+    /// Where the name is.
+    at: Span,
 }
 
 /// The value of a projected item.
@@ -838,6 +840,7 @@ impl Binder<'_> {
                         out.push(Item {
                             name: n.clone(),
                             src: Src::Slot(*s),
+                            at: Span::default(),
                         });
                     }
                 }
@@ -857,6 +860,7 @@ impl Binder<'_> {
                     Item {
                         name,
                         src: Src::Expr(&i.value),
+                        at: i.alias.as_ref().map_or(i.value.1, |a| a.1),
                     }
                 })
                 .collect()),
@@ -876,11 +880,9 @@ impl Binder<'_> {
         let mut bound: Vec<(Box<str>, Expr, bool)> = Vec::new();
         for it in items {
             if bound.iter().any(|(n, _, _)| *n == it.name) {
-                let e = rule(&format!("the column name '{}' is used twice", it.name));
-                return Err(match it.src {
-                    Src::Expr(x) => self.locate(e, x.1),
-                    Src::Slot(_) => e,
-                });
+                let what = format!("the column name '{}' is used twice", it.name);
+                let e = rule(&what).caused_by(Error::new(codes::C42N38, what));
+                return Err(self.locate(e, it.at));
             }
             match it.src {
                 Src::Slot(s) => bound.push((it.name.clone(), Expr::Slot(s), false)),
@@ -1052,12 +1054,17 @@ impl Binder<'_> {
     }
 }
 
-/// The 42002 "invalid reference" error of an undefined variable.
+/// The 42002 "invalid reference" error of an undefined variable, with
+/// Neo4j's cause 42N62.
 pub(super) fn undefined(name: &str) -> Error {
     Error::new(
         codes::C42002,
         format!("invalid reference: the variable '{name}' is not defined"),
     )
+    .caused_by(Error::new(
+        codes::C42N62,
+        format!("the variable '{name}' is not defined"),
+    ))
 }
 
 /// Whether an AST expression holds an aggregate.

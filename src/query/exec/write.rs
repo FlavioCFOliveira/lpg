@@ -1168,6 +1168,21 @@ impl Write {
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
+        // A failure from here on may leave writes behind. It ends the
+        // transaction now, so that it cannot wait behind the rows of an
+        // operator above ([`super::deferred`]) and an application that stops
+        // reading before it cannot store them.
+        let r = self.apply_all(cx, input);
+        if r.is_err() {
+            cx.tx.fail_active();
+        }
+        r
+    }
+
+    /// The part of [`Write::run`] that writes.
+    #[inline(never)]
+    fn apply_all(&mut self, cx: &mut Cx<'_>, mut input: RowSpool) -> Result<(), Error> {
+        let mark = cx.mark();
         let g = cx.st.graphs[self.graph];
         let mut written = Written::new(cx, self.graph, SPOOLS);
         let out = self

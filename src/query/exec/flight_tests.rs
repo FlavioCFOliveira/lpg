@@ -454,15 +454,22 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     assert!(c.peak_memory() < 2 * RESERVED, "{} B", c.peak_memory());
     drop(c);
 
-    // An error releases it before the cursor is dropped.
+    // An error releases it before the cursor is dropped: the call has ended
+    // when its last rows are returned, before the error (rmp #523).
     let mut c = run("CALL test.fails()", &mut tx, &session, &params).unwrap();
+    let mut n = 0;
     let err = loop {
         match c.next_batch(&mut tx) {
-            Ok(Some(_)) => assert!(tx.memory_held() >= RESERVED),
+            Ok(Some(b)) => {
+                n += b.len();
+                let held = tx.memory_held();
+                assert_eq!(held >= RESERVED, n < 2_500, "{held} B after {n} rows");
+            }
             Ok(None) => panic!("the error was lost"),
             Err(err) => break err,
         }
     };
+    assert_eq!(n, 2_500, "the rows before the error");
     assert_eq!(err.code(), "22N11", "{err}");
     assert!(tx.memory_held() < RESERVED, "after the error");
 }

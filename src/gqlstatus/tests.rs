@@ -280,7 +280,12 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     let mut seen = std::collections::BTreeSet::new();
     for &c in neo4j::CONDITIONS {
         assert_eq!(c.code.len(), 5);
-        assert_eq!(&c.code[2..3], "N", "{} is a Neo4j code", c.code);
+        // `N`, or `I` as in 42I06.
+        assert!(
+            matches!(&c.code[2..3], "N" | "I"),
+            "{} is a Neo4j code",
+            c.code
+        );
         assert!(seen.insert(c.code), "{} listed once", c.code);
         assert!(iso_conditions().iter().all(|i| i.code != c.code));
         let status = GqlStatus::from_code(c.code).expect("constructible");

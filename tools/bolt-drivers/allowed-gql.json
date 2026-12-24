@@ -138,7 +138,8 @@
         "*/gql_status",
         "*/causes*",
         "*/position*",
-        "*/classification"
+        "*/classification",
+        "*/_position*"
       ]
     },
     {
@@ -587,6 +588,280 @@
         "*/statuses/[1-9]*",
         "*/gql/[1-9]*"
       ]
+    },
+    {
+      "id": "reference-status",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "The GQLSTATUS of ISO for a name that resolves to nothing is 42002; Neo4j's is 42001. The causes are Neo4j's, and are compared.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "error.missing_parameter",
+        "error.unknown_variable"
+      ],
+      "expect": {
+        "/error/gql_status": "42002"
+      }
+    },
+    {
+      "id": "column-status",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "lpg's GQLSTATUS for a broken syntax rule is 42000; the position and the cause are Neo4j's, and are compared.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "stream.duplicate_columns"
+      ],
+      "expect": {
+        "/error/gql_status": "42000"
+      }
+    },
+    {
+      "id": "type-status",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "The wrong type of an operand is a data exception of ISO, 22G03, whether the operand is a literal or a parameter: it is found when the expression is evaluated, so it has no position and its code is that of a type error.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "error.type",
+        "error.type_runtime"
+      ],
+      "expect": {
+        "/error/gql_status": "22G03",
+        "/error/code": "Neo.ClientError.Statement.TypeError"
+      }
+    },
+    {
+      "id": "type-position",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "As type-status. The cause is 22N27 for both.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "error.type",
+        "error.type_runtime"
+      ],
+      "paths": [
+        "*/_position*",
+        "*/causes/0/gql_status"
+      ]
+    },
+    {
+      "id": "function-syntax",
+      "requirement": "BR-GQL-001, IE005",
+      "reason": "GQL.g4 has no call of a function by a free name, so the text is a syntax error, found at the parenthesis.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "error.unknown_function"
+      ],
+      "paths": [
+        "*/_position*",
+        "*/causes/0/gql_status"
+      ]
+    },
+    {
+      "id": "procedure-status",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "lpg gives 42N08 itself, with the position of the name; for Neo4j it is the cause of 42001.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "error.unknown_procedure"
+      ],
+      "paths": [
+        "*/gql_status",
+        "*/causes*",
+        "*/_position*"
+      ]
+    },
+    {
+      "id": "hello-twice",
+      "requirement": "FR-BOLT-014; bolt.md, States",
+      "reason": "A second HELLO is a message that the state does not accept: 08N06, and the connection ends. Neo4j fails with an internal error.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "auth.hello_twice"
+      ],
+      "expect": {
+        "/1": "<error 08N06>",
+        "/2": [
+          "closed"
+        ]
+      }
+    },
+    {
+      "id": "before-logon",
+      "requirement": "bolt.md, Refused messages",
+      "reason": "Any error before authentication ends the connection; Neo4j answers a second message there.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "auth.hello_without_bolt_agent"
+      ],
+      "expect": {
+        "/1": [
+          [
+            "closed"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "commit-partly",
+      "requirement": "FR-TX-001, FR-TX-002, rmp #512 DECISION of 2026-12-24",
+      "reason": "As commit, for a result pulled in part.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "commit.write_partly_pulled"
+      ],
+      "expect": {
+        "/4/stored": [
+          [
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "bytes-after",
+      "requirement": "bolt.md, Refused messages",
+      "reason": "Bytes after the end of a message are not valid PackStream; Neo4j ignores them.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "frame.bytes_after_the_message"
+      ],
+      "expect": {
+        "/0": "<error 08N06>"
+      }
+    },
+    {
+      "id": "bad-magic",
+      "requirement": "bolt.md, Handshake; README.md: the crate is not a server process",
+      "reason": "lpg speaks Bolt only; Neo4j answers with a text of HTTP on the same port.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "handshake.bad_magic"
+      ],
+      "expect": {
+        "": "closed"
+      }
+    },
+    {
+      "id": "capabilities",
+      "requirement": "bolt.md, Handshake: a capability that was not offered closes the connection",
+      "reason": "The server offers the capabilities 0.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "manifest.choice.long_capability"
+      ],
+      "expect": {
+        "/0": [
+          "closed"
+        ]
+      }
+    },
+    {
+      "id": "reset-lock",
+      "requirement": "FR-BOLT-015; interfaces.md, GQLSTATUS codes",
+      "reason": "A statement that RESET stops fails with 25N14, whatever it waits for, and has one code. Neither code makes a driver try again.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "reset.while_waiting_for_a_lock"
+      ],
+      "expect": {
+        "/0/0/1/neo4j_code": "Neo.ClientError.Transaction.Terminated"
+      }
+    },
+    {
+      "id": "zone-z",
+      "requirement": "BR-BOLT-001",
+      "reason": "The name Z is not one of this host's time zones; Neo4j returns a date-time with an offset in place of the zone.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.datetime_zone_z"
+      ],
+      "expect": {
+        "/5.8": "<error 08N06>"
+      }
+    },
+    {
+      "id": "too-short",
+      "requirement": "bolt.md, Refused messages",
+      "reason": "A length beyond the end of the message is refused, and RESET recovers the connection; Neo4j ends it.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.list_longer_than_message",
+        "value.string_longer_than_message"
+      ],
+      "expect": {
+        "/5.8": "<error 08N06>"
+      }
     }
   ]
 }

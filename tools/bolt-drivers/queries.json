@@ -35,7 +35,7 @@
     "division_mid_stream": {"text": "FOR x IN $l RETURN 1 / x AS y", "memgraph": "UNWIND $l AS x RETURN 1 / x AS y", "why": "Memgraph has no FOR."},
     "unknown_function": {"text": "RETURN no_such_function(1) AS x"},
     "unknown_variable": {"text": "RETURN nope AS x"},
-    "unknown_procedure": {"text": "CALL no.such.procedure()"},
+    "unknown_procedure": {"text": "CALL no.such.procedure()", "gql": "CALL no.such.proc()", "why": "PROCEDURE is a reserved word of GQL."},
     "constraint_create": {"cypher": "CREATE CONSTRAINT lpg_unique IF NOT EXISTS FOR (n:U) REQUIRE n.k IS UNIQUE", "memgraph": "CREATE CONSTRAINT ON (n:U) ASSERT n.k IS UNIQUE", "gql": "", "why": "GQL has no constraint statement; lpg manages constraints through the Rust API, so the host creates the uniqueness constraint on (:U {k}) before the run. An empty text is not sent."},
     "constraint_insert": {"text": "INSERT (:U {k: $k})", "memgraph": "CREATE (:U {k: $k})", "why": "Memgraph has no INSERT."},
     "unknown_label": {"text": "MATCH (n:NoSuchLabel) RETURN n.i AS i"},

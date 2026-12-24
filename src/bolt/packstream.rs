@@ -347,7 +347,7 @@ impl<'a> Reader<'a> {
                 Item::Map(self.container(n, 2)?)
             }
             0xE0 if self.version.has_uuid() => Item::Uuid(self.array()?),
-            _ => return Err(WireError::Malformed("a reserved marker")),
+            _ => return Err(WireError::Type("a reserved marker")),
         })
     }
 
@@ -375,11 +375,11 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Reader::item`]; [`WireError::Malformed`] for another type.
+    /// As [`Reader::item`]; [`WireError::Type`] for another type.
     pub(crate) fn string(&mut self) -> Result<&'a str, WireError> {
         match self.item()? {
             Item::String(s) => Ok(s),
-            _ => Err(WireError::Malformed("a value that must be a string")),
+            _ => Err(WireError::Type("a value that must be a string")),
         }
     }
 
@@ -387,11 +387,11 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Reader::item`]; [`WireError::Malformed`] for another type.
+    /// As [`Reader::item`]; [`WireError::Type`] for another type.
     pub(crate) fn int(&mut self) -> Result<i64, WireError> {
         match self.item()? {
             Item::Int(i) => Ok(i),
-            _ => Err(WireError::Malformed("a value that must be an integer")),
+            _ => Err(WireError::Type("a value that must be an integer")),
         }
     }
 
@@ -399,11 +399,11 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Reader::item`]; [`WireError::Malformed`] for another type.
+    /// As [`Reader::item`]; [`WireError::Type`] for another type.
     pub(crate) fn float(&mut self) -> Result<f64, WireError> {
         match self.item()? {
             Item::Float(f) => Ok(f),
-            _ => Err(WireError::Malformed("a value that must be a float")),
+            _ => Err(WireError::Type("a value that must be a float")),
         }
     }
 

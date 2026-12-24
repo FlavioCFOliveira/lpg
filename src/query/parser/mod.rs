@@ -52,7 +52,7 @@ use super::ast::{Ident, Invalid, Program};
 use super::lexer::{Keyword, Token, TokenKind, tokenize};
 use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use recursion::{DepthGuard, RecursionCounter};
 use std::collections::BTreeSet;
 
@@ -72,6 +72,15 @@ pub(crate) const STACK_BUDGET: usize = 1 << 20;
 /// The address of a local variable of the calling frame: a measure of
 /// the stack in use.
 #[inline(never)]
+/// The 42001 of a text that `GQL.g4` does not accept at `at`, with Neo4j's
+/// `cause`: 42N45 where the text ends, else 42I06.
+fn invalid_syntax(what: &str, cause: GqlStatus, at: Position) -> Error {
+    let cause = Error::new(cause, format!("invalid input: {what}")).at(at);
+    Error::new(codes::C42001, format!("invalid syntax: {what}"))
+        .at(at)
+        .caused_by(cause)
+}
+
 fn stack_address() -> usize {
     let marker = 0u8;
     std::ptr::from_ref(std::hint::black_box(&marker)).addr()
@@ -81,22 +90,19 @@ fn stack_address() -> usize {
 ///
 /// # Errors
 ///
-/// GQLSTATUS 42001 with the position and the expected tokens when
-/// `GQL.g4` does not accept `text` (BR-GQL-001), or when it nests deeper
-/// than [`MAX_DEPTH`].
+/// GQLSTATUS 42001 with the position, the expected tokens and Neo4j's cause
+/// ([`invalid_syntax`]) when `GQL.g4` does not accept `text` (BR-GQL-001),
+/// or when it nests deeper than [`MAX_DEPTH`].
 pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
     let tokens = match tokenize(text) {
         Ok(t) => t,
         Err(e) => {
             let c = text[e.at.offset as usize..].chars().next().unwrap_or(' ');
-            return Err(Error::new(
-                codes::C42001,
-                format!(
-                    "invalid syntax: no token can start with the character U+{:04X}",
-                    u32::from(c)
-                ),
-            )
-            .at(position(e.at)));
+            let what = format!(
+                "no token can start with the character U+{:04X}",
+                u32::from(c)
+            );
+            return Err(invalid_syntax(&what, codes::C42I06, position(e.at)));
         }
     };
     let stack_base = stack_address();
@@ -300,14 +306,15 @@ impl<'a> Parser<'a> {
             })
             .collect();
         expected.dedup();
-        Error::new(
-            codes::C42001,
-            format!(
-                "invalid syntax: unexpected {found}; expected {}",
-                expected.join(", ")
-            ),
-        )
-        .at(position(token.span.start))
+        let what = format!("unexpected {found}; expected {}", expected.join(", "));
+        match token.kind {
+            // A text without a token is wrong from its start.
+            TokenKind::Eof if self.furthest == 0 => {
+                invalid_syntax(&what, codes::C42N45, Position::of(self.text, 0))
+            }
+            TokenKind::Eof => invalid_syntax(&what, codes::C42N45, position(token.span.start)),
+            _ => invalid_syntax(&what, codes::C42I06, position(token.span.start)),
+        }
     }
 
     // ---- Tokens ------------------------------------------------------

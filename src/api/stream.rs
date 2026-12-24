@@ -727,6 +727,12 @@ impl ResultStream {
         self.reader.as_deref_mut()
     }
 
+    /// The reader, while no pull has it, also once the statement has ended.
+    #[cfg(feature = "bolt")]
+    pub(super) fn reader(&self) -> Option<&Reader> {
+        self.reader.as_deref()
+    }
+
     fn record_success(&self) {
         let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let sink = &self.session.db.sink;

@@ -9,7 +9,7 @@
 //! nested `cause`, and Neo4j's diagnostic record, whose `_position` holds
 //! the offset, line and column of a syntax error.
 
-use crate::gqlstatus::GqlStatus;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::storage::error as storage;
 use std::fmt;
 
@@ -154,15 +154,20 @@ impl std::error::Error for Error {
 impl From<storage::Error> for Error {
     /// The error of a storage-kernel failure while the database is open
     /// (`storage::Error::gqlstatus`); the message is the kernel's.
+    /// A value that another element has is caused by 22N80, as in Neo4j.
     fn from(e: storage::Error) -> Self {
-        Error::new(e.gqlstatus(), e.to_string())
+        let error = Error::new(e.gqlstatus(), e.to_string());
+        if error.status == codes::C22N79 {
+            error.caused_by(Error::new(codes::C22N80, "index entry conflict"))
+        } else {
+            error
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gqlstatus::codes;
 
     #[test]
     fn error_exposes_code_message_position_and_cause() {

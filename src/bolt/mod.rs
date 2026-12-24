@@ -36,14 +36,18 @@ pub use server::{Server, Settings};
 pub use value::{Data, Edge, Node, Path, PathStep, Unsupported, Vector};
 
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 
 /// Why bytes are refused, or why a value cannot be sent. The text names
 /// the rule or the type, never a value of the user (FR-OBS-002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WireError {
-    /// Bytes that are not PackStream, or a value of the wrong type.
+    /// Bytes that are not PackStream.
     Malformed(&'static str),
+    /// A value of the wrong type, a reserved marker among them.
+    Type(&'static str),
+    /// A structure with a wrong number of fields.
+    Fields,
     /// A value of a type that this side does not accept.
     Unsupported(&'static str),
     /// A dictionary with a key twice.
@@ -51,7 +55,7 @@ pub(crate) enum WireError {
     /// A limit passed.
     Limit(&'static str),
     /// A component outside the range of its type.
-    Range(&'static str),
+    Range(Component),
     /// A value to send that the negotiated version cannot carry
     /// (FR-BOLT-005).
     Unsendable(&'static str),
@@ -59,30 +63,120 @@ pub(crate) enum WireError {
     TooLarge,
 }
 
+/// The component of a value that is out of range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Component {
+    Date,
+    Time,
+    Offset,
+    Zone,
+    Duration,
+    Srid,
+    /// Another number of coordinates than the reference system has.
+    Dimensions,
+    /// A coordinate that is not a finite number.
+    Coordinates,
+    Latitude,
+}
+
+/// An error whose causes are the later `links`.
+fn chain(links: &[(GqlStatus, &str)]) -> Error {
+    let mut links = links.iter().rev().map(|(s, m)| Error::new(*s, *m));
+    let last = links.next().expect("at least one link");
+    links.fold(last, |cause, e| e.caused_by(cause))
+}
+
+const PROTOCOL: (GqlStatus, &str) = (codes::C08N06, "the Bolt message is not valid");
+const FIELD: (GqlStatus, &str) = (codes::C08N06, "a field of the Bolt message is not valid");
+
 impl From<WireError> for Error {
-    /// 08N06 with a cause for received bytes; 22N00 or 22N56 alone for a
-    /// value to send, whose statement fails: the codes of Neo4j 2026.09.0 (TS-22 Refused messages).
+    /// The codes and the causes of Neo4j 2026.09.0 for the same bytes (TS-22
+    /// Refused messages; rmp #514).
     fn from(e: WireError) -> Error {
-        let cause = match e {
-            WireError::Malformed(what) => Error::new(codes::C22G03, what),
-            WireError::Unsupported(what) => {
-                Error::new(codes::C22N00, format!("{what} is not accepted here"))
+        const TYPE: &str = "invalid value type";
+        match e {
+            WireError::Malformed(what) => chain(&[PROTOCOL, (codes::C22G03, what)]),
+            WireError::Type(what) => {
+                chain(&[PROTOCOL, (codes::C22G03, TYPE), (codes::C22N01, what)])
             }
-            WireError::RepeatedKey => {
-                Error::new(codes::C22N54, "a dictionary holds the same key twice")
+            WireError::Fields => {
+                let what = "a structure with a wrong number of fields";
+                chain(&[
+                    PROTOCOL,
+                    (codes::C08N11, "request error"),
+                    (codes::C22N57, what),
+                ])
             }
-            WireError::Limit(what) => Error::new(codes::C22N56, format!("too large: {what}")),
-            WireError::Range(what) => Error::new(codes::C22N11, format!("out of range: {what}")),
-            WireError::Unsendable(what) => {
-                return Error::new(
-                    codes::C22N00,
-                    format!("this version of Bolt cannot carry {what}"),
-                );
+            WireError::Unsupported(what) => chain(&[
+                PROTOCOL,
+                (codes::C22N00, &format!("{what} is not accepted here")),
+                (codes::C22N97, "unexpected structure"),
+            ]),
+            WireError::RepeatedKey => chain(&[
+                PROTOCOL,
+                (codes::C22N54, "a dictionary holds the same key twice"),
+            ]),
+            WireError::Limit(what) => {
+                chain(&[PROTOCOL, (codes::C22N56, &format!("too large: {what}"))])
             }
+            WireError::Range(c) => out_of_range(c),
+            WireError::Unsendable(what) => Error::new(
+                codes::C22N00,
+                format!("this version of Bolt cannot carry {what}"),
+            ),
             WireError::TooLarge => {
-                return Error::new(codes::C22N56, "a value is too large for a Bolt message");
+                Error::new(codes::C22N56, "a value is too large for a Bolt message")
             }
-        };
-        Error::new(codes::C08N06, "the Bolt message is not valid").caused_by(cause)
+        }
+    }
+}
+
+fn out_of_range(c: Component) -> Error {
+    const POINT: (GqlStatus, &str) = (codes::C22N24, "the coordinates make no point");
+    const DATA: (GqlStatus, &str) = (codes::C22000, "data exception");
+    match c {
+        // lpg's own limit (TS-21): Neo4j accepts these dates.
+        Component::Date => chain(&[
+            PROTOCOL,
+            (codes::C22N11, "a date outside the years -9999 to 9999"),
+        ]),
+        Component::Time => chain(&[
+            (codes::C22007, "invalid time"),
+            (codes::C22N11, "a time outside the day"),
+        ]),
+        Component::Duration => chain(&[
+            (codes::C22015, "interval field overflow"),
+            (codes::C22N28, "a duration out of range"),
+        ]),
+        Component::Offset => chain(&[
+            PROTOCOL,
+            FIELD,
+            (codes::C22N15, "an offset from UTC out of range"),
+        ]),
+        Component::Zone => chain(&[PROTOCOL, FIELD, (codes::C22NB5, "an unknown time zone")]),
+        Component::Srid => chain(&[PROTOCOL, FIELD, DATA, (codes::C22N21, "an unknown SRID")]),
+        Component::Dimensions => chain(&[
+            PROTOCOL,
+            FIELD,
+            POINT,
+            (
+                codes::C22N20,
+                "another number of coordinates than the SRID has",
+            ),
+        ]),
+        Component::Coordinates => chain(&[
+            PROTOCOL,
+            FIELD,
+            POINT,
+            DATA,
+            (codes::C22N24, "a coordinate that is not a finite number"),
+        ]),
+        Component::Latitude => chain(&[
+            PROTOCOL,
+            FIELD,
+            POINT,
+            DATA,
+            (codes::C22N23, "a latitude outside -90 to 90"),
+        ]),
     }
 }

@@ -21,7 +21,7 @@ use crate::storage::engine::Engine;
 use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::types::Value;
-use crate::types::limits::MAX_BYTES;
+use crate::types::limits::{Given, MAX_BYTES};
 
 /// The seconds that a routing table is valid (FR-BOLT-009).
 const TTL: i64 = 300;
@@ -563,13 +563,15 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             db,
             imp_user,
         } = extra;
+        // Many entries are freed on another thread, also after a failure.
+        let mut metadata = Given(metadata);
         let placed = self.place(bookmarks, imp_user.as_deref(), db.as_deref(), false);
         let (session, place) = placed.await?;
         session.go_to(&place);
         let charge = kept.filter(|_| !metadata.is_empty());
         let options = TransactionOptions {
             limits: Some(self.limits(timeout)),
-            metadata,
+            metadata: std::mem::take(&mut metadata.0),
             // Serializable, always (FR-TX-004).
             ..TransactionOptions::default()
         };
@@ -599,6 +601,9 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         kept: Option<Reservation>,
     ) -> Result<Answer, Stop> {
         let started = Instant::now();
+        // Many entries are freed on another thread, also after a failure.
+        let mut parameters = Given(parameters);
+        let mut metadata = Given(extra.metadata);
         let mut fields = Vec::with_capacity(3);
         let first = |s: Instant| ("t_first", millis_since(s));
         if let Some(t) = &mut self.transaction {
@@ -613,6 +618,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                 read_only: t.read_only,
                 ..Remote::default()
             };
+            let parameters = std::mem::take(&mut parameters.0);
             let run = t
                 .transaction
                 .execute_with_contents(&text, parameters, remote);
@@ -633,7 +639,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let Extra {
             bookmarks,
             timeout,
-            metadata,
+            metadata: _,
             read_only,
             db,
             imp_user,
@@ -644,8 +650,9 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let remote = Remote {
             read_only,
             limits: Some(self.limits(timeout)),
-            metadata,
+            metadata: std::mem::take(&mut metadata.0),
         };
+        let parameters = std::mem::take(&mut parameters.0);
         let run = session.execute_with_contents(&text, parameters, remote);
         let stream = self.io.wait(&session, run).await?;
         let db = Value::string(&place.path);
