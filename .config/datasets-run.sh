@@ -22,6 +22,7 @@
 # the suites run for hours (rmp #179).
 set -u
 cd "$(dirname "$0")/.."
+source .config/target-dir.sh
 tier=quick dry=0
 case ${1:-} in quick|full|monster) tier=$1; shift ;; esac
 [[ ${1:-} == --dry-run ]] && { dry=1; shift; }

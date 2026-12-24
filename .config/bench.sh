@@ -43,6 +43,7 @@
 set -u
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 bench=$repo/tools/lpg-bench
+source "$repo/.config/target-dir.sh"
 
 die() {
     echo "bench.sh: $*" >&2
@@ -58,8 +59,8 @@ usage() {
 # (its .cargo/config.toml keeps frame pointers); prints the binary's path.
 build() {
     local target
-    target=$(cd "$bench" && cargo metadata --format-version 1 --no-deps |
-        jq -r .target_directory) || die "cargo metadata failed"
+    target=$(target_of "$bench/Cargo.toml")
+    [[ -n $target ]] || die "cargo metadata failed"
     (cd "$bench" && cargo build --profile lab --bin lpg-bench >&2) ||
         die "the lab build of lpg-bench failed"
     echo "$target/lab/lpg-bench"

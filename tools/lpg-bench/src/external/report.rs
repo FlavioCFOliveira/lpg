@@ -297,12 +297,14 @@ impl Verdicts<'_> {
     }
 }
 
+/// The databases that gave each result, and a sample of it.
+type Given<'a> = BTreeMap<&'a str, (Vec<&'a str>, &'a Sample)>;
+
 fn verdicts<'a>(runs: &'a [&'a Run], text: &mut String) -> Verdicts<'a> {
     let problems: Vec<_> = runs.iter().map(|r| r.problems()).collect();
     // By the state of the graph (0 before the writes, n after write iteration
     // n - 1) and operation: each result and the databases that gave it.
-    let mut results: BTreeMap<(u64, u64, &str), BTreeMap<&str, (Vec<&str>, &Sample)>> =
-        BTreeMap::new();
+    let mut results: BTreeMap<(u64, u64, &str), Given> = BTreeMap::new();
     for (r, p) in runs.iter().zip(&problems) {
         for s in &r.samples {
             let state = match (s.phase.as_str(), s.iteration) {

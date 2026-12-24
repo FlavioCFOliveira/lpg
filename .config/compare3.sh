@@ -22,6 +22,7 @@
 # scope named after this process and removed at the end, also after a failure.
 set -u
 cd "$(dirname "$0")/.."
+source .config/target-dir.sh
 read -ra runner <<<"${LPG_COMPARE_RUNNER:-}"
 export LPG_COMPARE_NEO4J_IMAGE=${LPG_COMPARE_NEO4J_IMAGE:-neo4j:2026.09.0-community}
 export LPG_COMPARE_MEMGRAPH_IMAGE=${LPG_COMPARE_MEMGRAPH_IMAGE:-memgraph/memgraph:3.15.0}
@@ -35,11 +36,6 @@ if [[ ${1:-} == test ]]; then
     exit 1
 fi
 
-# The directory that cargo builds the workspace of manifest $1 in.
-target_of() {
-    cargo metadata --no-deps --format-version 1 --manifest-path "$1" |
-        sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'
-}
 build() {
     "${runner[@]}" cargo build --profile lab --example bolt_host --features bolt || return
     # From its directory, for its own cargo configuration (frame pointers).

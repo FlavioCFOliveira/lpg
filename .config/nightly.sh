@@ -14,6 +14,7 @@
 # /dev/urandom; it is printed first and again at the end.
 set -u
 cd "$(dirname "$0")/.."
+source .config/target-dir.sh
 if [[ -z ${LPG_TEST_SEED:-} ]]; then
     LPG_TEST_SEED=$(printf '%X' "0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')")
 fi

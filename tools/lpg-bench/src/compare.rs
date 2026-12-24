@@ -84,31 +84,24 @@ pub const CACHE_DIR: &str = "compare-cache";
 /// (rmp #258 F1), on a target directory that is often RAM-backed.
 pub const CACHE_KEEP: usize = 4;
 
-/// The cargo target directory in use for the harness at `harness`: the
-/// `target_directory` of `cargo metadata`, run there, as `.config/bench.sh`
-/// finds it (it honours `CARGO_TARGET_DIR` and `build.target-dir`).
+/// The cargo target directory in use for the harness at `harness`, as
+/// `.config/target-dir.sh` of the same tree gives it to every runner: a git
+/// worktree has its own (rmp #524), and `CARGO_TARGET_DIR` wins.
 ///
 /// # Errors
 ///
-/// `cargo metadata` fails or prints no target directory.
+/// The script fails or prints no directory.
 pub fn target_root(harness: &Path) -> Result<PathBuf, String> {
     let out = run_cmd(
-        Command::new("cargo")
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--offline",
-            ])
-            .current_dir(harness),
-        "cargo metadata",
+        Command::new("bash")
+            .arg(harness.join("../../.config/target-dir.sh"))
+            .arg(harness.join("Cargo.toml")),
+        "target-dir.sh",
     )?;
-    let v: Value = serde_json::from_str(&out).map_err(|e| format!("cargo metadata output: {e}"))?;
-    v["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| "cargo metadata printed no target_directory".to_owned())
+    match out.trim() {
+        "" => Err("target-dir.sh printed no directory".to_owned()),
+        dir => Ok(PathBuf::from(dir)),
+    }
 }
 
 /// The lpg tree of a competitor, as its build key sees it.
