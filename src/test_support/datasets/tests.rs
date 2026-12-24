@@ -890,6 +890,27 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #515: keys longer than a file name, equal but for their end, give
+    /// each source a directory of its own, which is found again.
+    fn long_source_keys_have_directories_of_their_own(ctx) {
+        let work = work_dir();
+        let mut rng = ctx.stream("dataset");
+        let (nodes, edges) = generate(&mut rng);
+        let (conv, mut sources) = write_sources(&mut rng, &work.path().join("src"), &nodes, &edges);
+        let n = sources.len();
+        for (i, s) in sources.iter_mut().enumerate() {
+            s.key = format!("{}/part-{i}", "initial_snapshot/".repeat(30));
+        }
+        let cache = work.path().join("cache");
+        let p = prepare(&cache, &conv, &sources).expect("prepared");
+        assert_eq!(p.converted, n);
+        let again = prepare(&cache, &conv, &sources).expect("prepared again");
+        assert_eq!((again.converted, again.merge_reused), (0, true));
+        assert_eq!(again.merged.total(), p.merged.total());
+    }
+}
+
 // ---------------------------------------------------------------------
 // The equivalence of the bulk and parallel paths.
 // ---------------------------------------------------------------------
