@@ -482,6 +482,22 @@ mod server {
         message(tag, &fields, version)
     }
 
+    /// Whether the connection ends at `request` without an answer: a
+    /// `GOODBYE`, or a message that `version` does not have (TS-22 States).
+    fn ends(request: &[u8], version: Version) -> bool {
+        let mut r = Reader::new(request, version, Bounds::AUTHENTICATED);
+        let Ok((tag, _)) = r.message() else {
+            return false;
+        };
+        match tag {
+            tag::HELLO | tag::RESET | tag::RUN | tag::BEGIN | tag::COMMIT => false,
+            tag::ROLLBACK | tag::DISCARD | tag::PULL | tag::ROUTE => false,
+            tag::LOGON | tag::LOGOFF => version < Version::new(5, 1),
+            tag::TELEMETRY => version < Version::new(5, 4),
+            _ => true,
+        }
+    }
+
     fn message(tag: u8, fields: &[Value], version: Version) -> Vec<u8> {
         let mut out = Vec::new();
         ps::structure(
@@ -525,7 +541,7 @@ mod server {
             requests.push(request(&mut b, version));
         }
         let goodbye = message(tag::GOODBYE, &[], version);
-        let asked = requests.iter().position(|r| *r == goodbye);
+        let asked = requests.iter().position(|r| ends(r, version));
         let asked = asked.unwrap_or(requests.len());
         requests.push(goodbye);
         let mut bytes = vec![0x60, 0x60, 0xB0, 0x17, 0, 0, version.minor, version.major];
