@@ -60,6 +60,11 @@
 //!
 //! [TS-02]: ../../docs/technical-spec/architecture.md
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+)]
+pub(crate) mod contents;
 mod database;
 mod session;
 mod stream;

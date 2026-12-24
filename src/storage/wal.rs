@@ -1343,6 +1343,16 @@ impl Wal {
         self.progress.published()
     }
 
+    /// The database's UUID, which never changes. The control file holds it
+    /// too, behind a lock that is held while the file is synced.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+    )]
+    pub(crate) fn database_uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+
     /// The first LSN of each segment, in order.
     pub(crate) fn segment_lsns(&self) -> Vec<u64> {
         self.segments().keys().copied().collect()
