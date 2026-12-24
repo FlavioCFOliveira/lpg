@@ -2,7 +2,6 @@
 hide. PackStream comes from tools/expected-values/bolt.py (Bolt 5.8), with
 the UUID of Bolt 6.1 added."""
 
-import re
 import socket
 import struct
 import sys
@@ -177,5 +176,5 @@ class Norm:
         if i in self.IDS.get(v.tag, ()) and isinstance(f, int):
             return "<negative int>" if f < 0 else "<int>"
         if i in self.ELEMENT_IDS.get(v.tag, ()) and isinstance(f, str):
-            return re.sub(r"\d+$", "<int>", self.scrub(f)) if ":" not in f else "<element_id>"
+            return "<element_id>" if f else f
         return self(f)

@@ -4,18 +4,20 @@ rule's identifier, or it fails the run.
 
     compare.py record --runs DIR DIR --out DIR --meta key=value …
         Writes a record from two runs of one server. A leaf that differs
-        between them is written as "<unstable>", and listed.
+        between them is written as "<unstable>", and listed. The suites of a
+        record that did not run stay as they are.
     compare.py check --record DIR --results DIR --allowed FILE
-        The results of a server against a record.
-    compare.py drivers --results DIR
-        The Python results against the Go results, with driver-differences.json.
+        The results of a server against a record, for the suites that ran.
+    compare.py drivers --results DIR --record DIR
+        The Python results against those of each other driver, with
+        driver-differences.json. When Python did not run, its record is taken.
     compare.py same --results DIR DIR
         The generated scenarios of two servers, with --allowed.
 
-A directory holds <suite>.json, where <suite> is python, go or raw, and
-<driver>@<version>.json for a forced Bolt version. In a record the latter
-holds only the scenarios that differ from <driver>.json; a scenario it lacks
-is the one of <driver>.json."""
+A directory holds <suite>.json, where <suite> is raw or the directory of a
+driver, and <driver>@<version>.json for a forced Bolt version. In a record the
+latter holds only the scenarios that differ from <driver>.json; a scenario it
+lacks is the one of <driver>.json."""
 
 import argparse
 import json
@@ -95,8 +97,8 @@ def differences(expected, got):
 
 class Rules:
     """A file of allowed differences: for the scenarios, suites and paths that
-    match (shell patterns), and, with `got`, only when the server under test
-    gives that value there. A rule with `expect` allows nothing: it replaces
+    match (shell patterns), and, with `got` or `like`, only when the server
+    under test gives that value, or a text of that pattern, there. A rule with `expect` allows nothing: it replaces
     the record, so the server must give that value, and Neo4j's fails; see
     is_error for the value "<error>". "<database>" is the database's name."""
 
@@ -127,7 +129,8 @@ class Rules:
         for r in self.rules:
             if ("paths" in r and self.applies(r, suite, scenario)
                     and any(fnmatchcase(path, p) for p in r["paths"])
-                    and ("got" not in r or same_leaf(r["got"], got))):
+                    and ("got" not in r or same_leaf(r["got"], got))
+                    and ("like" not in r or fnmatchcase(str(got), r["like"]))):
                 self.used[r["id"]] += 1
                 return True
         return False
@@ -182,13 +185,10 @@ def paired(suite, a, b):
 
 def check(a):
     have, need = suites(a.results), suites(a.record)
-    # Forced versions are run only when asked for; the base suites always.
-    missing = [s for s in need if s not in have]
-    for s in missing:
-        print(f"not run: {s}")
+    print("not run:", " ".join(s for s in need if s not in have) or "nothing")
     unknown = [s for s in have if s not in need]
-    if unknown or any("@" not in s for s in missing):
-        print(f"FAIL suites: missing {missing}, not recorded {unknown}")
+    if unknown:
+        print(f"FAIL suites: not recorded {unknown}")
         return 1
 
     def pairs():
@@ -200,18 +200,30 @@ def check(a):
 
 
 def drivers(a):
+    skipped = []
+
     def pairs():
         for s in suites(a.results):
             driver, _, version = s.partition("@")
-            if driver == "python":
-                other = "go" + ("@" + version if version else "")
-                yield from paired(s, results(a.results, s), results(a.results, other))
-    return judge(pairs(), Rules(Path(__file__).parent / "driver-differences.json"), ("python", "go"))
+            if driver in ("python", "raw"):
+                continue
+            python = "python" + ("@" + version if version else "")
+            ran = (Path(a.results) / f"{python}.json").exists()
+            x, y = results(a.results if ran else a.record, python), results(a.results, s)
+            for k in [k for k, v in y.items() if isinstance(v, dict) and "not_possible" in v]:
+                skipped.append(f"{s} {k}")
+                x.pop(k, None), y.pop(k)
+            if not ran:
+                y = {k: v for k, v in y.items() if not k.startswith("generated.")}
+            yield from paired(s, x, y)
+    code = judge(pairs(), Rules(Path(__file__).parent / "driver-differences.json"), ("python", "driver"))
+    print(f"not possible with a driver: {len(skipped)}")
+    return code
 
 
 def same(a):
     def pairs():
-        for s in ("python", "go"):
+        for s in suites(a.results[0]):
             x, y = ({k: v for k, v in results(d, s).items() if k.startswith("generated.")} for d in a.results)
             yield from paired(s, x, y)
     return judge(pairs(), Rules(a.allowed, a.database), ("reference", "server"))
@@ -250,8 +262,16 @@ def record(a):
         return 1
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    for old in out.glob("*.json"):
-        old.unlink()
+    meta = dict(m.split("=", 1) for m in a.meta)
+    bases = {s.partition("@")[0] for s in suites(one)}
+    kept = [s for s in suites(out) if s.partition("@")[0] not in bases]
+    old = load(out / "record.json") if kept else {"scenarios": {}, "unstable": []}
+    if kept and old["digest"] != meta["digest"]:
+        print("FAIL: the other suites of this record ran on another image; record all of them")
+        return 1
+    for s in suites(out):
+        if s not in kept:
+            (out / f"{s}.json").unlink()
     unstable, made, counts = [], {}, {}
     for s in suites(one):
         x, y = ({k: v for k, v in results(d, s).items() if not k.startswith("generated.")} for d in (one, two))
@@ -265,10 +285,12 @@ def record(a):
         if base != s:
             v = {k: x for k, x in v.items() if json.dumps(x, sort_keys=True) != json.dumps(made[base].get(k), sort_keys=True)}
         write(out / f"{s}.json", v)
-    write(out / "record.json", dict(m.split("=", 1) for m in a.meta) | {"scenarios": counts, "unstable": unstable})
+    counts |= {s: old["scenarios"][s] for s in kept}
+    write(out / "record.json", old | meta | {
+        "scenarios": counts, "unstable": [u for u in old["unstable"] if u.split()[0] in kept] + unstable})
     for u in unstable:
         print("unstable:", u)
-    print(f"recorded {sum(counts.values())} results in {out}, {len(unstable)} unstable leaves")
+    print(f"recorded {' '.join(sorted(made))} in {out}, {len(unstable)} unstable leaves")
     return 0
 
 
@@ -288,6 +310,7 @@ def main():
     q.add_argument("--database", default="")
     q = sub.add_parser("drivers")
     q.add_argument("--results", required=True)
+    q.add_argument("--record", required=True)
     q = sub.add_parser("same")
     q.add_argument("--results", nargs=2, required=True)
     q.add_argument("--allowed")
