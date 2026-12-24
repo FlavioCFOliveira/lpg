@@ -4,6 +4,8 @@
 //! (<https://neo4j.com/docs/bolt/current/bolt/message/>, "Chunking", read
 //! 2026-12-24.)
 
+use std::fmt;
+
 use super::WireError;
 
 /// The most bytes of one chunk.
@@ -46,11 +48,21 @@ enum At {
 }
 
 /// Puts messages together from chunks, which may arrive in any pieces.
-#[derive(Debug)]
 pub(crate) struct Dechunker {
     message: Vec<u8>,
     at: At,
     limit: usize,
+}
+
+/// The state without the bytes, which may be credentials.
+impl fmt::Debug for Dechunker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dechunker")
+            .field("message", &format_args!("{} bytes", self.message.len()))
+            .field("at", &self.at)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }
 
 impl Dechunker {
@@ -82,11 +94,7 @@ impl Dechunker {
     /// message past the limit, and on every later call.
     pub(crate) fn advance(&mut self, input: &[u8]) -> Result<(usize, bool), WireError> {
         const TOO_LARGE: WireError = WireError::Limit("the message");
-        if matches!(self.at, At::End) {
-            self.message.clear();
-            self.message.shrink_to(KEPT);
-            self.at = At::Head;
-        }
+        self.release();
         let mut rest = input;
         loop {
             match self.at {
@@ -135,7 +143,20 @@ impl Dechunker {
         Ok((input.len(), false))
     }
 
-    /// The message that [`Dechunker::advance`] completed.
+    /// Frees the message that [`Dechunker::advance`] completed, but for a
+    /// small buffer. The endpoint calls it once the message is decoded, so
+    /// that a large one is not held while its statement runs or the
+    /// connection is idle. It does nothing inside a message.
+    pub(crate) fn release(&mut self) {
+        if matches!(self.at, At::End) {
+            self.message.clear();
+            self.message.shrink_to(KEPT);
+            self.at = At::Head;
+        }
+    }
+
+    /// The message that [`Dechunker::advance`] completed, empty after
+    /// [`Dechunker::release`].
     pub(crate) fn message(&self) -> &[u8] {
         &self.message
     }

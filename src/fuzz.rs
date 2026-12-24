@@ -191,12 +191,12 @@ pub fn bolt_packstream(data: &[u8]) {
     let _ = reader.finish();
     crate::types::limits::enter(&v, crate::types::limits::MAX_BYTES).expect("within the limits");
     let mut bytes = Vec::new();
-    value::encode(&mut bytes, &v, version, None).expect("every parameter can be sent");
+    value::encode(&mut bytes, &v, version, None, usize::MAX).expect("every parameter can be sent");
     let mut again = Reader::new(&bytes, version, Limits::AUTHENTICATED);
     let back = again.parameter().expect("the bytes just written");
     again.finish().expect("nothing after the value");
     let mut second = Vec::new();
-    value::encode(&mut second, &back, version, None).expect("as before");
+    value::encode(&mut second, &back, version, None, usize::MAX).expect("as before");
     assert_eq!(bytes, second);
 }
 
@@ -217,6 +217,7 @@ pub fn bolt_framing(data: &[u8]) {
                         assert!(used > 0 && (whole || used == piece.len()));
                         if whole {
                             out.push(d.message().to_vec());
+                            d.release();
                         }
                         piece = &piece[used..];
                     }
