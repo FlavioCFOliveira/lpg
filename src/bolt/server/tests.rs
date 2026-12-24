@@ -5,10 +5,14 @@
 //! of Neo4j 2026.09.0 (`tools/bolt-drivers/records/neo4j/raw.json`, rmp
 //! #514), and where a requirement of lpg decides otherwise, from it.
 
-use std::sync::atomic::Ordering;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use rand::RngExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{INLINE, Server, Settings};
 use crate::api::{Limits, Parameters, TransactionOptions};
@@ -1939,6 +1943,102 @@ lpg_test! {
         assert_eq!(s.db.inner.txs.transactions().len(), 1);
         p.leave().await;
         s.settled().await;
+        s.close().await;
+    }
+}
+
+/// The server's side of a connection whose client, once `on`, has always sent
+/// more bytes.
+struct Flood {
+    io: tokio::io::DuplexStream,
+    on: Arc<AtomicBool>,
+    byte: u8,
+}
+
+impl AsyncRead for Flood {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.on.load(Ordering::Relaxed) {
+            return Pin::new(&mut self.io).poll_read(cx, buf);
+        }
+        // As a socket of tokio does.
+        let budget = ready!(tokio::task::coop::poll_proceed(cx));
+        budget.made_progress();
+        let n = buf.remaining();
+        buf.initialize_unfilled().fill(self.byte);
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Flood {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+// TS-22 Time limits: a client that sends without pause does not outlast the
+// time it has to authenticate, nor the end of a connection that it broke.
+lpg_test! {
+    async fn bolt_ends_a_client_that_floods(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let settings = Settings { authentication: Duration::from_millis(300), ..Settings::default() };
+        let server = s.server.clone().with_settings(settings);
+        // Empty chunks; a message over the limit; many short chunks.
+        for byte in [0x00, 0xFF, 0x01] {
+            let on = Arc::new(AtomicBool::new(false));
+            let (mut client, io) = tokio::io::duplex(1 << 10);
+            let flood = Flood { io, on: on.clone(), byte };
+            let served = server.clone();
+            let mut serving = tokio::spawn(async move { served.serve(flood).await });
+            let mut hello = vec![0x60, 0x60, 0xB0, 0x17, 0, 0, 1, 6];
+            hello.extend([0; 12]);
+            client.write_all(&hello).await.unwrap();
+            client.read_exact(&mut [0; 4]).await.unwrap();
+            on.store(true, Ordering::Relaxed);
+            client.write_all(&[0]).await.unwrap();
+            let ended = tokio::time::timeout(WAIT_BOUND, &mut serving).await;
+            serving.abort();
+            assert!(ended.is_ok(), "{byte:#x}: still served");
+        }
+        s.close().await;
+    }
+}
+
+// A `RESET` with bytes behind it is no `RESET`, also when the cap refuses it:
+// the ones that follow work.
+lpg_test! {
+    async fn bolt_does_not_count_a_refused_reset(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        for full in [false, true] {
+            let held = if full { s.fill_cap() } else { Vec::new() };
+            let mut message = vec![0xB0, tag::RESET];
+            message.extend([0x01; 30]);
+            p.send_raw(&message).await;
+            p.receive().await.unwrap().failure();
+            drop(held);
+            for _ in 0..3 {
+                p.ask(tag::RESET, &[]).await.success();
+            }
+            p.rows("RETURN 1 AS x").await;
+        }
+        p.leave().await;
         s.close().await;
     }
 }
