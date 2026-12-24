@@ -6,6 +6,8 @@
 //! reading accepts every form. A marker that the specification does not
 //! define is an error.
 
+use std::fmt;
+
 use super::{Version, WireError};
 use crate::types::limits;
 
@@ -120,8 +122,10 @@ pub(crate) struct Limits {
     /// The most bytes of one message, for
     /// [`Dechunker`](super::framing::Dechunker).
     pub(crate) message: usize,
-    /// The most bytes of the values decoded from one message, counted as
-    /// [`limits::measure`] counts them.
+    /// The most bytes of memory that decoding one message takes at any
+    /// time: the values, their boxes, the headers of their shared parts,
+    /// and the vector that a list or a dictionary is copied from. It is
+    /// never less than [`limits::measure`] counts for the value.
     pub(crate) decoded: u64,
     /// The most elements of one list, dictionary or structure.
     pub(crate) elements: usize,
@@ -155,7 +159,7 @@ impl Limits {
 }
 
 /// One marker with its data; the elements of a container follow it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Item<'a> {
     Null,
     Bool(bool),
@@ -172,14 +176,43 @@ pub(crate) enum Item<'a> {
     Uuid([u8; 16]),
 }
 
+/// The type and the size without the content, which may be a credential.
+impl fmt::Debug for Item<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Item::Null => f.write_str("Null"),
+            Item::Bool(_) => f.write_str("Bool"),
+            Item::Int(_) => f.write_str("Int"),
+            Item::Float(_) => f.write_str("Float"),
+            Item::Bytes(b) => write!(f, "Bytes({} bytes)", b.len()),
+            Item::String(s) => write!(f, "String({} bytes)", s.len()),
+            Item::List(n) => write!(f, "List({n})"),
+            Item::Map(n) => write!(f, "Map({n})"),
+            Item::Struct(tag, n) => write!(f, "Struct({tag:#04X}, {n})"),
+            Item::Uuid(_) => f.write_str("Uuid"),
+        }
+    }
+}
+
 /// Reads the values of one message.
-#[derive(Debug)]
 pub(crate) struct Reader<'a> {
     rest: &'a [u8],
     version: Version,
     limits: Limits,
     /// Containers entered and not left.
     depth: usize,
+}
+
+/// The state without the bytes, which may be credentials.
+impl fmt::Debug for Reader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader")
+            .field("rest", &format_args!("{} bytes", self.rest.len()))
+            .field("version", &self.version)
+            .field("limits", &self.limits)
+            .field("depth", &self.depth)
+            .finish()
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -246,6 +279,12 @@ impl<'a> Reader<'a> {
             .checked_sub(n as u64)
             .ok_or(WireError::Limit("the decoded message"))?;
         Ok(())
+    }
+
+    /// Gives back `n` bytes that [`Reader::charge`] counted and that were
+    /// freed.
+    pub(crate) fn refund(&mut self, n: usize) {
+        self.limits.decoded += n as u64;
     }
 
     /// Enters a container whose head was just read.

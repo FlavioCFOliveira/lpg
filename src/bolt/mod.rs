@@ -49,11 +49,13 @@ pub(crate) enum WireError {
     /// A value to send that the negotiated version cannot carry
     /// (FR-BOLT-005).
     Unsendable(&'static str),
+    /// A value to send that is over the bytes it may take.
+    TooLarge,
 }
 
 impl From<WireError> for Error {
-    /// 08N06 with a cause for received bytes, 22N00 for a value to send:
-    /// the codes of Neo4j 2026.09.0 (TS-22 Refused messages).
+    /// 08N06 with a cause for received bytes; 22N00 or 22N56 alone for a
+    /// value to send, whose statement fails: the codes of Neo4j 2026.09.0 (TS-22 Refused messages).
     fn from(e: WireError) -> Error {
         let cause = match e {
             WireError::Malformed(what) => Error::new(codes::C22G03, what),
@@ -70,6 +72,9 @@ impl From<WireError> for Error {
                     codes::C22N00,
                     format!("this version of Bolt cannot carry {what}"),
                 );
+            }
+            WireError::TooLarge => {
+                return Error::new(codes::C22N56, "a value is too large for a Bolt message");
             }
         };
         Error::new(codes::C08N06, "the Bolt message is not valid").caused_by(cause)
