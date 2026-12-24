@@ -1,11 +1,8 @@
 //! The Bolt protocol (TS-22), compiled only with the Cargo feature `bolt`.
 //!
 //! [`Server`] is the server endpoint: it serves a [`Database`](crate::Database)
-//! over connections that the application accepts.
-//!
-//! # Implementation
-//!
-//! The wire layer, which the server and the client endpoints share:
+//! over connections that the application accepts. [`Client`] is the client
+//! endpoint. Under them is the wire layer that both share:
 //!
 //! - `handshake`: the magic bytes, the version proposals and the
 //!   manifest, for both roles, and `Version`;
@@ -14,16 +11,12 @@
 //! - `value`: [`Value`](crate::Value) to PackStream structures and back,
 //!   and `value::Data`, which also holds what only a server sends.
 //!
-//! Nothing in it touches a socket or a runtime: every part takes a byte
+//! The wire layer touches no socket and no runtime: every part takes a byte
 //! slice and appends to a buffer of the caller. Bytes from a peer are
 //! hostile: a length is compared with the bytes that are left before
 //! anything is allocated, and `packstream::Limits` bounds the rest.
 
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the client endpoint uses the rest (rmp #513)")
-)]
-
+mod client;
 pub(crate) mod framing;
 pub(crate) mod handshake;
 mod message;
@@ -35,8 +28,12 @@ pub(crate) mod value;
 #[cfg(test)]
 mod tests;
 
+pub use client::{
+    Auth, Client, ClientError, ClientOptions, Failure, Records, Summary, Transaction, TxOptions,
+};
 pub(crate) use handshake::Version;
 pub use server::{Server, Settings};
+pub use value::{Data, Edge, Node, Path, PathStep, Unsupported, Vector};
 
 use crate::error::Error;
 use crate::gqlstatus::codes;
