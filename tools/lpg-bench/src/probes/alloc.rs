@@ -510,6 +510,13 @@ pub fn pair_ns(threads: usize, pairs: u64, samples: usize, counted: bool) -> f64
     }
 }
 
+/// The live heap bytes of the process now, to [`PEAK_RESOLUTION_BYTES`] per
+/// thread that allocated.
+#[must_use]
+pub fn live_bytes() -> u64 {
+    edge().0.current_bytes
+}
+
 /// Opens an interval.
 #[must_use]
 pub fn start() -> AllocStart {

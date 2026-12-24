@@ -280,7 +280,7 @@ pub fn check_text(
     let mut files = TaskFiles::default();
     let mut jobs = Vec::new();
     let mut seen = BTreeSet::new();
-    for key in ["tasks.file", "snb.tasks.file"] {
+    for key in ["tasks.file", "snb.tasks.file", "bolt.tasks.file"] {
         if let Some(f) = config.get_str(key) {
             let path = base_dir.join(f);
             if let Some(entries) = files.load(&path, key, &mut r) {

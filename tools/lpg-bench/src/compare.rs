@@ -745,7 +745,16 @@ pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
             "the harness Cargo.toml has no `{old}` dependency line"
         ));
     }
-    let manifest = manifest.replace(old, &format!("lpg = {{ path = \"{tree_s}\""));
+    let mut manifest = manifest.replace(old, &format!("lpg = {{ path = \"{tree_s}\""));
+    if !feature_args(tree).is_empty() {
+        // cargo refuses a manifest that names a feature its dependency
+        // does not have, also when no selected feature needs it.
+        let bolt = "\"lpg/bolt\", ";
+        if !manifest.contains(bolt) {
+            return Err(format!("the harness Cargo.toml has no `{bolt}`"));
+        }
+        manifest = manifest.replace(bolt, "");
+    }
     std::fs::write(to.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;
     for f in ["Cargo.lock", "build.rs"] {
         std::fs::copy(from.join(f), to.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
@@ -758,6 +767,19 @@ pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     // `src/tasks/algo.rs` embeds `algs/algorithms/complexity.tsv`
     // (`include_str!`): the suites go with the sources (rmp #121 FINDING).
     copy_dir(&from.join("algs"), &to.join("algs"))
+}
+
+/// The cargo arguments for the features of the harness: an lpg whose
+/// benchmark interface has no Bolt (before rmp #518) is built without the
+/// Bolt tasks. The choice follows from the tree, which [`build_inputs`]
+/// already holds.
+#[must_use]
+pub fn feature_args(tree: &Path) -> &'static [&'static str] {
+    if tree.join("src/bench/bolt.rs").is_file() {
+        &[]
+    } else {
+        &["--no-default-features"]
+    }
 }
 
 /// Builds the competitor `name` from `spec` (an lpg source tree, or a
@@ -874,6 +896,7 @@ fn build(
     let status = Command::new("cargo")
         .args(["build", "--profile", "lab", "--manifest-path"])
         .arg(copy.join("Cargo.toml"))
+        .args(feature_args(&tree))
         .arg("--target-dir")
         .arg(&target)
         .env("LPG_BENCH_LPG_TREE", &tree)

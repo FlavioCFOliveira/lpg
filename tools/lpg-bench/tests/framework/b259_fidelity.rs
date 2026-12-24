@@ -488,7 +488,7 @@ fn compare_guards_figures_made_of_probe_residue() {
     let cpu = row("CloseSession", Metric::Cpu);
     let why = cpu.tested.clone().unwrap_err();
     assert!(why.contains("CPU below 100 × the probe residual"), "{why}");
-    assert!(!cpu.significant && cpu.verdict().starts_with("not tested"));
+    assert!(!cpu.significant && cpu.verdict(Metric::Cpu).starts_with("not tested"));
     let time = row("CloseSession", Metric::Time);
     let why = time.tested.clone().unwrap_err();
     assert!(

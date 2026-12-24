@@ -22,6 +22,13 @@
 #          it names exists; prints the preparation command of each missing
 #          one, and exits 1 if any is missing. It needs no build.
 #
+# Bolt (rmp #518): `run algs/micro/bolt.alg` measures the wire layer and
+# `run algs/bolt/{reads,results,writes}.alg` the endpoints, over the
+# transport of --set bolt.transport=inprocess|memory|tcp. The cost of the
+# protocol is one build with two transports:
+#     .config/bench.sh compare algs/bolt/reads.alg --baseline ../.. --candidate ../.. \
+#         --baseline-set bolt.transport=inprocess --candidate-set bolt.transport=tcp
+#
 # Variables (TS-30 Variables): LPG_BENCH_WORK_DIR (required by run and
 # compare: the database files; persistent storage for I/O figures),
 # LPG_BENCH_RESULTS_DIR (default ~/.cache/lpg/bench), LPG_DATASETS_DIR
