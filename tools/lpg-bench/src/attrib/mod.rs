@@ -26,6 +26,7 @@
 //! (`--profile cpu|heap`) come from [`hot`].
 
 pub mod hot;
+pub mod phases;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

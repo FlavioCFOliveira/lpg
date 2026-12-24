@@ -1,0 +1,14 @@
+# bolt/bolt.tasks - the statements of BoltQuery and BoltSlowRead (rmp #518).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL statement>. Every statement is run in process first, and
+# its result there is what every run must return.
+# Scalars: rows of small values, the cost of a record without elements.
+Scalars: MATCH (m:Message) RETURN m.id AS id, m.length AS length, m.browserUsed AS browser
+# Nodes: every person with labels and properties, lists included.
+Nodes: MATCH (p:Person) RETURN p
+# Edges: every friendship with its type, ends and properties.
+Edges: MATCH (:Person)-[k:KNOWS]->(:Person) RETURN k
+# Messages: a result far larger than any buffer, for the slow reader.
+Messages: MATCH (m:Message) RETURN m
+# Notes: what BoltInsert wrote.
+Notes: MATCH (n:BoltNote) RETURN n.id AS id, n.text AS text ORDER BY id

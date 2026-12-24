@@ -153,6 +153,9 @@ pub struct RunExt {
     writes_in_flight: AtomicU64,
     /// Per read task, how its results were checked (rmp #213).
     read_checks: Mutex<BTreeMap<String, ReadChecks>>,
+    /// The Bolt host between `OpenBolt` and `CloseBolt` (rmp #518).
+    #[cfg(feature = "bolt")]
+    bolt: crate::tasks::bolt::Slot,
 }
 
 /// How the results of one read task were checked (rmp #213, DECISION 159:
@@ -199,6 +202,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl RunExt {
+    /// The place of the run's Bolt host.
+    #[cfg(feature = "bolt")]
+    pub(crate) fn bolt(&self) -> &crate::tasks::bolt::Slot {
+        &self.bolt
+    }
+
     /// The database location of the run (`<LPG_BENCH_WORK_DIR>/db`, or the
     /// target of the last `Restore`).
     #[must_use]

@@ -219,7 +219,7 @@ fn read_params(path: &Path) -> Result<Vec<Parameters>, String> {
 
 /// Runs `gql` on a session of the open database and returns each row as
 /// parameters named by its columns.
-fn sample(run: &PerfRunData, gql: &str) -> Result<Vec<Parameters>, String> {
+pub(crate) fn sample(run: &PerfRunData, gql: &str) -> Result<Vec<Parameters>, String> {
     let db = run
         .database()
         .clone()

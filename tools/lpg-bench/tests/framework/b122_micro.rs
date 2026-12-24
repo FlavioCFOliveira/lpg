@@ -109,6 +109,20 @@ fn wal() {
     );
 }
 
+/// rmp #22: the latch alone, the TS-05 estimate and the extents.
+#[test]
+fn latch_and_space() {
+    micro(
+        "m-space",
+        &[
+            "latch.read batch:1000",
+            "latch.read threads:2 on:own batch:1000",
+            "space.estimate entries:50 batch:20",
+            "space.extent mib:1 batch:2",
+        ],
+    );
+}
+
 #[test]
 fn codec_spill_sort_obs() {
     micro(

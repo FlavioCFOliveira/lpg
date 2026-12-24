@@ -62,12 +62,16 @@
 
 pub mod report;
 
+#[cfg(feature = "bolt")]
+mod bolt;
 mod btree;
 mod codec;
 mod gql;
+mod latch;
 mod ops;
 mod pool;
 mod queries;
+mod space;
 mod wal;
 
 use std::collections::BTreeMap;
@@ -277,12 +281,15 @@ impl Params {
     }
 }
 
+#[cfg(feature = "bolt")]
+pub(crate) use bolt::AnyClient;
+
 /// Makes a benchmark from its name; `None` for a name the module does
 /// not have.
 type Maker = fn(&str, &mut Params) -> Option<Result<Box<dyn Bench>, String>>;
 
 /// The modules' makers, in catalogue order.
-const MAKERS: [Maker; 7] = [
+const MAKERS: &[Maker] = &[
     btree::make,
     pool::make,
     wal::make,
@@ -290,11 +297,15 @@ const MAKERS: [Maker; 7] = [
     gql::make,
     ops::make,
     queries::make,
+    latch::make,
+    space::make,
+    #[cfg(feature = "bolt")]
+    bolt::make,
 ];
 
 /// Every micro-benchmark name, in catalogue order, for the help of an
 /// unknown name.
-pub const NAMES: [&str; 45] = [
+pub const NAMES: &[&str] = &[
     "btree.build",
     "btree.insert",
     "btree.seek",
@@ -340,6 +351,23 @@ pub const NAMES: [&str; 45] = [
     "query.layout",
     "query.layout_insert",
     "query.snb_short",
+    "latch.read",
+    "space.estimate",
+    "space.extent",
+    #[cfg(feature = "bolt")]
+    "bolt.encode",
+    #[cfg(feature = "bolt")]
+    "bolt.decode",
+    #[cfg(feature = "bolt")]
+    "bolt.frame",
+    #[cfg(feature = "bolt")]
+    "bolt.dechunk",
+    #[cfg(feature = "bolt")]
+    "bolt.handshake",
+    #[cfg(feature = "bolt")]
+    "bolt.connect",
+    #[cfg(feature = "bolt")]
+    "bolt.exchange",
 ];
 
 fn make(name: &str, params: &mut Params) -> Result<Box<dyn Bench>, String> {
