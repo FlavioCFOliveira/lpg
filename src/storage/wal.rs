@@ -838,8 +838,9 @@ impl Progress {
     }
 
     /// The durable LSN and the counters of the last durable group, read
-    /// together (the `loom` model of publish order).
-    #[cfg(loom)]
+    /// together (the `loom` model of publish order; tests that ask whether a
+    /// refused large commit is on stable storage).
+    #[cfg(any(loom, test))]
     pub(crate) fn durable_point(&self) -> (u64, Counters) {
         let f = self.flow();
         (self.durable_lsn(), f.durable_counters)

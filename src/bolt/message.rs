@@ -214,6 +214,15 @@ impl Fault {
         chain(&[(codes::C08N13, what), (codes::C08N13, what)]).into()
     }
 
+    /// `e` ended a commit, or a statement that commits at its end, and left
+    /// the database unusable. The commit may be on stable storage all the
+    /// same, and the next open then keeps it (TS-16 Large path, Failures).
+    /// A driver runs a transaction again after a `TransientError`, which
+    /// would write twice, so the code is Neo4j's for a failed commit.
+    pub(super) fn in_doubt(e: Error) -> Fault {
+        Fault::new("Neo.DatabaseError.Transaction.TransactionCommitFailed", e)
+    }
+
     /// The request was stopped by a `RESET`.
     pub(super) fn reset() -> Fault {
         Reason::Cancelled.error().into()

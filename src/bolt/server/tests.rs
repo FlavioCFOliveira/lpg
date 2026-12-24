@@ -17,6 +17,7 @@ use crate::bolt::value::Data;
 use crate::bolt::{Version, tag};
 use crate::obs::names::bolt as names;
 use crate::obs::recording::RecordingSink;
+use crate::storage::error::Error as StorageError;
 use crate::sync::Arc;
 use crate::test_support::bolt::{
     Accounts, PASSWORD, Peer, Reply, at, map, names as keys, plain, request, text,
@@ -911,10 +912,28 @@ lpg_test! {
             }
         }
         assert_eq!(failed, ["Neo.TransientError.Transaction.Outdated 25N11"]);
-        p.leave().await;
         q.leave().await;
-        s.idle().await;
-        s.close().await;
+
+        // A commit that finds the database unusable, whose outcome may be
+        // unknown: no code that a driver retries. The next request did
+        // nothing, so it may be retried.
+        p.ask(tag::BEGIN, &[none()]).await.success();
+        p.run("INSERT (:W)", &params, none()).await.success();
+        p.pull(tag::PULL, -1).await.1.success();
+        let engine = s.db.engine_handle();
+        engine.core().health.fail(StorageError::Unusable);
+        drop(engine);
+        assert_eq!(
+            p.ask(tag::COMMIT, &[]).await.codes(),
+            "Neo.DatabaseError.Transaction.TransactionCommitFailed 08N09"
+        );
+        p.reset().await;
+        assert_eq!(
+            p.ask(tag::BEGIN, &[none()]).await.codes(),
+            "Neo.TransientError.General.DatabaseUnavailable 08N09"
+        );
+        p.leave().await;
+        let _ = s.db.close().await;
     }
 }
 

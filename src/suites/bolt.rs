@@ -8,13 +8,14 @@ use std::rc::Rc;
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
-use crate::api::{Limits, Parameters};
+use crate::api::{Limits, Parameters, Session};
 use crate::bolt::packstream::Limits as Bounds;
 use crate::bolt::{Server, Version, tag};
+use crate::error::Error;
 use crate::storage::fault::{Crash, Fault, Kind};
 use crate::sync::Arc;
 use crate::sync::atomic::AtomicU64;
-use crate::test_support::bolt::{Accounts, Peer, Remote, Reply, at, map, plain, text, together};
+use crate::test_support::bolt::{Accounts, Peer, Remote, Reply, map, plain, text, together};
 use crate::test_support::concurrent::{Plan, plan, read_plan};
 use crate::test_support::env::Suppress;
 use crate::test_support::history::{Event, History, Op, elle};
@@ -194,81 +195,134 @@ lpg_test! {
     }
 }
 
-// A read or a write that fails while a client is served: a `FAILURE` or the
-// whole result, never less; what was acknowledged is there after a reopen.
+/// Who sends the statements of [`storage_faults_reach_the_client`].
+enum Caller {
+    Bolt(Box<Peer>),
+    Rust(Session),
+}
+
+impl Caller {
+    /// Runs `gql` with `l`: its rows, or its codes if it failed.
+    async fn ask(&mut self, gql: &str, l: i64) -> Result<usize, String> {
+        let l = Value::List((0..l).map(Value::Int).collect());
+        let l = Parameters::from([("l".to_string(), l)]);
+        match self {
+            Caller::Bolt(p) => match p.query(gql, &l, map(&[])).await {
+                Ok(o) => Ok(o.rows.len()),
+                Err(r) => {
+                    p.reset().await;
+                    Err(r.codes())
+                }
+            },
+            Caller::Rust(s) => {
+                let rows = async {
+                    let mut rows = s.execute(gql, l).await?;
+                    let mut n = 0;
+                    while rows.next().await?.is_some() {
+                        n += 1;
+                    }
+                    Ok::<_, Error>(n)
+                };
+                rows.await.map_err(|e| e.code().to_string())
+            }
+        }
+    }
+}
+
+/// A read, a write or a sync that fails while statements run, through Bolt
+/// or through the Rust API alone. A refused statement wrote nothing, with
+/// one exception: a large commit that failed after its commit point, the
+/// sync of its records (TS-16 Large path, L4), which the next open applies.
+async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
+    const ROWS: usize = 50;
+    ctx.env()
+        .suppress(Suppress::Cranky)
+        .suppress(Suppress::ExtremeCap);
+    let mut db = ctx.new_database().await;
+    let location = db.inner.location.clone();
+    let storage = ctx.life.storages[&location].clone();
+    let mut rng = ctx.stream("peers");
+    let mut stored = 0;
+    let mut failures = 0;
+    let mut reappeared = 0;
+    for round in 0..ctx.at_least(12) {
+        let server = server(&db);
+        let mut c = if bolt {
+            Caller::Bolt(Box::new(Peer::connect(&server, V61, OWNER, &mut rng).await))
+        } else {
+            Caller::Rust(db.session(OWNER, None, None).await.unwrap())
+        };
+        let kind = *ctx.pick(&[Kind::SyncData, Kind::WriteAt, Kind::ReadAt]);
+        let nth = storage.count(kind) + ctx.next_in(1..=6u64);
+        storage.fail_nth(kind, nth, Fault::Eio);
+        let engine = db.engine_handle();
+        let mut refused = Vec::new();
+        let mut durable = false;
+        for _ in 0..6 {
+            let gql = "FOR i IN $l INSERT (n:N {i: i, t: 'a text of some bytes'}) RETURN n";
+            match c.ask(gql, ROWS as i64).await {
+                Ok(n) => {
+                    assert_eq!(n, ROWS);
+                    stored += ROWS;
+                }
+                Err(codes) => {
+                    failures += 1;
+                    let core = engine.core();
+                    // A large commit is on stable storage before its pages
+                    // are changed, and published after (TS-16).
+                    let logged = core.wal.progress.durable_point().1.commit_ts;
+                    if !durable && logged > core.wal.published() {
+                        durable = true;
+                        assert!(core.health.is_unusable(), "{round} {kind:?}: {codes}");
+                        // No code that a driver retries: it would write twice.
+                        let class = "Neo.DatabaseError.Transaction.TransactionCommitFailed ";
+                        assert!(!bolt || codes.starts_with(class), "{codes}");
+                    }
+                    refused.push(codes);
+                }
+            }
+            match c.ask("MATCH (n:N) RETURN n", 0).await {
+                Ok(n) => assert_eq!(n, stored, "{round} {kind:?}: {refused:?}"),
+                Err(_) => failures += 1,
+            }
+        }
+        if let Caller::Bolt(p) = c {
+            p.leave().await;
+        }
+        drop(server);
+        drop(engine);
+        let _ = db.close().await;
+        storage.clear_faults();
+        storage
+            .crash(Crash::KeepAll)
+            .expect("apply what is unsynced");
+        db = ctx.open_database(&location).await;
+        let session = db.session(OWNER, None, None).await.unwrap();
+        let n = Caller::Rust(session)
+            .ask("MATCH (n:N) RETURN n", 0)
+            .await
+            .unwrap();
+        // Exactly the refused commit whose records were synced is there. A
+        // failed write or sync leaves nothing in this storage.
+        let want = stored + if durable { ROWS } else { 0 };
+        assert_eq!(n, want, "{round} {kind:?}: {refused:?}");
+        reappeared += usize::from(durable);
+        stored = n;
+    }
+    assert!(failures > 0 && stored > 0);
+    eprintln!("NOTE: {failures} failures, {reappeared} durable commits refused");
+    db.close().await.unwrap();
+}
+
 lpg_test! {
     async fn storage_faults_reach_the_client(ctx) {
-        ctx.env()
-            .suppress(Suppress::Cranky)
-            .suppress(Suppress::ExtremeCap);
-        let mut db = ctx.new_database().await;
-        let location = db.inner.location.clone();
-        let storage = ctx.life.storages[&location].clone();
-        let mut rng = ctx.stream("peers");
-        let mut acknowledged = 0;
-        let mut failures = 0;
-        for round in 0..ctx.at_least(12) {
-            let server = server(&db);
-            let mut p = Peer::connect(&server, V61, OWNER, &mut rng).await;
-            let kind = *ctx.pick(&[Kind::SyncData, Kind::WriteAt, Kind::ReadAt]);
-            let nth = storage.count(kind) + ctx.next_in(1..=6u64);
-            storage.fail_nth(kind, nth, Fault::Eio);
-            let mut refused = Vec::new();
-            for _ in 0..6 {
-                let l = Value::List((0..50).map(Value::Int).collect());
-                let l = Parameters::from([("l".to_string(), l)]);
-                let gql = "FOR i IN $l INSERT (n:N {i: i, t: 'a text of some bytes'}) RETURN n";
-                match p.query(gql, &l, map(&[])).await {
-                    Ok(o) => {
-                        assert_eq!(o.rows.len(), 50);
-                        assert!(at(&o.summary, "bookmark").is_some());
-                        acknowledged += 50;
-                    }
-                    Err(r) => {
-                        failures += 1;
-                        let code = r.codes();
-                        assert!(!code.contains("ClientError"), "{round} {kind:?}: {code}");
-                        refused.push(code);
-                        p.reset().await;
-                    }
-                }
-                match p.query("MATCH (n:N) RETURN n", &Parameters::new(), map(&[])).await {
-                    Ok(o) => assert_eq!(o.rows.len(), acknowledged, "{round} {kind:?}"),
-                    Err(r) => {
-                        failures += 1;
-                        r.failure();
-                        p.reset().await;
-                    }
-                }
-            }
-            p.leave().await;
-            drop(server);
-            // A failed sync makes the database unusable until it is opened
-            // again.
-            let _ = db.close().await;
-            // The one that was not reached.
-            storage.clear_faults();
-            storage.crash(Crash::KeepAll).expect("apply what is unsynced");
-            db = ctx.open_database(&location).await;
-            // A commit whose log could not be synced was refused, and the
-            // log may hold it all the same: whole, and only then.
-            let server = self::server(&db);
-            let mut p = Peer::connect(&server, V61, OWNER, &mut rng).await;
-            let stored = p.rows("MATCH (n:N) RETURN n").await.len();
-            p.leave().await;
-            let more = stored.checked_sub(acknowledged).expect("no commit is lost");
-            assert!(
-                more % 50 == 0 && more / 50 <= refused.len(),
-                "{round} {kind:?}: {more} more after {refused:?}"
-            );
-            if more > 0 {
-                eprintln!("NOTE: {round} {kind:?}: {more} more after {refused:?}");
-            }
-            acknowledged = stored;
-        }
-        eprintln!("NOTE: {failures} failures, {acknowledged} nodes");
-        assert!(failures > 0 && acknowledged > 0);
-        db.close().await.unwrap();
+        storage_faults(ctx, true).await;
+    }
+}
+
+lpg_test! {
+    async fn storage_faults_reach_the_rust_caller(ctx) {
+        storage_faults(ctx, false).await;
     }
 }
 
