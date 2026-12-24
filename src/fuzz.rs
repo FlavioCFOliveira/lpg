@@ -164,3 +164,113 @@ pub fn jsonl_read(data: &[u8]) {
 pub fn graphml_read(data: &[u8]) {
     let _ = crate::ops::bulk::graphml::read_all(data);
 }
+
+/// Reads `data` after its first byte, which picks the version and the
+/// limits, as one message of PackStream: as a message of any structure and
+/// as a parameter. A parameter that is read is written and read back
+/// unchanged, and its size is within the limits of values.
+#[cfg(feature = "bolt")]
+pub fn bolt_packstream(data: &[u8]) {
+    use crate::bolt::packstream::{Limits, Reader};
+    use crate::bolt::{Version, value};
+    let Some((&first, data)) = data.split_first() else {
+        return;
+    };
+    let version = Version::SUPPORTED[usize::from(first & 0x7F) % Version::SUPPORTED.len()];
+    let limits = if first & 0x80 == 0 {
+        Limits::AUTHENTICATED
+    } else {
+        Limits::UNAUTHENTICATED
+    };
+    let mut message = Reader::new(data, version, limits);
+    if let Ok((_, fields)) = message.message() {
+        let _ = (0..fields).try_for_each(|_| message.data().map(drop));
+    }
+    let mut reader = Reader::new(data, version, limits);
+    let Ok(v) = reader.parameter() else { return };
+    let _ = reader.finish();
+    crate::types::limits::enter(&v, crate::types::limits::MAX_BYTES).expect("within the limits");
+    let mut bytes = Vec::new();
+    value::encode(&mut bytes, &v, version, None).expect("every parameter can be sent");
+    let mut again = Reader::new(&bytes, version, Limits::AUTHENTICATED);
+    let back = again.parameter().expect("the bytes just written");
+    again.finish().expect("nothing after the value");
+    let mut second = Vec::new();
+    value::encode(&mut second, &back, version, None).expect("as before");
+    assert_eq!(bytes, second);
+}
+
+/// Splits `data` after its first byte into messages, whole and in pieces of
+/// the size that the first byte gives: the same messages, or the same
+/// error, and none over the limit.
+#[cfg(feature = "bolt")]
+pub fn bolt_framing(data: &[u8]) {
+    use crate::bolt::framing::{Dechunker, frame};
+    const LIMIT: usize = 1000;
+    fn messages<'a>(pieces: impl Iterator<Item = &'a [u8]>) -> (Vec<Vec<u8>>, bool) {
+        let mut d = Dechunker::new(LIMIT);
+        let mut out = Vec::new();
+        for mut piece in pieces {
+            while !piece.is_empty() {
+                match d.advance(piece) {
+                    Ok((used, whole)) => {
+                        assert!(used > 0 && (whole || used == piece.len()));
+                        if whole {
+                            out.push(d.message().to_vec());
+                        }
+                        piece = &piece[used..];
+                    }
+                    Err(_) => return (out, true),
+                }
+            }
+        }
+        (out, false)
+    }
+    let Some((&size, data)) = data.split_first() else {
+        return;
+    };
+    let whole = messages(std::iter::once(data));
+    assert!(whole.0.iter().all(|m| (1..=LIMIT).contains(&m.len())));
+    assert_eq!(whole, messages(data.chunks(usize::from(size).max(1))));
+    let mut framed = Vec::new();
+    whole.0.iter().for_each(|m| frame(m, &mut framed));
+    assert_eq!((whole.0, false), messages(std::iter::once(&framed[..])));
+}
+
+/// Gives `data` to both roles of the handshake, whole and byte by byte: the
+/// same answer and the same outcome, which is a supported version or none.
+#[cfg(feature = "bolt")]
+pub fn bolt_handshake(data: &[u8]) {
+    use crate::bolt::Version;
+    use crate::bolt::handshake::{Client, Server, Step};
+    type Outcome = (Option<Step>, usize, Vec<u8>);
+    fn run(
+        data: &[u8],
+        piece: usize,
+        mut step: impl FnMut(&[u8], &mut Vec<u8>) -> Step,
+    ) -> Outcome {
+        let (mut out, mut taken, mut have) = (Vec::new(), 0, 0);
+        loop {
+            match step(&data[taken..have], &mut out) {
+                Step::More(0) if have == data.len() => return (None, taken, out),
+                Step::More(0) => have = (have + piece).min(data.len()),
+                Step::More(n) => taken += n,
+                Step::Refused => return (Some(Step::Refused), taken, out),
+                Step::Agreed(n, v) => {
+                    assert!(Version::SUPPORTED.contains(&v));
+                    return (Some(Step::Agreed(0, v)), taken + n, out);
+                }
+            }
+        }
+    }
+    let run_server = |piece| {
+        let mut s = Server::default();
+        run(data, piece, move |b, out| s.advance(b, out))
+    };
+    let run_client = |piece| {
+        let mut c = Client::start(&mut Vec::new());
+        run(data, piece, move |b, out| c.advance(b, out))
+    };
+    assert_eq!(run_server(1), run_server(data.len().max(1)));
+    assert_eq!(run_client(1), run_client(data.len().max(1)));
+}

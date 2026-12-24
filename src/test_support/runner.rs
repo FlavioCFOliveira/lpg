@@ -181,14 +181,22 @@ fn quote(value: &str) -> String {
     }
 }
 
-/// The reproduce line (TS-30 Failure output, item 1).
+/// The reproduce line (TS-30 Failure output, item 1). A test in a module
+/// `bolt` exists only with that feature, so the line names it.
 #[must_use]
 pub(crate) fn reproduce_line(seed: &str, shown: &[(String, String)], path: &str) -> String {
     let mut line = format!("REPRODUCE WITH: LPG_TEST_SEED={seed}");
     for (name, value) in shown {
         line.push_str(&format!(" {name}={}", quote(value)));
     }
-    line.push_str(&format!(" cargo nextest run -p lpg -- --exact {path}"));
+    let feature = if path.split("::").any(|module| module == "bolt") {
+        " --features bolt"
+    } else {
+        ""
+    };
+    line.push_str(&format!(
+        " cargo nextest run -p lpg{feature} -- --exact {path}"
+    ));
     line
 }
 

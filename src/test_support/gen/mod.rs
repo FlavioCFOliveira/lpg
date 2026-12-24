@@ -17,12 +17,16 @@
 //! * [`schema`]: indexes and constraints valid for a graph;
 //! * [`gql`]: semantic GQL statements with their expected effect;
 //! * [`import`]: import files in every format, with invalid records;
-//! * [`btree`]: B+tree keys and values.
+//! * [`btree`]: B+tree keys and values;
+//! * `bolt` (feature `bolt`): PackStream values with their bytes, chunk
+//!   divisions and malformed messages.
 //!
 //! Each generator module names the variants it produces (`VARIANTS`) and
 //! a function that reports the variants of an output; the tests count
 //! them over the fixed seeds 0 to 999 ([`COVERAGE_SEEDS`]).
 
+#[cfg(feature = "bolt")]
+pub(crate) mod bolt;
 pub(crate) mod btree;
 pub(crate) mod gql;
 pub(crate) mod graph;

@@ -72,8 +72,11 @@ rayon-core = "1.13.0"
 # (Turso @ `1ce6968`, `core/Cargo.toml:59`). It adds no dependency and
 # changes no behaviour. It holds `lpg::bench::algo`, the projection and
 # compute steps of an algorithm run as separate calls (rmp #196).
+#
+# `bolt` (TS-22): the Bolt protocol. It adds no dependency.
 [features]
 bench = []
+bolt = []
 
 [dev-dependencies]
 tempfile = "3.27.0"
