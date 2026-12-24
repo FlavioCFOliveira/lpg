@@ -1,7 +1,7 @@
 ---
 title: Functional requirements
 status: draft
-last-reviewed: 2026-12-22
+last-reviewed: 2026-12-24
 related:
   - scope.md
   - application-abstractions.md
@@ -375,7 +375,7 @@ Each requirement records a user decision unless it states otherwise. A requireme
   - Acceptance: Given a connection supplied through ABS-001, when an official Neo4j driver connects, authenticates and runs a query, then it receives the result ([NFR-VER-003](non-functional-requirements.md#verification)).
 - FR-BOLT-002 The crate SHALL provide a client-side Bolt endpoint over connections supplied through the transport abstraction.
   - Acceptance: Given a connection supplied through ABS-001 to a Bolt server, when the client endpoint authenticates and runs a query, then it receives the result.
-- FR-BOLT-003 The crate SHALL support Bolt versions 5.0 to the latest 6.x, and SHALL NOT support versions 1.x to 4.4. "The latest 6.x" means the latest 6.x version that the Neo4j Bolt documentation [S1] lists when a crate version is released. On 2026-09-24 that version is 6.0 [S1].
+- FR-BOLT-003 The crate SHALL support Bolt versions 5.0 to the latest 6.x, and SHALL NOT support versions 1.x to 4.4. "The latest 6.x" means the latest 6.x version that the Neo4j Bolt documentation [S1] lists when a crate version is released. On 2026-12-24 that version is 6.1 [S1].
   - Acceptance: Given a client that offers only Bolt 4.4, when it performs the handshake, then the negotiation fails; and given clients that offer 5.0 and the latest listed 6.x, then each negotiation succeeds.
 - FR-BOLT-004 The `RUN` message SHALL carry GQL text only. The GQL-over-Bolt mapping is [FR-BOLT-007](#bolt), [FR-BOLT-009](#bolt), [FR-BOLT-014](#bolt) to [FR-BOLT-018](#bolt) and [FR-BOLT-021](#bolt). The user reports that no official mapping exists; this is unverified.
   - Acceptance: Given a `RUN` message with GQL text, when it is processed, then the crate executes it as GQL.

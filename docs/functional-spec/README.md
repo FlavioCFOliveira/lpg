@@ -37,7 +37,7 @@ This folder is the functional specification of the `lpg` crate. It states what t
 
 External facts in this folder were checked on 2026-09-24 against these sources. Neo4j pages marked "current" were at version 2026.09 on that date.
 
-- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version: Bolt 6.0).
+- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version, read 2026-12-24: Bolt 6.1).
 - [S2] Neo4j, Bolt Protocol, "Messages": <https://neo4j.com/docs/bolt/current/bolt/message/> (LOGON added in 5.1; TELEMETRY added in 5.4; FAILURE carries `gql_status` from 5.7, with `code` renamed `neo4j_code`).
 - [S3] Neo4j, Bolt Protocol, "Structure semantics": <https://neo4j.com/docs/bolt/current/bolt/structure-semantics/> (`UnsupportedType` introduced in Bolt 6.0).
 - [S4] opengql/grammar: <https://github.com/opengql/grammar> (Apache-2.0; an ANTLR grammar for GQL, which the repository states ISO standardised in April 2024). On 2026-10-02 the project's reference is commit `16ea71bd320ad07fd2c46a3066afbaef7d226922` (2025-06-17), file `GQL.g4`.

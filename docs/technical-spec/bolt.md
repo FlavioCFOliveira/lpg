@@ -1,7 +1,7 @@
 ---
 title: Bolt
 status: draft
-last-reviewed: 2026-12-22
+last-reviewed: 2026-12-24
 related:
   - interfaces.md
   - values-and-types.md
@@ -16,40 +16,77 @@ related:
   - **Transport.** Each endpoint runs over one connection the application passes in, of any type that implements `tokio::io::AsyncRead + AsyncWrite + Unpin + Send + 'static`. The crate opens no socket and does no TLS.
   - **Handshake.**
     - The crate accepts version ranges and the manifest v1 handshake (marker `00 00 01 FF`, Bolt 5.7 and later).
-    - Supported versions: 5.0, 5.1, 5.2, 5.3, 5.4, 5.6, 5.7, 5.8 and 6.0. Version 5.5 is never negotiated.
+    - Supported versions: 5.0, 5.1, 5.2, 5.3, 5.4, 5.6, 5.7, 5.8, 6.0 and 6.1, the latest version that D-BC lists (read 2026-12-24). Version 5.5 is never negotiated.
     - Bolt 4.4 and earlier are refused.
-    - The capabilities bitmask is sent as zero.
+    - The server takes the client's four proposals in order and chooses the first it can serve: for a range, its highest supported version; for `00 00 01 FF`, the manifest. A proposal of zero is skipped, and so is a manifest of an unknown version. When none matches, the server answers `00 00 00 00` and closes. It closes without an answer when the first four bytes are not `60 60 B0 17`, or when a range goes below minor version 0. The first byte of a proposal is reserved and ignored.
+    - The server's manifest offers 5.4 to 5.0, 5.8 to 5.6, and 6.1 to 6.0, so that no range contains 5.5. The capabilities bitmask is sent as zero. The server closes the connection when the client chooses a version that was not offered, a range, or a capability.
+    - The client proposes the manifest, then 6.1 to 6.0, 5.8 to 5.6 and 5.4 to 5.0. From a manifest it chooses the highest version that both support, and answers with zero capabilities; when there is none, it answers zero and closes. It refuses an answer that it did not propose, a manifest of more than 256 entries, and a number of more than 10 bytes.
   - **Messages.** One state machine (states: negotiation, authentication, ready, streaming, transaction, failed, defunct) with a message table per version:
     - `LOGON` and `LOGOFF` from 5.1;
     - `TELEMETRY` from 5.4, accepted and ignored;
     - `gql_status` in `FAILURE` from 5.7, with code and message mapped from GQLSTATUS before 5.7;
-    - `Vector` and `UnsupportedType` from 6.0.
+    - `Vector` and `UnsupportedType` from 6.0;
+    - PackStream 1.1 from 6.1. It adds one type, UUID: the marker `E0` and the 16 bytes of RFC 9562. 6.1 changes nothing else.
+  - **Limits on received bytes.** A length read from the peer is compared with the bytes that are left before anything is allocated.
+    - Before authentication: a message of at most 8 192 bytes, at most 64 elements in one list, dictionary or structure, and at most 4 levels, counting the message structure itself. These are Neo4j's defaults.
+    - After authentication: a value nests at most 256 levels and has at most 2<sup>30</sup> bytes, the limits of [TS-21](values-and-types.md#ts-21-values-and-types), and so has a message. Neo4j has no fixed limit there. The endpoint charges the bytes of a message and of its decoded values to the memory cap or the transaction before it keeps them.
+    - An empty chunk before a message is a no-op; the endpoint accepts any number of them and any division of a message into chunks. It sends chunks of at most 65 535 bytes.
+  - **Refused messages.** A message that is not valid PackStream, or that holds a value the endpoint cannot accept, fails with 08N06, with a cause: 22G03 for a wrong type, a reserved marker or malformed bytes; 22N00 for an unsupported value; 22N54 for a repeated dictionary key; 22N56 for a limit; 22N11 for a component out of range. The connection then is in the failed state, and `RESET` recovers it. A message over the size limit, and any error before authentication, closes the connection after the `FAILURE`.
+    - Invalid UTF-8 is refused: Neo4j replaces it with U+FFFD, which BR-BOLT-001 forbids.
+    - A repeated dictionary key is refused, as by Neo4j and as in a record ([TS-21](values-and-types.md#ts-21-values-and-types)); D-PS says that the last value counts.
+    - The markers `DC` and `DD`, which Neo4j reads as structures but D-PS does not define, are refused.
   - **Sessions.** One GQL session per connection, created when authentication succeeds and ended by `LOGOFF`, `GOODBYE` or connection close.
     - `RUN` outside a transaction runs in an auto-commit transaction.
     - A GQL session or transaction statement inside `RUN` is refused.
     - `RESET` cancels the running statement and aborts the transaction ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)).
     - Every Bolt transaction is serializable.
   - **`db` field.** Resolved as a catalog reference: absent, null or empty selects the home graph; a graph or a schema becomes the transaction's current graph or schema; anything else is an error.
-  - **Bookmarks.** A bookmark is `<database UUID>:<commit_ts>`. A bookmark with this database's UUID and a `commit_ts` no higher than the highest published one starts the transaction at once. Any other bookmark is an error. The second check rejects bookmarks from the source of a restored copy that refer to commits after the backup point.
+  - **Several open results.** In an explicit transaction a client may send `RUN` while an earlier result is open, and pull each result by its `qid`; Neo4j does this and its drivers rely on it. An lpg session runs one request at a time (FR-SES-004). So before the endpoint runs the next statement, it reads the open result to its end and keeps the rows, with the content of their elements, charged to the transaction's memory limit. Each result therefore shows the graph as its own statement left it. Kept rows are not spilled: a result that does not fit fails with 51N73, or 51N72 for the memory cap, and aborts the transaction. Neo4j reads the rest of an open result later, so there it shows the changes of later statements.
+  - **Bookmarks.** A bookmark is `<database UUID>:<commit timestamp>`: the UUID in its hyphenated lower-case form and the timestamp in decimal, without a sign or leading zeros.
+    - **Origin.** The timestamp is the one that the kernel's commit returns (`commit_ts`, [TS-16](transactions-and-recovery.md#ts-16-commit-protocol); `Transaction::commit`, `src/tx/mod.rs`). A transaction that wrote nothing has none: its bookmark names its snapshot, the last commit it could see. So every successful commit gives a bookmark, as in Neo4j.
+    - **Where it is sent.** In the `SUCCESS` of `COMMIT`; and, for an auto-commit statement, in the `SUCCESS` of the `PULL` or `DISCARD` that ends the result, after the commit. `ROLLBACK`, `BEGIN`, a `SUCCESS` with `has_more`, and the results of an explicit transaction carry none.
+    - **Check.** `BEGIN` and an auto-commit `RUN` accept a list of bookmarks; absent, null and empty mean none. Each must have this database's UUID and a timestamp no higher than the highest published one, and then the transaction starts at once. A text of another form or of another database fails with 08N12 (`Neo.ClientError.Transaction.InvalidBookmark` before 5.7); a higher timestamp fails with 08N13 (`Neo.TransientError.Transaction.BookmarkTimeout`), without a wait (FR-BOLT-017). Neo4j differs: it ignores a bookmark of an unknown database and waits for a later commit.
+    - `ROUTE` accepts bookmarks and does not use them, because the routing table does not depend on any commit.
+    - **Known limitation.** A restored copy keeps the UUID of its source ([TS-26](operations.md#ts-26-backup-restore-import-and-export)). The check refuses the source's later bookmarks only until the copy has made as many commits of its own.
   - **ROUTE.** A routing table with the application's advertised address in the `ROUTE`, `READ` and `WRITE` roles, `ttl` 300.
   - **Values.**
     - Nodes and relationships carry `element_id` as the identifier's decimal text and `id` as its integer ([TS-07](storage.md#ts-07-element-identifiers)).
+    - **Content of nodes, edges and paths.** A runtime value holds only identifiers, so the endpoint reads the labels or type, the end nodes and the properties of each element in a row, also inside lists, records and paths.
+      - **Snapshot.** It reads them in the statement's transaction, after the batch that holds the row is produced and before the next batch, the commit or another statement. The content is that of the transaction's snapshot with its own writes, those of the statement included: `SET n.x = 1 RETURN n` returns `x: 1`. The export of a query result reads elements the same way ([TS-26](operations.md#ts-26-backup-restore-import-and-export)). The step that produces a batch reads its content on the same thread. The content is charged to the transaction and handed over in parts of about 1 MiB, or a sixteenth of the memory cap or of the transaction's limit if that is less, with at least one row.
+      - **Authorisation.** The endpoint asks `TRAVERSE` and `READ` on the graph of each element before it sends its content, once per graph and statement, because a statement can return an element that it never read (rmp #381). A refusal fails the statement with 42NFF and aborts its transaction (FR-AUTH-001); no content is sent. The export asks the same.
+      - **Deleted elements.** An element that no graph of the transaction holds is sent without content and does not fail the statement: a node with its identifiers, no labels and no properties; a relationship with its identifiers, an empty type, no properties, the end nodes -1 and empty element identifiers for them. Nothing is asked for it. These are Neo4j's bytes. An expression that reads a property of a deleted element still fails with 22G11 ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)).
+      - **Paths.** The structure lists each distinct node and each distinct edge once, in the order of the path. The index of an edge is positive when the edge starts at the node before it, and negative otherwise, which includes a deleted edge.
     - A duration is the structure `Duration` (tag byte `45`, four fields): months, days, seconds and nanoseconds, each an integer. They are the components of [TS-21](values-and-types.md#ts-21-values-and-types), so no duration is converted (D-SS).
-    - Values are never converted with loss. A value without a PackStream representation is sent as `UnsupportedType` on 6.0 and later, and fails with an error on earlier versions.
+    - A zoned date-time with a named zone is a `DateTimeZoneId`, and one with only an offset a `DateTime`.
+    - **Values without a representation.** Values are never converted with loss. The only runtime value that PackStream cannot carry is a zoned date-time whose stored offset is not the one that this host's rules give its zone ([TS-21](values-and-types.md#ts-21-values-and-types), Stored named zones): `DateTimeZoneId` has no field for the offset. On 6.0 and later it is sent as `UnsupportedType`, with the type name, a message, and 255.255 as the minimum version, since no version can carry it. Earlier versions fail the statement with 22N00. Neo4j sends a dictionary with `originalType` and `reason` in place of the value on earlier versions; FR-BOLT-005 requires an error.
+    - **Received values that lpg does not have.** A `UUID`, a `Vector` or an `UnsupportedType`, a graph element, and a structure with an unknown tag are refused as parameters, with 08N06 and the cause 22N00. A UUID is not turned into a string or a byte string: the value would come back with another type. Before 6.1 the marker `E0` is reserved, so there it fails with the cause 22G03, as in Neo4j.
+    - **Received temporal values and points.** Nanoseconds outside one second are carried into the seconds, as Neo4j does. A longitude is normalised by `Point::new`. A date or date-time outside the years -9999 to 9999, a zone name that this host does not have in exactly that spelling, a time outside the day, an unknown SRID and a coordinate that `Point::new` refuses are errors.
   - **Client endpoint.** Connect and authenticate, auto-commit queries, explicit transactions, incremental `PULL`, and bookmarks. It never retries.
+    - It returns values of a type of its own, `bolt::Data`, because a server sends what a `Value` cannot hold: nodes, relationships and paths with their content, `UUID`, `Vector` and `UnsupportedType`. Every other value is the `Value` of [TS-21](values-and-types.md#ts-21-values-and-types). A temporal value or a point that lpg cannot hold is an error of its record, never another value.
+    - It keeps a bookmark as the opaque text that the server sent.
+    - The limits after authentication apply to everything the server sends.
+  - **Wire layer** (`src/bolt/`). PackStream, framing and the handshake work on byte slices and append to buffers that the caller keeps and reuses. They need no socket and no runtime, so tests, fuzz targets and benchmarks call them directly. Both endpoints use the same code.
+  - **Test and benchmark frameworks** ([TS-30](quality-and-testing.md#ts-30-testing-and-conformance)). The generators of PackStream values, chunk divisions and malformed input are in `src/test_support/gen/`, seeded by `LPG_TEST_SEED`; the fuzz targets are `bolt_packstream`, `bolt_framing` and `bolt_handshake`. The benchmark framework measures the encoder, the decoder and the framing alone, and the endpoints through a connection in memory, by the `bench` feature.
 - **Satisfies**: FR-BOLT-001 to FR-BOLT-021, BR-BOLT-001, ABS-001, FR-API-003, FR-API-008, FR-TX-004, BR-TX-001, NFR-VER-003, NFR-VER-005.
 - **Evidence**:
   - Neo4j server (R-NEO `community/bolt`):
     - one protocol module per version, `protocol/v40` to `v61`;
     - the state machine `fsm/StateMachineImpl.java`;
-    - PackStream `packstream/io/PackstreamBuf.java`;
+    - PackStream `packstream/io/PackstreamBuf.java`, and the UUID marker `packstream/io/TypeMarker.java:77`;
     - chunk framing `packstream/codec/transport/ChunkFrameDecoder.java` and `ChunkFrameEncoder.java`.
   - Memgraph server states `handshake`, `init`, `executing`, `error` (R-MG `src/communication/bolt/v1/states/`).
-  - Handshake: D-HS. Version list and the 5.5 gap: D-BC. Structures, `element_id` from 5.0, `Vector` 0x56 and `UnsupportedType` 0x3F from 6.0: D-SS.
+  - Handshake: D-HS. Version list and the 5.5 gap: D-BC. PackStream and UUID: D-PS. Bolt 6.1: D-BOLTMSG, "Version 6.1": "Update to PackStream 1.1 (introducing UUID type)"; D-PS maps ">= 6.1" to 1.1. All read 2026-12-24. Structures, `element_id` from 5.0, `Vector` 0x56 and `UnsupportedType` 0x3F from 6.0: D-SS.
+  - Limits before authentication: R-NEO @ `60ecacb` `BoltConnectorInternalSettings.java:144-162` (8 KiB, 64 elements, 4 levels). Chunks: `ChunkFrameDecoder.java`, `ChunkFrameEncoder.java`.
+  - Official drivers, Apache-2.0: neo4j-python-driver @ `00b0ec4` (`src/neo4j/_codec/packstream/v1`, `v2`), neo4j-go-driver @ `3e4c961` (`neo4j/internal/packstream`, `neo4j/internal/bolt/connect.go`, `dechunker.go`), neo4j-javascript-driver @ `354860e` (`packages/bolt-connection/src/packstream`). All three encode a UUID as `E0` and 16 bytes from 6.1 only.
+  - **Probes** of `neo4j:2026.09.0` with raw bytes, 2026-12-24, recorded in full in the comments of rmp #509:
+    - it negotiates 5.0 to 5.4, 5.6 to 5.8, 6.0 and 6.1, refuses 5.5, 5.9 and 6.2 with zero, and answers a proposal of 5.5 to 5.0 with 5.4; its manifest is `04`, `00040404`, `00040405`, `00020805`, `00010106`, `00`;
+    - a UUID is `E0` and 16 bytes on 6.1, `B4 3F 84 55 55 49 44 06 01 A0` (`UnsupportedType("UUID", 6, 1, {})`) on 6.0, and a dictionary before; as a parameter before 6.1 it fails with 08N06 and `RESET` recovers;
+    - `CREATE (n:L {a:1}) DELETE n RETURN n` returns `Node(id, [], {}, element_id)`, a deleted relationship `Relationship(id, -1, -1, "", {}, element_id, "", "")`, and its path the index -1;
+    - with a result open in an explicit transaction, the nodes pulled after a later `SET` show the new value, and those pulled after a later `DELETE` are empty;
+    - auto-commit reads and writes, and commits of empty, read and write transactions, give a bookmark; a read gives the one of the last commit; `ROLLBACK` gives none; a malformed bookmark fails with 08N12, one of an unknown database is ignored, and one of a later commit makes the first statement fail with 08N13 after 30 s;
+    - before authentication, a message of more than 8 192 bytes fails with 22N56, and a list of 70 elements or a fifth level closes the connection.
 - **Crates**:
   - `neo4rs` 0.8.0 (MIT, 1.2 M downloads): client only, and it offers Bolt 4.x only ([S37]); study only.
   - `bolt-proto` and `bolt-client` (MIT, about 49 k downloads each, last release 2022-12-28): unmaintained; study only.
   - `boltr` and `meshdb-bolt` (at most 6.3 k downloads): too little use; study only.
 - **Rejected**: wrapping any of the crates above, for the reasons given.
-
-Neo4j's source at `54a7dcf` already contains `BoltProtocolV61` (Bolt 6.1), while D-BC lists 6.0 as the latest version. FR-BOLT-003 follows the documentation, so 6.1 is not supported until the documentation lists it. The changes in 6.1 were not examined (unverified).
