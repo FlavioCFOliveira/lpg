@@ -36,6 +36,7 @@ use super::stream::{How, ResultStream, Rows, Summary};
 use crate::auth::Request;
 use crate::error::Error;
 use crate::ops::bulk::export::{ContentsMap, EdgeContents, NodeContents, Reading, read_contents};
+#[cfg(feature = "bolt")]
 use crate::query::exec::deferred::is_row_error;
 use crate::query::exec::{Batch, Held, row_bytes};
 use crate::storage::graph::Graph;
@@ -231,6 +232,7 @@ pub(crate) struct ContentStream {
     failed: Option<Error>,
     /// Whether the caller has passed the row of `failed`
     /// ([`ContentStream::skip`]).
+    #[cfg(feature = "bolt")]
     passed: bool,
 }
 
@@ -261,6 +263,7 @@ impl ContentStream {
             stream: ResultStream::start_in(busy, gql, params, via, how).await?,
             ready: VecDeque::new(),
             failed: None,
+            #[cfg(feature = "bolt")]
             passed: false,
         })
     }

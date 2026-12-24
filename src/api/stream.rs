@@ -728,6 +728,7 @@ impl ResultStream {
     }
 
     /// The reader, while no pull has it, also once the statement has ended.
+    #[cfg(feature = "bolt")]
     pub(super) fn reader(&self) -> Option<&Reader> {
         self.reader.as_deref()
     }
