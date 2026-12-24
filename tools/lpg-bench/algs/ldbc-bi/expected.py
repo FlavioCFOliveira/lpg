@@ -290,6 +290,15 @@ class Neo4j:
         data = answer["data"]
         return data["fields"], [[plain(c) for c in row] for row in data["values"]]
 
+    def collect(self):
+        """Collects the garbage of the server. Graph Data Science refuses a
+        run whose estimate is above the free heap, and garbage is not free."""
+        self.docker(
+            "exec", self.name, "sh", "-c",
+            "for p in $(jcmd -l | grep -v JCmd | cut -d' ' -f1); do jcmd $p GC.run || exit 1; done",
+            stdout=subprocess.DEVNULL,
+        )
+
     def stop(self):
         for name in (self.name, f"{self.name}-import"):
             subprocess.run(
@@ -309,6 +318,7 @@ def without_comments(text):
 
 
 def precompute(db):
+    db.collect()
     for n in (19, 20):
         db.run(cypher(f"precompute/BI{n}-drop.cypher"))
         db.run(cypher(f"precompute/BI{n}-create.cypher"))
@@ -336,6 +346,8 @@ def queries(db, phase, params, limit, out):
             table = csv.reader(f, delimiter="|")
             header = [h.split(":", 1) for h in next(table)]
             rows = list(table)
+        if "gds." in statement:
+            db.collect()
         started, count, empty = time.monotonic(), 0, 0
         for i, row in enumerate(rows):
             # The rows after the limit only look for results.
