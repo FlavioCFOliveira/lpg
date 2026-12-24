@@ -1,0 +1,39 @@
+/*
+ * LDBC SNB Business Intelligence query 10 (BI10: Experts in social circle) in
+ * lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-10.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference calls `apoc.path.subgraphNodes` twice and subtracts the two
+ *   sets: the persons whose KNOWS distance from the start person is from
+ *   `$minPathDistance` to `$maxPathDistance`. Here that distance is the
+ *   length of one shortest path (G018, G061, GF04).
+ * * The bounds of a GQL quantifier are literals, not parameters, so the
+ *   pattern has no upper bound and FILTER applies both distances.
+ * * The start person is excluded, as `minLevel: 1` excludes it.
+ * * With `$minPathDistance` 1 the reference returns no row: its first call
+ *   finds no person (`maxLevel: 0`), and the grouping of no row is no row.
+ *   This translation returns the persons. The parameter files always hold 3
+ *   and 4.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (startPerson:Person {id: $personId})
+MATCH knowsPath = ANY SHORTEST (startPerson)-[:KNOWS]-{1,}(expert:Person)
+WHERE expert <> startPerson
+FILTER PATH_LENGTH(knowsPath) >= $minPathDistance
+   AND PATH_LENGTH(knowsPath) <= $maxPathDistance
+RETURN expert
+NEXT
+MATCH (expert)-[:IS_LOCATED_IN]->(:City)-[:IS_PART_OF]->(:Country {name: $country}),
+      (expert)<-[:HAS_CREATOR]-(message:Message)-[:HAS_TAG]->(:Tag)-[:HAS_TYPE]->(:TagClass {name: $tagClass})
+MATCH (message)-[:HAS_TAG]->(tag:Tag)
+RETURN expert.id AS expertId, tag.name AS tagName, COUNT(DISTINCT message) AS messageCount
+ORDER BY messageCount DESC, tagName ASC, expertId ASC
+LIMIT 100

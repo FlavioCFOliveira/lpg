@@ -1,0 +1,28 @@
+/*
+ * LDBC SNB Business Intelligence query 12 (BI12: How many persons have a
+ * given number of messages) in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-12.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * The count per person is a counting value subquery (GQ18), which gives 0
+ *   for a person without a message that qualifies.
+ * * `post.language IN $languages` is an EXISTS over FOR (GQ10) on the list.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (person:Person)
+LET messageCount = VALUE {
+      MATCH (person)<-[:HAS_CREATOR]-(message:Message)-[:REPLY_OF]->{0,}(post:Post)
+      WHERE message.content IS NOT NULL
+        AND message.length < $lengthThreshold
+        AND message.creationDate > $startDate
+        AND EXISTS { FOR lang IN $languages FILTER lang = post.language RETURN lang }
+      RETURN COUNT(message) AS n }
+RETURN messageCount, COUNT(person) AS personCount
+ORDER BY personCount DESC, messageCount DESC

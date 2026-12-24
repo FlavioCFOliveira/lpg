@@ -1,0 +1,24 @@
+/*
+ * LDBC SNB Business Intelligence query 7 (BI7: Related topics) in lpg GQL
+ * (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-7.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * `NOT (comment)-[:HAS_TAG]->(tag)` is NOT EXISTS. The reference's column
+ *   `count` is named `commentCount`: COUNT is a reserved word, and a sort key
+ *   names a variable, which GQL does not let be a delimited identifier.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (tag:Tag {name: $tag})<-[:HAS_TAG]-(message:Message),
+      (message)<-[:REPLY_OF]-(comment:Comment)-[:HAS_TAG]->(relatedTag:Tag)
+WHERE NOT EXISTS { (comment)-[:HAS_TAG]->(tag) }
+RETURN relatedTag.name AS relatedTagName, COUNT(DISTINCT comment) AS commentCount
+ORDER BY commentCount DESC, relatedTagName ASC
+LIMIT 100

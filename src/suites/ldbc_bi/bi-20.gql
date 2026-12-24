@@ -1,0 +1,41 @@
+/*
+ * LDBC SNB Business Intelligence query 20 (BI20: Recruitment) in lpg GQL (rmp
+ * #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-20.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference projects a weighted graph once per batch
+ *   (`bi-20-create-graph.cypher`) and calls Dijkstra on it. This is the
+ *   precomputed form of the query. The one-statement form
+ *   (`bi-20-without-precomputation.cypher`) is not used.
+ * * lpg cannot make the call: its argument needs a record constructor (GV45,
+ *   not supported). The weights are positive integers, so the precomputation
+ *   (`precompute.tasks`, categories PRE20_*) stores an edge of weight w as a
+ *   path of w edges BI20_STEP. The cheapest path is then a path with the
+ *   fewest edges, which ANY SHORTEST finds (G018), and its weight is
+ *   PATH_LENGTH.
+ * * `results[0].totalWeight` is the smallest weight: one group per weight,
+ *   sorted, LIMIT 1.
+ * * The weight is an INT64 here and a FLOAT64 of the same value in the
+ *   reference.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Company {name: $company})<-[:WORK_AT]-(person1:Person),
+      (person2:Person {id: $person2Id})
+WHERE person1 <> person2
+MATCH weightedPath = ANY SHORTEST (person1)-[:BI20_STEP]->{1,}(person2)
+RETURN PATH_LENGTH(weightedPath) AS totalWeight, COLLECT_LIST(person1.id) AS person1Ids
+ORDER BY totalWeight ASC
+LIMIT 1
+NEXT
+FOR person1Id IN person1Ids
+RETURN person1Id, totalWeight
+ORDER BY person1Id ASC
+LIMIT 20

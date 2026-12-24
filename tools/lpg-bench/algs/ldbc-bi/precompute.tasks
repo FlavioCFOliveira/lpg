@@ -1,0 +1,35 @@
+# ldbc-bi/precompute.tasks - the precomputations of BI19 and BI20 in lpg GQL (rmp #515).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0): Category: <GQL>, one line each.
+# The weights are those of https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+# neo4j/queries/bi-19-create-graph.cypher and bi-20-create-graph.cypher, Copyright [2020-]2026 Linked
+# Data Benchmark Council, Apache License 2.0. The reference projects them into an in-memory graph; lpg
+# has no projection from a query, so these statements store them.
+#
+# How: an edge from a to b of weight w is a path of w edges BI19_STEP (or BI20_STEP). Each person b
+# has a chain of auxiliary nodes Bi19Step, where the node with steps = s is s edges away from b; the
+# edge from a enters the chain at steps = w - 1, or at b itself when w = 1. An edge BI19_OF joins each
+# node of the chain to b. No other query reads these labels and types.
+#
+# BI19: w = max(round(40 - sqrt(n)), 1), n the number of replies between the two persons. For a whole
+# n, sqrt(n) rounds to k when k*k - k < n AND n <= k*k + k, so w = 39 minus the number of j from 1 to
+# 38 with n > j*j + j. SQRT is feature GF01, which is not supported.
+# BI20: w = 1 + the smallest difference of class years at a common university. The chain has 30 nodes,
+# so the largest weight is 31. PRE20_MAX returns the largest weight: a caller must stop when it is
+# larger, because the edge would be lost.
+#
+# Order, before the first query and after every batch: PRE_PERSONS returns the ids of the persons;
+# then each category below, for lists $personIds of a few dozen ids that together cover all persons,
+# one category after the other. Run the PRE19_DROP and PRE20_DROP categories BEFORE a batch of
+# updates: a batch that deletes a person would leave its chain behind.
+PRE_PERSONS: MATCH (p:Person) RETURN p.id AS personId ORDER BY personId ASC
+PRE19_DROP_CHAINS: FOR personId IN $personIds MATCH (:Person {id: personId})<-[:BI19_OF]-(s:Bi19Step) DETACH DELETE s
+PRE19_DROP_EDGES: FOR personId IN $personIds MATCH (:Person {id: personId})<-[e:BI19_STEP]-(:Person) DELETE e
+PRE20_DROP_CHAINS: FOR personId IN $personIds MATCH (:Person {id: personId})<-[:BI20_OF]-(s:Bi20Step) DETACH DELETE s
+PRE20_DROP_EDGES: FOR personId IN $personIds MATCH (:Person {id: personId})<-[e:BI20_STEP]-(:Person) DELETE e
+PRE19_NODES: FOR personId IN $personIds MATCH (b:Person {id: personId}) WHERE EXISTS { (b)-[:KNOWS]-(:Person) } FOR s IN [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38] INSERT (:Bi19Step {steps: s})-[:BI19_OF]->(b)
+PRE19_CHAINS: FOR personId IN $personIds MATCH (b:Person {id: personId})<-[:BI19_OF]-(s:Bi19Step) MATCH (b)<-[:BI19_OF]-{0,1}(t) WHERE (s.steps = 1 AND t = b) OR t.steps = s.steps - 1 INSERT (s)-[:BI19_STEP]->(t)
+PRE19_EDGES: FOR personId IN $personIds MATCH (a:Person {id: personId})<-[:HAS_CREATOR]-(:Message)-[r:REPLY_OF]-(:Message)-[:HAS_CREATOR]->(b:Person) WHERE EXISTS { (a)-[:KNOWS]-(b) } RETURN a, b, COUNT(r) AS n NEXT RETURN a, b, 39 - VALUE { FOR j IN [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38] FILTER n > j * j + j RETURN COUNT(j) AS c } AS weight NEXT MATCH (b)<-[:BI19_OF]-{0,1}(t) WHERE (weight = 1 AND t = b) OR t.steps = weight - 1 INSERT (a)-[:BI19_STEP]->(t)
+PRE20_MAX: MATCH (a:Person), (a)-[:KNOWS]-(b:Person), (a)-[sa:STUDY_AT]->(:University)<-[sb:STUDY_AT]-(b) RETURN a, b, MIN(CASE WHEN sa.classYear >= sb.classYear THEN sa.classYear - sb.classYear ELSE sb.classYear - sa.classYear END) + 1 AS weight NEXT RETURN MAX(weight) AS maxWeight
+PRE20_NODES: FOR personId IN $personIds MATCH (b:Person {id: personId}) WHERE EXISTS { (b)-[:STUDY_AT]->(:University) } FOR s IN [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] INSERT (:Bi20Step {steps: s})-[:BI20_OF]->(b)
+PRE20_CHAINS: FOR personId IN $personIds MATCH (b:Person {id: personId})<-[:BI20_OF]-(s:Bi20Step) MATCH (b)<-[:BI20_OF]-{0,1}(t) WHERE (s.steps = 1 AND t = b) OR t.steps = s.steps - 1 INSERT (s)-[:BI20_STEP]->(t)
+PRE20_EDGES: FOR personId IN $personIds MATCH (a:Person {id: personId}), (a)-[:KNOWS]-(b:Person), (a)-[sa:STUDY_AT]->(:University)<-[sb:STUDY_AT]-(b) RETURN a, b, MIN(CASE WHEN sa.classYear >= sb.classYear THEN sa.classYear - sb.classYear ELSE sb.classYear - sa.classYear END) + 1 AS weight NEXT MATCH (b)<-[:BI20_OF]-{0,1}(t) WHERE (weight = 1 AND t = b) OR t.steps = weight - 1 INSERT (a)-[:BI20_STEP]->(t)

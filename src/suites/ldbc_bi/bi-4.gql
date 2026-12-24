@@ -1,0 +1,49 @@
+/*
+ * LDBC SNB Business Intelligence query 4 (BI4: Top message creators in a
+ * country) in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-4.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference sorts (country, forum) rows by member count, then takes the
+ *   first 100 distinct forums. A forum first appears at its largest count of
+ *   one country, so the 100 forums are the ones with the largest
+ *   `MAX(numberOfMembers)`, equal counts by forum id: the same set, without
+ *   relying on DISTINCT to keep an order.
+ * * `UNION ALL` is GQ03, which is not supported. The second branch of the
+ *   reference gives each member of a top forum a row with 0 messages. Here
+ *   one pattern gives both kinds of row: from a top forum, `HAS_MEMBER` then
+ *   no REPLY_OF and no HAS_CREATOR edge ends at the member itself (`item =
+ *   person`), and `CONTAINER_OF`, REPLY_OF edges and one HAS_CREATOR edge end
+ *   at the creator of a message (`item` is the message). A Person has no
+ *   outgoing HAS_CREATOR edge and no incoming REPLY_OF edge, so no other row
+ *   exists.
+ * * `topForum2 IN topForums` keeps a creator who is a member of any top
+ *   forum: `memberships > 0`, counted from the rows of the first kind.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (country:Country)<-[:IS_PART_OF]-(:City)<-[:IS_LOCATED_IN]-(person:Person)<-[:HAS_MEMBER]-(forum:Forum)
+WHERE forum.creationDate > $date
+RETURN country, forum, COUNT(person) AS numberOfMembers
+NEXT
+RETURN forum AS topForum, forum.id AS topForumId, MAX(numberOfMembers) AS maxMembers
+ORDER BY maxMembers DESC, topForumId ASC
+LIMIT 100
+NEXT
+MATCH (topForum)-[:CONTAINER_OF|HAS_MEMBER]->()<-[:REPLY_OF]-{0,}(item)-[:HAS_CREATOR]->{0,1}(person:Person)
+RETURN person,
+       COUNT(CASE WHEN item = person THEN 1 ELSE NULL END) AS memberships,
+       COUNT(DISTINCT CASE WHEN item <> person THEN item ELSE NULL END) AS messageCount
+NEXT
+FILTER memberships > 0
+RETURN person.id AS personId, person.firstName AS personFirstName,
+       person.lastName AS personLastName, person.creationDate AS personCreationDate,
+       messageCount
+ORDER BY messageCount DESC, personId ASC
+LIMIT 100

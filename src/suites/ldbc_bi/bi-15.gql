@@ -1,0 +1,25 @@
+/*
+ * LDBC SNB Business Intelligence query 15 (BI15: Weighted interaction paths)
+ * in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-15.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: not expressible
+ * * This text is the direct form of the reference's call. lpg refuses it, and
+ *   the suite checks the refusal: 42001 with the cause 51N26 naming GV45. It
+ *   is not in `bi.tasks`.
+ * * The refused construct is the record constructor as the argument of `CALL
+ *   gds.shortestPath.dijkstra.stream(…)`, feature GV45 (record types).
+ * * GV45 alone would not be enough. The weight `1 / (w + 1)` depends on
+ *   `$startDate` and `$endDate`, and lpg has no projection of a graph from a
+ *   query (`gds.graph.project.cypher`), so the weights would first have to be
+ *   stored as a property of new edges. GQL itself has no cheapest-path
+ *   search: ANY SHORTEST counts edges.
+ * * The rewrite of BI19 and BI20 (an edge of weight w as a path of w edges)
+ *   needs integer weights. These are fractions `2 / (k + 2)` whose
+ *   denominators have no common bound.
+ */
+MATCH (person1:Person {id: $person1Id}), (person2:Person {id: $person2Id})
+CALL gds.shortestPath.dijkstra.stream({sourceNode: person1, targetNode: person2, relationshipWeightProperty: 'weight'}) YIELD totalCost
+RETURN totalCost AS weight

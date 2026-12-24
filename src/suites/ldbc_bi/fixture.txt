@@ -1,0 +1,315 @@
+# A hand-made social network in the layout of the LDBC SNB Business Intelligence archive
+# (composite-projected-fk, without headers), with one batch of updates and one parameter file per
+# query (rmp #515). Invented for this test: no LDBC data. A line `== <path>` starts a file; a
+# directory path means its part file. Fields are separated by `|` and quoted where needed.
+== initial_snapshot/static/Place
+9|Terra|http://place/9|Continent
+1|Alpha|http://place/1|Country
+2|Beta|http://place/2|Country
+11|Arden|http://place/11|City
+12|Avon|http://place/12|City
+21|Bree|http://place/21|City
+== initial_snapshot/static/Place_isPartOf_Place
+11|1
+12|1
+21|2
+1|9
+2|9
+== initial_snapshot/static/Organisation
+31|Company|Acme|http://org/31
+41|University|Uni|http://org/41
+42|University|Other|http://org/42
+== initial_snapshot/static/Organisation_isLocatedIn_Place
+31|1
+41|11
+42|21
+== initial_snapshot/static/TagClass
+1|Thing|http://class/1
+2|Music|http://class/2
+== initial_snapshot/static/TagClass_isSubclassOf_TagClass
+2|1
+== initial_snapshot/static/Tag
+51|Jazz|http://tag/51
+52|Rock|http://tag/52
+53|Go|http://tag/53
+== initial_snapshot/static/Tag_hasType_TagClass
+51|2
+52|2
+53|1
+== initial_snapshot/dynamic/Person
+2010-01-01T00:00:00.000+00:00|1|Ann|Ames|female|1985-03-04|10.0.0.1|Firefox|en;pt|ann@example.org
+2010-01-02T00:00:00.000+00:00|2|Bob|Birch|male|1986-04-05|10.0.0.2|Firefox|en|bob@example.org;b@example.org
+2010-01-03T00:00:00.000+00:00|3|Cid|Cole|male|1987-05-06|10.0.0.3|Firefox|en|
+2010-01-04T00:00:00.000+00:00|4|Dee|Dunn|female|1988-06-07|10.0.0.4|Firefox|de|dee@example.org
+2010-01-05T00:00:00.000+00:00|5|Eve|East|female|1989-07-08|10.0.0.5|Firefox|de;en|eve@example.org
+2010-01-06T00:00:00.000+00:00|6|Fay|Ford|female|1990-08-09|10.0.0.6|Firefox||
+== initial_snapshot/dynamic/Person_isLocatedIn_City
+2010-01-01T00:00:00.000+00:00|1|11
+2010-01-02T00:00:00.000+00:00|2|11
+2010-01-03T00:00:00.000+00:00|3|12
+2010-01-04T00:00:00.000+00:00|4|21
+2010-01-05T00:00:00.000+00:00|5|21
+2010-01-06T00:00:00.000+00:00|6|12
+== initial_snapshot/dynamic/Person_hasInterest_Tag
+2010-01-01T00:00:00.000+00:00|1|51
+2010-01-02T00:00:00.000+00:00|2|51
+2010-01-03T00:00:00.000+00:00|3|52
+2010-01-05T00:00:00.000+00:00|5|51
+2010-01-06T00:00:00.000+00:00|6|53
+== initial_snapshot/dynamic/Person_studyAt_University
+2010-01-01T00:00:00.000+00:00|1|41|2005
+2010-01-02T00:00:00.000+00:00|2|41|2008
+2010-01-04T00:00:00.000+00:00|4|41|2007
+2010-01-05T00:00:00.000+00:00|5|41|2007
+== initial_snapshot/dynamic/Person_workAt_Company
+2010-01-02T00:00:00.000+00:00|2|31|2009
+2010-01-05T00:00:00.000+00:00|5|31|2010
+== initial_snapshot/dynamic/Person_knows_Person
+2010-06-01T00:00:00.000+00:00|1|2
+2010-06-01T00:00:00.000+00:00|2|3
+2010-06-01T00:00:00.000+00:00|1|3
+2010-06-01T00:00:00.000+00:00|1|4
+2010-06-01T00:00:00.000+00:00|3|4
+2010-06-01T00:00:00.000+00:00|4|5
+== initial_snapshot/dynamic/Forum
+2010-02-01T00:00:00.000+00:00|61|Wall of Ann Ames
+2010-03-01T00:00:00.000+00:00|62|Group for Jazz in Beta
+2010-04-01T00:00:00.000+00:00|63|Album 1 of Bob Birch
+== initial_snapshot/dynamic/Forum_hasModerator_Person
+2010-02-01T00:00:00.000+00:00|61|1
+2010-03-01T00:00:00.000+00:00|62|2
+2010-04-01T00:00:00.000+00:00|63|2
+== initial_snapshot/dynamic/Forum_hasMember_Person
+2010-02-01T00:00:00.000+00:00|61|1
+2010-02-01T00:00:00.000+00:00|61|2
+2010-02-01T00:00:00.000+00:00|61|3
+2010-03-01T00:00:00.000+00:00|62|2
+2010-03-01T00:00:00.000+00:00|62|3
+2010-03-01T00:00:00.000+00:00|62|4
+2010-03-01T00:00:00.000+00:00|62|5
+2010-04-01T00:00:00.000+00:00|63|1
+== initial_snapshot/dynamic/Forum_hasTag_Tag
+2010-02-01T00:00:00.000+00:00|61|51
+2010-03-01T00:00:00.000+00:00|62|51
+== initial_snapshot/dynamic/Post
+2011-01-01T00:00:00.000+00:00|101||10.0.0.1|Firefox|en|"About jazz | ""blue"" notes, a first short text"|45
+2011-01-05T00:00:00.000+00:00|102||10.0.0.3|Firefox|en|Which jazz record is the best one?|34
+2011-01-10T00:00:00.000+00:00|103||10.0.0.1|Firefox|pt|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|85
+2011-01-12T00:00:00.000+00:00|104|photo104.jpg|10.0.0.2|Firefox|||0
+== initial_snapshot/dynamic/Post_hasCreator_Person
+2011-01-01T00:00:00.000+00:00|101|1
+2011-01-05T00:00:00.000+00:00|102|3
+2011-01-10T00:00:00.000+00:00|103|1
+2011-01-12T00:00:00.000+00:00|104|2
+== initial_snapshot/dynamic/Forum_containerOf_Post
+2011-01-01T00:00:00.000+00:00|61|101
+2011-01-05T00:00:00.000+00:00|62|102
+2011-01-10T00:00:00.000+00:00|61|103
+2011-01-12T00:00:00.000+00:00|63|104
+== initial_snapshot/dynamic/Post_isLocatedIn_Country
+2011-01-01T00:00:00.000+00:00|101|1
+2011-01-05T00:00:00.000+00:00|102|1
+2011-01-10T00:00:00.000+00:00|103|1
+2011-01-12T00:00:00.000+00:00|104|1
+== initial_snapshot/dynamic/Post_hasTag_Tag
+2011-01-01T00:00:00.000+00:00|101|51
+2011-01-05T00:00:00.000+00:00|102|51
+2011-01-05T00:00:00.000+00:00|102|52
+2011-01-10T00:00:00.000+00:00|103|52
+== initial_snapshot/dynamic/Comment
+2011-01-06T00:00:00.000+00:00|201|10.0.0.2|Chrome|The one of 1959.|16
+2011-01-02T00:00:00.000+00:00|202|10.0.0.4|Chrome|Thanks!|7
+2011-01-03T00:00:00.000+00:00|203|10.0.0.1|Chrome|You are welcome.|16
+2011-01-04T00:00:00.000+00:00|204|10.0.0.4|Chrome|yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy|170
+2011-01-07T00:00:00.000+00:00|205|10.0.0.4|Chrome|I agree with you.|17
+2011-01-08T00:00:00.000+00:00|206|10.0.0.5|Chrome|So do I.|8
+2011-05-01T00:00:00.000+00:00|207|10.0.0.3|Chrome|Rock on.|8
+== initial_snapshot/dynamic/Comment_hasCreator_Person
+2011-01-06T00:00:00.000+00:00|201|2
+2011-01-02T00:00:00.000+00:00|202|4
+2011-01-03T00:00:00.000+00:00|203|1
+2011-01-04T00:00:00.000+00:00|204|4
+2011-01-07T00:00:00.000+00:00|205|4
+2011-01-08T00:00:00.000+00:00|206|5
+2011-05-01T00:00:00.000+00:00|207|3
+== initial_snapshot/dynamic/Comment_isLocatedIn_Country
+2011-01-06T00:00:00.000+00:00|201|1
+2011-01-02T00:00:00.000+00:00|202|2
+2011-01-03T00:00:00.000+00:00|203|1
+2011-01-04T00:00:00.000+00:00|204|2
+2011-01-07T00:00:00.000+00:00|205|2
+2011-01-08T00:00:00.000+00:00|206|2
+2011-05-01T00:00:00.000+00:00|207|1
+== initial_snapshot/dynamic/Comment_replyOf_Post
+2011-01-06T00:00:00.000+00:00|201|102
+2011-01-02T00:00:00.000+00:00|202|101
+2011-01-07T00:00:00.000+00:00|205|102
+2011-05-01T00:00:00.000+00:00|207|103
+== initial_snapshot/dynamic/Comment_hasTag_Tag
+2011-01-06T00:00:00.000+00:00|201|51
+2011-01-06T00:00:00.000+00:00|201|53
+2011-01-02T00:00:00.000+00:00|202|52
+2011-01-04T00:00:00.000+00:00|204|53
+2011-01-07T00:00:00.000+00:00|205|51
+2011-05-01T00:00:00.000+00:00|207|52
+== initial_snapshot/dynamic/Comment_replyOf_Comment
+2011-01-03T00:00:00.000+00:00|203|202
+2011-01-04T00:00:00.000+00:00|204|203
+2011-01-08T00:00:00.000+00:00|206|205
+== initial_snapshot/dynamic/Person_likes_Post
+2011-02-01T00:00:00.000+00:00|2|101
+2011-02-01T00:00:00.000+00:00|3|101
+2011-02-02T00:00:00.000+00:00|6|101
+2011-02-02T00:00:00.000+00:00|4|102
+2011-02-04T00:00:00.000+00:00|1|102
+== initial_snapshot/dynamic/Person_likes_Comment
+2011-02-03T00:00:00.000+00:00|1|205
+2011-02-03T00:00:00.000+00:00|5|201
+== inserts/dynamic/Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|7|Gus|Gray|male|1991-09-10|10.0.0.7|Firefox|en|gus@example.org
+== inserts/dynamic/Person_isLocatedIn_City/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|7|12
+== inserts/dynamic/Person_hasInterest_Tag/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|7|51
+== inserts/dynamic/Person_studyAt_University/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|7|42|2010
+== inserts/dynamic/Person_workAt_Company/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|7|31|2011
+== inserts/dynamic/Person_knows_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|5|7
+2012-11-29T00:00:00.000+00:00|2|7
+== inserts/dynamic/Forum_hasMember_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|61|7
+2012-11-29T00:00:00.000+00:00|64|3
+2012-11-29T00:00:00.000+00:00|64|7
+== inserts/dynamic/Forum/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|64|Group for Rock in Alpha
+== inserts/dynamic/Forum_hasModerator_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|64|3
+== inserts/dynamic/Forum_hasTag_Tag/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|64|52
+== inserts/dynamic/Post/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|105||10.0.0.7|Firefox|en|Is anyone going to the concert?|31
+2012-11-29T00:00:00.000+00:00|106|photo106.jpg|10.0.0.3|Firefox|||0
+== inserts/dynamic/Post_hasCreator_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|105|7
+2012-11-29T00:00:00.000+00:00|106|3
+== inserts/dynamic/Forum_containerOf_Post/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|64|105
+2012-11-29T00:00:00.000+00:00|64|106
+== inserts/dynamic/Post_isLocatedIn_Country/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|105|1
+2012-11-29T00:00:00.000+00:00|106|1
+== inserts/dynamic/Post_hasTag_Tag/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|105|51
+2012-11-29T00:00:00.000+00:00|105|52
+== inserts/dynamic/Comment/batch_id=2012-11-29
+2012-11-29T10:30:00.000+00:00|208|10.0.0.5|Chrome|I am, with Dee and Bob.|23
+2012-11-29T11:00:00.000+00:00|209|10.0.0.7|Chrome|See you there.|14
+2012-11-29T12:00:00.000+00:00|210|10.0.0.2|Chrome|Me too.|7
+== inserts/dynamic/Comment_hasCreator_Person/batch_id=2012-11-29
+2012-11-29T10:30:00.000+00:00|208|5
+2012-11-29T11:00:00.000+00:00|209|7
+2012-11-29T12:00:00.000+00:00|210|2
+== inserts/dynamic/Comment_isLocatedIn_Country/batch_id=2012-11-29
+2012-11-29T10:30:00.000+00:00|208|2
+2012-11-29T11:00:00.000+00:00|209|1
+2012-11-29T12:00:00.000+00:00|210|1
+== inserts/dynamic/Comment_replyOf_Post/batch_id=2012-11-29
+2012-11-29T10:30:00.000+00:00|208|105
+2012-11-29T12:00:00.000+00:00|210|105
+== inserts/dynamic/Comment_hasTag_Tag/batch_id=2012-11-29
+2012-11-29T10:30:00.000+00:00|208|51
+2012-11-29T11:00:00.000+00:00|209|52
+== inserts/dynamic/Comment_replyOf_Comment/batch_id=2012-11-29
+2012-11-29T11:00:00.000+00:00|209|208
+== inserts/dynamic/Person_likes_Post/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|3|105
+2012-11-29T00:00:00.000+00:00|7|101
+== inserts/dynamic/Person_likes_Comment/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|5|209
+2012-11-29T00:00:00.000+00:00|2|208
+== deletes/dynamic/Comment/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|203
+== deletes/dynamic/Post/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|104
+== deletes/dynamic/Forum/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|62
+== deletes/dynamic/Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|6
+== deletes/dynamic/Forum_hasMember_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|61|3
+== deletes/dynamic/Person_knows_Person/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|3|1
+== deletes/dynamic/Person_likes_Post/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|3|101
+== deletes/dynamic/Person_likes_Comment/batch_id=2012-11-29
+2012-11-29T00:00:00.000+00:00|2|208
+== parameters/bi-1.csv
+datetime:DATETIME
+2011-06-01T00:00:00.000+00:00
+2013-01-01T00:00:00.000+00:00
+== parameters/bi-2a.csv
+date:DATE|tagClass:STRING
+2011-01-01|Music
+2012-06-01|Music
+== parameters/bi-3.csv
+tagClass:STRING|country:STRING
+Music|Alpha
+== parameters/bi-4.csv
+date:DATE
+2010-01-15
+== parameters/bi-5.csv
+tag:STRING
+Jazz
+== parameters/bi-6.csv
+tag:STRING
+Jazz
+== parameters/bi-7.csv
+tag:STRING
+Jazz
+== parameters/bi-8a.csv
+tag:STRING|startDate:DATE|endDate:DATE
+Jazz|2010-12-31|2011-01-06
+Jazz|2011-01-04|2012-12-31
+== parameters/bi-9.csv
+startDate:DATE|endDate:DATE
+2011-01-01|2012-12-31
+== parameters/bi-10a.csv
+personId:ID|country:STRING|tagClass:STRING|minPathDistance:INT|maxPathDistance:INT
+2|Beta|Music|2|3
+5|Alpha|Music|2|3
+== parameters/bi-11.csv
+country:STRING|startDate:DATE|endDate:DATE
+Alpha|2010-01-01|2012-12-31
+== parameters/bi-12.csv
+startDate:DATE|lengthThreshold:INT|languages:STRING[]
+2010-07-01|50|en;pt
+== parameters/bi-13.csv
+country:STRING|endDate:DATE
+Alpha|2013-01-01
+== parameters/bi-14a.csv
+country1:STRING|country2:STRING
+Alpha|Beta
+Beta|Alpha
+== parameters/bi-16a.csv
+tagA:STRING|dateA:DATE|tagB:STRING|dateB:DATE|maxKnowsLimit:INT
+Jazz|2011-01-01|Rock|2011-01-10|4
+Jazz|2011-01-05|Rock|2011-01-05|0
+Jazz|2012-11-29|Rock|2012-11-29|1
+== parameters/bi-17.csv
+tag:STRING|delta:INT
+Jazz|8
+== parameters/bi-18.csv
+tag:STRING
+Jazz
+== parameters/bi-19a.csv
+city1Id:ID|city2Id:ID
+11|21
+12|21
+== parameters/bi-20a.csv
+company:STRING|person2Id:ID
+Acme|1
+== parameters/bi-15a.csv
+person1Id:ID|person2Id:ID|startDate:DATE|endDate:DATE
+1|5|2010-01-01|2012-12-31
