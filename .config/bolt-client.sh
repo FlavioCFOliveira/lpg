@@ -13,6 +13,7 @@
 # is printed.
 set -u
 cd "$(dirname "$0")/.."
+source .config/target-dir.sh
 image=${LPG_ORACLE_IMAGE:-neo4j:2026.09.0}
 if [[ -z ${LPG_TEST_SEED:-} ]]; then
     LPG_TEST_SEED=$(printf '%X' "0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')")
