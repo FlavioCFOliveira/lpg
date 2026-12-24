@@ -8387,8 +8387,82 @@
     "closed"
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.0.session": {
   "begin": [
@@ -8859,8 +8933,82 @@
     "closed"
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.1.session": {
   "begin": [
@@ -9337,8 +9485,82 @@
     "closed"
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.2.session": {
   "begin": [
@@ -9815,8 +10037,82 @@
     "closed"
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.3.session": {
   "begin": [
@@ -10294,8 +10590,82 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "notifications": [
+      {
+       "category": "UNSUPPORTED",
+       "code": "Neo.ClientNotification.Request.UnsupportedType",
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "severity": "WARNING",
+       "title": "Client does not support this type."
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.4.session": {
   "begin": [
@@ -10773,8 +11143,98 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `UUID`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `VECTOR`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.6.session": {
   "begin": [
@@ -11284,8 +11744,98 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `UUID`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `VECTOR`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.7.session": {
   "begin": [
@@ -11831,8 +12381,100 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "UUID",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `UUID`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "originalType": "VECTOR(3, INTEGER8)",
+      "reason": "UNKNOWN_TYPE"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "description": "One or more values returned could not be handled by this version of the client and were replaced with placeholder map values. Please upgrade your client.",
+       "diagnostic_record": {
+        "_classification": "UNSUPPORTED",
+        "_severity": "WARNING"
+       },
+       "gql_status": "01N83",
+       "neo4j_code": "Neo.ClientNotification.Request.UnsupportedType",
+       "status_description": "warn: client does not support type. Client does not support type `VECTOR`. Please upgrade your client.",
+       "title": "Client does not support this type."
+      },
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.5.8.session": {
   "begin": [
@@ -12387,8 +13029,88 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 3F": [
+       "UUID",
+       6,
+       1,
+       {}
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 56": [
+       {
+        "bytes": "c8"
+       },
+       {
+        "bytes": "010203"
+       }
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.6.0.session": {
   "begin": [
@@ -12943,8 +13665,83 @@
     {}
    ]
   ],
-  "uuid_literal": "not in the dialect",
-  "vector_literal": "not in the dialect"
+  "uuid_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "u"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "uuid": "681831c3-b1be-454a-8cc6-101aa8803a78"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ],
+  "vector_literal": [
+   [
+    "SUCCESS",
+    {
+     "db": "neo4j",
+     "fields": [
+      "v"
+     ],
+     "t_first": "<int>"
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 56": [
+       {
+        "bytes": "c8"
+       },
+       {
+        "bytes": "010203"
+       }
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "bookmark": "<bookmark>",
+     "db": "neo4j",
+     "statuses": [
+      {
+       "gql_status": "00000",
+       "status_description": "note: successful completion"
+      }
+     ],
+     "t_last": "<int>",
+     "type": "r"
+    }
+   ]
+  ]
  },
  "version.6.1.session": {
   "begin": [

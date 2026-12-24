@@ -102,5 +102,8 @@
     "generated.values": {"phase": "generated", "about": "Every generated value sent and returned."},
     "generated.graph": {"phase": "generated", "about": "The generated graph written from parameters and read back."}
   },
-  "not_possible": {}
+  "not_possible": {
+    "tx.autocommit_unconsumed": {"javascript": "The driver sends RESET when a session closes before its result was read, so what the server stores depends on which arrives first, the end of the statement or the RESET."},
+    "stream.partial_next_run": {"javascript": "The driver refuses a second auto-commit statement in a session whose first one still has rows (\"Queries cannot be run directly on a session with ongoing work\"), and sends nothing."}
+  }
 }

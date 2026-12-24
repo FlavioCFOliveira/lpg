@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The driver tier (rmp #514; tools/bolt-drivers/README.md): the official
-# Neo4j drivers for Python and Go, and a raw Bolt client, run one list of
-# scenarios on a server; the results are compared with the record of Neo4j.
+# Neo4j drivers for Python, Go, Java, JavaScript and .NET, and a raw Bolt
+# client, run one list of scenarios on a server; the results are compared with
+# the record of Neo4j.
 #
-#     .config/bolt-drivers.sh [--all-versions]
+#     .config/bolt-drivers.sh [--drivers LIST] [--all-versions]
 #         LPG_BOLT_SERVER=host:port         the server under test, with basic
 #                                           authentication; its data is DELETED
 #         LPG_BOLT_NOAUTH_SERVER=host:port  the same without authentication
@@ -11,16 +12,20 @@
 #         LPG_BOLT_DIALECT                  gql (default), cypher or memgraph
 #       Without LPG_BOLT_SERVER, a Neo4j of the run itself is the server: this
 #       checks that the record still holds.
-#     .config/bolt-drivers.sh record neo4j|memgraph
+#     .config/bolt-drivers.sh [--drivers LIST] record neo4j|memgraph
 #         Runs everything twice on the reference server and writes its record.
 #
+# LIST has the suites to run, separated by commas: python, go, java,
+# javascript, dotnet and raw (default: all). A record keeps the others.
 # Generated scenarios take their values from LPG_TEST_SEED (printed first and
 # last) and LPG_TEST_MULTIPLIER, and are compared with a Neo4j running in the
 # same run. --all-versions repeats the driver scenarios with each Bolt version
 # forced. The containers have at most 2 500 MiB, run one at a time, and are
 # removed at the end with the temporary directory, also after a failure.
-# Needs docker, python3 with venv and pip, and go; the drivers are fetched at
-# the pinned versions into the temporary directory and the module cache of go.
+# Needs docker, jq, python3 with venv and pip, and for its suites go, java (22
+# or later, with the module jdk.compiler), node (18) with npm, and dotnet (8).
+# The drivers are fetched at the pinned versions, checked by hash, into the
+# temporary directory and the module cache of go.
 set -u
 cd "$(dirname "$0")/.."
 here=$PWD/tools/bolt-drivers
@@ -31,6 +36,19 @@ if [[ -z ${LPG_TEST_SEED:-} ]]; then
 fi
 export LPG_TEST_SEED LPG_TEST_MULTIPLIER=${LPG_TEST_MULTIPLIER:-1} PYTHONDONTWRITEBYTECODE=1
 unset PYTHONPATH
+
+all="python go java javascript dotnet raw"
+chosen=$all
+if [[ ${1:-} == --drivers ]]; then
+    chosen=${2//,/ }
+    shift 2
+    for d in $chosen; do
+        [[ " $all " == *" $d "* ]] || { echo "bolt-drivers: no suite $d; there are: $all"; exit 2; }
+    done
+    [[ -n $chosen ]] || { echo "bolt-drivers: --drivers needs a list"; exit 2; }
+fi
+drivers=${chosen/raw/}
+has() { [[ " $chosen " == *" $1 "* ]]; }
 
 mode=check reference=neo4j versions=()
 case ${1:-} in
@@ -71,18 +89,56 @@ fail() {
     finish 1
 }
 
-# The drivers. `venv` alone, because ensurepip may be missing.
+# Processes of these suites get a bounded memory.
+export NODE_OPTIONS=--max-old-space-size=1024 DOTNET_GCHeapHardLimit=0x40000000
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 NUGET_PACKAGES=$tmp/nuget
+agent="lpg (https://github.com/FlavioCFOliveira/lpg)"
+
+# The drivers. The raw client needs the Python one. `venv` alone, because
+# ensurepip may be missing.
 python3 -m venv --without-pip "$tmp/venv" &&
     python3 -m pip --python "$tmp/venv/bin/python" install --quiet --disable-pip-version-check \
         --require-hashes --only-binary :all: -r "$here/python/requirements.txt" ||
     fail "the Python driver was not installed"
 python=$tmp/venv/bin/python
-(cd "$here/go" && go build -mod=readonly -o "$tmp/go-suite" .) || fail "the Go suite was not built"
+meta=()
+# used <driver> <version of the driver> <version of its platform>
+used() {
+    meta+=("$1_driver=$2" "$1=$3")
+    echo "bolt-drivers: $1 driver $2 on $3"
+}
+if has python; then used python "$($python -c 'import neo4j; print(neo4j.__version__)')" "$($python -V)"; fi
+if has go; then
+    (cd "$here/go" && go build -mod=readonly -o "$tmp/go-suite" .) || fail "the Go suite was not built"
+    used go "$(cd "$here/go" && go list -m -f '{{.Version}}' github.com/neo4j/neo4j-go-driver/v6)" "$(go env GOVERSION)"
+fi
+if has java; then
+    mkdir "$tmp/jars"
+    while read -r sum path; do
+        jar=$tmp/jars/${path##*/}
+        curl -fsSL -A "$agent" -o "$jar" "https://repo1.maven.org/maven2/$path" &&
+            sha256sum --quiet -c <<<"$sum  $jar" || fail "$path was not fetched"
+    done < <(grep -v '^#' "$here/java/jars.sha256")
+    version=$(cd "$tmp/jars" && ls neo4j-java-driver-all-*.jar)
+    version=${version#neo4j-java-driver-all-}
+    used java "${version%.jar}" "$(java --version | head -n1)"
+fi
+if has javascript; then
+    mkdir "$tmp/npm"
+    cp "$here"/javascript/package*.json "$tmp/npm" &&
+        npm ci --prefix "$tmp/npm" --cache "$tmp/npm-cache" --ignore-scripts --no-audit --no-fund \
+            --loglevel=error --user-agent="$agent" >"$tmp/log" 2>&1 ||
+        { cat "$tmp/log"; fail "the JavaScript driver was not installed"; }
+    used javascript "$(jq -r '.packages["node_modules/neo4j-driver"].version' "$here/javascript/package-lock.json")" "$(node --version)"
+fi
+if has dotnet; then
+    cp -r "$here/dotnet" "$tmp/dotnet" &&
+        dotnet publish "$tmp/dotnet/Suite.csproj" -c Release -o "$tmp/dotnet-suite" --disable-build-servers \
+            -p:RestoreLockedMode=true >"$tmp/log" 2>&1 || { cat "$tmp/log"; fail "the .NET suite was not built"; }
+    used dotnet "$(jq -r '.dependencies["net8.0"]["Neo4j.Driver"].resolved' "$here/dotnet/packages.lock.json")" ".NET SDK $(dotnet --version)"
+fi
 $python "$here/generate.py" --seed "$LPG_TEST_SEED" --multiplier "$LPG_TEST_MULTIPLIER" \
     --out "$tmp/inputs.json" || fail "no inputs"
-python_driver=$($python -c 'import neo4j; print(neo4j.__version__)')
-go_driver=$(cd "$here/go" && go list -m -f '{{.Version}}' github.com/neo4j/neo4j-go-driver/v6)
-echo "bolt-drivers: Python driver $python_driver on $($python -V), Go driver $go_driver on $(go env GOVERSION)"
 
 # start neo4j|memgraph auth|noauth: a reference server; its address in $server.
 user=neo4j password=lpg-bolt-drivers
@@ -128,6 +184,9 @@ run() {
     case $1 in
         python) timeout 900 "$python" "$here/python/suite.py" "${flags[@]}" ;;
         go) timeout 900 "$tmp/go-suite" -home "$here" "${flags[@]}" ;;
+        java) timeout 900 java -Xmx1g -cp "$tmp/jars/*" "$here/java/Suite.java" --home "$here" "${flags[@]}" ;;
+        javascript) timeout 900 node "$here/javascript/suite.mjs" --modules "$tmp/npm" "${flags[@]}" ;;
+        dotnet) timeout 900 dotnet "$tmp/dotnet-suite/Suite.dll" --home "$here" "${flags[@]}" ;;
         raw) timeout 900 "$python" "$here/raw/suite.py" "${flags[@]}" ;;
     esac || fail "the $1 suite did not finish (phase $2)"
 }
@@ -140,16 +199,18 @@ join() { jq -s 'add' "${@:2}" >"$1" || fail "no results"; }
 everything() {
     mkdir -p "$1" "$tmp/part"
     local d at=$3
-    [[ -z $at ]] && { start "$reference" noauth; at=$server; }
-    for d in python go; do run $d noauth "$at" "$tmp/part/$d.noauth"; done
+    if [[ -n ${drivers// /} ]]; then
+        [[ -z $at ]] && { start "$reference" noauth; at=$server; }
+        for d in $drivers; do run $d noauth "$at" "$tmp/part/$d.noauth"; done
+    fi
     at=$2
     [[ -z $at ]] && { start "$reference" auth; at=$server; }
-    for d in python go; do
+    for d in $drivers; do
         run $d auth "$at" "$tmp/part/$d.auth"
         run $d generated "$at" "$tmp/part/$d.generated"
         join "$1/$d.json" "$tmp/part/$d".{noauth,auth,generated}
     done
-    run raw auth "$at" "$1/raw.json"
+    if has raw; then run raw auth "$at" "$1/raw.json"; fi
     local v port
     for v in "${versions[@]}"; do
         echo "bolt-drivers: Bolt $v"
@@ -157,7 +218,7 @@ everything() {
         proxy=$!
         for _ in $(seq 50); do [[ -s $tmp/port ]] && break; sleep 0.1; done
         port=$(<"$tmp/port")
-        for d in python go; do run $d auth "127.0.0.1:$port" "$1/$d@$v.json"; done
+        for d in $drivers; do run $d auth "127.0.0.1:$port" "$1/$d@$v.json"; done
         kill "$proxy"
         wait "$proxy" 2>/dev/null
         proxy=
@@ -174,11 +235,10 @@ if [[ $mode == record ]]; then
     image=$neo4j_image more=()
     [[ $reference == memgraph ]] && image=$memgraph_image more=(--allow-broken)
     $python "$here/compare.py" record --runs "$tmp/one" "$tmp/two" --out "$here/records/$reference" "${more[@]}" \
-        --meta "image=$image" "digest=$digest" "date=$(date -u +%F)" "python_driver=$python_driver" \
-        "go_driver=$go_driver" "python=$($python -V)" "go=$(go env GOVERSION)" || finish 1
+        --meta "image=$image" "digest=$digest" "date=$(date -u +%F)" "${meta[@]}" || finish 1
     # driver-differences.json describes the drivers on Neo4j.
     [[ $reference == memgraph ]] && finish 0
-    $python "$here/compare.py" drivers --results "$tmp/one"
+    $python "$here/compare.py" drivers --results "$tmp/one" --record "$here/records/neo4j"
     finish $?
 fi
 
@@ -187,14 +247,14 @@ if [[ -z ${LPG_BOLT_SERVER:-} ]]; then
     as_reference neo4j
     everything "$tmp/results" "" ""
     $python "$here/compare.py" check --record "$here/records/neo4j" --results "$tmp/results" || rc=1
-    $python "$here/compare.py" drivers --results "$tmp/results" || rc=1
+    $python "$here/compare.py" drivers --results "$tmp/results" --record "$here/records/neo4j" || rc=1
     finish $rc
 fi
 # The generated scenarios on Neo4j first, then everything on the server under test.
 as_reference neo4j
 mkdir -p "$tmp/reference"
-start neo4j auth
-for d in python go; do run $d generated "$server" "$tmp/reference/$d.json"; done
+[[ -n ${drivers// /} ]] && start neo4j auth
+for d in $drivers; do run $d generated "$server" "$tmp/reference/$d.json"; done
 docker rm -fv "$name" >/dev/null 2>&1
 user=${LPG_BOLT_USER:-neo4j} password=${LPG_BOLT_PASSWORD:-lpg-bolt-drivers}
 dialect=${LPG_BOLT_DIALECT:-gql} database=${LPG_BOLT_DATABASE:-/public/lpg}
@@ -204,6 +264,7 @@ allowed=(--database "$database")
 everything "$tmp/results" "$LPG_BOLT_SERVER" "$LPG_BOLT_NOAUTH_SERVER"
 echo "bolt-drivers: fixed scenarios against the record of Neo4j"
 $python "$here/compare.py" check --record "$here/records/neo4j" --results "$tmp/results" "${allowed[@]}" || rc=1
+[[ -z ${drivers// /} ]] && finish $rc
 echo "bolt-drivers: generated scenarios against the Neo4j of this run"
 $python "$here/compare.py" same --results "$tmp/reference" "$tmp/results" "${allowed[@]}" || rc=1
 finish $rc

@@ -15,15 +15,16 @@
     },
     {
       "id": "agent",
-      "requirement": "none: no requirement fixes the text",
-      "reason": "The server names itself.",
+      "requirement": "FR-BOLT-001, NFR-VER-003; rmp #512 DECISION of 2026-12-24",
+      "reason": "lpg names itself behind the name of the Neo4j version whose behaviour it follows: the Java driver refuses a server whose agent does not start with \"Neo4j/\".",
       "scenarios": [
         "*"
       ],
       "paths": [
         "*/agent",
         "*/server"
-      ]
+      ],
+      "like": "Neo4j/*lpg/*"
     },
     {
       "id": "database",
@@ -47,6 +48,22 @@
       ],
       "expect": {
         "": "<error>"
+      }
+    },
+    {
+      "id": "verify-java",
+      "requirement": "FR-BOLT-004, FR-BOLT-007; rmp #512 and #514, 2026-12-24",
+      "reason": "Driver.verifyAuthentication of Java runs the Cypher statement SHOW DEFAULT DATABASE on the database `system`; lpg has GQL only and no such database. The scenarios auth.basic and auth.wrong_password show with verifyConnectivity that lpg accepts right credentials and refuses wrong ones. With Bolt 5.0 the driver sends nothing.",
+      "suites": [
+        "java",
+        "java@5.[1-9]",
+        "java@6.*"
+      ],
+      "scenarios": [
+        "auth.verify"
+      ],
+      "expect": {
+        "/right": "<error Neo.ClientError.Database.DatabaseNotFound>"
       }
     },
     {
@@ -105,7 +122,13 @@
       "reason": "lpg knows the statements of GQL that control a transaction or a session, and refuses them in RUN with an error of its own; for Neo4j they are syntax errors.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "tx.gql_statements"
@@ -124,7 +147,13 @@
       "reason": "Neo4j ignores a bookmark of another database; lpg refuses it.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "bookmark.foreign"
@@ -140,7 +169,13 @@
       "reason": "The commit never arrives on a single instance: the same error, without a wait.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "bookmark.future"
@@ -153,9 +188,11 @@
     {
       "id": "bookmark-empty",
       "requirement": "FR-BOLT-017",
-      "reason": "A text of fewer than 3 characters is an internal error in Neo4j (50N00); for lpg it is a bookmark that is not its own. The Go driver does not send an empty one.",
+      "reason": "A text of fewer than 3 characters is an internal error in Neo4j (50N00); for lpg it is a bookmark that is not its own. The Go, Java and .NET drivers do not send an empty one.",
       "suites": [
-        "python*"
+        "python*",
+        "javascript",
+        "javascript@*"
       ],
       "scenarios": [
         "bookmark.malformed"
@@ -213,6 +250,21 @@
       }
     },
     {
+      "id": "route-forced",
+      "requirement": "FR-BOLT-009",
+      "reason": "As route: a forced version runs through a proxy, and lpg's routing table leads the driver past it to the server.",
+      "suites": [
+        "*@*"
+      ],
+      "scenarios": [
+        "connect.neo4j"
+      ],
+      "paths": [
+        "/address_is_the_one_given",
+        "/protocol/*"
+      ]
+    },
+    {
       "id": "telemetry",
       "requirement": "FR-BOLT-010",
       "reason": "Neo4j refuses an unknown API number; lpg accepts and ignores TELEMETRY.",
@@ -268,7 +320,13 @@
       "reason": "Neo4j reads what is committed at each read; an lpg transaction reads its snapshot.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "tx.repeatable_read"
@@ -283,7 +341,13 @@
       "reason": "Neo4j commits both; the second commit fails in lpg.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "concurrent.write_skew"
@@ -298,7 +362,13 @@
       "reason": "The second writer waits, as in Neo4j, and then fails in lpg, because the value changed after its snapshot (TS-15, write-write rule).",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "concurrent.write_conflict"
@@ -358,7 +428,13 @@
       "reason": "As vector-uuid and vector-uuid-6. On 5.x this rule stays when lpg supports the types.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "value.vector_literal",
@@ -374,10 +450,30 @@
       "reason": "A vector or a UUID as a parameter is refused, not converted (bolt.md, Received values that lpg does not have). A driver refuses it itself on a version without the type.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@6.*"
       ],
       "scenarios": [
         "value.param.vector_*",
+        "value.param.uuid"
+      ],
+      "expect": {
+        "": "<error>"
+      }
+    },
+    {
+      "id": "uuid-parameter-dotnet",
+      "requirement": "BR-BOLT-001",
+      "reason": "As vector-uuid-parameters. Before 6.0 the .NET driver sends a vector as a list, which lpg accepts, so only the UUID fails.",
+      "suites": [
+        "dotnet@5.*"
+      ],
+      "scenarios": [
         "value.param.uuid"
       ],
       "expect": {
@@ -448,13 +544,48 @@
       "reason": "GQL has no statement for indexes; lpg manages them through the Rust API.",
       "suites": [
         "python*",
-        "go*"
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
       ],
       "scenarios": [
         "summary.schema"
       ],
       "paths": [
         "*"
+      ]
+    },
+    {
+      "id": "ssr",
+      "requirement": "NG-1; rmp #512 DECISION of 2026-12-24",
+      "reason": "lpg has no server-side routing, so it does not announce it.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/hints/ssr.enabled",
+        "*/hints/ssr.enabled/*"
+      ]
+    },
+    {
+      "id": "notifications",
+      "requirement": "rmp #512 DECISION of 2026-12-24",
+      "reason": "lpg has no query notifications; the status of the outcome is still sent and compared.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/notifications",
+        "*/notifications/*",
+        "*/statuses/[1-9]*",
+        "*/gql/[1-9]*"
       ]
     }
   ]

@@ -46,7 +46,7 @@
     "datetime_zone": {"datetime": "2024-07-01T12:00:00+01:00[Europe/Lisbon]"},
     "datetime_zone_overlap_first": {"datetime": "2024-10-27T02:30:00+02:00[Europe/Berlin]"},
     "datetime_zone_overlap_second": {"datetime": "2024-10-27T02:30:00+01:00[Europe/Berlin]"},
-    "datetime_zone_link": {"datetime": "2024-01-01T12:00:00+05:30[Asia/Calcutta]"},
+    "datetime_zone_link": {"datetime": "2024-01-01T12:00:00+03:00[Asia/Istanbul]"},
     "duration": {"duration": [14, 3, 14706, 500000000]},
     "duration_negative": {"duration": [-1, 2, -3, 4]},
     "duration_zero": {"duration": [0, 0, 0, 0]},

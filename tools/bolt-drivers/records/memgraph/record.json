@@ -12,6 +12,9 @@
   "raw": 225
  },
  "unstable": [
+  "go timeout.idle /commit",
+  "go timeout.idle /run",
+  "go timeout.idle /stored",
   "raw auth.logoff_logon /3/1/1/parsing_time/float",
   "raw auth.logoff_logon /3/1/1/plan_execution_time/float",
   "raw auth.logoff_logon /3/1/1/planning_time/float",
