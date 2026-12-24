@@ -59,7 +59,7 @@ Each requirement records a user decision unless it states otherwise. External fa
 - NFR-REL-002 The crate SHALL be published on crates.io under the name `lpg`. On 2026-09-24 no crate of that name existed [S5].
 - NFR-REL-003 The crate SHALL be licensed under the MIT licence.
   - Acceptance: Given the published crate, when its metadata is inspected, then its licence is MIT.
-- NFR-REL-004 The first release SHALL include: the Rust API; storage; transactions; the catalog; GQL minimum conformance; the server-side and client-side Bolt endpoints; the whole graph-algorithm library; and import and export.
+- NFR-REL-004 The first release SHALL include: the Rust API; storage; transactions; the catalog; GQL minimum conformance; the whole graph-algorithm library; and import and export. The server-side and client-side Bolt endpoints SHALL follow in a later 0.x release (user decision 2026-12-24).
   - Acceptance: Given the first release, when its documentation and tests are inspected, then each listed item is present and tested, including every kept entry of the graph-algorithm inventory ([FR-ALG-005](functional-requirements.md#graph-algorithms)).
 - NFR-REL-005 Version 1.0 SHALL require full GQL conformance: minimum conformance plus all optional features ([FR-GQL-001](functional-requirements.md#gql)). Every release before full conformance SHALL be a 0.x version.
   - Acceptance: Given a proposed 1.0 release, when its list of supported feature identifiers is compared with ISO/IEC 39075:2024, then every optional feature is listed; otherwise the release is numbered 0.x.

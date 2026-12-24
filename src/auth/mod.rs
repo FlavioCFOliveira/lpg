@@ -225,8 +225,9 @@ pub struct Authenticated {
 ///
 /// Rust API sessions receive their principal from the application and are
 /// not authenticated (FR-SES-001): only [`Authoriser::authorise`] is
-/// called through the Rust API. `authenticate` and `impersonate` serve the
-/// Bolt endpoints (Sprint 6); their default implementations refuse.
+/// called through the Rust API. `authenticate` and `impersonate` are for the
+/// Bolt endpoints, which are not implemented yet: nothing calls them, and
+/// their default implementations refuse.
 ///
 /// # What is asked
 ///
