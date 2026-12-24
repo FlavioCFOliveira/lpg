@@ -61,8 +61,8 @@ fn one_workload_through_the_api_and_through_bolt() {
             steps: 80,
             plant: None,
         };
-        let (report, graphs) = w.run_over(ctx, i % 2 == 1);
-        if i % 2 == 0 {
+        let (report, graphs) = w.run_over(ctx, !i.is_multiple_of(2));
+        if i.is_multiple_of(2) {
             *committed.borrow_mut() += report.committed;
             *first.borrow_mut() = Some((report, graphs));
             return;
@@ -213,6 +213,7 @@ lpg_test! {
             let kind = *ctx.pick(&[Kind::SyncData, Kind::WriteAt, Kind::ReadAt]);
             let nth = storage.count(kind) + ctx.next_in(1..=6u64);
             storage.fail_nth(kind, nth, Fault::Eio);
+            let mut refused = Vec::new();
             for _ in 0..6 {
                 let l = Value::List((0..50).map(Value::Int).collect());
                 let l = Parameters::from([("l".to_string(), l)]);
@@ -227,6 +228,7 @@ lpg_test! {
                         failures += 1;
                         let code = r.codes();
                         assert!(!code.contains("ClientError"), "{round} {kind:?}: {code}");
+                        refused.push(code);
                         p.reset().await;
                     }
                 }
@@ -244,8 +246,25 @@ lpg_test! {
             // A failed sync makes the database unusable until it is opened
             // again.
             let _ = db.close().await;
+            // The one that was not reached.
+            storage.clear_faults();
             storage.crash(Crash::KeepAll).expect("apply what is unsynced");
             db = ctx.open_database(&location).await;
+            // A commit whose log could not be synced was refused, and the
+            // log may hold it all the same: whole, and only then.
+            let server = self::server(&db);
+            let mut p = Peer::connect(&server, V61, OWNER, &mut rng).await;
+            let stored = p.rows("MATCH (n:N) RETURN n").await.len();
+            p.leave().await;
+            let more = stored.checked_sub(acknowledged).expect("no commit is lost");
+            assert!(
+                more % 50 == 0 && more / 50 <= refused.len(),
+                "{round} {kind:?}: {more} more after {refused:?}"
+            );
+            if more > 0 {
+                eprintln!("NOTE: {round} {kind:?}: {more} more after {refused:?}");
+            }
+            acknowledged = stored;
         }
         eprintln!("NOTE: {failures} failures, {acknowledged} nodes");
         assert!(failures > 0 && acknowledged > 0);
@@ -336,7 +355,15 @@ lpg_test! {
                         refused += 1;
                         let codes = r.codes();
                         assert!(codes.contains("51N7"), "{codes}");
-                        p.reset().await;
+                        // Refused while its bytes arrived, a message ends
+                        // the connection; else `RESET` repairs it.
+                        p.send(tag::RESET, &[]).await;
+                        match p.receive().await {
+                            Some(r) => drop(r.success()),
+                            None => {
+                                p = Peer::connect(&server, V61, OWNER, &mut rng).await;
+                            }
+                        }
                     }
                 }
             }

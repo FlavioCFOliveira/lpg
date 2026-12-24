@@ -198,7 +198,8 @@ pub(crate) fn request(tag: u8, fields: &[Value], version: Version) -> Vec<u8> {
     let mut out = Vec::new();
     ps::structure(&mut out, tag, fields.len() as u8);
     for f in fields {
-        value::encode(&mut out, f, version, None).expect("a value that the version has");
+        value::encode(&mut out, f, version, None, usize::MAX)
+            .expect("a value that the version has");
     }
     out
 }
@@ -473,8 +474,17 @@ impl Peer {
     /// message, and that [`Server::serve`] returns.
     pub(crate) async fn closed(mut self) {
         assert_eq!(self.receive().await, None);
+        // Else the server reads for a while what may still come.
+        drop(self.stream);
         let done = tokio::time::timeout(WAIT_BOUND, self.serving).await;
         done.expect("serve returns").expect("serve does not panic");
+    }
+
+    /// Waits until [`Server::serve`] returns, with the connection open.
+    pub(crate) async fn ends(self) {
+        let done = tokio::time::timeout(WAIT_BOUND, self.serving).await;
+        done.expect("serve returns").expect("serve does not panic");
+        drop(self.stream);
     }
 
     /// Closes the connection and waits for [`Server::serve`].
@@ -547,12 +557,9 @@ impl Peer {
     }
 
     /// [`Peer::query`] without parameters, which must succeed.
-    #[track_caller]
-    pub(crate) fn rows(&mut self, gql: &str) -> impl Future<Output = Vec<Vec<Data>>> {
-        async move {
-            let r = self.query(gql, &Parameters::new(), map(&[])).await;
-            r.unwrap_or_else(|r| panic!("{gql}: {r:?}")).rows
-        }
+    pub(crate) async fn rows(&mut self, gql: &str) -> Vec<Vec<Data>> {
+        let r = self.query(gql, &Parameters::new(), map(&[])).await;
+        r.unwrap_or_else(|r| panic!("{gql}: {r:?}")).rows
     }
 
     /// `RESET`, which must succeed.

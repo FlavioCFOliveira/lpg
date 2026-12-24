@@ -165,7 +165,11 @@ impl<C: AsyncWrite> Io<'_, C> {
             if link.lost() {
                 return Poll::Ready(Err(Ended));
             }
-            drained.as_mut().poll(cx)
+            let done = std::task::ready!(drained.as_mut().poll(cx));
+            if done.is_err() {
+                link.lose();
+            }
+            Poll::Ready(done)
         })
         .await
     }

@@ -456,6 +456,35 @@
       "paths": [
         "*"
       ]
+    },
+    {
+      "id": "ssr",
+      "requirement": "NG-1; rmp #512 DECISION of 2026-12-24",
+      "reason": "lpg has no server-side routing, so it does not announce it.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/hints/ssr.enabled",
+        "*/hints/ssr.enabled/*"
+      ]
+    },
+    {
+      "id": "notifications",
+      "requirement": "rmp #512 DECISION of 2026-12-24",
+      "reason": "lpg has no query notifications; the status of the outcome is still sent and compared.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/notifications",
+        "*/notifications/*",
+        "*/statuses/[1-9]*",
+        "*/gql/[1-9]*"
+      ]
     }
   ]
 }

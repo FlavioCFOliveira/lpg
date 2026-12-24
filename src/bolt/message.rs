@@ -17,7 +17,7 @@ use crate::gqlstatus::{GqlStatus, codes};
 use crate::storage::error::Error as StorageError;
 use crate::sync::Arc;
 use crate::tx::status::Reason;
-use crate::types::Value;
+use crate::types::{Value, limits};
 
 /// The codes of Neo4j for errors of the protocol.
 const INVALID: &str = "Neo.ClientError.Request.Invalid";
@@ -263,8 +263,8 @@ pub(super) fn neo4j_code(e: &Error) -> &'static str {
     }
 }
 
-/// A request as it was received.
-#[derive(Debug)]
+/// A request as it was received. It has no `Debug`: it may hold credentials
+/// and parameters (FR-OBS-002).
 pub(super) struct Request {
     pub(super) tag: u8,
     fields: std::vec::IntoIter<Value>,
@@ -341,19 +341,27 @@ pub(super) enum Timeout {
     After(Duration),
 }
 
-/// What `BEGIN`, an auto-commit `RUN` and `ROUTE` say of a transaction.
-#[derive(Debug, PartialEq)]
+/// A name that a client may leave out.
+type Name = Option<Arc<str>>;
+
+/// What `BEGIN` and an auto-commit `RUN` say of a transaction.
 pub(super) struct Extra {
     pub(super) bookmarks: Vec<Arc<str>>,
     pub(super) timeout: Timeout,
     pub(super) metadata: Parameters,
     pub(super) read_only: bool,
     /// An empty name is an absent one (FR-BOLT-007).
-    pub(super) db: Option<Arc<str>>,
-    pub(super) imp_user: Option<Arc<str>>,
+    pub(super) db: Name,
+    pub(super) imp_user: Name,
 }
 
 impl Request {
+    /// The bytes of memory that the fields hold, `most` at most.
+    pub(super) fn memory(&self, most: u64) -> u64 {
+        let of = |v| limits::measure(v, most).unwrap_or(most);
+        self.fields.as_slice().iter().map(of).sum::<u64>().min(most)
+    }
+
     /// The next field. The number of fields was checked.
     fn next(&mut self) -> Value {
         self.fields.next().unwrap_or(Value::Null)
@@ -408,7 +416,7 @@ impl Request {
 
     /// The fields of `ROUTE`: `db` and `imp_user`. The routing context and
     /// the bookmarks say nothing to a single instance.
-    pub(super) fn route(&mut self) -> Result<(Option<Arc<str>>, Option<Arc<str>>), Fault> {
+    pub(super) fn route(&mut self) -> Result<(Name, Name), Fault> {
         let typed = |v, want: fn(&Value) -> bool| {
             let wrong = [
                 (codes::C22G03, "invalid value type"),
@@ -505,7 +513,8 @@ pub(super) fn hello(map: &Map, version: Version) -> Result<(), Fault> {
 pub(super) fn credentials(map: &Map) -> Result<(Arc<str>, String), Fault> {
     // The type of a field that may hold a secret is not told either.
     let text = |key| map.text(1, key).map_err(|_| Fault::unauthorized());
-    let scheme = text("scheme")?.ok_or_else(Fault::unauthorized)?;
+    // The Python driver sends an empty dictionary for no authentication.
+    let scheme = text("scheme")?.unwrap_or_else(|| Arc::from("none"));
     let principal = text("principal")?.unwrap_or_default();
     let secret = text("credentials")?.unwrap_or_default();
     if principal.is_empty() && &*scheme != "basic" {
@@ -531,7 +540,7 @@ fn with_map(out: &mut Vec<u8>, version: Version, tag: u8, fields: Meta<'_>) {
     ps::structure(out, tag, 1);
     // What the endpoint sends of its own has no value that a version lacks,
     // and its texts were in a message or are its own.
-    if encode(out, &record(fields), version, None, usize::MAX).is_err() {
+    if value::encode(out, &record(fields), version, None, usize::MAX).is_err() {
         ps::null(out);
     }
 }
@@ -599,32 +608,6 @@ fn described(e: &Error, code: &str) -> Meta<'static> {
     fields
 }
 
-/// Why [`row`] wrote nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unwritten {
-    /// The message would have more bytes than allowed.
-    TooLarge,
-    /// The version cannot carry a value.
-    Value(WireError),
-}
-
-/// [`value::encode`], of at most `max` bytes.
-fn encode(
-    out: &mut Vec<u8>,
-    v: &Value,
-    version: Version,
-    contents: Option<&dyn Contents>,
-    max: usize,
-) -> Result<(), Unwritten> {
-    let start = out.len();
-    value::encode(out, v, version, contents).map_err(Unwritten::Value)?;
-    if out.len() - start > max {
-        out.truncate(start);
-        return Err(Unwritten::TooLarge);
-    }
-    Ok(())
-}
-
 impl Contents for Row<'_> {
     fn node(&self, id: u64) -> Option<NodeContent<'_>> {
         let (labels, properties) = Row::node(self, id)?;
@@ -646,19 +629,21 @@ impl Contents for Row<'_> {
 ///
 /// # Errors
 ///
-/// [`Unwritten`]; `out` then holds nothing of use.
+/// [`WireError::TooLarge`] for a longer one, and [`WireError::Unsendable`]
+/// for a value that the version cannot carry; `out` then holds nothing of
+/// use.
 pub(super) fn row(
     out: &mut Vec<u8>,
     row: &Row<'_>,
     version: Version,
     max: usize,
-) -> Result<(), Unwritten> {
+) -> Result<(), WireError> {
     out.clear();
     ps::structure(out, tag::RECORD, 1);
-    ps::list(out, row.values.len()).map_err(Unwritten::Value)?;
+    ps::list(out, row.values.len())?;
     for v in row.values {
-        let left = max.checked_sub(out.len()).ok_or(Unwritten::TooLarge)?;
-        encode(out, v, version, Some(row), left)?;
+        let left = max.checked_sub(out.len()).ok_or(WireError::TooLarge)?;
+        value::encode(out, v, version, Some(row), left)?;
     }
     Ok(())
 }

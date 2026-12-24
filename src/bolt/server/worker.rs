@@ -12,7 +12,7 @@ use crate::api::{
     Limits, Place, Remote, Session, StatementType, Summary, Transaction, TransactionOptions,
     blocking,
 };
-use crate::bolt::message::{self, Extra, Fault, Meta, Request, Timeout, Unwritten};
+use crate::bolt::message::{self, Extra, Fault, Meta, Request, Timeout};
 use crate::bolt::packstream::Limits as Bounds;
 use crate::bolt::{Version, WireError, tag};
 use crate::error::Error;
@@ -26,9 +26,10 @@ use crate::types::limits::MAX_BYTES;
 const TTL: i64 = 300;
 
 /// The memory that decoding a message is first given: this, or
-/// [`DECODED`] times its bytes.
+/// [`DECODED`] times its bytes. A long text takes about as much as its
+/// bytes; a list of small numbers up to 48 times.
 const LEAST: u64 = 16 << 10;
-const DECODED: u64 = 16;
+const DECODED: u64 = 2;
 
 /// The memory that a result keeps until it is closed, at least: its stream
 /// and its columns.
@@ -380,7 +381,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let bytes = Arc::new(bytes);
         loop {
             most = most.min(Bounds::AUTHENTICATED.decoded);
-            let kept = self.io.finish(self.shared.reserve(most)).await?;
+            let mut kept = self.io.finish(self.shared.reserve(most)).await?;
             let limits = Bounds {
                 decoded: most,
                 ..Bounds::AUTHENTICATED
@@ -394,7 +395,13 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                 self.io.wait(&client.session, work).await?
             };
             match read {
-                Ok(r) => return Ok((r, Some(kept))),
+                Ok(r) => {
+                    if most > LEAST {
+                        let used = r.memory(most).max(RESULT);
+                        kept.shrink(kept.bytes().saturating_sub(used));
+                    }
+                    return Ok((r, Some(kept)));
+                }
                 Err(e) if message::needs_memory(e) && most < Bounds::AUTHENTICATED.decoded => {
                     most = most.saturating_mul(4);
                 }
@@ -655,7 +662,10 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             }
         }
         let summary = open.stream.summary().expect("the result has ended");
-        fields.push(("type", Value::string(type_of(summary))));
+        fields.push((
+            "type",
+            Value::string(type_of(summary, open.stream.columns())),
+        ));
         fields.push(("t_last", millis_since(started)));
         fields.push(("db", Value::string(&db)));
         if let Some(stats) = stats(summary) {
@@ -697,8 +707,8 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             };
             match message::row(&mut self.message, &row, self.version, INLINE) {
                 Ok(()) => self.io.send(&self.message).await?,
-                Err(Unwritten::TooLarge) => open = self.give_large(session, open).await?,
-                Err(Unwritten::Value(e)) => return Err(Fault::from(e).into()),
+                Err(WireError::TooLarge) => open = self.give_large(session, open).await?,
+                Err(e) => return Err(e.into()),
             }
             open.stream.advance();
             left -= 1;
@@ -733,15 +743,8 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                     drop(charge);
                     return Ok(open);
                 }
-                Err(Unwritten::TooLarge) if most < MAX_BYTES => most *= 4,
-                Err(Unwritten::TooLarge) => {
-                    let e = Error::new(
-                        crate::gqlstatus::codes::C22N56,
-                        "protocol message length limit overflow: a row is too large",
-                    );
-                    return Err(e.into());
-                }
-                Err(Unwritten::Value(e)) => return Err(Fault::from(e).into()),
+                Err(WireError::TooLarge) if most < MAX_BYTES => most *= 4,
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -840,11 +843,13 @@ fn millis_since(at: Instant) -> Value {
     Value::Int(i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX))
 }
 
-fn type_of(s: &Summary) -> &'static str {
+/// Neo4j's type of a statement: one that writes is `rw` if it has columns,
+/// and else `w`, whether it reads or not.
+fn type_of(s: &Summary, columns: &[String]) -> &'static str {
     match s.statement_type {
         StatementType::Read => "r",
-        StatementType::Write => "w",
-        StatementType::ReadWrite => "rw",
+        StatementType::Write | StatementType::ReadWrite if columns.is_empty() => "w",
+        StatementType::Write | StatementType::ReadWrite => "rw",
         StatementType::Catalog => "s",
     }
 }

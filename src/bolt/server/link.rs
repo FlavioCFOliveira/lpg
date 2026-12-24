@@ -206,13 +206,14 @@ impl Link {
 pub(super) async fn receive<C: AsyncRead>(
     shared: &Shared,
     link: &Link,
-    mut input: ReadHalf<C>,
+    input: &mut ReadHalf<C>,
     left: &[u8],
 ) {
     let mut buffer = vec![0; READ];
     buffer[..left.len()].copy_from_slice(left);
     let (mut at, mut end) = (0, left.len());
     let mut alone = true;
+    let mut chunks = Dechunker::new(Limits::UNAUTHENTICATED.message);
     loop {
         let limits = if link.room(alone).await {
             alone = false;
@@ -221,8 +222,7 @@ pub(super) async fn receive<C: AsyncRead>(
             alone = true;
             Limits::UNAUTHENTICATED
         };
-        // A new one for each large message gives its buffer back.
-        let mut chunks = Dechunker::new(limits.message);
+        chunks.set_limit(limits.message);
         let mut size = 0;
         let mut charge: Option<Reservation> = None;
         loop {
@@ -239,8 +239,8 @@ pub(super) async fn receive<C: AsyncRead>(
                 let want = 3 * size as u64;
                 let have = charge.as_ref().map_or(0, Reservation::bytes);
                 if want > have {
-                    // As much again, so that few reservations are made.
-                    match shared.reserve(want.max(2 * have) - have).await {
+                    // A quarter more, so that few reservations are made.
+                    match shared.reserve(want + want / 4 - have).await {
                         Ok(r) => match &mut charge {
                             Some(c) => c.absorb(r),
                             None => charge = Some(r),
@@ -260,7 +260,7 @@ pub(super) async fn receive<C: AsyncRead>(
             }
         }
         let mut bytes = chunks.message().to_vec();
-        drop(chunks);
+        chunks.release();
         let mut refused = None;
         if let Some(c) = &mut charge {
             c.shrink(c.bytes().saturating_sub(bytes.len() as u64));

@@ -535,14 +535,14 @@ lpg_test! {
         for (name, value, codes) in extras {
             let extra = map(&[(name, value.clone())]);
             let want = format!("{INVALID} {codes}");
-            assert_eq!(p.ask(tag::BEGIN, &[extra.clone()]).await.codes(), want, "{name}");
+            assert_eq!(p.ask(tag::BEGIN, std::slice::from_ref(&extra)).await.codes(), want, "{name}");
             p.reset().await;
             assert_eq!(p.ask(tag::RUN, &query(extra)).await.codes(), want, "{name}");
             p.reset().await;
         }
         for wrong in [text("x"), list(&[int(1)])] {
             let extra = map(&[("bookmarks", wrong)]);
-            let r = p.ask(tag::BEGIN, &[extra.clone()]).await.codes();
+            let r = p.ask(tag::BEGIN, std::slice::from_ref(&extra)).await.codes();
             assert_eq!(r, format!("{INVALID} 08N06>22G03>22N01"));
             p.reset().await;
             let r = p.ask(tag::RUN, &query(extra)).await.codes();
@@ -562,7 +562,7 @@ lpg_test! {
             ("a new field", int(1)),
         ] {
             let extra = map(&[(name, value)]);
-            p.ask(tag::BEGIN, &[extra.clone()]).await.success();
+            p.ask(tag::BEGIN, std::slice::from_ref(&extra)).await.success();
             p.ask(tag::ROLLBACK, &[]).await.success();
             p.ask(tag::RUN, &query(extra)).await.success();
             p.pull(tag::PULL, -1).await.1.success();
@@ -664,6 +664,20 @@ lpg_test! {
         let known = s.auth.logins.lock().unwrap().clone();
         assert!(known.iter().all(|(_, c)| c != "a:a secret:"), "{known:?}");
 
+        // No fields at all is the scheme `none`: the Python driver sends
+        // that for no authentication.
+        s.auth.logins.lock().unwrap().clear();
+        let mut p = Peer::shake(&s.server, V61, ctx.rng()).await;
+        offer(&mut p, &[]).await.codes();
+        assert_eq!(*s.auth.logins.lock().unwrap(), [("none".to_string(), String::new())]);
+        // A client that is refused and stays: the endpoint takes what it
+        // still sends, for a while, and then ends by itself.
+        assert_eq!(p.receive().await, None);
+        for _ in 0..3 {
+            p.send(tag::RESET, &[]).await;
+        }
+        p.ends().await;
+
         // HELLO without its fields.
         for (fields, codes) in [
             (vec![], "08N06>22N05>22004"),
@@ -696,7 +710,7 @@ async fn offer(p: &mut Peer, token: &[(&'static str, Value)]) -> Reply {
 lpg_test! {
     async fn bolt_returns_values_and_elements(ctx) {
         let s = serve(ctx, Accounts::default()).await;
-        s.direct("INSERT (:A&B {k: 1, s: 'x'})-[:R {w: 2.5}]->(:C)").await;
+        s.direct("INSERT (:A&B {k: 1, s: 'x'})-[:R {w: 25e-1}]->(:C)").await;
         for version in [V50, V58, V61] {
             let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
             let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k";
@@ -869,7 +883,7 @@ lpg_test! {
         for gql in ["INSERT (:W)", "CREATE GRAPH g ANY"] {
             assert_eq!(p.run(gql, &params, read.clone()).await.codes(), denied);
             p.reset().await;
-            p.ask(tag::BEGIN, &[read.clone()]).await.success();
+            p.ask(tag::BEGIN, std::slice::from_ref(&read)).await.success();
             assert_eq!(p.run(gql, &params, none()).await.codes(), denied);
             p.reset().await;
         }
@@ -880,7 +894,7 @@ lpg_test! {
         // Write skew: one of two serializable transactions fails, with a
         // code that the drivers retry.
         let mut q = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
-        let count = "MATCH (n:On) RETURN count(*) AS n";
+        let count = "MATCH (n:Duty) RETURN count(*) AS n";
         for p in [&mut p, &mut q] {
             p.ask(tag::BEGIN, &[none()]).await.success();
             p.run(count, &params, none()).await.success();
@@ -888,7 +902,7 @@ lpg_test! {
         }
         let mut failed = Vec::new();
         for p in [&mut p, &mut q] {
-            p.run("INSERT (:On)", &params, none()).await.success();
+            p.run("INSERT (:Duty)", &params, none()).await.success();
             p.pull(tag::PULL, -1).await.1.success();
         }
         for p in [&mut p, &mut q] {
@@ -921,11 +935,11 @@ lpg_test! {
             // A graph, in a transaction and without.
             let m = p.ask(tag::BEGIN, &[to("/s/g1")]).await.success();
             shown(&m, "/s/g1");
-            p.run("INSERT (:In)", &Parameters::new(), none()).await.success();
+            p.run("INSERT (:Inner)", &Parameters::new(), none()).await.success();
             let m = p.pull(tag::PULL, -1).await.1.success();
             assert_eq!(at(&m, "db"), Some(&text("/s/g1")));
             p.ask(tag::COMMIT, &[]).await.success();
-            let count = "MATCH (n:In) RETURN count(*) AS n";
+            let count = "MATCH (n:Inner) RETURN count(*) AS n";
             for (db, n) in [("/s/g1", 1), ("s/g1", 1), ("", 0), (HOME, 0)] {
                 let o = p.query(count, &Parameters::new(), to(db)).await.unwrap();
                 assert_eq!(o.rows, [[Data::Value(Value::Int(n))]], "{db}");
@@ -943,14 +957,14 @@ lpg_test! {
                 assert!(want.starts_with(&r), "{r}");
                 p.reset().await;
             }
-            p.query("MATCH (n:In) DELETE n", &Parameters::new(), to("/s/g1")).await.unwrap();
+            p.query("MATCH (n:Inner) DELETE n", &Parameters::new(), to("/s/g1")).await.unwrap();
 
             // Impersonation, and the metadata of a transaction.
             let as_u2 = map(&[
                 ("imp_user", text("u2")),
                 ("tx_metadata", map(&[("app", text("x"))])),
             ]);
-            p.ask(tag::BEGIN, &[as_u2.clone()]).await.success();
+            p.ask(tag::BEGIN, std::slice::from_ref(&as_u2)).await.success();
             let asked = s.auth.impersonations.lock().unwrap().pop();
             assert_eq!(asked, Some((OWNER.to_string(), "u2".to_string())));
             let open = session.list_transactions().await.unwrap();
@@ -1120,15 +1134,19 @@ lpg_test! {
             for _ in 0..4 {
                 replies.push(p.reply().await);
             }
-            let failed = replies
+            // A `RESET` that came between RUN and PULL finds nothing at work.
+            let ended = replies[..3]
                 .iter()
-                .position(|r| matches!(r, Reply::Failure(_)))
-                .expect("a failure");
-            assert_eq!(
-                replies[failed].clone().codes(),
-                "Neo.ClientError.Transaction.Terminated 25N14"
-            );
-            assert!(replies[failed + 1..3].iter().all(|r| *r == Reply::Ignored));
+                .position(|r| !matches!(r, Reply::Success(_)))
+                .expect("the statement does not end");
+            assert!(ended < 2, "{replies:?}");
+            if replies[ended] != Reply::Ignored {
+                assert_eq!(
+                    replies[ended].clone().codes(),
+                    "Neo.ClientError.Transaction.Terminated 25N14"
+                );
+            }
+            assert!(replies[ended + 1..3].iter().all(|r| *r == Reply::Ignored));
             assert_eq!(replies[3], Reply::Success(none()));
             s.idle().await;
             assert_eq!(s.nodes().await, 200);
@@ -1151,7 +1169,7 @@ lpg_test! {
         // The time limit of the client.
         let soon = map(&[("tx_timeout", Value::Int(50))]);
         let timed = "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration 25N14";
-        p.ask(tag::BEGIN, &[soon.clone()]).await.success();
+        p.ask(tag::BEGIN, std::slice::from_ref(&soon)).await.success();
         let r = p.query(LONG, &params, none()).await.unwrap_err();
         assert_eq!(r.codes(), timed);
         assert_eq!(p.ask(tag::COMMIT, &[]).await, Reply::Ignored);
@@ -1243,8 +1261,10 @@ lpg_test! {
     async fn bolt_time_limits(ctx) {
         let mut s = serve(ctx, Accounts::default()).await;
         s.direct("INSERT (:L {v: 0})").await;
-        let mut settings = Settings::default();
-        settings.authentication = Duration::from_millis(200);
+        let mut settings = Settings {
+            authentication: Duration::from_millis(200),
+            ..Settings::default()
+        };
         let quick = s.server.clone().with_settings(settings);
         for stage in 0..3 {
             let mut p = if stage == 0 {
@@ -1403,7 +1423,12 @@ lpg_test! {
             let r = p.reply().await.codes();
             assert!(r.contains("51N72"), "{r}");
             drop(m);
-            p.reset().await;
+            // Refused while its bytes arrived, it ends the connection.
+            p.send(tag::RESET, &[]).await;
+            match p.receive().await {
+                Some(r) => drop(r.success()),
+                None => p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await,
+            }
         }
         p.rows("RETURN 1 AS x").await;
         p.leave().await;

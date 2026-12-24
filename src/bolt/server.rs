@@ -50,6 +50,10 @@ use crate::sync::Arc;
 /// proposals and, after them, 14 for the choice from the manifest.
 const HANDSHAKE: usize = 64;
 
+/// How long the endpoint reads, and drops, what a client still sends after
+/// the last answer.
+const LINGER: Duration = Duration::from_secs(1);
+
 /// A message of more bytes, received or sent, is decoded or encoded on a
 /// thread of the crate, not on one of the caller's runtime.
 const INLINE: usize = 64 << 10;
@@ -239,9 +243,37 @@ impl Server {
             tracing::debug!(target: "lpg::bolt", connection = open.id, "no handshake");
             return;
         };
+        if self
+            .converse(&mut input, out, agreed, deadline, open.id)
+            .await
+        {
+            // What is open was released. The client may still be sending: to
+            // close now would reset the connection, and the client could
+            // lose the answer that says why it ends.
+            let mut rest = [0; HANDSHAKE];
+            let _ = timeout_at(Instant::now() + LINGER, async {
+                while matches!(input.read(&mut rest).await, Ok(1..)) {}
+            })
+            .await;
+        }
+    }
+
+    /// Answers the messages of a connection. Returns whether the endpoint
+    /// ended it and the client may not know yet.
+    async fn converse<C>(
+        &self,
+        input: &mut ReadHalf<C>,
+        out: Output<C>,
+        agreed: Agreed,
+        deadline: Instant,
+        id: u64,
+    ) -> bool
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let link = Link::new(deadline);
         let mut reader = pin!(link::receive(&self.shared, &link, input, &agreed.left));
-        let worker = Worker::new(&self.shared, &link, out, agreed.version, open.id);
+        let worker = Worker::new(&self.shared, &link, out, agreed.version, id);
         let mut worker = pin!(worker.run(agreed.manifest));
         let mut timer = pin!(sleep_until(deadline));
         let mut reading = true;
@@ -249,7 +281,7 @@ impl Server {
             loop {
                 reading = reading && reader.as_mut().poll(cx).is_pending();
                 if worker.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
+                    return Poll::Ready(!link.lost());
                 }
                 if let Some(at) = link.deadline() {
                     if timer.deadline() != at {
@@ -258,10 +290,10 @@ impl Server {
                     if timer.as_mut().poll(cx).is_ready() {
                         tracing::info!(
                             target: "lpg::bolt",
-                            connection = open.id,
+                            connection = id,
                             "not authenticated in time"
                         );
-                        return Poll::Ready(());
+                        return Poll::Ready(false);
                     }
                 }
                 if !link.changed() {
@@ -269,7 +301,7 @@ impl Server {
                 }
             }
         })
-        .await;
+        .await
     }
 }
 
