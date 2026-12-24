@@ -572,6 +572,24 @@ impl<'a> UpdatePlan<'a> {
         })
     }
 
+    /// The statements in the order [`UpdatePlan::run`] sends them, when
+    /// every stage matches, and the nodes and edges they create: the main
+    /// statement's, and one edge per stage statement. A gated plan ends at
+    /// its first empty stage. The comparison harness (`crate::external`;
+    /// rmp #516) sends them to a server.
+    pub(crate) fn steps(&self) -> (Vec<(&'a str, &Parameters)>, (u64, u64)) {
+        let mut steps = vec![(self.main, &self.base)];
+        for (text, items) in &self.stages {
+            if self.gated && items.is_empty() {
+                break;
+            }
+            steps.extend(items.iter().map(|p| (*text, p)));
+        }
+        let (nodes, edges) = self.creates;
+        let stages = steps.len() as u64 - 1;
+        (steps, (nodes, edges + stages))
+    }
+
     /// Runs the statements in `tx` and checks what each one wrote; returns
     /// the elements written. The caller commits.
     ///
@@ -1282,7 +1300,7 @@ fn cached<T>(
 
 /// The scale factor of an SNB part: `quick` is SF0.1, `monster` SF1
 /// (TS-30 Feeds).
-fn scale(part: &str) -> Result<&'static str, TaskError> {
+pub(crate) fn scale(part: &str) -> Result<&'static str, TaskError> {
     match part {
         "quick" => Ok("0.1"),
         "monster" => Ok("1"),
@@ -1336,18 +1354,18 @@ fn validation_file(run: &PerfRunData) -> Result<PathBuf, TaskError> {
 }
 
 /// One line of the validation file.
-struct Line {
+pub(crate) struct Line {
     number: u64,
-    ty: OpType,
-    op: serde_json::Map<String, J>,
-    expected: J,
+    pub(crate) ty: OpType,
+    pub(crate) op: serde_json::Map<String, J>,
+    pub(crate) expected: J,
 }
 
 /// Parses line `number`: a JSON object, `|`, then a JSON value; the first
 /// value is read as JSON, so a `|` inside one of its strings is not the
 /// separator (#110 `parse_line`). With `expected` false, the expected
 /// result is not parsed.
-fn parse_line(text: &str, number: u64, expected: bool) -> Result<Line, String> {
+pub(crate) fn parse_line(text: &str, number: u64, expected: bool) -> Result<Line, String> {
     let mut stream = serde_json::Deserializer::from_str(text).into_iter::<J>();
     let op = match stream.next() {
         Some(Ok(J::Object(o))) => o,
@@ -1407,8 +1425,8 @@ fn read_ops(path: &Path) -> Result<Ops, String> {
 /// The official update streams, merged by scheduled start time (ties in
 /// file order: the person stream first), each event as the operation
 /// object of its type.
-struct Stream {
-    events: Vec<(OpType, serde_json::Map<String, J>)>,
+pub(crate) struct Stream {
+    pub(crate) events: Vec<(OpType, serde_json::Map<String, J>)>,
     next: AtomicUsize,
 }
 
@@ -1573,7 +1591,7 @@ fn decode_event(row: &str) -> Result<(i64, OpType, serde_json::Map<String, J>), 
     Ok((time, OpType::Update(n), op))
 }
 
-fn read_stream(dir: &Path) -> Result<Stream, String> {
+pub(crate) fn read_stream(dir: &Path) -> Result<Stream, String> {
     let mut all = Vec::new();
     for (k, name) in ["updateStream_0_0_person.csv", "updateStream_0_0_forum.csv"]
         .iter()

@@ -70,7 +70,7 @@ mod gql;
 mod latch;
 mod ops;
 mod pool;
-mod queries;
+pub(crate) mod queries;
 mod space;
 mod wal;
 
