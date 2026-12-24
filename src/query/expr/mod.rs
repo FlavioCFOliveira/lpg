@@ -374,9 +374,12 @@ pub(crate) fn internal(what: &str) -> Error {
     Error::new(codes::C50N00, format!("internal error: {what}"))
 }
 
-/// The 22G03 "invalid value type" error.
+/// The 22G03 "invalid value type" error, with Neo4j's cause 22N27.
 pub(crate) fn invalid_type(what: &str) -> Error {
-    Error::new(codes::C22G03, format!("invalid value type: {what}"))
+    Error::new(codes::C22G03, format!("invalid value type: {what}")).caused_by(Error::new(
+        codes::C22N27,
+        format!("invalid entity type: {what}"),
+    ))
 }
 
 /// The 22003 "numeric value out of range" error.
@@ -384,9 +387,10 @@ pub(crate) fn out_of_range(what: &str) -> Error {
     Error::new(codes::C22003, format!("numeric value out of range: {what}"))
 }
 
-/// The 22012 "division by zero" error.
+/// The 22012 "division by zero" error, with Neo4j's cause 22N28.
 pub(crate) fn division_by_zero() -> Error {
-    Error::new(codes::C22012, "division by zero")
+    let cause = "overflow error: the result of a division by zero";
+    Error::new(codes::C22012, "division by zero").caused_by(Error::new(codes::C22N28, cause))
 }
 
 /// The type name of a value, for messages (IV008).

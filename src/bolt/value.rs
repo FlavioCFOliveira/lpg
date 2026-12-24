@@ -15,6 +15,7 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
 
+use super::Component;
 use super::packstream::{self as ps, Item, Reader};
 use super::{Version, WireError};
 use crate::sync::Arc;
@@ -462,9 +463,8 @@ pub struct Unsupported {
     pub message: Option<Arc<str>>,
 }
 
-const RANGE_TIME: WireError = WireError::Range("the time of day");
-const RANGE_DATE: WireError = WireError::Range("a date outside the years -9999 to 9999");
-const FIELDS: WireError = WireError::Malformed("a structure with a wrong number of fields");
+const RANGE_TIME: WireError = WireError::Range(Component::Time);
+const RANGE_DATE: WireError = WireError::Range(Component::Date);
 
 /// The bytes of the counters of an `Arc`.
 const ARC: usize = 16;
@@ -692,7 +692,7 @@ impl Reader<'_> {
             _ => return Err(WireError::Unsupported("a structure with this tag")),
         };
         if n != fields {
-            return Err(FIELDS);
+            return Err(WireError::Fields);
         }
         let v = match tag {
             NODE => {
@@ -736,23 +736,23 @@ impl Reader<'_> {
                 // Neo4j requires: the value would hold another name.
                 let zone = temporal::zone(name)
                     .filter(|z| z.iana_name() == Some(name))
-                    .ok_or(WireError::Range("an unknown time zone"))?;
+                    .ok_or(WireError::Range(Component::Zone))?;
                 Value::ZonedDateTime(self.zoned(ZonedDateTime::new(ts.to_zoned(zone)))?)
             }
             DURATION => {
                 let d = IsoDuration::new(self.int()?, self.int()?, self.int()?, self.int()?)
-                    .ok_or(WireError::Range("a duration"))?;
+                    .ok_or(WireError::Range(Component::Duration))?;
                 Value::Duration(self.boxed(d)?)
             }
             _ => {
                 let srid = u32::try_from(self.int()?).ok().and_then(Srid::from_code);
-                let srid = srid.ok_or(WireError::Range("an unknown SRID"))?;
+                let srid = srid.ok_or(WireError::Range(Component::Srid))?;
                 let mut coords = [0.0; 3];
                 let coords = &mut coords[..n - 1];
                 for c in coords.iter_mut() {
                     *c = self.float()?;
                 }
-                let p = Point::new(srid, coords).ok_or(WireError::Range("a point"))?;
+                let p = Point::new(srid, coords).ok_or_else(|| no_point(srid, coords))?;
                 Value::Point(self.boxed(p)?)
             }
         };
@@ -762,7 +762,7 @@ impl Reader<'_> {
     /// The dictionary of an element's properties.
     fn properties(&mut self) -> Result<Vec<(Arc<str>, Data)>, WireError> {
         let Item::Map(n) = self.item()? else {
-            return Err(WireError::Malformed("a value that must be a dictionary"));
+            return Err(WireError::Type("a value that must be a dictionary"));
         };
         self.enter()?;
         let mut out: Vec<(Arc<str>, Data)> = self.room(n)?;
@@ -789,7 +789,7 @@ impl Reader<'_> {
         mut one: impl FnMut(&mut Self) -> Result<T, WireError>,
     ) -> Result<Vec<T>, WireError> {
         let Item::List(n) = self.item()? else {
-            return Err(WireError::Malformed("a value that must be a list"));
+            return Err(WireError::Type("a value that must be a list"));
         };
         self.enter()?;
         let mut out = self.room(n)?;
@@ -932,6 +932,17 @@ impl Reader<'_> {
     }
 }
 
+/// Why [`Point::new`] refuses `coords`.
+fn no_point(srid: Srid, coords: &[f64]) -> WireError {
+    WireError::Range(if coords.len() != srid.dims() {
+        Component::Dimensions
+    } else if coords.iter().all(|c| c.is_finite()) {
+        Component::Latitude
+    } else {
+        Component::Coordinates
+    })
+}
+
 /// The date `days` after 1970-01-01.
 fn date(days: i64) -> Result<Date, WireError> {
     let span = Span::new().try_days(days).map_err(|_| RANGE_DATE)?;
@@ -952,7 +963,7 @@ fn offset(seconds: i64) -> Result<Offset, WireError> {
     i32::try_from(seconds)
         .ok()
         .and_then(|s| Offset::from_seconds(s).ok())
-        .ok_or(WireError::Range("an offset from UTC"))
+        .ok_or(WireError::Range(Component::Offset))
 }
 
 /// `seconds` and `nanos` with the whole seconds of the nanoseconds moved to

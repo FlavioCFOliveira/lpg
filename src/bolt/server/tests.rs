@@ -28,7 +28,7 @@ use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::bolt as generate;
 use crate::test_support::{OWNER, TestContext, WAIT_BOUND, lpg_test, wait_until};
 use crate::types::Value;
-use crate::{Database, Options, Session};
+use crate::{ConstraintKind, Database, Entity, Options, Session};
 
 const V50: Version = Version::new(5, 0);
 const V54: Version = Version::new(5, 4);
@@ -1181,7 +1181,8 @@ lpg_test! {
             // The connection goes on with the same principal.
             p.rows("RETURN 1 AS x").await;
         }
-        // Of several, the last RESET is answered with SUCCESS.
+        // Of several that wait, the last RESET is answered with SUCCESS. One
+        // that is answered before the next arrives is the last then.
         p.send(tag::RUN, &fields).await;
         p.send(tag::PULL, &all).await;
         running(&s).await;
@@ -1192,7 +1193,9 @@ lpg_test! {
         for _ in 0..5 {
             last.push(p.reply().await);
         }
-        assert_eq!(last[2..], [Reply::Ignored, Reply::Ignored, Reply::Success(none())]);
+        let answers = [Reply::Ignored, Reply::Success(none())];
+        assert!(last[2..].iter().all(|r| answers.contains(r)), "{last:?}");
+        assert_eq!(last[4], answers[1]);
 
         // The time limit of the client.
         let soon = map(&[("tx_timeout", Value::Int(50))]);
@@ -1809,8 +1812,13 @@ lpg_test! {
                 }
                 let r = p.reply().await.codes();
                 assert_eq!(r, "Neo.ClientError.Transaction.Terminated 25N14");
-                for _ in 0..behind.max(1) + resets - 1 {
+                for _ in 0..behind.max(1) {
                     assert_eq!(p.reply().await, Reply::Ignored);
+                }
+                for _ in 1..resets {
+                    // Answered before the next one came, it is the last.
+                    let r = p.reply().await;
+                    assert!(matches!(r, Reply::Ignored | Reply::Success(_)), "{r:?}");
                 }
                 p.reply().await.success();
                 p.rows("RETURN 1 AS x").await;
@@ -1822,15 +1830,127 @@ lpg_test! {
     }
 }
 
+// A4: a `RESET` that came in one write with the messages before it stops
+// what runs, behind a full queue and behind a `LOGOFF`.
+lpg_test! {
+    async fn bolt_sees_a_reset_that_came_with_the_requests(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        let settings = Settings { keep_alive: None, ..Settings::default() };
+        let server = s.server.clone().with_settings(settings);
+        let logoff = Some(tag::LOGOFF);
+        let cases = [(0, None), (350, None), (0, logoff), (350, logoff)];
+        // With `whole`, the authentication comes in the same write.
+        for (whole, (behind, last)) in cases.map(|c| (false, c)).into_iter().chain([(true, cases[2])]) {
+            let mut p = if whole {
+                Peer::shake(&server, V61, ctx.rng()).await
+            } else {
+                Peer::connect(&server, V61, OWNER, ctx.rng()).await
+            };
+            let mut out = Vec::new();
+            let mut put = |tag, fields: &[Value]| {
+                crate::bolt::framing::frame(&request(tag, fields, V61), &mut out);
+            };
+            let all = [map(&[("n", Value::Int(-1))])];
+            if whole {
+                put(tag::HELLO, &[map(&Peer::agent())]);
+                put(tag::LOGON, &[map(&Peer::token(OWNER))]);
+            }
+            put(tag::RUN, &[text(LONG), none(), none()]);
+            for _ in 0..=behind {
+                put(tag::PULL, &all);
+            }
+            if let Some(tag) = last {
+                put(tag, &[]);
+            }
+            put(tag::RESET, &[]);
+            p.write(&out).await;
+            for _ in 0..2 * usize::from(whole) {
+                p.reply().await.success();
+            }
+            // Those before the RESET: the statement had begun, or not.
+            for i in 0..2 + behind + usize::from(last.is_some()) {
+                let r = p.reply().await;
+                let stopped = matches!(&r, Reply::Failure(_)) && i < 2;
+                let ran = matches!(&r, Reply::Success(_)) && i == 0;
+                assert!(stopped || ran || r == Reply::Ignored, "{i}: {r:?}");
+            }
+            p.reply().await.success();
+            p.rows("RETURN 1 AS x").await;
+            p.leave().await;
+        }
+        s.close().await;
+    }
+}
+
+// FR-LIM-004, N1 of the recheck: a request that the memory cap refuses fails
+// with the code that a driver tries again, whatever its size.
+lpg_test! {
+    async fn bolt_refuses_requests_at_the_cap_as_transient(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let query = |text_: &str| vec![text(text_), none(), none()];
+        let meta = map(&[("tx_metadata", map(&[("app", text("a name"))]))]);
+        let cases = [
+            (tag::RUN, query("RETURN 1 AS x")),
+            (tag::RUN, query(&"v".repeat(1_000))),
+            (tag::BEGIN, vec![meta]),
+            (tag::BEGIN, vec![none()]),
+        ];
+        for (request, fields) in cases {
+            let held = s.fill_cap();
+            let r = p.ask(request, &fields).await;
+            drop(held);
+            let codes = r.codes();
+            assert!(codes.starts_with("Neo.TransientError.") && codes.contains(" 51N72"), "{codes}");
+            p.reset().await;
+        }
+        // The state is checked first, as for any other request.
+        let held = s.fill_cap();
+        let r = p.ask(tag::LOGON, &[map(&Peer::token(OWNER))]).await.codes();
+        drop(held);
+        assert!(r.contains("08N06>08N10"), "{r}");
+        assert_eq!(p.receive().await, None);
+        p.leave().await;
+        s.close().await;
+    }
+}
+
+// A client that leaves behind a large message that the cap refused, whose
+// bytes nobody reads any more, stops what runs all the same.
+lpg_test! {
+    async fn bolt_sees_the_end_behind_a_refused_message(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        let settings = Settings { keep_alive: None, ..Settings::default() };
+        let server = s.server.clone().with_settings(settings);
+        let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+        p.ask(tag::RUN, &[text(LONG), none(), none()]).await.success();
+        p.send(tag::PULL, &[map(&[("n", Value::Int(-1))])]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut held = s.fill_cap();
+        // Enough for the statement, and not for the message.
+        let mut free = 0;
+        while free < 100 << 10 {
+            free += held.pop().unwrap().bytes();
+        }
+        p.send(tag::RUN, &[text(&"v".repeat(3 << 20)), none(), none()]).await;
+        drop(held);
+        assert_eq!(s.db.inner.txs.transactions().len(), 1);
+        p.leave().await;
+        s.settled().await;
+        s.close().await;
+    }
+}
+
 // A5: the fields of a large message are not read on the caller's runtime.
 lpg_test! {
     async fn bolt_large_messages_do_not_hold_the_runtime(ctx) {
+        const LIMIT: u64 = 15_000;
         let s = serve_within(ctx, Accounts::default(), 1 << 30).await;
         let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
         let done = p.query("INSERT (:P)", &Parameters::new(), none()).await.unwrap();
         let mark = at(&done.summary, "bookmark").unwrap().clone();
-        // As metadata they are read there too, but the transaction frees them
-        // on the thread that ends it.
         let many = Value::Record((0..200_000).map(|i| (Arc::from(format!("k{i}")), Value::Int(i))).collect());
         let marks = map(&[("bookmarks", Value::List(vec![mark; 200_000].into()))]);
         for (what, params, extra) in [
@@ -1845,9 +1965,51 @@ lpg_test! {
                 p.ask(tag::RUN, &run).await.success();
                 p.pull(tag::PULL, -1).await.1.success();
                 least = least.min(p.longest.load(Ordering::Relaxed));
+                if least < LIMIT {
+                    break;
+                }
             }
             eprintln!("NOTE: {what}: {least} us");
-            assert!(least < 15_000, "{what}: {least} us");
+            assert!(least < LIMIT, "{what}: {least} us");
+        }
+        // Nor are the metadata of a transaction freed there, or the parameters
+        // and the metadata of a request that fails before it starts.
+        let n = 400_000;
+        let many = Value::Record((0..n).map(|i| (Arc::from(format!("k{i}")), Value::Int(i))).collect());
+        let meta = map(&[("tx_metadata", many.clone())]);
+        let nowhere = map(&[("tx_metadata", many.clone()), ("db", text("/nowhere"))]);
+        for what in ["COMMIT", "ROLLBACK", "RESET", "BEGIN refused", "RUN refused"] {
+            let mut least = u64::MAX;
+            for _ in 0..5 {
+                match what {
+                    "BEGIN refused" => {
+                        p.longest.store(0, Ordering::Relaxed);
+                        p.ask(tag::BEGIN, std::slice::from_ref(&nowhere)).await.failure();
+                    }
+                    "RUN refused" => {
+                        let run = [text("RETURN 1 AS x"), many.clone(), nowhere.clone()];
+                        p.longest.store(0, Ordering::Relaxed);
+                        p.ask(tag::RUN, &run).await.failure();
+                    }
+                    end => {
+                        p.ask(tag::BEGIN, std::slice::from_ref(&meta)).await.success();
+                        p.longest.store(0, Ordering::Relaxed);
+                        let end = match end {
+                            "COMMIT" => tag::COMMIT,
+                            "ROLLBACK" => tag::ROLLBACK,
+                            _ => tag::RESET,
+                        };
+                        p.ask(end, &[]).await.success();
+                    }
+                }
+                p.reset().await;
+                least = least.min(p.longest.load(Ordering::Relaxed));
+                if least < LIMIT {
+                    break;
+                }
+            }
+            eprintln!("NOTE: {what}: {least} us");
+            assert!(least < LIMIT, "{what}: {least} us");
         }
         p.leave().await;
         s.close().await;
@@ -1873,6 +2035,77 @@ lpg_test! {
             p.rows("RETURN 1 AS x").await;
         }
         p.leave().await;
+        s.close().await;
+    }
+}
+
+// FR-BOLT-006: the causes and the positions that Neo4j 2026.09.0 sends
+// (rmp #514), behind the GQLSTATUS that the specification gives.
+lpg_test! {
+    async fn bolt_failures_have_causes_and_positions(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let session = s.session().await;
+        let unique = ConstraintKind::Unique;
+        let made = session.create_constraint(HOME, unique, Entity::Node, "U", &["k"]);
+        made.await.unwrap();
+        s.direct("INSERT (:U {k: 1})").await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let syntax = "Neo.ClientError.Statement.SyntaxError";
+        let cases = [
+            ("RETRUN 1 AS x", format!("{syntax} 42001>42I06"), Some(0)),
+            ("RETURN \u{1}", format!("{syntax} 42001>42I06"), Some(7)),
+            ("", format!("{syntax} 42001>42N45"), Some(0)),
+            (" ", format!("{syntax} 42001>42N45"), Some(0)),
+            ("RETURN", format!("{syntax} 42001>42N45"), Some(6)),
+            ("RETURN nope AS x", format!("{syntax} 42002>42N62"), Some(7)),
+            ("RETURN 1 AS a, 2 AS a", format!("{syntax} 42000>42N38"), Some(20)),
+            (
+                "RETURN $no AS x",
+                "Neo.ClientError.Statement.ParameterMissing 42002>42N81".to_string(),
+                None,
+            ),
+            (
+                "RETURN 1 / 0 AS x",
+                "Neo.ClientError.Statement.ArithmeticError 22012>22N28".to_string(),
+                None,
+            ),
+            (
+                "RETURN 1 + true AS x",
+                "Neo.ClientError.Statement.TypeError 22G03>22N27".to_string(),
+                None,
+            ),
+            (
+                "INSERT (:U {k: 1})",
+                "Neo.ClientError.Schema.ConstraintValidationFailed 22N79>22N80".to_string(),
+                None,
+            ),
+            (" COMMIT", format!("{syntax} 42000"), Some(1)),
+            ("SESSION SET GRAPH /public/lpg", format!("{syntax} 42000"), Some(0)),
+            ("START TRANSACTION", format!("{syntax} 42000"), Some(0)),
+            ("RETURN 1 AS x COMMIT", format!("{syntax} 42000"), Some(14)),
+            ("  SESSION CLOSE", format!("{syntax} 42000"), Some(2)),
+            ("RETURN 1 AS x SESSION CLOSE", format!("{syntax} 42000"), Some(14)),
+        ];
+        for (gql, codes, offset) in cases {
+            // The plan cache holds the second one.
+            for _ in 0..2 {
+                let r = p.query(gql, &Parameters::new(), none()).await.unwrap_err();
+                assert_eq!(r.clone().codes(), codes, "{gql:?}");
+                let m = r.failure();
+                let place = |at_: &str| at(&m, at_).cloned();
+                if let Some(offset) = offset {
+                    let got = place("diagnostic_record._position.offset");
+                    assert_eq!(got, Some(Value::Int(offset)), "{gql:?}");
+                    if codes.ends_with("42I06") {
+                        let cause = place("cause.diagnostic_record._position.offset");
+                        assert_eq!(cause, got, "{gql:?}");
+                    }
+                }
+                p.reset().await;
+            }
+        }
+        p.leave().await;
+        drop(session);
         s.close().await;
     }
 }

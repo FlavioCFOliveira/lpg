@@ -301,7 +301,7 @@ impl ContentStream {
     }
 
     /// The current row, if it was read.
-    #[cfg_attr(not(feature = "bolt"), allow(dead_code))]
+    #[cfg(feature = "bolt")]
     pub(crate) fn current(&self) -> Option<Row<'_>> {
         let b = self.ready.front().filter(|b| b.at < b.end)?;
         Some(Row {
@@ -323,6 +323,7 @@ impl ContentStream {
     /// Passes the next `n` rows, or all of them if there are fewer, without
     /// reading the contents of any that were not read yet. The statement
     /// produces them at the next call that needs a row.
+    #[cfg(feature = "bolt")]
     pub(crate) fn skip(&mut self, mut n: u64) {
         while n > 0
             && let Some(b) = self.ready.front_mut()
@@ -347,6 +348,7 @@ impl ContentStream {
     /// # Errors
     ///
     /// As [`ResultStream::next`].
+    #[cfg(feature = "bolt")]
     pub(crate) async fn more(&mut self) -> Result<bool, Error> {
         loop {
             if self.ready.iter().any(|b| b.at < b.end) {

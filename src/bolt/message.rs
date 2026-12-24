@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::packstream::{self as ps, Limits, Reader};
 use super::value::{self, Contents, EdgeContent, NodeContent};
-use super::{Version, WireError, tag};
+use super::{FIELD, PROTOCOL, Version, WireError, chain, tag};
 use crate::api::Parameters;
 use crate::api::contents::Row;
 use crate::error::Error;
@@ -84,19 +84,13 @@ impl From<Error> for Fault {
 impl From<WireError> for Fault {
     /// A message that cannot be read, or a value that cannot be sent.
     fn from(e: WireError) -> Fault {
-        Error::from(e).into()
+        let mut fault = Fault::from(Error::from(e));
+        if e == WireError::Fields {
+            fault.code = INVALID_FORMAT;
+        }
+        fault
     }
 }
-
-/// An error whose causes are the later `links`.
-fn chain(links: &[(GqlStatus, &str)]) -> Error {
-    let mut links = links.iter().rev().map(|(s, m)| Error::new(*s, *m));
-    let last = links.next().expect("at least one link");
-    links.fold(last, |cause, e| e.caused_by(cause))
-}
-
-const PROTOCOL: (GqlStatus, &str) = (codes::C08N06, "the Bolt message is not valid");
-const FIELD: (GqlStatus, &str) = (codes::C08N06, "a field of the Bolt message is not valid");
 
 impl Fault {
     fn new(code: &'static str, error: Error) -> Fault {

@@ -56,14 +56,16 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 
 | Failure (error kind) | GQLSTATUS | Source |
 |---|---|---|
-| Text `GQL.g4` does not accept | 42001 | ISO (124) |
+| Text `GQL.g4` does not accept | 42001, with the cause 42N45 where the text ends, else 42I06; both have the position | ISO (124); the causes are those that Neo4j 2026.09.0 sends (rmp #514): "unexpected end of input" (2395) and "invalid input" (1650) |
+| A variable that is not defined | 42002, with the cause 42N62 | ISO (125); Neo4j (2493) |
+| Two columns of one name | 42000, with the cause 42N38 and the position of the second name | ISO; Neo4j (2352) |
 | A construct of an unsupported feature | 42001, with the cause 51N26 naming the feature code | Neo4j's helper for an unsupported construct builds exactly this pair (R-NEO `.../gqlstatus/GqlHelper.java:1234-1244`); provisional (OQ-005) |
 | A name in a statement that resolves to nothing (in a catalog-modifying statement, see below) | 42002 | ISO (125) |
 | A catalog-modifying statement that fails with 42N11, 42002 or G1000 | 42000, with that error as the cause | opengql/tck @ `e0700a7` expects 42000 for each of these failures (`Create1.feature` [3], [5], [6]; `drop1.feature` [2], [4]–[6]); the pair follows the 42001 + 51N26 row; user decision 2026-10-11 (DECISION 386 on rmp #52) |
 | A statement parameter that is not given | 42002, with the cause 42N81 | 42002: ISO (125); the cause is the one Neo4j 2026.09.0 sends, "missing request parameter" (2613), and tells the caller that the name is a parameter |
 | A variable that a graph pattern binds as two element kinds (a node and an edge) | 42000, with the cause 22N27 | 42000 by DECISION 326 on rmp #43; the cause is Neo4j's for this case, which Neo4j raises as 22G03 with the cause 22N27 "invalid entity type" (697; R-NEO `community/cypher/front-end/ast/.../semantics/SemanticState.scala:545-575`, `SemanticError.scala:388-402`); user decision 2026-10-11 (DECISION 386 on rmp #52) |
 | No such procedure; no such function | 42N08; 42N48 | Neo4j (2090; 2341) |
-| A data exception (overflow, division by zero, invalid value type, string too long, …) | its ISO class-22 code, such as 22003, 22012, 22G03, 22001 | ISO (70-111) |
+| A data exception (overflow, division by zero, invalid value type, string too long, …) | its ISO class-22 code, such as 22003, 22012, 22G03, 22001; 22012 has the cause 22N28, and 22G03 of an expression the cause 22N27 | ISO (70-111); the causes are those that Neo4j 2026.09.0 sends (717; 697) |
 | `START TRANSACTION` while a transaction is active | 25G01 | ISO (114) |
 | `COMMIT` or `ROLLBACK` with no active transaction | 2D000 | ISO class 2D (119) |
 | A request on a closed session | 08000 | ISO class 08 (67) |
@@ -90,7 +92,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | `CatalogObjectExists`, `DatabaseExists` (in a catalog-modifying statement, the cause of 42000) | 42N11 | Neo4j "graph reference already exists" (2150), by description |
 | `NotFound` through the API: a graph, schema, graph type or directory; an index; a constraint | 22N51; 22N69; 22N64 | Neo4j (839; 938; 911); by description for a schema, graph type or directory |
 | `NoDatabase` | 22N51 | Neo4j "graph reference not found" (839), by description |
-| `ConstraintViolation`: uniqueness or key; existence; property type | 22N79; 22N77; 22N78 | Neo4j (1003; 979; 991) |
+| `ConstraintViolation`: uniqueness or key; existence; property type | 22N79, with the cause 22N80; 22N77; 22N78 | Neo4j (1003, 1009; 979; 991) |
 | `InvalidArgument` | 22N11 | Neo4j (601) |
 | A Bolt message that is malformed or holds a value the endpoint does not accept ([TS-22](bolt.md#ts-22-bolt-and-packstream)) | 08N06, with a cause: 22G03, 22N00, 22N11, 22N54 or 22N56 | Neo4j (348; causes 501, 601, 852, 865), measured on `neo4j:2026.09.0` (rmp #509) |
 | A value that the negotiated Bolt version cannot carry, before 6.0 (FR-BOLT-005) | 22N00 | Neo4j "unsupported value" (501), by description |
@@ -100,7 +102,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | A Bolt field or message of the wrong type | 08N06 or 22G03, last cause 22N01 | Neo4j (505), measured (rmp #514) |
 | A Bolt `db` that names no graph and no schema: in `BEGIN` or `RUN`; in `ROUTE` | 42001, cause 42N00; 22000, cause 22N51 | Neo4j (2106), measured (rmp #514) |
 | A write over Bolt in a transaction of access mode `r` | 08N03, cause 42N02 | Neo4j (333), measured (rmp #514) |
-| A GQL session or transaction statement in a Bolt `RUN` (FR-BOLT-016) | 42000 | As the same statement inside a procedure |
+| A GQL session or transaction statement in a Bolt `RUN` (FR-BOLT-016) | 42000, with the position of that statement | As the same statement inside a procedure |
 | An open that fails: `Locked`, `LockMissing`, `MigrationRequired`, `NewerFormat`, `Corruption` found at open | 51N40 | Neo4j "unable to start database" (3196), by description |
 | `Unusable`, `Corruption` found while open, any call after `close` | 08N09 | Neo4j "database unavailable" (352), by description |
 | `IncompleteBackup`, `LoadRunning`, `NotCleanlyClosed`, `MigrationPath` | 51N41 | Neo4j "admin operation failed" (3201-3205), by description |

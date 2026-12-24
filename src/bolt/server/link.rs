@@ -44,12 +44,12 @@ pub(super) enum Received {
         bytes: Vec<u8>,
         /// What the bytes are charged to, but for a few of them.
         charge: Option<Reservation>,
-        /// The bytes did not fit the memory cap: only the first two are here.
+        /// The bytes did not fit the memory cap: the fields here are nulls.
         refused: Option<Error>,
         at: Instant,
     },
     /// The bytes that came could not become a message: the last thing
-    /// received.
+    /// received. What the client still sends is dropped.
     Broken(Error),
 }
 
@@ -189,15 +189,21 @@ impl Link {
         s.changed = true;
     }
 
-    /// Counts the `RESET`s of a client that is authenticated: `n` wait in
-    /// the bytes read ahead.
-    fn see(&self, n: u32) {
+    /// Counts the `RESET`s of a client that is authenticated: `bytes`, which
+    /// begin between two messages, are read ahead. Whether it did: they must
+    /// be shown again to count for a client that authenticates later.
+    fn see(&self, bytes: &[u8]) -> bool {
         let mut s = self.state();
-        if s.authenticated && n > s.ahead {
+        if !s.authenticated {
+            return false;
+        }
+        let n = resets(bytes);
+        if n > s.ahead {
             s.resets += n - s.ahead;
             s.ahead = n;
             s.changed = true;
         }
+        true
     }
 
     /// Whether the client is authenticated, if the next message may be
@@ -214,6 +220,9 @@ impl Link {
 /// The message `RESET`.
 const RESET: [u8; 2] = [0xB0, tag::RESET];
 
+/// The value null in PackStream.
+const NULL: u8 = 0xC0;
+
 /// The bytes received and not yet put into a message.
 struct Input<'a, C> {
     from: &'a mut ReadHalf<C>,
@@ -221,6 +230,8 @@ struct Input<'a, C> {
     buffer: Vec<u8>,
     at: usize,
     end: usize,
+    /// The bytes before this one were counted by [`Link::see`].
+    seen: usize,
 }
 
 impl<C: AsyncRead> Input<'_, C> {
@@ -236,8 +247,14 @@ impl<C: AsyncRead> Input<'_, C> {
                 return Poll::Ready(Some(authenticated));
             }
             loop {
+                // The bytes that came with the messages before this one, too;
+                // and only new ones, since each message may wait.
+                if self.seen < self.end && link.see(&self.buffer[self.at..self.end]) {
+                    self.seen = self.end;
+                }
                 if self.at > 0 {
                     self.buffer.copy_within(self.at..self.end, 0);
+                    self.seen = self.seen.saturating_sub(self.at);
                     (self.at, self.end) = (0, self.end - self.at);
                 }
                 if self.end == READ {
@@ -246,10 +263,26 @@ impl<C: AsyncRead> Input<'_, C> {
                 if ready!(self.poll_more(cx)) == 0 {
                     return Poll::Ready(None);
                 }
-                link.see(resets(&self.buffer[..self.end]));
             }
         })
         .await
+    }
+
+    /// Reads the first bytes after those before, which are used up; false if
+    /// the connection ends.
+    async fn refill(&mut self) -> bool {
+        let read = self.from.read(&mut self.buffer).await.unwrap_or(0);
+        (self.at, self.end, self.seen) = (0, read, 0);
+        read > 0
+    }
+
+    /// Puts `e` in the queue, after which no message can be received, and
+    /// drops what comes until the connection ends: that it does must still
+    /// stop what runs.
+    async fn give_up(mut self, link: &Link, e: Error) {
+        link.put(Received::Broken(e));
+        while self.refill().await {}
+        link.lose();
     }
 
     /// Reads more bytes behind those that wait, and returns how many; 0 if
@@ -294,6 +327,7 @@ pub(super) async fn receive<C: AsyncRead>(
         buffer,
         at: 0,
         end: left.len(),
+        seen: 0,
     };
     let mut alone = true;
     let mut chunks = Dechunker::new(Limits::UNAUTHENTICATED.message);
@@ -310,11 +344,8 @@ pub(super) async fn receive<C: AsyncRead>(
         }
         let mut charge: Option<Reservation> = None;
         loop {
-            if input.at == input.end {
-                match input.from.read(&mut input.buffer).await {
-                    Ok(n) if n > 0 => (input.at, input.end) = (0, n),
-                    _ => return link.lose(),
-                }
+            if input.at == input.end && !input.refill().await {
+                return link.lose();
             }
             let new = &input.buffer[input.at..input.end];
             // What the message takes, and not what the client sent: empty
@@ -333,7 +364,11 @@ pub(super) async fn receive<C: AsyncRead>(
                             Some(c) => c.absorb(r),
                             None => charge = Some(r),
                         },
-                        Err(e) => return link.put(Received::Broken(e)),
+                        Err(e) => {
+                            // Its memory is not needed while the rest comes.
+                            drop((chunks, charge));
+                            return input.give_up(link, e).await;
+                        }
                     }
                 }
             }
@@ -344,7 +379,10 @@ pub(super) async fn receive<C: AsyncRead>(
                         break;
                     }
                 }
-                Err(e) => return link.put(Received::Broken(e.into())),
+                Err(e) => {
+                    drop((chunks, charge));
+                    return input.give_up(link, e.into()).await;
+                }
             }
         }
         let mut bytes = chunks.message().to_vec();
@@ -356,7 +394,10 @@ pub(super) async fn receive<C: AsyncRead>(
             match shared.reserve(bytes.len() as u64).await {
                 Ok(r) => charge = Some(r),
                 Err(e) => {
+                    // The worker needs the tag and the number of fields.
+                    let fields = usize::from(bytes[0] & 0x0F);
                     bytes.truncate(2);
+                    bytes.resize(2 + fields, NULL);
                     refused = Some(e);
                 }
             }

@@ -15,7 +15,7 @@ use super::stream::{End, How, ResultStream};
 use super::threads::{self, Lane, blocking, blocking_on};
 use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
-use crate::error::Error;
+use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
 use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
@@ -25,7 +25,7 @@ use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
 use crate::query::lexer::{comment_features, only_ends_transaction};
 use crate::query::plan::Description;
-use crate::query::span::Spanned;
+use crate::query::span::{Span, Spanned};
 use crate::storage::engine::Engine;
 use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
@@ -574,13 +574,41 @@ pub(crate) struct Remote {
     pub(crate) metadata: Parameters,
 }
 
-/// The error of a session or transaction statement in a [`Remote`] request.
-fn controls_remotely() -> Error {
-    Error::new(
+/// The error of a session or transaction statement in `text`, a [`Remote`]
+/// request. It has the position of that statement.
+fn controls_remotely(text: &str) -> Error {
+    let e = Error::new(
         codes::C42000,
         "syntax error or access rule violation: a session or transaction statement in a Bolt \
          request: use BEGIN, COMMIT, ROLLBACK and RESET",
-    )
+    );
+    let Ok(ast) = crate::query::parser::parse_program(text) else {
+        return e;
+    };
+    let span = match &ast.activity {
+        // A statement before the end of its transaction.
+        Some(Spanned(ProgramActivity::Transaction(t), _))
+            if t.start.is_none() && t.end.is_some() =>
+        {
+            t.end.as_ref().map(|e| e.1)
+        }
+        Some(Spanned(ProgramActivity::Transaction(t), _)) if t.start.is_none() => {
+            session_close(text)
+        }
+        Some(Spanned(_, span)) => Some(*span),
+        None => session_close(text),
+    };
+    match span {
+        Some(s) => e.at(Position::of(text, s.start.offset as usize)),
+        None => e,
+    }
+}
+
+/// The span of the `SESSION CLOSE` that ends `text`: its last two tokens.
+fn session_close(text: &str) -> Option<Span> {
+    let tokens = crate::query::lexer::tokenize(text).ok()?;
+    let at = tokens.len().checked_sub(3)?;
+    Some(tokens[at].span)
 }
 
 /// The error of a statement that modifies data in read access mode, as
@@ -666,7 +694,7 @@ pub(crate) fn open_request(
         }
     };
     if remote.is_some() && (start || end.is_some() || session) {
-        return Err(fail(controls_remotely()));
+        return Err(fail(controls_remotely(text)));
     }
     let Remote {
         read_only,
