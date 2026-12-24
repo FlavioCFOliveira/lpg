@@ -24,6 +24,12 @@ use crate::sync::Arc;
 const HIGH: usize = 512 << 10;
 const LOW: usize = 128 << 10;
 
+/// The most bytes that `Output::buffer` holds above [`INLINE`]: those that
+/// wait, those sent and not yet dropped, and the message or chunk that is
+/// added before the next wait, with its lengths. Its capacity is this too,
+/// so what is reserved is what it takes.
+const ROOM: usize = HIGH + LOW + INLINE + 16;
+
 /// The least time between two empty chunks.
 const LEAST: Duration = Duration::from_millis(1);
 
@@ -47,7 +53,7 @@ pub(super) struct Output<C> {
     /// When bytes were last sent, or began to wait.
     last: Instant,
     timer: Pin<Box<Sleep>>,
-    /// [`HIGH`] bytes of the memory cap, while `buffer` may have more than
+    /// [`ROOM`] bytes of the memory cap, while `buffer` may have more than
     /// [`INLINE`].
     charge: Option<Reservation>,
 }
@@ -200,12 +206,17 @@ impl<C: AsyncWrite> Io<'_, C> {
             return Ok(());
         }
         if out.charge.is_none() {
-            out.charge = out.shared.try_reserve(HIGH as u64);
+            out.charge = out.shared.try_reserve(ROOM as u64);
+            if out.charge.is_some() {
+                let more = ROOM.saturating_sub(out.buffer.len());
+                out.buffer.reserve_exact(more);
+            }
         }
         if out.charge.is_none() {
             // No memory to let answers wait: they do not.
             return self.drain(0).await;
         }
+        debug_assert!(out.buffer.capacity() <= ROOM, "more than is reserved");
         if out.waiting() > HIGH {
             return self.drain(LOW).await;
         }
