@@ -1,0 +1,16 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-1-add-person-tags (IU1: Add person, one interest) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-1.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * Stage 1 of `interactive-update-1.gql` (see there): once per element of `$tagIds`.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (p:Person {id: $personId}), (t:Tag {id: $tagId})
+INSERT (p)-[:HAS_INTEREST]->(t)
+RETURN 1 AS matched

@@ -1,0 +1,28 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-1 (IU1: Add person) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-1.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * The source's `UNWIND` of `$tagIds`, `$studyAt` and `$workAt` (FOR, GQ10,
+ * and list values, GV50, are not supported) is one statement per element, run
+ * by the replay in the same transaction, as R-LDBCI's PostgreSQL
+ * implementation splits this update (`postgres/queries/
+ * interactive-update-1-add-person-*.sql`). The source's `WITH p, count(*)`
+ * between the stages gives no row when the stage before matched nothing, so a
+ * later stage then runs no element: the replay runs a stage only if the stage
+ * before returned a row, and each element statement returns one row per match.
+ * Kept from the source as the reference ran it: the property `languages` (the
+ * loaded persons have `speaks`) and the edge type `WORKS_AT` (the loaded edges
+ * are `WORK_AT`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (c:City {id: $cityId})
+INSERT (p:Person {id: $personId, firstName: $personFirstName, lastName: $personLastName,
+                  gender: $gender, birthday: $birthday, creationDate: $creationDate,
+                  locationIP: $locationIP, browserUsed: $browserUsed,
+                  languages: $languages, email: $emails})-[:IS_LOCATED_IN]->(c)

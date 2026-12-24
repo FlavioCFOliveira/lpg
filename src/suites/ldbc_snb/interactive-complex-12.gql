@@ -1,0 +1,36 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-12 (IC12: Expert search) in lpg GQL (rmp #110, #206).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-12.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * * The source collects the ids of the tags whose name, or the name of a
+ *   tag class they reach over `-[:HAS_TYPE|IS_SUBCLASS_OF*0..]->`, is
+ *   `$tagClassName` (`WITH collect(tag.id) AS tags`), then keeps a reply's
+ *   tag when `tag.id IN tags`. Tag ids are unique, so that membership is
+ *   the same condition tested on the reply's tag itself: an EXISTS over the
+ *   quantified edge `-[:HAS_TYPE|IS_SUBCLASS_OF]->{0,}` (G036, G061,
+ *   rmp #199). lpg has no `IN` predicate on lists (rmp #202 DECISION:
+ *   standard GQL only); EXISTS needs no list. An empty tag set keeps no
+ *   reply in both forms. Zero iterations need a node both `Tag` and
+ *   `TagClass`, which the data has not, in both forms.
+ * * `collect(DISTINCT tag.name)` is `COLLECT_LIST(DISTINCT tag.name)` (GF10,
+ *   rmp #202); the driver compares `tagNames` as a set
+ *   (`ListUtils.listsEqual`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
+ */
+MATCH (:Person {id: $personId})-[:KNOWS]->(friend:Person),
+      (comment:Comment)-[:HAS_CREATOR]->(friend),
+      (comment)-[:REPLY_OF]->(:Post)-[:HAS_TAG]->(tag:Tag)
+WHERE EXISTS {
+  MATCH (tag)-[:HAS_TYPE|IS_SUBCLASS_OF]->{0,}(baseTagClass:TagClass)
+  WHERE tag.name = $tagClassName OR baseTagClass.name = $tagClassName }
+RETURN friend.id AS personId, friend.firstName AS personFirstName,
+       friend.lastName AS personLastName, COLLECT_LIST(DISTINCT tag.name) AS tagNames,
+       COUNT(DISTINCT comment) AS replyCount
+ORDER BY replyCount DESC, personId ASC
+LIMIT 20

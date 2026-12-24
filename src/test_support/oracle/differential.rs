@@ -1,0 +1,485 @@
+//! The differential runner (rmp #468): the same random graphs and
+//! statements on lpg, on the reference evaluator and on Neo4j. It validates
+//! the evaluator, which is this project's own work, by an engine that is
+//! not.
+//!
+//! It runs only with `LPG_ORACLE_NEO4J`; `.config/differential.sh` starts
+//! the container and sets it.
+
+use std::collections::BTreeMap;
+
+use super::ast::{Clause, Dialect, Expr, Query, print};
+use super::eval::{Answer, Cell, Fault, Graph, holds_element};
+use super::r#gen::{Gen, Statement, graph};
+use super::neo4j::Neo4j;
+use super::run::{Lpg, Outcome, Verdict, check, describe, expected, graph_difference, writes};
+use super::shrink::shrink;
+use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
+use super::value::as_neo4j;
+use crate::api::Parameters;
+use crate::test_support::env::Suppress;
+use crate::test_support::r#gen::gql::{self, Effect, GqlSchema};
+use crate::test_support::lpg_test;
+use crate::test_support::model::{
+    DEFAULT_GRAPH_PATH, GraphModel, ModelEdge, ModelGraph, ModelNode, same_rows,
+};
+use crate::test_support::random::TestContext;
+use crate::types::Value;
+
+/// How much wider than the reference's bounds a float aggregate of Neo4j
+/// may be: it updates a mean where lpg divides a sum, which doubles the
+/// operations of each input.
+const SLACK: f64 = 4.0;
+
+/// What a three-way comparison found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Finding {
+    /// The three agree.
+    Agree,
+    /// Neo4j's answer is that of the reference with Neo4j's rules for the
+    /// recorded deviations ([`as_neo4j`]).
+    Recorded,
+    /// Neo4j's own plans of the statement disagree, and one of them gives
+    /// the reference's answer.
+    Plans,
+    /// Not comparable.
+    Known(&'static str),
+    /// Neo4j's answer is not the reference's: its class and its text.
+    Differs(String, String),
+}
+
+/// The answer as Neo4j may give it: the order of elements follows Neo4j's
+/// identifiers, so it is no key.
+fn loosened(a: &Answer) -> Answer {
+    let mut a = a.clone();
+    let by_element = |i: usize| {
+        a.rows.iter().any(|r| match &r[i] {
+            Cell::Exact(v) => holds_element(v),
+            Cell::OneOf(v) => v.iter().any(holds_element),
+            _ => false,
+        })
+    };
+    if let Some(at) = a.keys.iter().position(|(i, _)| by_element(*i)) {
+        a.keys.truncate(at);
+    }
+    a
+}
+
+/// Compares Neo4j's answer with the reference's.
+fn compare(s: &Statement, want: &Result<Answer, Fault>, got: &Outcome) -> Finding {
+    let want = match want {
+        Err(Fault::Skip(why)) => return Finding::Known(why),
+        Ok(a) => Ok(loosened(a)),
+        Err(f) => Err(f.clone()),
+    };
+    match (&want, got) {
+        (Ok(answer), Ok(rows)) => match answer.wrong(rows, SLACK) {
+            None => Finding::Agree,
+            Some(why) => Finding::Differs(
+                "rows".to_owned(),
+                format!(
+                    "{why}\n  Neo4j:     {rows:?}\n  reference: {:?}",
+                    answer.rows
+                ),
+            ),
+        },
+        // The planner may start where the walks are many.
+        (_, Err((code, text)))
+            if code.starts_with("Neo.ClientError.Transaction.TransactionTimedOut")
+                || code == "client" && text.contains("too large") =>
+        {
+            Finding::Known("Neo4j needs too much time or memory")
+        }
+        (Err(_), Err(_)) => Finding::Agree,
+        // A defect of Neo4j, not an answer.
+        (_, Err((code, _))) if code.starts_with("Neo.DatabaseError") => {
+            Finding::Known("an internal error of Neo4j")
+        }
+        (Ok(_), Err(_)) if s.risky => Finding::Known("Neo4j fails earlier"),
+        // Before it runs: an element of `[n.w] || [n.w]` is a Boolean to
+        // Neo4j's type check, which so refuses `x + 1` for it (observed).
+        (Ok(_), Err((code, text)))
+            if code == "Neo.ClientError.Statement.SyntaxError"
+                && text.starts_with("Type mismatch")
+                && text.contains("but was Boolean")
+                && s.query.features().contains("concatenation") =>
+        {
+            Finding::Known("Neo4j's type check of a list concatenation")
+        }
+        (Ok(a), Err((code, text))) => Finding::Differs(
+            format!(
+                "error {}",
+                text.split([' ', '\'', '`'])
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            format!("Neo4j: {code} {text}\n  reference: {:?}", a.rows),
+        ),
+        (Err(Fault::Code(code)), Ok(rows)) => Finding::Differs(
+            format!("no error {code}"),
+            format!("Neo4j: {rows:?}\n  reference: {code}"),
+        ),
+        (Err(Fault::Skip(why)), _) => Finding::Known(why),
+    }
+}
+
+/// Runs `s` on Neo4j, which holds `g`, and compares its rows, or the graph
+/// it leaves, with the reference's.
+fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
+    // First, so that Neo4j never gets a statement too large to evaluate.
+    let want = expected(g, s);
+    if let Err(Fault::Skip(why)) = want {
+        return Finding::Known(why);
+    }
+    let mut ask = |options: &str| -> Result<(Outcome, Option<Graph>), &'static str> {
+        let got = neo.run(&s.query, options)?;
+        let after = (writes(s) && got.is_ok()).then(|| neo.graph());
+        if after.is_some() {
+            neo.load(g);
+        }
+        Ok((got, after))
+    };
+    let verdict =
+        |want: Result<(Answer, Graph), Fault>, (got, after): &(Outcome, _)| match (after, want) {
+            (Some(after), Ok((answer, must))) => match graph_difference(after, &must) {
+                None => compare(s, &Ok(answer), got),
+                Some(why) => Finding::Differs("graph".to_owned(), format!("Neo4j: {why}")),
+            },
+            (_, want) => compare(s, &want.map(|w| w.0), got),
+        };
+    let got = match ask("") {
+        Ok(got) => got,
+        Err(why) => return Finding::Known(why),
+    };
+    let found = verdict(want.clone(), &got);
+    if !matches!(found, Finding::Differs(..)) {
+        return found;
+    }
+    match verdict(as_neo4j(|| expected(g, s)), &got) {
+        Finding::Agree => return Finding::Recorded,
+        Finding::Known(why) => return Finding::Known(why),
+        _ => {}
+    }
+    // Two defects of Neo4j 2026.09.0, each absent from another of its own
+    // plans: a selective path pattern planned from one pair of end nodes to
+    // the other loses the paths that end where they start, and a pattern
+    // sees what the statement writes.
+    let selective =
+        (s.query.features().iter()).any(|f| f.starts_with("ANY ") || f.contains("SHORTEST"));
+    let mut options = Vec::new();
+    if selective {
+        options.push("statefulShortestPlanningMode=all_if_possible");
+    }
+    if writes(s) {
+        options.push("updateStrategy=eager");
+    }
+    if !options.is_empty()
+        && let Ok(got) = ask(&options.join(" "))
+        && let Finding::Agree | Finding::Recorded = verdict(want.clone(), &got)
+    {
+        return Finding::Plans;
+    }
+    // Under a DISTINCT, Neo4j 2026.09.0 leaves a pattern whose variables
+    // are not read out of an `OPTIONAL MATCH`, also when that pattern
+    // matches nothing and so decides the answer.
+    if several_optional(&s.query) {
+        let every = Statement {
+            query: without_distinct(&s.query),
+            risky: s.risky,
+        };
+        let want = expected(g, &every);
+        let got = neo.run(&every.query, "");
+        if writes(s) {
+            neo.load(g);
+        } else if let Ok(got) = got
+            && matches!(compare(&every, &want.map(|w| w.0), &got), Finding::Agree)
+        {
+            return Finding::Plans;
+        }
+    }
+    // An operand that lpg evaluates and Neo4j skips, as under LIMIT 0: only
+    // a statement drawn to fail somewhere.
+    if s.risky && matches!((want, &got.0), (Err(Fault::Code(_)), Ok(_))) {
+        return Finding::Known("Neo4j does not evaluate what fails");
+    }
+    found
+}
+
+/// Whether an `OPTIONAL MATCH` has more than one path pattern.
+fn several_optional(q: &Query) -> bool {
+    q.clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Match { optional: true, paths, .. } if paths.len() > 1))
+}
+
+/// `q` without its `DISTINCT`s.
+fn without_distinct(q: &Query) -> Query {
+    let mut q = q.clone();
+    for c in &mut q.clauses {
+        if let Clause::Return(r) = c {
+            r.distinct = false;
+        }
+    }
+    q.walk_mut(&mut |e| {
+        if let Expr::Agg(_, distinct, _) = e {
+            *distinct = false;
+        }
+    });
+    q
+}
+
+/// The shrunk form of a statement on which Neo4j differs.
+fn reduced(neo: &mut Neo4j, g: Graph, s: Statement, class: &str) -> String {
+    let drawn = print(&s.query, Dialect::Cypher).unwrap().0;
+    let mut loaded = g.clone();
+    let (g, s) = shrink(g, s, 1_500, &mut |g, s| {
+        if *g != loaded {
+            neo.load(g);
+            loaded = g.clone();
+        }
+        matches!(judged(neo, g, s), Finding::Differs(c, _) if c == class)
+    });
+    neo.load(&g);
+    let Finding::Differs(_, why) = judged(neo, &g, &s) else {
+        panic!(
+            "the shrunk statement no longer differs: {}",
+            describe(&g, &s)
+        );
+    };
+    format!(
+        "{why}\n{}\n  Cypher: {:?}\n  drawn as: {drawn}",
+        describe(&g, &s),
+        print(&s.query, Dialect::Cypher).unwrap().0
+    )
+}
+
+/// `g` without its byte strings (`bs`), which Neo4j's rows do not order.
+fn without_bytes(mut g: Graph) -> Graph {
+    let nodes = g.nodes.values_mut().map(|n| &mut n.props);
+    for p in nodes.chain(g.edges.values_mut().map(|e| &mut e.props)) {
+        p.remove("bs");
+    }
+    g
+}
+
+/// Compares `graphs` graphs of `statements` statements each.
+fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usize) {
+    let Some(mut neo) = Neo4j::from_env() else {
+        println!("LPG_ORACLE_NEO4J is not set: nothing to compare with");
+        return;
+    };
+    ctx.env()
+        .suppress(Suppress::Cranky)
+        .suppress(Suppress::ExtremeCap);
+    let rt = ctx.runtime();
+    let db = rt.block_on(ctx.new_database());
+    let mut lpg = Lpg::new(&rt, db, &Graph::default());
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut wrong: Vec<String> = Vec::new();
+    'graphs: for n in 0..graphs {
+        if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
+            lpg = renewed(ctx, &rt, lpg);
+        }
+        let g = without_bytes(graph(ctx.rng()));
+        neo.load(&g);
+        lpg.load(&rt, &g);
+        for i in 0..statements {
+            // Many draws hold a construct that Cypher lacks.
+            let s = loop {
+                let s = if i % 5 == 4 {
+                    Gen::write(ctx.rng())
+                } else {
+                    Gen::read(ctx.rng())
+                };
+                if print(&s.query, Dialect::Cypher).is_ok() {
+                    break s;
+                }
+            };
+            let ours = check(&rt, &lpg, &g, &s);
+            let theirs = judged(&mut neo, &g, &s);
+            let what = if writes(&s) { "graphs" } else { "rows" };
+            let key = match (&ours, &theirs) {
+                (Verdict::Wrong(..), Finding::Agree) => {
+                    "Neo4j agrees with the reference, lpg does not".to_owned()
+                }
+                (Verdict::Wrong(..), _) => "lpg differs".to_owned(),
+                (Verdict::Failed | Verdict::Early, Finding::Agree) => {
+                    "three agree on a failure".to_owned()
+                }
+                (_, Finding::Agree) => format!("three agree on {what}"),
+                (_, Finding::Recorded) => format!("Neo4j differs as recorded: {what}"),
+                (_, Finding::Plans) => "Neo4j's plans disagree".to_owned(),
+                (_, Finding::Known(why)) => format!("not compared: {why}"),
+                (_, Finding::Differs(class, _)) => format!("Neo4j differs: {class}"),
+            };
+            *counts.entry(key).or_default() += 1;
+            if let Verdict::Wrong(class, _) = ours {
+                let judge = &mut |rt: &_, lpg: &mut _, g: &_, s: &_| check(rt, lpg, g, s);
+                wrong.push(report(&rt, &mut lpg, g.clone(), s.clone(), &class, judge));
+                println!("--- lpg: {}", wrong.last().unwrap());
+                lpg.load(&rt, &g);
+            }
+            if let Finding::Differs(class, _) = theirs {
+                wrong.push(reduced(&mut neo, g.clone(), s, &class));
+                println!("--- {}", wrong.last().unwrap());
+                neo.load(&g);
+            }
+            if wrong.len() >= keep {
+                break 'graphs;
+            }
+        }
+    }
+    println!("{counts:#?}");
+    finish(ctx, &rt, lpg);
+    assert!(wrong.is_empty(), "{} differences", wrong.len());
+}
+
+lpg_test! {
+    /// lpg, the reference evaluator and Neo4j return the same rows (rmp
+    /// #468).
+    group Nightly;
+    fn the_three_engines_agree(ctx) {
+        let keep = std::env::var("LPG_ORACLE_KEEP").map_or(1, |n| n.parse().unwrap());
+        let graphs = ctx.at_least(10);
+        three_ways(ctx, graphs, 50, keep);
+    }
+}
+
+/// The Cypher text of a statement of [`gql::statement`], or why it has
+/// none.
+fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
+    if matches!(
+        s.effect,
+        Effect::CreateGraph { .. } | Effect::DropGraph { .. }
+    ) {
+        return Err("Neo4j Community has one graph");
+    }
+    let bytes =
+        |v: &Value| matches!(v, Value::List(l) if matches!(l.first(), Some(Value::Bytes(_))));
+    if s.params.values().any(bytes) {
+        return Err("Neo4j stores no list of byte strings");
+    }
+    // An lpg property holds a list of any points (IV011).
+    let mixed = |v: &Value| match v {
+        Value::List(l) => {
+            let srid = |v: &Value| match v {
+                Value::Point(p) => Some(p.srid().code()),
+                _ => None,
+            };
+            l.iter().any(|x| srid(x) != srid(&l[0]))
+        }
+        _ => false,
+    };
+    if s.params.values().any(mixed) {
+        return Err("Neo4j stores no list of points of several systems");
+    }
+    // `VALUE` is the one element of `COLLECT`; a backslash of a delimited
+    // name is itself in Cypher; a date is made by a function.
+    let mut text = s
+        .text
+        .replace("\\\\", "\\")
+        .replace("CARDINALITY(COLLECT_LIST(n))", "size(collect(n))")
+        .replace("NEXT YIELD u AS uid RETURN uid", "NEXT RETURN u AS uid")
+        .replace(
+            "DATE({epochMillis: $p0})",
+            "date(datetime({epochMillis: $p0}))",
+        );
+    if let Some((a, b)) = text.clone().split_once("VALUE {") {
+        let (b, c) = b.rsplit_once('}').unwrap();
+        text = format!("{a}COLLECT {{{b}}}[0]{c}");
+    }
+    if let Some((a, b)) = text.clone().split_once("DATE '") {
+        let (b, c) = b.split_once('\'').unwrap();
+        text = format!("{a}date('{b}'){c}");
+    }
+    Ok(text)
+}
+
+/// Neo4j's graph as the model writes one.
+fn modelled(g: &Graph) -> GraphModel {
+    let uid = |id: &u64| match g.nodes[id].props["uid"] {
+        Value::Int(u) => u,
+        _ => unreachable!(),
+    };
+    let graph = ModelGraph {
+        nodes: g
+            .nodes
+            .iter()
+            .map(|(id, n)| {
+                let node = ModelNode {
+                    labels: n.labels.iter().cloned().collect(),
+                    props: n.props.clone(),
+                };
+                (uid(id), node)
+            })
+            .collect(),
+        edges: g
+            .edges
+            .values()
+            .map(|e| ModelEdge {
+                src: uid(&e.from),
+                ty: e.label.clone(),
+                props: e.props.clone(),
+                dst: uid(&e.to),
+            })
+            .collect(),
+    };
+    let mut m = GraphModel::new();
+    m.graphs.insert(DEFAULT_GRAPH_PATH.to_owned(), graph);
+    m
+}
+
+lpg_test! {
+    /// The graph model of the workload driver gives the rows, the refusals
+    /// and the graphs of Neo4j for the statements of [`gql::statement`]
+    /// (rmp #468).
+    group Nightly;
+    fn the_graph_model_is_that_of_neo4j(ctx) {
+        let Some(mut neo) = Neo4j::from_env() else {
+            println!("LPG_ORACLE_NEO4J is not set: nothing to compare with");
+            return;
+        };
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for _ in 0..ctx.at_least(2) {
+            neo.load(&Graph::default());
+            let mut schema = GqlSchema::random(ctx.rng());
+            let mut model = GraphModel::new();
+            for i in 1..=200 {
+                let s = gql::statement(ctx.rng(), &mut schema);
+                let text = match cypher(&s) {
+                    Ok(text) => text,
+                    Err(why) => {
+                        *counts.entry(format!("not compared: {why}")).or_default() += 1;
+                        continue;
+                    }
+                };
+                let got = neo.run_text(&text, &s.params);
+                let refusal = match &s.effect {
+                    Effect::Error { code } => Some(*code),
+                    e => model.refusal(DEFAULT_GRAPH_PATH, e),
+                };
+                let what = format!("{text}\n  with {:?}\n  Neo4j: {got:?}", s.params);
+                match (&s.effect, refusal, &got) {
+                    (_, Some(_), Err(_)) => {}
+                    (_, Some(code), Ok(_)) => panic!("not refused, but the model gives {code}: {what}"),
+                    (_, None, Err(_)) => panic!("refused, but the model allows it: {what}"),
+                    (Effect::Read(r), None, Ok(rows)) => {
+                        let want = model.answer(DEFAULT_GRAPH_PATH, r);
+                        assert!(same_rows(&want, rows), "the model gives {want:?}: {what}");
+                    }
+                    (e, None, Ok(_)) => model.apply(DEFAULT_GRAPH_PATH, e),
+                }
+                *counts.entry(format!("agree: {}", s.effect.variant())).or_default() += 1;
+                if i % 25 == 0 {
+                    if let Some(why) = model.diff(&modelled(&neo.graph())) {
+                        panic!("the graphs differ after {what}\n{why}");
+                    }
+                    *counts.entry("agree: whole graphs".to_owned()).or_default() += 1;
+                }
+            }
+        }
+        neo.run_text("MATCH (n) DETACH DELETE n", &Parameters::new()).unwrap();
+        println!("{counts:#?}");
+    }
+}

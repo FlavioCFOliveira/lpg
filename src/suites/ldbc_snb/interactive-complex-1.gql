@@ -1,0 +1,52 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-1 (IC1: Transitive friends with certain name) in lpg GQL (rmp #110, #206).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-1.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * * `shortestPath((p)-[:KNOWS*1..3]-(friend))` is `ANY SHORTEST
+ *   (p)-[:KNOWS]->{1,3}(friend)` (G005, G018, G036, G060, rmp #199,
+ *   #200): one shortest path per pair, so the source's `min(length(path))`
+ *   grouped by friend is that path's `PATH_LENGTH` (GF04, rmp #201). The
+ *   path variable is `sp`: PATH is a GQL reserved word.
+ * * The source's `ORDER BY distance, friend.lastName, toInteger(friend.id)
+ *   LIMIT 20` before its later MATCHes is a `RETURN` with the sort keys as
+ *   columns (GQ14), the same sort and limit, then NEXT (GQ20, rmp #203).
+ * * Each `OPTIONAL MATCH … collect(CASE uni.name WHEN null THEN null ELSE
+ *   [uni.name, studyAt.classYear, uniCity.name] END)` is a value subquery
+ *   (GQ18) `MATCH … RETURN COLLECT_LIST([…])` (GV50, GF10, rmp #202):
+ *   COLLECT_LIST over no row is the empty list, as `collect()` over the
+ *   OPTIONAL MATCH's null row is (the expected results hold `[]` for a
+ *   friend without university). The driver compares both lists as sets
+ *   (`ListUtils.listsEqual`).
+ * * `friend.email` and `friend.speaks` are the stored list properties;
+ *   R-LDBCI's handler reads a NULL one as an empty list.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
+ */
+MATCH (p:Person {id: $personId}), (friend:Person {firstName: $firstName})
+WHERE friend <> p
+MATCH sp = ANY SHORTEST (p)-[:KNOWS]->{1,3}(friend)
+RETURN friend, PATH_LENGTH(sp) AS distance, friend.lastName AS friendLastName,
+       friend.id AS friendId
+ORDER BY distance ASC, friendLastName ASC, friendId ASC
+LIMIT 20
+NEXT
+MATCH (friend)-[:IS_LOCATED_IN]->(friendCity:City)
+LET friendUniversities = VALUE {
+      MATCH (friend)-[studyAt:STUDY_AT]->(uni:University)-[:IS_LOCATED_IN]->(uniCity:City)
+      RETURN COLLECT_LIST([uni.name, studyAt.classYear, uniCity.name]) AS unis },
+    friendCompanies = VALUE {
+      MATCH (friend)-[workAt:WORK_AT]->(company:Company)-[:IS_LOCATED_IN]->(companyCountry:Country)
+      RETURN COLLECT_LIST([company.name, workAt.workFrom, companyCountry.name]) AS companies }
+RETURN friendId, friendLastName, distance AS distanceFromPerson,
+       friend.birthday AS friendBirthday, friend.creationDate AS friendCreationDate,
+       friend.gender AS friendGender, friend.browserUsed AS friendBrowserUsed,
+       friend.locationIP AS friendLocationIp, friend.email AS friendEmails,
+       friend.speaks AS friendLanguages, friendCity.name AS friendCityName,
+       friendUniversities, friendCompanies
+ORDER BY distanceFromPerson ASC, friendLastName ASC, friendId ASC
+LIMIT 20

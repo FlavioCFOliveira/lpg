@@ -1,0 +1,26 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-7 (IU7: Add comment) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-7.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * The source's `UNWIND $tagIds` (GQ10, GV50) is `interactive-update-7-add-comment-tags.gql`, run
+ * once per element by the replay in the same transaction (R-LDBCI PostgreSQL
+ * `postgres/queries/interactive-update-7-add-comment-tags.sql`). The source has no aggregation before it, so
+ * every element runs.
+ * The labels `:Comment:Message` are `:Comment&Message`. One of
+ * `$replyToPostId` and `$replyToCommentId` is -1, so their sum plus 1 is the
+ * other (the source's own expression).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (author:Person {id: $authorPersonId}), (country:Country {id: $countryId}),
+      (message:Message {id: $replyToPostId + $replyToCommentId + 1})
+INSERT (c:Comment&Message {id: $commentId, creationDate: $creationDate,
+                           locationIP: $locationIP, browserUsed: $browserUsed,
+                           content: $content, length: $length})-[:HAS_CREATOR]->(author),
+       (c)-[:REPLY_OF]->(message),
+       (c)-[:IS_LOCATED_IN]->(country)

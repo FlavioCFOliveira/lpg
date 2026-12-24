@@ -1,0 +1,19 @@
+# portal-base/queries.tasks - the queries of portal-base/queries.alg (rmp #125).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL template>. The aggregations are the GQL of the sprint 9
+# Portal BASE suite (lpg src/test_support/datasets/portal_base_tests.rs,
+# check_figures; rmp #109), whose oracle figures PortalBaseOracle(figures)
+# compares before any measured run; money is summed in integer cents
+# (precoContratualCents), which GQL adds exactly. The degree distribution
+# groups by a VALUE { } subquery (GQ18). $key is sampled at run time from
+# the loaded graph (tasks.sample.TwoHop). No dataset content is in this file.
+ContractsPerEntity: MATCH (e:`Entity`)-[:`CONTRACTS`]->(c:`Contract`) RETURN e.`key` AS k, count(*) AS n, sum(c.`precoContratualCents`) AS cents
+ContractsPerAwardee: MATCH (c:`Contract`)-[:`AWARDED_TO`]->(e:`Entity`) RETURN e.`key` AS k, count(*) AS n, sum(c.`precoContratualCents`) AS cents
+PerCpvDivision: MATCH (c:`Contract`)-[:`HAS_CPV`]->(v:`CPV`) RETURN LEFT(v.`code`, 2) AS d, count(*) AS n, count(DISTINCT c.`idcontrato`) AS m, sum(c.`precoContratualCents`) AS cents
+PerNuts: MATCH (c:`Contract`)-[:`IN_NUTS`]->(u:`NUTS`) RETURN u.`code` AS k, count(*) AS n, sum(c.`precoContratualCents`) AS cents
+PerProcedureYear: MATCH (c:`Contract`)-[:`OF_PROCEDURE`]->(p:`Procedure`) RETURN p.`tipoprocedimento` AS t, c.`ano` AS y, count(*) AS n
+AwardeeDegrees: MATCH (e:`Entity`) WHERE EXISTS { MATCH (:`Contract`)-[:`AWARDED_TO`]->(e) } RETURN VALUE { MATCH (c:`Contract`)-[:`AWARDED_TO`]->(e) RETURN count(*) AS d } AS degree, count(*) AS awardees
+TopAwardeesByContracts: MATCH (c:`Contract`)-[:`AWARDED_TO`]->(e:`Entity`) RETURN e.`key` AS k, count(*) AS n ORDER BY n DESC, k ASC LIMIT 10
+TopAwardeesByCents: MATCH (c:`Contract`)-[:`AWARDED_TO`]->(e:`Entity`) RETURN e.`key` AS k, sum(c.`precoContratualCents`) AS cents ORDER BY cents DESC, k ASC LIMIT 10
+TopContractingByContracts: MATCH (e:`Entity`)-[:`CONTRACTS`]->(c:`Contract`) RETURN e.`key` AS k, count(*) AS n ORDER BY n DESC, k ASC LIMIT 10
+TwoHop: MATCH (e:`Entity` {`key`: $key})-[:`CONTRACTS`]->(c:`Contract`)-[:`AWARDED_TO`]->(a:`Entity`) RETURN a.`key` AS awardee, count(*) AS contracts ORDER BY contracts DESC, awardee ASC

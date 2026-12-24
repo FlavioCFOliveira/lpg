@@ -1,0 +1,9 @@
+# portal-base/mixed.tasks - the reads of portal-base/mixed.alg (rmp #125).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL template>. $key, $nif and $id are sampled at run time from
+# the loaded graph (tasks.sample.<Category>). No dataset content is in this file.
+EntityByKey: MATCH (e:`Entity` {`key`: $key}) RETURN e.`key` AS k, e.`name` AS name, e.`nif` AS nif
+EntityByNif: MATCH (e:`Entity` {`nif`: $nif}) RETURN e.`key` AS k, e.`name` AS name
+ContractById: MATCH (c:`Contract` {`idcontrato`: $id}) RETURN c.`idcontrato` AS id, c.`precoContratualCents` AS cents, c.`ano` AS ano
+TwoHop: MATCH (e:`Entity` {`key`: $key})-[:`CONTRACTS`]->(c:`Contract`)-[:`AWARDED_TO`]->(a:`Entity`) RETURN a.`key` AS awardee, count(*) AS contracts ORDER BY contracts DESC, awardee ASC
+ContractsOfAwardee: MATCH (c:`Contract`)-[:`AWARDED_TO`]->(e:`Entity` {`key`: $key}) RETURN count(*) AS n, sum(c.`precoContratualCents`) AS cents

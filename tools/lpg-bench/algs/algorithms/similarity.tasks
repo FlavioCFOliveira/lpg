@@ -1,0 +1,10 @@
+# algorithms/similarity.tasks - ALG-107 through GQL (rmp #128).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0).
+# $v1 and $v2 are the synthetic vectors n.v of the two ends of a T0 edge,
+# sampled at setup by tasks.sample.<Category> in similarity.alg.
+Cosine: CALL gds.similarity.cosine($v1, $v2)
+Pearson: CALL gds.similarity.pearson($v1, $v2)
+Euclidean: CALL gds.similarity.euclidean($v1, $v2)
+EuclideanDistance: CALL gds.similarity.euclideanDistance($v1, $v2)
+Jaccard: CALL gds.similarity.jaccard($v1, $v2)
+Overlap: CALL gds.similarity.overlap($v1, $v2)

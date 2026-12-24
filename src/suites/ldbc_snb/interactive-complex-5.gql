@@ -1,0 +1,37 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-5 (IC5: New groups) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-5.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` and the source's
+ * `WITH DISTINCT friend` (or `collect(distinct friend)`) is the set of
+ * persons one or two KNOWS hops away, each once (quantified paths, G035,
+ * G036, and NEXT, GQ20, are not supported): each `Person` is a row, kept
+ * when a one-hop or a two-hop EXISTS from the person reaches it (rmp
+ * #180). The later parts then run once per friend and need no DISTINCT,
+ * as in the source. Rejected (rmp #180, #185, measured on SF0.1 2026-12-13):
+ * expanding `(person)-[:KNOWS]->(a), (y)-[:KNOWS]->(friend)` with
+ * `y = person OR y = a` gives a friend once per path (IC9: 2.1x slower)
+ * and, since one MATCH binds different edges, misses the only friend of a
+ * person with one KNOWS neighbour.
+ * The source's `collect(friend)` per forum and `friend IN friends` is the
+ * OPTIONAL MATCH from each (forum, friend) row; its posts are counted,
+ * as the source's `count(post)`. `forumId` is the source's sort key `forum.id`;
+ * the replay does not compare it.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId}), (friend:Person)
+WHERE friend <> person
+  AND (EXISTS { (person)-[:KNOWS]->(friend) }
+       OR EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) })
+MATCH (forum:Forum)-[membership:HAS_MEMBER]->(friend)
+WHERE membership.joinDate > $minDate
+OPTIONAL MATCH (forum)-[:CONTAINER_OF]->(post:Post)-[:HAS_CREATOR]->(friend)
+RETURN forum.title AS forumName, COUNT(post) AS postCount, forum.id AS forumId
+ORDER BY postCount DESC, forumId ASC
+LIMIT 20

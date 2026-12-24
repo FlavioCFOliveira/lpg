@@ -1,0 +1,18 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-4 (IU4: Add forum) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-4.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * The source's `UNWIND $tagIds` (GQ10, GV50) is `interactive-update-4-add-forum-tags.gql`, run
+ * once per element by the replay in the same transaction (R-LDBCI PostgreSQL
+ * `postgres/queries/interactive-update-4-add-forum-tags.sql`). The source has no aggregation before it, so
+ * every element runs.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (p:Person {id: $moderatorPersonId})
+INSERT (f:Forum {id: $forumId, title: $forumTitle, creationDate: $creationDate})-[:HAS_MODERATOR]->(p)

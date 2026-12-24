@@ -1,0 +1,5 @@
+# Known changes annotated on the lpg-bench history charts (TS-30 Benchmark
+# framework, History; rmp #123), as luceneutil's notation.py KNOWN_CHANGES.
+# One change per line: date (YYYY-MM-DD) <TAB> commit or prefix (may be empty) <TAB> text.
+# A change marks the first charted record whose commit starts with its commit,
+# else the first whose date starts with its date.

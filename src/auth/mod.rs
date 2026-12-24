@@ -1,0 +1,826 @@
+//! Authentication and authorisation ([TS-23]; rmp #48).
+//!
+//! The application implements [`Authoriser`]; the crate asks it before
+//! every catalog and data action (FR-AUTH-001):
+//!
+//! * **Statements.** After planning and before execution, the crate
+//!   collects every `(action, object)` pair the plan can perform
+//!   ([`requests`]) and asks once per distinct pair, with the object's owner
+//!   (FR-AUTH-002). A refusal fails the statement with 42NFF before any
+//!   effect. A statement therefore fails if its plan could perform a
+//!   refused action, even when the data would not have led it to. EXPLAIN
+//!   asks the same pairs, from the same plan (rmp #428). The statements a
+//!   procedure runs are asked about when they run.
+//! * **Error messages.** A statement that breaks a closed graph type fails
+//!   with G2000. Its message names the element's labels and properties only
+//!   if `READ` on the graph is allowed, which is asked at that moment
+//!   (rmp #431; `src/query/exec/write.rs`).
+//! * **API calls** (index, constraint and directory management,
+//!   transaction listing and termination) ask once per call. The methods of
+//!   [`crate::Database`] ask nothing: the handle is an administrative
+//!   capability (user decision of 2026-12-22, rmp #395).
+//! * **Actions** are Neo4j's privilege names ([`Action`]; Neo4j Operations
+//!   Manual "Read privileges", "Write privileges" and "DBMS EXECUTE
+//!   privileges", read 2026-12-22):
+//!   * `TRAVERSE` and `READ` for every graph a plan scans, seeks or
+//!     expands;
+//!   * `READ` for every graph from which an expression can read a property,
+//!     label or endpoint of an element, however the statement got the
+//!     element: also from a parameter or a procedure ([`Origins`]);
+//!   * `CREATE` for an insert, `DELETE` for a delete;
+//!   * `SET LABEL`, `REMOVE LABEL` and `SET PROPERTY` by the items of `SET`
+//!     and `REMOVE`; `SET PROPERTY` also covers the removal of a property;
+//!   * `CREATE` and `DROP` per catalog kind; `CREATE OR REPLACE` of an
+//!     object that exists asks both;
+//!   * `TRAVERSE` and `READ` for a graph type whose content a catalog
+//!     statement takes: `COPY OF`, and the type a new graph names
+//!     ([`type_requests`]);
+//!   * `EXECUTE PROCEDURE` and `EXECUTE FUNCTION` for a call, beside the
+//!     actions on data that the routine declares ([`crate::proc`]);
+//!   * the index, constraint and transaction actions.
+//! * **Objects** ([`Object`]): a catalog path for data, catalog, index and
+//!   constraint actions, the object of a data action being its graph; a
+//!   routine's registered name for the execute actions; a transaction
+//!   identifier for `SHOW TRANSACTION` and `TERMINATE TRANSACTION`, whose
+//!   owner is the transaction's principal.
+//!
+//! PostgreSQL (PostgreSQL Licence) has the same shape: it checks the
+//! permissions of a plan's relations when the plan is initialised, also
+//! for `EXPLAIN` (REL_18_0 `src/backend/executor/execMain.c:851`, `InitPlan`
+//! calls `ExecCheckPermissions`), and `ACL_EXECUTE` before it enters a
+//! routine (`src/backend/commands/functioncmds.c:2226`, `ExecuteCallStmt`).
+//! `CREATE TABLE ... LIKE` needs `SELECT` on the table it copies
+//! (`src/backend/parser/parse_utilcmd.c:1168`, `transformTableLikeClause`).
+//!
+//! The trait is dyn-compatible: its methods return boxed futures, as
+//! `async fn` in a trait is not object-safe, so no `async-trait`
+//! dependency is needed (TS-23 Crates). Nothing here is reusable from a
+//! crate; GraphLite's model was rejected for its own grant syntax
+//! (BR-AUTH-001; task #3 plan §4.15).
+//!
+//! [TS-23]: ../../docs/technical-spec/interfaces.md
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::catalog::{Definition, Kind};
+use crate::error::Error;
+use crate::gqlstatus::codes;
+use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, RemoveItem, Selector, SetItem};
+use crate::query::exec::write::inline_type_name;
+use crate::query::expr::{Expr, Slot};
+use crate::query::functions::Func;
+use crate::query::plan::{Node, Op, Plan, Seek};
+use crate::tx::Transaction;
+use crate::types::Value;
+
+/// A boxed future, `Send`, as the [`Authoriser`] methods return.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// An action the crate asks to perform (TS-23; Neo4j privilege names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Action {
+    /// Find nodes and edges of a graph. On any catalog object: see it in
+    /// `show_catalog`. Asked with [`Action::Read`] on a graph type that a
+    /// catalog statement reads.
+    Traverse,
+    /// Read the properties, labels and endpoints of a graph's elements. On
+    /// a graph type: take its content, to copy it or to create a graph of
+    /// that type.
+    Read,
+    /// Create nodes and edges in a graph.
+    Create,
+    /// Delete nodes and edges of a graph.
+    Delete,
+    /// Add labels to nodes of a graph.
+    SetLabel,
+    /// Remove labels from nodes of a graph.
+    RemoveLabel,
+    /// Set or remove properties of a graph's elements.
+    SetProperty,
+    /// Create a catalog object of a kind.
+    CreateDirectory,
+    /// Drop a directory.
+    DropDirectory,
+    /// Create a schema.
+    CreateSchema,
+    /// Drop a schema.
+    DropSchema,
+    /// Create a graph type.
+    CreateGraphType,
+    /// Drop a graph type.
+    DropGraphType,
+    /// Create a graph.
+    CreateGraph,
+    /// Drop a graph.
+    DropGraph,
+    /// Create an index on a graph.
+    CreateIndex,
+    /// Drop an index of a graph.
+    DropIndex,
+    /// List the indexes of a graph.
+    ShowIndex,
+    /// Create a constraint on a graph.
+    CreateConstraint,
+    /// Drop a constraint of a graph.
+    DropConstraint,
+    /// List the constraints of a graph.
+    ShowConstraint,
+    /// See another principal's transaction.
+    ShowTransaction,
+    /// Terminate another principal's transaction.
+    TerminateTransaction,
+    /// Call a procedure: one the application registered, or a built-in one.
+    /// Not asked for the `show_*` procedures, which stand for Neo4j's
+    /// `SHOW` commands and have actions of their own.
+    ExecuteProcedure,
+    /// Call a function: one the application registered, or one of
+    /// `gds.similarity` and `gds.linkprediction`. Not asked for `point` and
+    /// `point.distance`, which are built-in functions in Neo4j, "always
+    /// executable".
+    ExecuteFunction,
+}
+
+impl Action {
+    /// The privilege name: Neo4j's, such as `TRAVERSE` or `CREATE INDEX`,
+    /// and `CREATE` or `DROP` followed by the catalog kind.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Traverse => "TRAVERSE",
+            Action::Read => "READ",
+            Action::Create => "CREATE",
+            Action::Delete => "DELETE",
+            Action::SetLabel => "SET LABEL",
+            Action::RemoveLabel => "REMOVE LABEL",
+            Action::SetProperty => "SET PROPERTY",
+            Action::CreateDirectory => "CREATE DIRECTORY",
+            Action::DropDirectory => "DROP DIRECTORY",
+            Action::CreateSchema => "CREATE SCHEMA",
+            Action::DropSchema => "DROP SCHEMA",
+            Action::CreateGraphType => "CREATE GRAPH TYPE",
+            Action::DropGraphType => "DROP GRAPH TYPE",
+            Action::CreateGraph => "CREATE GRAPH",
+            Action::DropGraph => "DROP GRAPH",
+            Action::CreateIndex => "CREATE INDEX",
+            Action::DropIndex => "DROP INDEX",
+            Action::ShowIndex => "SHOW INDEX",
+            Action::CreateConstraint => "CREATE CONSTRAINT",
+            Action::DropConstraint => "DROP CONSTRAINT",
+            Action::ShowConstraint => "SHOW CONSTRAINT",
+            Action::ShowTransaction => "SHOW TRANSACTION",
+            Action::TerminateTransaction => "TERMINATE TRANSACTION",
+            Action::ExecuteProcedure => "EXECUTE PROCEDURE",
+            Action::ExecuteFunction => "EXECUTE FUNCTION",
+        }
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The object of an action.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Object {
+    /// A catalog object by its absolute path, such as `/public/lpg`: the
+    /// graph of a data, index or constraint action, the object a catalog
+    /// action creates or drops.
+    Catalog(String),
+    /// A transaction by its identifier (`show_transactions`).
+    Transaction(u64),
+    /// A procedure or function by its registered name, such as
+    /// `gds.pageRank.stream`: the object of the execute actions. It has no
+    /// owner: the owner passed with it is empty.
+    Routine(String),
+}
+
+impl fmt::Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Object::Catalog(p) | Object::Routine(p) => f.write_str(p),
+            Object::Transaction(id) => write!(f, "transaction {id}"),
+        }
+    }
+}
+
+/// A principal an [`Authoriser::authenticate`] accepts, with its optional
+/// home schema and home graph (FR-SES-002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authenticated {
+    /// The principal.
+    pub principal: String,
+    /// Its home schema's path, if it has one.
+    pub home_schema: Option<String>,
+    /// Its home graph's path, if it has one.
+    pub home_graph: Option<String>,
+}
+
+/// The authentication and authorisation abstraction (ABS-002, TS-23),
+/// implemented by the application.
+///
+/// Rust API sessions receive their principal from the application and are
+/// not authenticated (FR-SES-001): only [`Authoriser::authorise`] is
+/// called through the Rust API. `authenticate` and `impersonate` are for the
+/// Bolt endpoints, which are not implemented yet: nothing calls them, and
+/// their default implementations refuse.
+///
+/// # What is asked
+///
+/// Every statement and every operation of a [`crate::Session`] is asked
+/// about, before it has any effect. A refused one fails with 42NFF, "access
+/// denied", also when only [`crate::Session::explain`] was called. Two
+/// calls leave out what is refused instead: `show_catalog` lists the
+/// objects on which `TRAVERSE` is allowed, and the transaction list holds
+/// the transactions of others on which `SHOW TRANSACTION` is allowed.
+///
+/// * Calling a procedure or function asks [`Action::ExecuteProcedure`] or
+///   [`Action::ExecuteFunction`] on its name, before its code is entered.
+///   It runs with the caller's own rights: the data it touches through its
+///   context is asked about as well.
+/// * `CREATE GRAPH TYPE ... COPY OF` and `CREATE GRAPH ... TYPED` with the
+///   name of a graph type ask [`Action::Traverse`] and [`Action::Read`] on
+///   that type, with its own owner; for the inline type of a graph, on the
+///   graph too.
+/// * A statement that breaks a closed graph type has failed when
+///   [`Action::Read`] on the graph is asked for it. The answer only decides
+///   whether the message of its G2000 error names the labels and properties
+///   of the element.
+/// * The methods of [`crate::Database`] ask nothing. Who holds the handle
+///   administers the database: give it only to code that may take backups,
+///   register routines and open sessions of any principal.
+/// * A refused object and a missing one give different codes: 42NFF for a
+///   refusal; 42002, 22N51 or 22N11 for an object that does not exist. A
+///   principal can therefore learn that a name it may not access exists.
+pub trait Authoriser: Send + Sync {
+    /// The principal of `credentials` under `scheme`, or `None` for a
+    /// refusal.
+    fn authenticate<'a>(
+        &'a self,
+        scheme: &'a str,
+        credentials: &'a str,
+    ) -> BoxFuture<'a, Option<Authenticated>> {
+        let _ = (scheme, credentials);
+        Box::pin(async { None })
+    }
+
+    /// The principal `principal` may act as, given the impersonation
+    /// target `target`, or `None` for a refusal.
+    fn impersonate<'a>(
+        &'a self,
+        principal: &'a str,
+        target: &'a str,
+    ) -> BoxFuture<'a, Option<String>> {
+        let _ = (principal, target);
+        Box::pin(async { None })
+    }
+
+    /// Whether `principal` may perform `action` on `object`, whose owner
+    /// is `owner` (FR-AUTH-002).
+    fn authorise<'a>(
+        &'a self,
+        principal: &'a str,
+        action: Action,
+        object: &'a Object,
+        owner: &'a str,
+    ) -> BoxFuture<'a, bool>;
+}
+
+/// One authorisation request: an action, its object and the object's
+/// owner.
+pub(crate) type Request = (Action, Object, String);
+
+/// The error of a refused request (42NFF, `interfaces.md`); the message
+/// names the action and the object, never a value.
+pub(crate) fn refused(action: Action, object: &Object) -> Error {
+    Error::new(
+        codes::C42NFF,
+        format!("permission denied: {action} on {object}"),
+    )
+}
+
+/// Asks `auth` every request of `requests` for `principal`, each once, in
+/// order; the first refusal fails with 42NFF. Two requests are one only if
+/// their owners are too: in a database that holds a catalog name with a
+/// `/`, which can no longer be created, two objects can have one path.
+///
+/// # Errors
+///
+/// 42NFF for a refused request.
+pub(crate) async fn ask_all(
+    auth: &dyn Authoriser,
+    principal: &str,
+    requests: &[Request],
+) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for (action, object, owner) in requests {
+        if !seen.insert((*action, object, owner)) {
+            continue;
+        }
+        if !auth.authorise(principal, *action, object, owner).await {
+            return Err(refused(*action, object));
+        }
+    }
+    Ok(())
+}
+
+/// The absolute path of catalog object `id`, `/` joined.
+///
+/// # Errors
+///
+/// Storage errors of the catalog read.
+pub(crate) fn path_of(tx: &mut Transaction, id: u64) -> Result<String, Error> {
+    let p = tx.path(id)?.unwrap_or_default();
+    Ok(format!("/{}", p.join("/")))
+}
+
+/// The owner of catalog object `id`; empty if it does not exist.
+///
+/// # Errors
+///
+/// Storage errors of the catalog read.
+pub(crate) fn owner_of(tx: &mut Transaction, id: u64) -> Result<String, Error> {
+    Ok(tx.object(id)?.map(|o| o.owner).unwrap_or_default())
+}
+
+/// The request about graph `id` for `action`.
+///
+/// # Errors
+///
+/// Storage errors of the catalog read.
+pub(crate) fn on_graph(tx: &mut Transaction, action: Action, id: u64) -> Result<Request, Error> {
+    Ok((action, Object::Catalog(path_of(tx, id)?), owner_of(tx, id)?))
+}
+
+/// Every request the plan `plan` can perform (module documentation), with
+/// `graphs` the statement's graphs by index, `params` its parameter values
+/// and `principal` the owner of what a catalog statement creates in a
+/// parent the same statement creates.
+///
+/// # Errors
+///
+/// Storage errors of the catalog reads.
+pub(crate) fn requests(
+    plan: &Plan,
+    graphs: &[u64],
+    params: &[Value],
+    tx: &mut Transaction,
+    principal: &str,
+) -> Result<Vec<Request>, Error> {
+    let mut acts: BTreeSet<(Action, usize)> = BTreeSet::new();
+    let mut out: Vec<Request> = Vec::new();
+    let nodes = nodes(plan);
+    for n in &nodes {
+        // No wildcard arm: a new operator, or a new item of one, must state
+        // what it asks (rmp #380).
+        match &n.op {
+            Op::AllNodesScan { graph, .. }
+            | Op::LabelScan { graph, .. }
+            | Op::IndexSeek { graph, .. }
+            | Op::Expand { graph, .. } => {
+                acts.insert((Action::Traverse, *graph));
+                acts.insert((Action::Read, *graph));
+            }
+            Op::Repeat(r) => {
+                acts.insert((Action::Traverse, r.graph));
+                acts.insert((Action::Read, r.graph));
+            }
+            Op::Insert { graph, .. } => {
+                acts.insert((Action::Create, *graph));
+            }
+            Op::Set { graph, items } => {
+                for i in items {
+                    let action = match i {
+                        SetItem::Prop(..) | SetItem::All(..) => Action::SetProperty,
+                        SetItem::Label(..) => Action::SetLabel,
+                    };
+                    acts.insert((action, *graph));
+                }
+            }
+            Op::Remove { graph, items } => {
+                for i in items {
+                    let action = match i {
+                        RemoveItem::Prop(..) => Action::SetProperty,
+                        RemoveItem::Label(..) => Action::RemoveLabel,
+                    };
+                    acts.insert((action, *graph));
+                }
+            }
+            Op::Delete { graph, .. } => {
+                acts.insert((Action::Delete, *graph));
+            }
+            Op::Catalog(ops) => out.extend(catalog_requests(tx, ops, principal)?),
+            Op::ProcedureCall { routine, graph, .. } => {
+                if let Some(action) = routine.execute() {
+                    let name = routine.get().sig.name.clone();
+                    out.push((action, Object::Routine(name), String::new()));
+                }
+                for (action, all) in routine.requests() {
+                    if all {
+                        for g in tx.graph_ids()? {
+                            out.push(on_graph(tx, action, g)?);
+                        }
+                    } else {
+                        acts.insert((action, *graph));
+                    }
+                }
+            }
+            // They only transform rows; what their expressions read is
+            // asked about below.
+            Op::Argument
+            | Op::Select { .. }
+            | Op::Filter(_)
+            | Op::Apply { .. }
+            | Op::Project(_)
+            | Op::Aggregate { .. }
+            | Op::Distinct(_)
+            | Op::Sort(_)
+            | Op::Top { .. }
+            | Op::Unwind { .. }
+            | Op::Limit { .. }
+            | Op::Produce(_) => {}
+        }
+    }
+    // PERF: a statement that already asks READ on each of its graphs, as
+    // every plain query does, needs no analysis of its expressions.
+    if (0..graphs.len()).any(|g| !acts.contains(&(Action::Read, g))) {
+        let read = Origins::of_plan(plan.width, &nodes, graphs.len(), params).reads(&nodes);
+        acts.extend(read.into_iter().map(|g| (Action::Read, g)));
+    }
+    for (action, g) in acts {
+        if let Some(&id) = graphs.get(g) {
+            out.push(on_graph(tx, action, id)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Every node of `plan`, its subplans included, each before its inputs.
+fn nodes(plan: &Plan) -> Vec<&Node> {
+    let mut stack: Vec<&Node> = vec![&plan.root];
+    stack.extend(plan.subs.iter());
+    let mut out = Vec::new();
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter());
+        out.push(n);
+    }
+    out
+}
+
+/// Whether `v` is a node, an edge or a path, or holds one at any depth.
+pub(crate) fn holds_element(v: &Value) -> bool {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Node(_) | Value::Edge(_) | Value::Path(_) => return true,
+            Value::List(l) => stack.extend(l.iter()),
+            Value::Record(r) => stack.extend(r.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The graphs of the statement that can hold the elements in each slot
+/// (rmp #381).
+///
+/// An expression reads an element from whichever graph of the statement
+/// holds it (`Cx::with_record`), and an element need not come from a scan:
+/// a parameter, at any depth of its value, and a procedure can give one.
+/// The elements a scan, an expansion or an insert gives are of its own
+/// graph; those of a parameter or a procedure can be of any, but some built-ins
+/// give none ([`crate::proc::RoutineRef::yields_elements`]). The analysis
+/// ignores the order of the operators, so it can only name too many graphs.
+/// It keeps apart the values without an element, so that `FOR r IN $rows
+/// INSERT (:P {v: r.v})` still asks `CREATE` alone.
+struct Origins {
+    /// By slot.
+    slots: Vec<BTreeSet<usize>>,
+    /// By parameter: whether its value holds an element.
+    params: Vec<bool>,
+    /// The number of graphs of the statement.
+    graphs: usize,
+}
+
+impl Origins {
+    /// The origins of the slots of a plan of `width` slots with `nodes`,
+    /// each before its inputs ([`nodes`]).
+    fn of_plan(width: usize, nodes: &[&Node], graphs: usize, params: &[Value]) -> Origins {
+        let mut o = Origins {
+            slots: vec![BTreeSet::new(); width],
+            params: params.iter().map(holds_element).collect(),
+            graphs,
+        };
+        // Up to the fixed point; inputs first, so that one pass, and one to
+        // see that nothing changed, are the usual case.
+        loop {
+            let mut changed = false;
+            for n in nodes.iter().rev() {
+                changed |= o.bind(&n.op);
+            }
+            if !changed {
+                break;
+            }
+        }
+        o
+    }
+
+    /// Adds `from` to the origins of `slot`; whether that changed them.
+    fn add(&mut self, slot: Slot, from: BTreeSet<usize>) -> bool {
+        // Every slot is below the plan's width.
+        let Some(s) = self.slots.get_mut(slot) else {
+            return false;
+        };
+        let before = s.len();
+        s.extend(from);
+        s.len() > before
+    }
+
+    /// Adds the origins of the slots `op` binds; whether any changed.
+    fn bind(&mut self, op: &Op) -> bool {
+        let one = |g: &usize| BTreeSet::from([*g]);
+        let mut bound: Vec<(Slot, BTreeSet<usize>)> = Vec::new();
+        match op {
+            Op::AllNodesScan { graph, slot }
+            | Op::LabelScan { graph, slot, .. }
+            | Op::IndexSeek { graph, slot, .. } => bound.push((*slot, one(graph))),
+            Op::Expand {
+                graph, edge, to, ..
+            } => bound.extend([(*edge, one(graph)), (*to, one(graph))]),
+            Op::Repeat(r) => {
+                bound.extend([r.walk, r.to, r.entry, r.exit].map(|s| (s, one(&r.graph))));
+                for (a, b) in &r.groups {
+                    bound.extend([(*a, one(&r.graph)), (*b, one(&r.graph))]);
+                }
+            }
+            Op::Insert { graph, pattern } => {
+                let new = pattern.nodes.iter().filter(|n| !n.existing);
+                bound.extend(new.map(|n| (n.slot, one(graph))));
+                bound.extend(pattern.edges.iter().map(|e| (e.slot, one(graph))));
+            }
+            Op::ProcedureCall {
+                routine, yields, ..
+            } => {
+                if routine.yields_elements() {
+                    bound.extend(yields.iter().map(|(_, s)| (*s, self.any())));
+                }
+            }
+            Op::Project(items) => bound.extend(items.iter().map(|(s, e)| (*s, self.of(e)))),
+            Op::Aggregate {
+                keys, aggs, post, ..
+            } => {
+                bound.extend(keys.iter().chain(post).map(|(s, e)| (*s, self.of(e))));
+                bound.extend(aggs.iter().map(|(s, _, _, e)| (*s, self.of(e))));
+            }
+            Op::Unwind { slot, source } => bound.push((*slot, self.of(source))),
+            Op::Argument
+            | Op::Select { .. }
+            | Op::Filter(_)
+            | Op::Apply { .. }
+            | Op::Distinct(_)
+            | Op::Sort(_)
+            | Op::Top { .. }
+            | Op::Limit { .. }
+            | Op::Set { .. }
+            | Op::Remove { .. }
+            | Op::Delete { .. }
+            | Op::Catalog(_)
+            | Op::Produce(_) => {}
+        }
+        let mut changed = false;
+        for (s, from) in bound {
+            changed |= self.add(s, from);
+        }
+        changed
+    }
+
+    /// Every graph of the statement.
+    fn any(&self) -> BTreeSet<usize> {
+        (0..self.graphs).collect()
+    }
+
+    /// The origins of the elements the value of `e` can hold: those of
+    /// every slot, parameter and value query in it.
+    fn of(&self, e: &Expr) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        e.walk(&mut |x| match x {
+            Expr::Slot(s) | Expr::ValueQuery(_, s) => {
+                out.extend(self.slots.get(*s).into_iter().flatten());
+            }
+            Expr::Param(i) if self.params.get(*i).copied().unwrap_or(false) => {
+                out.extend(0..self.graphs);
+            }
+            _ => {}
+        });
+        out
+    }
+
+    /// The graphs from which an expression of `nodes` can read a property,
+    /// a label or an endpoint of an element: the reads of
+    /// [`crate::query::expr::Env`].
+    fn reads(&self, nodes: &[&Node]) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for n in nodes {
+            each_expr(&n.op, &mut |e| {
+                e.walk(&mut |x| match x {
+                    Expr::Prop(source, _) | Expr::Labels(source, _) => {
+                        out.extend(self.of(source));
+                    }
+                    Expr::Call(Func::PathValue, args) => {
+                        out.extend(args.iter().flat_map(|a| self.of(a)));
+                    }
+                    _ => {}
+                });
+            });
+        }
+        out
+    }
+}
+
+/// Calls `f` on every expression `op` evaluates.
+fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
+    match op {
+        Op::IndexSeek { seek, .. } => match seek {
+            Seek::Eq(es) => es.iter().for_each(f),
+            Seek::Range(lo, hi) => lo.iter().chain(hi).for_each(f),
+            Seek::Point(e) => f(e),
+        },
+        Op::Select { selector, .. } => match selector {
+            Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
+            Selector::AllShortest | Selector::AnyShortest => {}
+        },
+        Op::Filter(es) => es.iter().for_each(f),
+        Op::Delete { items, .. } => items.iter().for_each(f),
+        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Aggregate {
+            keys,
+            aggs,
+            post,
+            having,
+        } => {
+            keys.iter().chain(post).for_each(|(_, e)| f(e));
+            aggs.iter().for_each(|(_, _, _, e)| f(e));
+            having.iter().for_each(f);
+        }
+        Op::Sort(keys) => keys.iter().for_each(|(e, _)| f(e)),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            ..
+        } => {
+            keys.iter().for_each(|(e, _)| f(e));
+            offset.iter().chain([limit]).for_each(f);
+        }
+        Op::Unwind { source, .. } => f(source),
+        Op::Limit { offset, limit, .. } => offset.iter().chain(limit).for_each(f),
+        Op::Insert { pattern, .. } => {
+            let nodes = pattern.nodes.iter().flat_map(|n| &n.props);
+            let edges = pattern.edges.iter().flat_map(|e| &e.props);
+            nodes.chain(edges).for_each(|(_, e)| f(e));
+        }
+        Op::Set { items, .. } => {
+            for i in items {
+                match i {
+                    SetItem::Prop(_, _, e) => f(e),
+                    SetItem::All(_, props) => props.iter().for_each(|(_, e)| f(e)),
+                    SetItem::Label(..) => {}
+                }
+            }
+        }
+        Op::ProcedureCall { args, .. } => args.iter().for_each(f),
+        Op::Argument
+        | Op::AllNodesScan { .. }
+        | Op::LabelScan { .. }
+        | Op::Expand { .. }
+        | Op::Repeat(_)
+        | Op::Apply { .. }
+        | Op::Distinct(_)
+        | Op::Remove { .. }
+        | Op::Catalog(_)
+        | Op::Produce(_) => {}
+    }
+}
+
+/// The requests of a list of catalog statements. Each asks its action on
+/// the created or dropped object's path: with the object's owner for a
+/// drop, and for a create the owner of its parent, or `principal` when the
+/// parent does not exist yet (the same list creates it). `CREATE OR
+/// REPLACE` drops an object of its kind that exists, and so asks the drop
+/// of it too, with that object's owner (rmp #394); an object an earlier
+/// statement of the list creates is `principal`'s. The graph type a
+/// statement reads is asked about too ([`type_requests`]).
+fn catalog_requests(
+    tx: &mut Transaction,
+    ops: &[CatalogOp],
+    principal: &str,
+) -> Result<Vec<Request>, Error> {
+    let mut out = Vec::new();
+    let mut created: BTreeMap<&[Box<str>], Kind> = BTreeMap::new();
+    for op in ops {
+        let (path, kind, create, drop) = match op {
+            CatalogOp::CreateSchema(p) => (p, Kind::Schema, true, false),
+            CatalogOp::DropSchema(p) => (p, Kind::Schema, false, true),
+            CatalogOp::CreateGraph { path, replace, .. } => (path, Kind::Graph, true, *replace),
+            CatalogOp::DropGraph(p) => (p, Kind::Graph, false, true),
+            CatalogOp::CreateGraphType { path, replace, .. } => {
+                (path, Kind::GraphType, true, *replace)
+            }
+            CatalogOp::DropGraphType(p) => (p, Kind::GraphType, false, true),
+        };
+        let (creates, drops) = match kind {
+            Kind::Directory => (Action::CreateDirectory, Action::DropDirectory),
+            Kind::Schema => (Action::CreateSchema, Action::DropSchema),
+            Kind::GraphType => (Action::CreateGraphType, Action::DropGraphType),
+            Kind::Graph => (Action::CreateGraph, Action::DropGraph),
+        };
+        let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+        let object = Object::Catalog(format!("/{}", names.join("/")));
+        // Before `op` is recorded below: a type may replace itself by a copy.
+        if let Some(read) = type_read(op) {
+            let mine = created.get(read) == Some(&Kind::GraphType);
+            out.extend(type_requests(tx, read, mine.then_some(principal))?);
+        }
+        if drop {
+            let mine = created.get(path.as_slice()) == Some(&kind);
+            let owner = match tx.resolve(&names)? {
+                // A plain drop names what is there, whatever its kind.
+                Some(o) if o.kind == kind || !create => Some(o.owner),
+                _ if mine => Some(principal.to_string()),
+                _ if !create => Some(String::new()),
+                _ => None,
+            };
+            if let Some(owner) = owner {
+                out.push((drops, object.clone(), owner));
+            }
+        }
+        if create {
+            let parent = tx.resolve(&names[..names.len().saturating_sub(1)])?;
+            let owner = parent.map_or_else(|| principal.to_string(), |o| o.owner);
+            out.push((creates, object, owner));
+            created.insert(path, kind);
+        }
+    }
+    Ok(out)
+}
+
+/// The path of the graph type whose content `op` takes, if it takes one's.
+/// No wildcard arm: a new statement, or a new source of a type, must state
+/// what it reads (rmp #431).
+fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
+    match op {
+        CatalogOp::CreateGraph { graph_type, .. } => match graph_type {
+            GraphTypeOf::Named(p) => Some(p),
+            GraphTypeOf::Open | GraphTypeOf::Inline(_) => None,
+        },
+        CatalogOp::CreateGraphType { source, .. } => match source {
+            GraphTypeSource::Copy(p) => Some(p),
+            GraphTypeSource::Inline(_) => None,
+        },
+        CatalogOp::CreateSchema(_)
+        | CatalogOp::DropSchema(_)
+        | CatalogOp::DropGraph(_)
+        | CatalogOp::DropGraphType(_) => None,
+    }
+}
+
+/// The requests of a statement that takes the content of the graph type at
+/// `path`: `TRAVERSE` and `READ`, as for a graph that is read, with the
+/// type's own owner, or `creator` if an earlier statement of the list
+/// creates it. The inline type of a graph is a part of the graph, so the
+/// graph is asked about too: an application knows it by the graph's path,
+/// not by the name the crate gives the type. Nothing is asked for a type
+/// that does not exist: the statement fails with 42002 (FR-AUTH-005).
+fn type_requests(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+    creator: Option<&str>,
+) -> Result<Vec<Request>, Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    let on = |path: String, owner: &str| {
+        [Action::Traverse, Action::Read]
+            .map(|a| (a, Object::Catalog(path.clone()), owner.to_string()))
+    };
+    let at = format!("/{}", names.join("/"));
+    if let Some(owner) = creator {
+        return Ok(on(at, owner).into());
+    }
+    let Some(t) = tx.resolve(&names)?.filter(|o| o.kind == Kind::GraphType) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::from(on(at, &t.owner));
+    if let Some(name) = t.name.strip_prefix(&inline_type_name(""))
+        && let Some(g) = tx.lookup(t.parent, name)?
+        && matches!(&g.definition, Definition::Graph(d) if d.graph_type == t.id)
+    {
+        out.extend(on(path_of(tx, g.id)?, &g.owner));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

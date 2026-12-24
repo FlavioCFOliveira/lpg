@@ -1,0 +1,2 @@
+MATCH (a:Step {step: 0})-[e:LINK]->{2,3}(b:Step)
+RETURN e.step AS v

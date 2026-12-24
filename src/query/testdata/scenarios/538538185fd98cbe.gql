@@ -1,0 +1,2 @@
+MATCH (a)-[r]-(s)<-[p*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)
+RETURN p

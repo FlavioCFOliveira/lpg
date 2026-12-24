@@ -1,0 +1,23 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-13 (IC13: Single shortest path) in lpg GQL (rmp #110, #206).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-13.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * `path = shortestPath((person1)-[:KNOWS*]-(person2))` is `p = ANY
+ * SHORTEST (person1)-[:KNOWS]->{1,}(person2)` (G005, G018, G036, G061,
+ * rmp #199, #200) and `length(path)` is `PATH_LENGTH(p)` (GF04, rmp #201).
+ * The source's path is in its MATCH, so no path (or no such person) gives
+ * no row, and its `CASE path IS NULL WHEN true THEN -1 …` never applies;
+ * no row is -1 because R-LDBCI's `CypherIC13OperationHandler` reports
+ * zero records as -1, and the replay does the same. Until rmp #206 IC13
+ * ran lpg's routine ALG-013 between the two persons (rmp #110 DECISION
+ * 1237).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
+ */
+MATCH p = ANY SHORTEST (person1:Person {id: $person1Id})-[:KNOWS]->{1,}(person2:Person {id: $person2Id})
+RETURN PATH_LENGTH(p) AS shortestPathLength

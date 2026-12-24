@@ -1,0 +1,128 @@
+[package]
+name = "lpg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "An embeddable, persistent labeled property graph database, queried with GQL (ISO/IEC 39075:2024)"
+repository = "https://github.com/FlavioCFOliveira/lpg"
+readme = "README.md"
+license = "MIT"
+keywords = ["graph", "database", "gql", "embedded", "lpg"]
+categories = ["database-implementations"]
+# The published crate holds the library with its test code, the licences and
+# the specification. Left out: files that neither the build nor a user of the
+# crate needs, and files under other owners' terms:
+# * the data of the tests (`tests/`, `src/*/testdata/`, `tools/`): the test
+#   code compiles without it, and the suite runs from the repository only,
+#   where `.config/standards.sh` downloads the ISO inserts it also reads;
+# * `docs/standards/`, except the Unicode licence, whose notice must go with
+#   the tables generated from Unicode data (`src/query/unicode/tables.rs`,
+#   `src/query/lexer/unicode.rs`).
+exclude = [
+    "/.claude/",
+    "/.config/",
+    "/.github/",
+    "/CLAUDE.md",
+    "/deny.toml",
+    "/docs/evidence/",
+    "/docs/standards/iso-iec-39075/",
+    "/docs/standards/unicode-15.0.0/Derived*.txt",
+    "/src/algo/testdata/",
+    "/src/query/testdata/",
+    "/tests/",
+    "/tools/",
+]
+
+[dependencies]
+rustix = { version = "1.1.5", features = ["fs"] }
+crc32c = "0.6.8"
+# `chacha` exports `ChaCha8Rng`, the portable per-block generator of the
+# graph algorithms (TS-25 Randomness); it is not a default feature.
+rand = { version = "0.10.3", features = ["chacha"] }
+# Graph algorithms (TS-25, TS-31): petgraph's visit traits and functions
+# run on lpg's projection; nalgebra for the dense linear algebra of
+# ALG-026, 076, 077, 143 and 151 (without `macros`, which brings syn).
+petgraph = "0.8.3"
+nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
+# Temporal values (TS-21): IANA zones read from the operating system
+# (`tzdb-zoneinfo`, /usr/share/zoneinfo or TZDIR); jiff bundles no zone
+# rules. Zone links are fixed in `src/types/zone_links.rs`.
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
+# The public API is async (TS-02): the synchronous work runs on threads of
+# the crate, which answer through a `oneshot` channel (`sync`) and enter the
+# caller's runtime for the application's futures (`rt`). No other feature is
+# used.
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "sync"] }
+# Events per request and transaction (TS-24). No default features: the
+# `attributes` proc-macro crate is not used.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# Bulk import and export (TS-26, TS-31): CSV files, JSON Lines with a
+# correctly rounded float parser (`float_roundtrip`, FR-IMP-006), GraphML.
+csv = "1.4.0"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+quick-xml = "0.42.0"
+# The algorithm worker pool (TS-25 Parallelism, rmp #241): one process-wide
+# pool of OS threads created once, on which every algorithm call runs its
+# block tasks (`rayon_core::ThreadPool::scope`); the block-ordered merge
+# stays lpg's own. rayon-core, not rayon: no parallel iterator is used.
+rayon-core = "1.13.0"
+
+# `bench` (TS-30 Benchmark framework, Place; rmp #114): exposes, `#[doc(hidden)]`,
+# only what `tools/lpg-bench` needs, as Turso's `core` feature `bench` does
+# (Turso @ `1ce6968`, `core/Cargo.toml:59`). It adds no dependency and
+# changes no behaviour. It holds `lpg::bench::algo`, the projection and
+# compute steps of an algorithm run as separate calls (rmp #196).
+[features]
+bench = []
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# Replaces the global allocator of the test binary with one that counts
+# the current thread's heap use (peak bytes of a closure). The crate
+# forbids `unsafe`, so it cannot define its own `GlobalAlloc`.
+allocation-counter = "0.8.1"
+# The API tests run on both runtime flavours (rmp #47 acceptance): the
+# `multi_thread` runtime needs `rt-multi-thread`, a test-only feature.
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# The Portal BASE dataset suite (rmp #109) streams each yearly JSON array
+# one record at a time (a `serde::de::Visitor` over the top-level array)
+# and keeps the exact decimal text of money values (`RawValue`, feature
+# `raw_value`). Test builds only; `serde` is already in the dependency set
+# through `serde_json`.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
+
+# Concurrency model checkers (TS-30 Concurrency, R11), compiled only under
+# their `cfg`: `RUSTFLAGS="--cfg loom"` or `RUSTFLAGS="--cfg shuttle"`.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.2"
+
+[target.'cfg(shuttle)'.dev-dependencies]
+shuttle = "0.9.5"
+# The concurrent harness (rmp #106) serialises the schedule of a failing
+# run for `shuttle::replay` with `CurrentSchedule::get_schedule` and
+# `serialize_schedule`, which `shuttle` itself only prints from its panic
+# hook. Already in the dependency set through `shuttle`.
+shuttle-engine = "0.1.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(fuzzing)'] }
+
+[profile.lab]
+inherits = "release"
+debug = true
+
+# The dataset suites (`.config/datasets-run.sh`, TS-30 Run profiles; rmp
+# #165): optimised as `release`, with the checks of the `test` profile
+# (debug assertions, overflow checks) and line tables for profiles.
+[profile.datasets]
+inherits = "release"
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+incremental = false
+
+# Tests run at opt-level 1: the suite takes 14-20 s instead of 25-28 s
+# (measured 2026-10-03), and debug assertions and overflow checks stay on.
+[profile.test]
+opt-level = 1

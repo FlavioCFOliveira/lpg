@@ -19,3 +19,18 @@ target
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# The ISO/IEC 39075 inserts: ISO's files, downloaded and checked by
+# `.config/standards.sh`, never in the repository (rmp #404).
+/docs/standards/iso-iec-39075/ed-1/ISO_IEC_39075*
+
+# Dataset files (TS-30 Datasets): no dataset content lives in the
+# repository; `.config/datasets.sh guard` fails the gates if one does.
+**/datasets/**
+!/tests/datasets/catalogue.json
+!/src/test_support/datasets/*.rs
+contratos[0-9][0-9][0-9][0-9].zip
+anuncios[0-9][0-9][0-9][0-9].json
+modcontrats[0-9][0-9][0-9][0-9].json
+entidades.json
+*.tar.zst
