@@ -237,16 +237,32 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     found
 }
 
-/// `q` with each run of adjacent `FILTER`s in the opposite order.
+/// `q` with each run of adjacent `FILTER`s in the opposite order; the
+/// `WHERE` of a `MATCH` before them is the first of them.
 fn with_filters_turned(q: &Query) -> Query {
     let mut q = q.clone();
-    for run in
-        (q.clauses).chunk_by_mut(|a, b| matches!((a, b), (Clause::Filter(_), Clause::Filter(_))))
-    {
-        if matches!(run[0], Clause::Filter(_)) {
-            run.reverse();
+    let mut run: Vec<&mut Expr> = Vec::new();
+    let turn = |run: &mut Vec<&mut Expr>| {
+        let turned: Vec<Expr> = run.iter().rev().map(|e| (**e).clone()).collect();
+        run.drain(..).zip(turned).for_each(|(e, t)| *e = t);
+    };
+    for c in &mut q.clauses {
+        match c {
+            Clause::Filter(e) => run.push(e),
+            c => {
+                turn(&mut run);
+                if let Clause::Match {
+                    optional: false,
+                    cond: Some(e),
+                    ..
+                } = c
+                {
+                    run.push(e);
+                }
+            }
         }
     }
+    turn(&mut run);
     q
 }
 
@@ -353,6 +369,33 @@ fn what_nothing_reads_is_left_out() {
         ],
     };
     assert_eq!(format!("{:?}", without_unread(&q)), format!("{want:?}"));
+}
+
+#[test]
+fn filters_are_turned_with_the_where_before_them() {
+    let filter = |n: i64| Clause::Filter(Expr::Lit(Value::Int(n), false));
+    let matching = |optional, n: i64| Clause::Match {
+        optional,
+        paths: vec![],
+        cond: Some(Expr::Lit(Value::Int(n), false)),
+    };
+    let turned = |clauses| with_filters_turned(&Query { clauses }).clauses;
+    assert_eq!(
+        turned(vec![
+            matching(false, 1),
+            filter(2),
+            filter(3),
+            matching(true, 4),
+            filter(5)
+        ]),
+        [
+            matching(false, 3),
+            filter(2),
+            filter(1),
+            matching(true, 4),
+            filter(5)
+        ]
+    );
 }
 
 /// Whether an `OPTIONAL MATCH` has more than one path pattern.
