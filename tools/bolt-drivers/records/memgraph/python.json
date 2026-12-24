@@ -1964,7 +1964,7 @@
   "datetime": "2024-07-01T12:00:00+01:00[Europe/Lisbon]"
  },
  "value.param.datetime_zone_link": {
-  "datetime": "2024-01-01T12:00:00+05:30[Asia/Kolkata]"
+  "datetime": "2024-01-01T12:00:00+03:00[Europe/Istanbul]"
  },
  "value.param.datetime_zone_overlap_first": {
   "datetime": "2024-10-27T02:30:00+02:00[Europe/Berlin]"

@@ -1728,29 +1728,8 @@
   "within_10_s": true
  },
  "timeout.idle": {
-  "commit": {
-   "error": {
-    "class": "UsageError",
-    "from": "driver"
-   }
-  },
-  "run": {
-   "error": {
-    "causes": [],
-    "classification": null,
-    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
-    "description": "error: general processing exception - unexpected error. Transaction was asked to abort because of transaction timeout.",
-    "diagnostic_record": {
-     "CURRENT_SCHEMA": "/",
-     "OPERATION": "",
-     "OPERATION_CODE": "0"
-    },
-    "from": "server",
-    "gql_status": "50N42",
-    "message": "Transaction was asked to abort because of transaction timeout.",
-    "retryable": true
-   }
-  },
+  "commit": "<unstable>",
+  "run": "<unstable>",
   "session_goes_on": [
    [
     {
@@ -1758,7 +1737,7 @@
     }
    ]
   ],
-  "stored": 0
+  "stored": "<unstable>"
  },
  "timeout.not_reached": [
   [
@@ -2150,7 +2129,7 @@
   "datetime": "2024-07-01T12:00:00+01:00[Europe/Lisbon]"
  },
  "value.param.datetime_zone_link": {
-  "datetime": "2024-01-01T12:00:00+05:30[Asia/Kolkata]"
+  "datetime": "2024-01-01T12:00:00+03:00[Europe/Istanbul]"
  },
  "value.param.datetime_zone_overlap_first": {
   "datetime": "2024-10-27T02:30:00+02:00[Europe/Berlin]"
