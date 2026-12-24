@@ -310,7 +310,8 @@ fn instant(ts: Timestamp) -> (i64, i64) {
 /// [`Value`] for. A list or a dictionary that holds only values is one
 /// itself.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Data {
+#[non_exhaustive]
+pub enum Data {
     /// A value of lpg.
     Value(Value),
     /// A list with an element that is not a [`Data::Value`].
@@ -334,61 +335,66 @@ pub(crate) enum Data {
 /// A node that a server sent. A deleted one has no labels and no
 /// properties.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Node {
+#[non_exhaustive]
+pub struct Node {
     /// The legacy integer identifier.
-    pub(crate) id: i64,
+    pub id: i64,
     /// The identifier.
-    pub(crate) element_id: Arc<str>,
+    pub element_id: Arc<str>,
     /// The labels.
-    pub(crate) labels: Vec<Arc<str>>,
+    pub labels: Vec<Arc<str>>,
     /// The properties.
-    pub(crate) properties: Vec<(Arc<str>, Data)>,
+    pub properties: Vec<(Arc<str>, Data)>,
 }
 
 /// An edge that a server sent. A deleted one has an empty type, and no end
 /// nodes: -1 and empty identifiers.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Edge {
+#[non_exhaustive]
+pub struct Edge {
     /// The legacy integer identifier.
-    pub(crate) id: i64,
+    pub id: i64,
     /// The identifier.
-    pub(crate) element_id: Arc<str>,
+    pub element_id: Arc<str>,
     /// The type.
-    pub(crate) kind: Arc<str>,
+    pub kind: Arc<str>,
     /// The properties.
-    pub(crate) properties: Vec<(Arc<str>, Data)>,
+    pub properties: Vec<(Arc<str>, Data)>,
     /// The legacy identifier and the identifier of the start node.
-    pub(crate) start: (i64, Arc<str>),
+    pub start: (i64, Arc<str>),
     /// The same of the end node.
-    pub(crate) end: (i64, Arc<str>),
+    pub end: (i64, Arc<str>),
 }
 
 /// A path that a server sent. Each distinct element is held once, however
 /// often the path passes it, so its size is bounded by the message's.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Path {
+#[non_exhaustive]
+pub struct Path {
     /// The distinct nodes, at least one. The path starts at the first.
-    pub(crate) nodes: Vec<Node>,
+    pub nodes: Vec<Node>,
     /// The distinct edges, with the end nodes the steps give them.
-    pub(crate) edges: Vec<Edge>,
+    pub edges: Vec<Edge>,
     /// The steps, in order.
-    pub(crate) steps: Vec<PathStep>,
+    pub steps: Vec<PathStep>,
 }
 
 /// A step of a [`Path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PathStep {
+#[non_exhaustive]
+pub struct PathStep {
     /// The index of the edge in [`Path::edges`].
-    pub(crate) edge: usize,
+    pub edge: usize,
     /// Whether the step follows the edge's direction.
-    pub(crate) forward: bool,
+    pub forward: bool,
     /// The index of the node after the edge in [`Path::nodes`].
-    pub(crate) node: usize,
+    pub node: usize,
 }
 
 /// A vector of numbers of one type.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Vector {
+#[non_exhaustive]
+pub enum Vector {
     /// 8-bit integers.
     Int8(Vec<i8>),
     /// 16-bit integers.
@@ -405,13 +411,14 @@ pub(crate) enum Vector {
 
 /// What a server says of a value that it could not send.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Unsupported {
+#[non_exhaustive]
+pub struct Unsupported {
     /// The name of its type.
-    pub(crate) name: Arc<str>,
+    pub name: Arc<str>,
     /// The lowest version of Bolt that carries it: major and minor.
-    pub(crate) minimum: (i64, i64),
+    pub minimum: (i64, i64),
     /// More about it.
-    pub(crate) message: Option<Arc<str>>,
+    pub message: Option<Arc<str>>,
 }
 
 const RANGE_TIME: WireError = WireError::Range("the time of day");

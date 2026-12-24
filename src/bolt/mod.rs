@@ -19,6 +19,7 @@
     expect(dead_code, reason = "used by the endpoints (rmp #512, #513)")
 )]
 
+mod client;
 pub(crate) mod framing;
 pub(crate) mod handshake;
 pub(crate) mod packstream;
@@ -28,7 +29,11 @@ pub(crate) mod value;
 #[cfg(test)]
 mod tests;
 
+pub use client::{
+    Auth, Client, ClientError, ClientOptions, Failure, Records, Summary, Transaction, TxOptions,
+};
 pub(crate) use handshake::Version;
+pub use value::{Data, Edge, Node, Path, PathStep, Unsupported, Vector};
 
 use crate::error::Error;
 use crate::gqlstatus::codes;
