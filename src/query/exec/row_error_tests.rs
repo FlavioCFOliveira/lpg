@@ -663,3 +663,33 @@ fn the_rows_before_an_error_are_charged_as_without_it() {
         assert_eq!(after, 0, "{text}");
     }
 }
+
+/// A node that a predicate of the pattern excludes cannot fail the statement
+/// from inside a quantified step (rmp #526): only a search from node 2 meets
+/// the edge that fails.
+#[test]
+fn a_node_outside_the_match_cannot_fail_a_quantified_step() {
+    let (_d, e) = db();
+    let none = Params::new();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    for k in 0..4 {
+        drain(&mut tx, &format!("INSERT (:V {{k: {k}}})"), &none, BATCH);
+    }
+    for (from, to, w) in [(0, 1, 1), (1, 0, 1), (2, 3, 0)] {
+        let text =
+            format!("MATCH (a:V {{k: {from}}}), (b:V {{k: {to}}}) INSERT (a)-[:E {{w: {w}}}]->(b)");
+        drain(&mut tx, &text, &none, BATCH);
+    }
+    tx.commit().unwrap();
+    let step = "-[r:E WHERE 1 / r.w > 0]->";
+    for text in [
+        format!("MATCH p = ANY SHORTEST (a:V {{k: 0}}){step}{{1,}}(a) RETURN a.k AS y"),
+        format!("MATCH (a:V {{k: 0}}){step}{{2,2}}(a) RETURN a.k AS y"),
+        format!("MATCH (a:V){step}{{2,2}}(a) WHERE a.k = 0 RETURN a.k AS y"),
+    ] {
+        for batch in [1, BATCH] {
+            let got = outcome(&e, &text, &none, batch);
+            assert_eq!(got, (vec![0], None), "{text}");
+        }
+    }
+}

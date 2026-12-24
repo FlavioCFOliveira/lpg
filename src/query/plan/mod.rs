@@ -1122,7 +1122,10 @@ impl Planner<'_> {
             // next expansion that binds a node and at the end of the
             // component. Filters commute with the checks: they read only
             // slots bound before, so the rows are the same; a filter after
-            // a check evaluates a subset of the rows.
+            // a check evaluates a subset of the rows. They do not wait for a
+            // quantified step, which can read records and whose predicates
+            // can fail: a node that a filter drops must not fail the
+            // statement (rmp #526).
             let mut pending: Vec<Expr> = Vec::new();
             let place = |cur: Node, ready: Vec<Expr>, pending: &mut Vec<Expr>| -> Node {
                 let (free, reads): (Vec<Expr>, Vec<Expr>) =
@@ -1142,7 +1145,7 @@ impl Planner<'_> {
                 };
                 let dir = if pe.both { BOTH } else { dir };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
-                if !(step.into || bound.contains(&to_slot)) {
+                if pe.rep.is_some() || !(step.into || bound.contains(&to_slot)) {
                     cur = filter(cur, std::mem::take(&mut pending));
                 }
                 let est = cur.est
