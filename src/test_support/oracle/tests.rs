@@ -11,7 +11,7 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Clause, Cmp, Dialect, Expr, Fun, Op, Page, Query, Return, print};
+use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, print};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
@@ -312,6 +312,136 @@ fn the_oracle_reports_an_error_on_a_row_that_is_not_needed() {
             matches!(&v, Verdict::Wrong(c, _) if c.starts_with(class)),
             "{v:?}"
         );
+    }
+}
+
+/// Each rule that accepts an error or fewer rows still reports a lost row, a
+/// lost error and another error (rmp #524): a row before an `OFFSET`, a write
+/// below a `LIMIT`, a sort that does not read the failing value, and
+/// `DISTINCT` after a write.
+#[test]
+fn no_rule_of_the_oracle_hides_a_lost_row() {
+    let int = |i| Expr::Lit(Value::Int(i), false);
+    let x = || Expr::Var("x".to_owned());
+    let quotient = || Expr::Arith(Op::Div, Box::new(int(1)), Box::new(x()));
+    // `FOR x IN [1, 1, 0, 1] <between> RETURN <items> <page>`.
+    let statement = |between: Option<Clause>, distinct, items: Vec<Expr>, page| {
+        let list = Expr::List([1, 1, 0, 1].map(int).to_vec());
+        let mut clauses = vec![Clause::For("x".to_owned(), list)];
+        clauses.extend(between);
+        let names = ["y", "z"].map(str::to_owned);
+        clauses.push(Clause::Return(Return {
+            distinct,
+            items: items.into_iter().zip(names).collect(),
+            having: None,
+            select: false,
+            page,
+        }));
+        Statement {
+            query: Query { clauses },
+            risky: true,
+        }
+    };
+    let page = |offset, limit| Page {
+        keys: vec![],
+        offset,
+        limit,
+    };
+    let by_y = |limit| Page {
+        keys: vec![("y".to_owned(), true)],
+        ..page(None, limit)
+    };
+    let insert = |fields| {
+        Some(Clause::Insert(
+            NewEnd::New(vec!["A".to_owned()], fields),
+            None,
+        ))
+    };
+    let failing = || vec![("i".to_owned(), quotient())];
+    let define = || Some(Clause::Let(vec![("w".to_owned(), quotient())]));
+    let one = || vec![quotient()];
+    let two = || vec![x(), quotient()];
+    // A statement, its number of columns, the rows that it gives, and
+    // whether an error follows them.
+    let cases = [
+        (
+            statement(define(), false, vec![x()], page(Some(3), None)),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(None, false, one(), page(Some(3), None)),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(failing()), false, vec![x()], page(None, Some(0))),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(0))),
+            1,
+            0,
+            false,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(2))),
+            1,
+            2,
+            false,
+        ),
+        (statement(None, false, two(), by_y(None)), 2, 3, true),
+        (statement(None, false, two(), by_y(Some(3))), 2, 3, false),
+        (
+            statement(None, true, one(), page(None, Some(1))),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(vec![]), true, one(), page(None, Some(1))),
+            1,
+            1,
+            true,
+        ),
+    ];
+    for (s, columns, n, fails) in cases {
+        let (want, _) = expected(&Graph::default(), &s).unwrap();
+        let outcome = |n: usize, code: Option<&str>| {
+            let rows = vec![vec![Value::Int(1); columns]; n];
+            match code {
+                None => Ok(rows),
+                Some(code) => Err(Failure {
+                    code: code.to_owned(),
+                    text: String::new(),
+                    before: rows,
+                }),
+            }
+        };
+        let text = &s.query;
+        let code = fails.then_some("22012");
+        let right = if fails {
+            Verdict::Failed
+        } else {
+            Verdict::Rows
+        };
+        assert_eq!(judge(&s, &want, &outcome(n, code)), right, "{text:?}");
+        let mut wrong = vec![
+            // A row too many, an error lost or too much, another error.
+            outcome(n + 1, code),
+            outcome(n, (!fails).then_some("22012")),
+            outcome(n, Some("22003")),
+        ];
+        // Each row lost.
+        wrong.extend((0..n).map(|n| outcome(n, code)));
+        for got in wrong {
+            let v = judge(&s, &want, &got);
+            assert!(matches!(v, Verdict::Wrong(..)), "{text:?}: {got:?}: {v:?}");
+        }
     }
 }
 
