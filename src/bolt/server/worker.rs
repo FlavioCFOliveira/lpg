@@ -420,10 +420,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             self.state = State::Authentication;
         }
         let mut fields = vec![
-            (
-                "server",
-                Value::string(concat!("lpg/", env!("CARGO_PKG_VERSION"))),
-            ),
+            ("server", Value::string(&self.shared.settings.name)),
             ("connection_id", Value::string(&format!("bolt-{}", self.id))),
         ];
         if let Some(every) = self.shared.settings.keep_alive {

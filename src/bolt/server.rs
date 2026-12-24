@@ -58,17 +58,27 @@ const LINGER: Duration = Duration::from_secs(1);
 /// thread of the crate, not on one of the caller's runtime.
 const INLINE: usize = 64 << 10;
 
-/// The time limits of a connection of a [`Server`]. The defaults are those
-/// of Neo4j (`BoltConnector.java` and `BoltConnectorInternalSettings.java` @
+/// What the name of a [`Server`] begins with by default: the release of
+/// Neo4j whose behaviour the endpoint follows.
+const COMPATIBLE: &str = "Neo4j/2026.09.0 compatible - lpg/";
+
+/// The name of a [`Server`] and the time limits of its connections. The
+/// default limits are those of Neo4j (`BoltConnector.java` and `BoltConnectorInternalSettings.java` @
 /// `60ecacb`).
 ///
-/// They do not bound a statement: [`Limits::time`] does, in the default
+/// The limits do not bound a statement: [`Limits::time`] does, in the default
 /// limits of the server, and the client's `tx_timeout`. A connection that is
 /// authenticated may stay idle for as long as it wants; the application can
 /// drop the future of [`Server::serve`] to end it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Settings {
+    /// The name that `HELLO` gives the client. By default
+    /// `Neo4j/2026.09.0 compatible - lpg/` and the version of the crate.
+    ///
+    /// The official Java driver refuses a server whose name does not begin
+    /// with `Neo4j/`; the other official drivers take any name.
+    pub name: String,
     /// The time from the start of [`Server::serve`] to the end of the
     /// authentication, whatever the client sends meanwhile; and from a
     /// `LOGOFF` to the end of the next one. The connection is then closed.
@@ -91,6 +101,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            name: format!("{COMPATIBLE}{}", env!("CARGO_PKG_VERSION")),
             authentication: Duration::from_secs(30),
             keep_alive: Some(Duration::from_secs(60)),
             write: Duration::from_secs(15 * 60),

@@ -105,7 +105,7 @@ pub struct ClientOptions {
     pub user_agent: String,
     /// Tests: the only version to propose.
     #[cfg(test)]
-    pub(super) only: Option<Version>,
+    pub(crate) only: Option<Version>,
 }
 
 /// `lpg` and its version, the product that `HELLO` names.

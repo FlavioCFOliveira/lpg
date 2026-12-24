@@ -380,6 +380,8 @@ lpg_test! {
             }
             let m = p.ask(tag::HELLO, &[map(&hello)]).await.success();
             assert_eq!(keys(&m), ["server", "connection_id", "hints"]);
+            let name = concat!("Neo4j/2026.09.0 compatible - lpg/", env!("CARGO_PKG_VERSION"));
+            assert_eq!(at(&m, "server"), Some(&text(name)));
             // Twice the time between two empty chunks.
             let hints = map(&[("connection.recv_timeout_seconds", Value::Int(120))]);
             assert_eq!(at(&m, "hints"), Some(&hints));
@@ -1284,7 +1286,7 @@ lpg_test! {
             authentication: Duration::from_millis(200),
             ..Settings::default()
         };
-        let quick = s.server.clone().with_settings(settings);
+        let quick = s.server.clone().with_settings(settings.clone());
         for stage in 0..3 {
             let mut p = if stage == 0 {
                 let (mut stream, theirs) = tokio::io::duplex(64);
@@ -1310,7 +1312,7 @@ lpg_test! {
         // An authoriser that does not answer.
         let silent = Arc::new(Accounts { silent: true, ..Accounts::default() });
         let server = Server::new(s.db.clone(), ADDRESS, Limits::default(), silent)
-            .with_settings(settings);
+            .with_settings(settings.clone());
         let mut p = Peer::shake(&server, V61, ctx.rng()).await;
         p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
         p.send(tag::LOGON, &[map(&Peer::token(OWNER))]).await;
@@ -1326,7 +1328,7 @@ lpg_test! {
         // While RUN waits for a lock.
         settings = Settings::default();
         settings.keep_alive = Some(Duration::from_millis(20));
-        s.server = s.server.clone().with_settings(settings);
+        s.server = s.server.clone().with_settings(settings.clone());
         let session = s.session().await;
         let set = "MATCH (n:L) SET n.v = n.v + 1";
         let tx = session.begin(TransactionOptions::default()).await.unwrap();
@@ -1360,10 +1362,12 @@ lpg_test! {
 
         // None of either, if the application wants none.
         settings.keep_alive = None;
-        let server = s.server.clone().with_settings(settings);
+        settings.name = "a name".to_string();
+        let server = s.server.clone().with_settings(settings.clone());
         let mut p = Peer::shake(&server, V61, ctx.rng()).await;
         let m = p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
         assert_eq!(keys(&m), ["server", "connection_id"]);
+        assert_eq!(at(&m, "server"), Some(&text("a name")));
         p.leave().await;
 
         // A client that takes no answer.
