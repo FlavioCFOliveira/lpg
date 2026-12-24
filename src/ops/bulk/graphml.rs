@@ -425,7 +425,7 @@ pub(crate) fn write_rows(
             super::export::elements(v, &mut ns, &mut es);
         }
         for id in ns {
-            let (labels, props) = contents.nodes.get(&id).cloned().unwrap_or_default();
+            let (labels, props) = crate::types::lexical::Contents::node(&contents, id);
             let n = NodeOut { id, labels, props };
             a.node(&n);
             let mut b = Vec::new();
@@ -439,9 +439,11 @@ pub(crate) fn write_rows(
             sort.push(&k, &b)?;
         }
         for id in es {
-            let Some((ty, src, dst, props)) = contents.edges.get(&id).cloned() else {
+            let Some((ty, src, dst, props)) = contents.edges.get(&id) else {
                 continue;
             };
+            let (ty, src, dst) = (ty.to_string(), *src, *dst);
+            let props = super::export::with_names(props);
             let e = EdgeOut {
                 id,
                 src,

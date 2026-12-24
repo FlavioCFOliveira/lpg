@@ -1,0 +1,1500 @@
+//! Tests of the server endpoint (rmp #512), over connections in memory
+//! ([`crate::test_support::bolt`]).
+//!
+//! What a message is answered in each state is written here from the records
+//! of Neo4j 2026.09.0 (`tools/bolt-drivers/records/neo4j/raw.json`, rmp
+//! #514), and where a requirement of lpg decides otherwise, from it.
+
+use std::time::Duration;
+
+use rand::RngExt;
+
+use super::{INLINE, Server, Settings};
+use crate::api::{Limits, Parameters, TransactionOptions};
+use crate::auth::Object;
+use crate::bolt::packstream::Limits as Bounds;
+use crate::bolt::value::Data;
+use crate::bolt::{Version, tag};
+use crate::obs::names::bolt as names;
+use crate::obs::recording::RecordingSink;
+use crate::sync::Arc;
+use crate::test_support::bolt::{
+    Accounts, PASSWORD, Peer, Reply, at, map, names as keys, plain, request, text,
+};
+use crate::test_support::env::Suppress;
+use crate::test_support::r#gen::bolt as generate;
+use crate::test_support::{OWNER, TestContext, lpg_test, wait_until};
+use crate::types::Value;
+use crate::{Database, Options, Session};
+
+const V50: Version = Version::new(5, 0);
+const V54: Version = Version::new(5, 4);
+const V57: Version = Version::new(5, 7);
+const V58: Version = Version::new(5, 8);
+const V61: Version = Version::new(6, 1);
+
+const ADDRESS: &str = "db.example:7687";
+const HOME: &str = "/public/lpg";
+
+const INVALID: &str = "Neo.ClientError.Request.Invalid";
+const FORMAT: &str = "Neo.ClientError.Request.InvalidFormat";
+
+/// 1.6 thousand million rows: it runs until it is stopped.
+const LONG: &str = "MATCH (a:P), (b:P), (c:P), (d:P) RETURN count(*) AS n";
+
+struct Served {
+    db: Database,
+    auth: Arc<Accounts>,
+    sink: Arc<RecordingSink>,
+    server: Server,
+}
+
+/// A database whose cap is at least 64 MiB and whose reservations are not
+/// refused at random, with an endpoint.
+async fn serve(ctx: &mut TestContext, auth: Accounts) -> Served {
+    ctx.env()
+        .suppress(Suppress::Cranky)
+        .suppress(Suppress::ExtremeCap);
+    ctx.env().cap = ctx.env().cap.max(64 << 20);
+    let auth = Arc::new(auth);
+    let sink = Arc::new(RecordingSink::default());
+    let mut options = Options::new(auth.clone());
+    options.metrics = Some(sink.clone());
+    let db = ctx.new_database_with(options).await;
+    let server = Server::new(db.clone(), ADDRESS, Limits::default(), auth.clone());
+    Served {
+        db,
+        auth,
+        sink,
+        server,
+    }
+}
+
+impl Served {
+    async fn session(&self) -> Session {
+        self.db.session(OWNER, None, None).await.unwrap()
+    }
+
+    /// Runs `gql` through the Rust API and returns its rows.
+    async fn direct(&self, gql: &str) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        let mut st = self
+            .session()
+            .await
+            .execute(gql, Parameters::new())
+            .await
+            .unwrap_or_else(|e| panic!("{gql}: {e}"));
+        while let Some(r) = st.next().await.unwrap() {
+            rows.push(r);
+        }
+        rows
+    }
+
+    /// Inserts `n` nodes `(:P {i: 1..=n})`.
+    async fn fill(&self, n: i64) {
+        let l = Value::List((1..=n).map(Value::Int).collect());
+        let session = self.session().await;
+        let gql = "FOR i IN $l INSERT (:P {i: i})";
+        let st = session.execute(gql, Parameters::from([("l".to_string(), l)]));
+        let mut st = st.await.unwrap();
+        while st.next().await.unwrap().is_some() {}
+    }
+
+    /// The number of nodes.
+    async fn nodes(&self) -> i64 {
+        match self.direct("MATCH (n) RETURN count(*) AS n").await[0][0] {
+            Value::Int(n) => n,
+            ref v => panic!("{v:?}"),
+        }
+    }
+
+    /// Asserts that no transaction is open.
+    async fn idle(&self) {
+        let open = self.session().await.list_transactions().await.unwrap();
+        assert!(open.is_empty(), "{open:?}");
+    }
+
+    async fn close(self) {
+        self.db.close().await.unwrap();
+    }
+}
+
+fn none() -> Value {
+    map(&[])
+}
+
+/// The states of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Negotiation,
+    Authentication,
+    Ready,
+    Streaming,
+    Transaction,
+    /// A transaction with an open result.
+    TransactionStreaming,
+    Failed,
+}
+
+const STATES: [At; 7] = [
+    At::Negotiation,
+    At::Authentication,
+    At::Ready,
+    At::Streaming,
+    At::Transaction,
+    At::TransactionStreaming,
+    At::Failed,
+];
+
+/// A connection of `version` in the state `at`, which it does not have.
+async fn reach(ctx: &mut TestContext, s: &Served, version: Version, at: At) -> Peer {
+    let mut p = Peer::shake(&s.server, version, ctx.rng()).await;
+    if at == At::Negotiation {
+        return p;
+    }
+    if at == At::Authentication {
+        p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        return p;
+    }
+    p.log_on(OWNER).await.success();
+    let run = [text("MATCH (n:P) RETURN n.i AS i"), none(), none()];
+    match at {
+        At::Streaming => {
+            p.ask(tag::RUN, &run).await.success();
+        }
+        At::Transaction => {
+            p.ask(tag::BEGIN, &[none()]).await.success();
+        }
+        At::TransactionStreaming => {
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            p.ask(tag::RUN, &run).await.success();
+        }
+        At::Failed => {
+            let bad = [text("RETURN"), none(), none()];
+            p.ask(tag::RUN, &bad).await.failure();
+        }
+        _ => {}
+    }
+    p
+}
+
+/// What a message is answered.
+#[derive(Debug, Clone, PartialEq)]
+enum Want {
+    Success,
+    /// Rows, then `SUCCESS`.
+    Rows,
+    Ignored,
+    /// `FAILURE` with these codes from 5.7, after which `RESET` succeeds.
+    Fails(&'static str),
+    /// `FAILURE` with these codes from 5.7, then the end.
+    Closes(&'static str),
+    /// The end, without an answer.
+    Silent,
+}
+
+const ILLEGAL: Want = Want::Closes("Neo.ClientError.Request.Invalid 08N06>08N10");
+
+/// The requests with valid fields, but for `GOODBYE`.
+fn requests() -> Vec<(u8, Vec<Value>)> {
+    let all = map(&[("n", Value::Int(-1))]);
+    vec![
+        (tag::HELLO, vec![map(&Peer::agent())]),
+        (tag::LOGON, vec![map(&Peer::token(OWNER))]),
+        (tag::LOGOFF, vec![]),
+        (tag::RESET, vec![]),
+        (tag::RUN, vec![text("RETURN 1 AS x"), none(), none()]),
+        (tag::PULL, vec![all.clone()]),
+        (tag::DISCARD, vec![all]),
+        (tag::BEGIN, vec![none()]),
+        (tag::COMMIT, vec![]),
+        (tag::ROLLBACK, vec![]),
+        (tag::ROUTE, vec![none(), Value::List([].into()), none()]),
+        (tag::TELEMETRY, vec![Value::Int(0)]),
+    ]
+}
+
+/// The recorded answer to a request with valid fields.
+fn answer(request: u8, at: At, version: Version) -> Want {
+    let since = |minor| version >= Version::new(5, minor);
+    if matches!(request, tag::LOGON | tag::LOGOFF) && !since(1)
+        || request == tag::TELEMETRY && !since(4)
+    {
+        return Want::Silent;
+    }
+    let open = matches!(at, At::Streaming | At::TransactionStreaming);
+    let explicit = matches!(at, At::Transaction | At::TransactionStreaming);
+    let known = !matches!(at, At::Negotiation | At::Authentication);
+    let allowed = match request {
+        tag::HELLO => at == At::Negotiation,
+        tag::LOGON => at == At::Authentication,
+        tag::RESET => known,
+        _ if at == At::Failed => {
+            return if matches!(request, tag::BEGIN | tag::LOGOFF) {
+                ILLEGAL
+            } else {
+                Want::Ignored
+            };
+        }
+        tag::RUN => at == At::Ready || explicit,
+        tag::PULL | tag::DISCARD if open => {
+            return if request == tag::PULL {
+                Want::Rows
+            } else {
+                Want::Success
+            };
+        }
+        // A transaction without a result.
+        tag::PULL | tag::DISCARD if explicit => {
+            return Want::Fails("Neo.ClientError.Request.InvalidFormat 08N06>22004");
+        }
+        tag::COMMIT | tag::ROLLBACK => explicit,
+        tag::LOGOFF | tag::BEGIN | tag::ROUTE | tag::TELEMETRY => at == At::Ready,
+        _ => false,
+    };
+    if allowed { Want::Success } else { ILLEGAL }
+}
+
+/// Sends `message` to `p` and checks the answer and what follows it.
+async fn check(mut p: Peer, what: &str, message: &[u8], want: Want) {
+    let version = p.version;
+    p.send_raw(message).await;
+    let codes = |reply: Reply, want: &str| {
+        let got = reply.codes();
+        let want = if version >= V57 {
+            want
+        } else {
+            want.split(' ').next().unwrap()
+        };
+        assert_eq!(got, want, "{what}");
+    };
+    match want {
+        Want::Success => {
+            let r = p.receive().await;
+            assert!(matches!(r, Some(Reply::Success(_))), "{what}: {r:?}");
+        }
+        Want::Rows => {
+            let mut rows = 0;
+            loop {
+                match p.reply().await {
+                    Reply::Record(_) => rows += 1,
+                    Reply::Success(_) => break,
+                    r => panic!("{what}: {r:?}"),
+                }
+            }
+            assert_eq!(rows, 200, "{what}");
+        }
+        Want::Ignored => assert_eq!(p.receive().await, Some(Reply::Ignored), "{what}"),
+        Want::Fails(want) => {
+            codes(p.reply().await, want);
+            p.reset().await;
+            assert_eq!(p.rows("RETURN 1 AS x").await.len(), 1, "{what}");
+        }
+        Want::Closes(want) => {
+            codes(p.reply().await, want);
+            return p.closed().await;
+        }
+        Want::Silent => return p.closed().await,
+    }
+    p.leave().await;
+}
+
+// Every state and message of each version, with invalid ones (the first
+// acceptance criterion of rmp #512). A drop of the connection in each state
+// leaves no transaction (its fifth one): `check` leaves without a word.
+lpg_test! {
+    async fn bolt_answers_each_message_in_each_state(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        // Every version at least twice over the runs of the suite: two of
+        // them in each.
+        let mut versions = Version::SUPPORTED.to_vec();
+        ctx.shuffle(&mut versions);
+        let n = ctx.at_least(3);
+        for version in versions.into_iter().take(n) {
+            for at in STATES {
+                if at == At::Authentication && version == V50 {
+                    continue;
+                }
+                for (tag, fields) in requests() {
+                    let message = request(tag, &fields, version);
+                    let mut want = answer(tag, at, version);
+                    if tag == tag::HELLO && at == At::Negotiation && version == V50 {
+                        // It has no credentials.
+                        want = Want::Closes("Neo.ClientError.Security.Unauthorized");
+                    }
+                    let p = reach(ctx, &s, version, at).await;
+                    let what = format!("{version:?} {at:?} {tag:#x}");
+                    check(p, &what, &message, want.clone()).await;
+                    // Another number of fields.
+                    if matches!(want, Want::Success | Want::Rows) {
+                        let mut fields = fields.clone();
+                        if fields.is_empty() || ctx.next_in(0..2u8) == 0 {
+                            fields.push(none());
+                        } else {
+                            fields.pop();
+                        }
+                        let codes = "Neo.ClientError.Request.InvalidFormat 08N11>22N57";
+                        let known = !matches!(at, At::Negotiation | At::Authentication);
+                        let want = if known { Want::Fails(codes) } else { Want::Closes(codes) };
+                        let p = reach(ctx, &s, version, at).await;
+                        let message = request(tag, &fields, version);
+                        check(p, &format!("{what} with {fields:?}"), &message, want).await;
+                    }
+                }
+                let p = reach(ctx, &s, version, at).await;
+                check(p, "GOODBYE", &[0xB0, tag::GOODBYE], Want::Silent).await;
+                // Tags that no client sends.
+                for tag in [tag::SUCCESS, tag::RECORD, 0x55] {
+                    let p = reach(ctx, &s, version, at).await;
+                    check(p, "unknown", &request(tag, &[none()], version), Want::Silent).await;
+                }
+                // Not a structure.
+                let known = !matches!(at, At::Negotiation | At::Authentication);
+                let codes = "Neo.ClientError.Request.Invalid 22G03>22N01";
+                let want = match at {
+                    At::Failed => Want::Ignored,
+                    _ if known => Want::Fails(codes),
+                    _ => Want::Closes(codes),
+                };
+                let p = reach(ctx, &s, version, at).await;
+                check(p, &format!("{version:?} {at:?} 1"), &[0x01], want).await;
+            }
+        }
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// The metadata of each version, as recorded.
+lpg_test! {
+    async fn bolt_metadata_of_each_version(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        for version in Version::SUPPORTED {
+            let since = |minor| version >= Version::new(5, minor);
+            let mut p = Peer::shake(&s.server, version, ctx.rng()).await;
+            let mut hello = Peer::agent();
+            if version == V50 {
+                hello.extend(Peer::token(OWNER));
+            }
+            let m = p.ask(tag::HELLO, &[map(&hello)]).await.success();
+            assert_eq!(keys(&m), ["server", "connection_id", "hints"]);
+            // Twice the time between two empty chunks.
+            let hints = map(&[("connection.recv_timeout_seconds", Value::Int(120))]);
+            assert_eq!(at(&m, "hints"), Some(&hints));
+            if since(1) {
+                let m = p.ask(tag::LOGON, &[map(&Peer::token(OWNER))]).await.success();
+                let want: &[(&str, Value)] = if since(8) {
+                    &[("advertised_address", text(ADDRESS))]
+                } else {
+                    &[]
+                };
+                assert_eq!(m, map(want));
+            }
+            let db: &[&str] = if since(8) { &["db"] } else { &[] };
+            let status: &[&str] = if since(6) { &["statuses"] } else { &[] };
+            let params = Parameters::new();
+
+            // An auto-commit write.
+            let m = p.run("INSERT (:Q {a: 1})-[:R]->(:Q)", &params, none()).await;
+            let m = m.success();
+            assert_eq!(keys(&m), [&["fields", "t_first"], db].concat());
+            assert_eq!(at(&m, "fields"), Some(&Value::List([].into())));
+            let (rows, last) = p.pull(tag::PULL, -1).await;
+            assert!(rows.is_empty());
+            let m = last.success();
+            assert_eq!(
+                keys(&m),
+                [&["bookmark", "type", "t_last", "db", "stats"], status].concat()
+            );
+            assert_eq!(at(&m, "type"), Some(&text("w")));
+            assert_eq!(at(&m, "db"), Some(&text(HOME)));
+            let int = Value::Int;
+            let stats = map(&[
+                ("contains-updates", Value::Bool(true)),
+                ("nodes-created", int(2)),
+                ("relationships-created", int(1)),
+                ("properties-set", int(1)),
+                ("labels-added", int(2)),
+            ]);
+            assert_eq!(at(&m, "stats"), Some(&stats));
+            let note = |code, description| {
+                since(6).then(|| {
+                    Value::List(
+                        [map(&[
+                            ("gql_status", text(code)),
+                            ("status_description", text(description)),
+                        ])]
+                        .into(),
+                    )
+                })
+            };
+            let omitted = note("00001", "note: successful completion - omitted result");
+            assert_eq!(at(&m, "statuses"), omitted.as_ref());
+
+            // A catalog statement.
+            p.run("CREATE GRAPH g ANY", &params, none()).await.success();
+            let m = p.pull(tag::PULL, -1).await.1.success();
+            assert_eq!(at(&m, "type"), Some(&text("s")));
+            let stats = map(&[
+                ("contains-system-updates", Value::Bool(true)),
+                ("system-updates", int(1)),
+            ]);
+            assert_eq!(at(&m, "stats"), Some(&stats));
+            p.rows("DROP GRAPH g").await;
+
+            // In a transaction, a read, page by page.
+            let m = p.ask(tag::BEGIN, &[none()]).await.success();
+            assert_eq!(keys(&m), db);
+            let m = p.run("MATCH (n:Q) RETURN n.a AS a", &params, none()).await;
+            let m = m.success();
+            assert_eq!(keys(&m), ["fields", "qid", "t_first"]);
+            assert_eq!(at(&m, "fields"), Some(&Value::List([text("a")].into())));
+            assert_eq!(at(&m, "qid"), Some(&int(0)));
+            let (rows, last) = p.pull(tag::PULL, 1).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(last.success(), map(&[("has_more", Value::Bool(true))]));
+            let m = p.pull(tag::PULL, -1).await.1.success();
+            assert_eq!(keys(&m), [&["type", "t_last", "db"], status].concat());
+            assert_eq!(at(&m, "type"), Some(&text("r")));
+            assert_eq!(
+                at(&m, "statuses"),
+                note("00000", "note: successful completion").as_ref()
+            );
+            p.run("MATCH (n:None) RETURN n", &params, none()).await.success();
+            let m = p.pull(tag::PULL, -1).await.1.success();
+            assert_eq!(at(&m, "statuses"), note("02000", "note: no data").as_ref());
+            let m = p.ask(tag::COMMIT, &[]).await.success();
+            assert_eq!(keys(&m), ["bookmark"]);
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            assert_eq!(p.ask(tag::ROLLBACK, &[]).await.success(), none());
+            assert_eq!(p.ask(tag::RESET, &[]).await.success(), none());
+
+            // A failure (FR-BOLT-006).
+            let m = p.run("RETURN\n 1 +", &params, none()).await.failure();
+            if since(7) {
+                assert_eq!(
+                    keys(&m)[..5],
+                    ["neo4j_code", "gql_status", "message", "description", "diagnostic_record"]
+                );
+                assert_eq!(at(&m, "gql_status"), Some(&text("42001")));
+                let class = at(&m, "diagnostic_record._classification");
+                assert_eq!(class, Some(&text("CLIENT_ERROR")));
+                let line = at(&m, "diagnostic_record._position.line");
+                assert_eq!(line, Some(&int(2)));
+            } else {
+                assert_eq!(keys(&m), ["code", "message"]);
+            }
+            let code = at(&m, "neo4j_code").or(at(&m, "code"));
+            assert_eq!(code, Some(&text("Neo.ClientError.Statement.SyntaxError")));
+            p.reset().await;
+
+            if since(4) {
+                // FR-BOLT-010.
+                for v in [Value::Int(0), Value::Int(9), text("x")] {
+                    assert_eq!(p.ask(tag::TELEMETRY, &[v]).await.success(), none());
+                }
+            }
+            if since(1) {
+                // FR-BOLT-014.
+                assert_eq!(p.ask(tag::LOGOFF, &[]).await.success(), none());
+                p.ask(tag::LOGON, &[map(&Peer::token("u2"))]).await.success();
+                p.rows("RETURN 1 AS x").await;
+            }
+            p.send(tag::GOODBYE, &[]).await;
+            p.closed().await;
+        }
+        // The handshake of a new driver.
+        let mut p = Peer::negotiate(&s.server, ctx.rng()).await;
+        assert_eq!(p.version, V61);
+        let m = p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        assert_eq!(at(&m, "protocol_version"), Some(&text("6.1")));
+        p.leave().await;
+        s.close().await;
+    }
+}
+
+// Fields with wrong values, as recorded, and the ones that are ignored.
+lpg_test! {
+    async fn bolt_checks_the_fields_of_messages(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let int = Value::Int;
+        let list = |v: &[Value]| Value::List(v.to_vec().into());
+        let typed = "08N06>08N06>22G03>22N01";
+        let extras: &[(&str, Value, &str)] = &[
+            ("mode", text("x"), "08N06>08N06>22N04"),
+            ("mode", int(1), typed),
+            ("db", int(1), typed),
+            ("imp_user", int(1), typed),
+            ("tx_timeout", text("1"), typed),
+            ("tx_metadata", int(1), typed),
+            ("notifications_minimum_severity", text("x"), "08N06>08N06>22N04"),
+        ];
+        let query = |extra: Value| [text("RETURN 1 AS x"), none(), extra];
+        for (name, value, codes) in extras {
+            let extra = map(&[(name, value.clone())]);
+            let want = format!("{INVALID} {codes}");
+            assert_eq!(p.ask(tag::BEGIN, &[extra.clone()]).await.codes(), want, "{name}");
+            p.reset().await;
+            assert_eq!(p.ask(tag::RUN, &query(extra)).await.codes(), want, "{name}");
+            p.reset().await;
+        }
+        for wrong in [text("x"), list(&[int(1)])] {
+            let extra = map(&[("bookmarks", wrong)]);
+            let r = p.ask(tag::BEGIN, &[extra.clone()]).await.codes();
+            assert_eq!(r, format!("{INVALID} 08N06>22G03>22N01"));
+            p.reset().await;
+            let r = p.ask(tag::RUN, &query(extra)).await.codes();
+            assert_eq!(r, format!("{INVALID} {typed}"));
+            p.reset().await;
+        }
+        for (name, value) in [
+            ("mode", Value::Null),
+            ("db", Value::Null),
+            ("db", text("")),
+            ("tx_timeout", Value::Null),
+            ("tx_timeout", int(-1)),
+            ("tx_timeout", int(0)),
+            ("tx_timeout", int(i64::MAX)),
+            ("bookmarks", list(&[])),
+            ("notifications_minimum_severity", text("OFF")),
+            ("a new field", int(1)),
+        ] {
+            let extra = map(&[(name, value)]);
+            p.ask(tag::BEGIN, &[extra.clone()]).await.success();
+            p.ask(tag::ROLLBACK, &[]).await.success();
+            p.ask(tag::RUN, &query(extra)).await.success();
+            p.pull(tag::PULL, -1).await.1.success();
+        }
+        for fields in [
+            [int(1), none(), none()],
+            [Value::Null, none(), none()],
+            [text("RETURN 1 AS x"), int(1), none()],
+            [text("RETURN 1 AS x"), Value::Null, none()],
+        ] {
+            let r = p.ask(tag::RUN, &fields).await.codes();
+            assert_eq!(r, format!("{INVALID} 08N06>22G03>22N01"));
+            p.reset().await;
+        }
+
+        // The rows of PULL and DISCARD.
+        for tag in [tag::PULL, tag::DISCARD] {
+            for (n, codes) in [
+                (int(0), "08N06>08N06>22N03"),
+                (int(-2), "08N06>08N06>22N03"),
+                (text("1"), typed),
+                (Value::Null, "08N06>08N06>22N05>22004"),
+            ] {
+                p.ask(tag::RUN, &query(none())).await.success();
+                let r = p.ask(tag, &[map(&[("n", n)])]).await.codes();
+                assert_eq!(r, format!("{INVALID} {codes}"));
+                p.reset().await;
+            }
+            // An auto-commit statement has one result, whatever the qid.
+            p.ask(tag::RUN, &query(none())).await.success();
+            p.send(tag, &[map(&[("n", int(1)), ("qid", int(7))])]).await;
+            let mut r = p.reply().await;
+            if tag == tag::PULL {
+                assert!(matches!(r, Reply::Record(_)));
+                r = p.reply().await;
+            }
+            assert_eq!(at(&r.success(), "type"), Some(&text("r")));
+        }
+
+        // Bytes that are no value, too deep a value, and bytes after it.
+        let run = |params: &[u8], rest: &[u8]| {
+            let mut m = vec![0xB3, tag::RUN, 0x81, b'x'];
+            m.extend_from_slice(params);
+            m.push(0xA0);
+            m.extend_from_slice(rest);
+            m
+        };
+        let deep: Vec<u8> = std::iter::repeat_n(0x91, 5_000).chain([1]).collect();
+        let deep = [&[0xA1, 0x81, b'k'], &deep[..]].concat();
+        for m in [run(&[0xC4], &[]), run(&deep, &[]), run(&[0xA0], &[1]), run(&[0xA5], &[])] {
+            p.send_raw(&m).await;
+            assert!(p.reply().await.codes().starts_with(INVALID), "{:x?}", &m[..8]);
+            p.reset().await;
+        }
+        p.leave().await;
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// FR-BOLT-011 and FR-BOLT-013.
+lpg_test! {
+    async fn bolt_authenticates_through_the_authoriser(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let refused = "Neo.ClientError.Security.Unauthorized 42NFF";
+        let token = |scheme: Value, principal: Value, credentials: Value| {
+            vec![("scheme", scheme), ("principal", principal), ("credentials", credentials)]
+        };
+        let good = [
+            (token(text("basic"), text("u"), text(PASSWORD)), ("basic", "u:a secret")),
+            (token(text("bearer"), Value::Null, text(PASSWORD)), ("bearer", "a secret")),
+        ];
+        let bad = [
+            token(text("basic"), text("u"), text("wrong")),
+            token(text("none"), Value::Null, Value::Null),
+            token(Value::Null, text("u"), text(PASSWORD)),
+            token(text("basic"), Value::Int(1), text(PASSWORD)),
+            // `a:a secret` would be user `a` of another client.
+            token(text("basic"), text("a:a secret"), text("")),
+            vec![],
+        ];
+        for version in [V50, V57, V61] {
+            for (t, (scheme, credentials)) in &good {
+                s.auth.logins.lock().unwrap().clear();
+                let mut p = Peer::shake(&s.server, version, ctx.rng()).await;
+                offer(&mut p, t).await.success();
+                let got = s.auth.logins.lock().unwrap().clone();
+                assert_eq!(got, [(scheme.to_string(), credentials.to_string())]);
+                p.rows("RETURN 1 AS x").await;
+                p.leave().await;
+            }
+            for t in &bad {
+                let mut p = Peer::shake(&s.server, version, ctx.rng()).await;
+                let r = offer(&mut p, t).await;
+                assert!(refused.starts_with(&r.codes()), "{t:?}");
+                p.closed().await;
+            }
+        }
+        let known = s.auth.logins.lock().unwrap().clone();
+        assert!(known.iter().all(|(_, c)| c != "a:a secret:"), "{known:?}");
+
+        // HELLO without its fields.
+        for (fields, codes) in [
+            (vec![], "08N06>22N05>22004"),
+            (vec![("user_agent", Value::Int(1))], "08N06>22G03>22N01"),
+            (vec![("user_agent", text("x"))], "08N06>22G03>22N01"),
+        ] {
+            let mut p = Peer::shake(&s.server, V61, ctx.rng()).await;
+            let r = p.ask(tag::HELLO, &[map(&fields)]).await.codes();
+            assert_eq!(r, format!("{INVALID} {codes}"));
+            p.closed().await;
+        }
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+/// Sends `HELLO`, and the credentials `token` where the version has them.
+async fn offer(p: &mut Peer, token: &[(&'static str, Value)]) -> Reply {
+    let mut hello = Peer::agent();
+    if p.version == V50 {
+        hello.extend_from_slice(token);
+        return p.ask(tag::HELLO, &[map(&hello)]).await;
+    }
+    p.ask(tag::HELLO, &[map(&hello)]).await.success();
+    p.ask(tag::LOGON, &[map(token)]).await
+}
+
+// FR-BOLT-004, FR-BOLT-005: a value sent as a parameter comes back; a graph
+// element comes with its contents, and not to a principal refused `Read`.
+lpg_test! {
+    async fn bolt_returns_values_and_elements(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.direct("INSERT (:A&B {k: 1, s: 'x'})-[:R {w: 2.5}]->(:C)").await;
+        for version in [V50, V58, V61] {
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k";
+            let rows = p.rows(gql).await;
+            let [Data::Node(n), Data::Edge(r), Data::Path(_), Data::List(l), k] = &rows[0][..]
+            else {
+                panic!("{rows:?}")
+            };
+            assert_eq!(*k, Data::Value(Value::Int(1)));
+            let mut labels: Vec<&str> = n.labels.iter().map(|l| &**l).collect();
+            labels.sort_unstable();
+            assert_eq!(labels, ["A", "B"]);
+            let mut props = n.properties.clone();
+            props.sort_by(|a, b| a.0.cmp(&b.0));
+            let value = |v| Data::Value(v);
+            assert_eq!(props, [
+                (Arc::from("k"), value(Value::Int(1))),
+                (Arc::from("s"), value(text("x"))),
+            ]);
+            assert_eq!(*n.element_id, *n.id.to_string());
+            assert_eq!(&*r.kind, "R");
+            assert_eq!(r.properties, [(Arc::from("w"), value(Value::Float(2.5)))]);
+            assert_eq!(l[0], rows[0][0]);
+            assert!(matches!(&l[1], Data::Node(m) if &*m.labels[0] == "C"));
+
+            for _ in 0..20 {
+                let mut bytes = Vec::new();
+                let Data::Value(v) = generate::sent(ctx.rng(), &mut bytes, V50, 3) else {
+                    continue;
+                };
+                let params = Parameters::from([("x".to_string(), v)]);
+                let r = p.run("RETURN $x AS x", &params, none()).await;
+                if let Reply::Failure(m) = &r {
+                    // A value outside of lpg's range.
+                    assert!(!format!("{m:?}").contains("panic"), "{m:?}");
+                    p.reset().await;
+                    continue;
+                }
+                r.success();
+                let (rows, last) = p.pull(tag::PULL, -1).await;
+                last.success();
+                assert!(crate::types::lexical::bit_eq(&plain(rows[0][0].clone()), &params["x"]));
+            }
+            p.leave().await;
+        }
+        let object = Object::Catalog(HOME.to_string());
+        s.auth.refused.lock().unwrap().push(("u2".to_string(), object));
+        let mut p = Peer::connect(&s.server, V61, "u2", ctx.rng()).await;
+        // The row holds an element, though the statement reads nothing.
+        let gql = "INSERT (n:Secret {k: 'secret'}) RETURN n";
+        let r = p.query(gql, &Parameters::new(), none()).await.unwrap_err();
+        assert!(!format!("{r:?}").contains("secret"));
+        assert_eq!(r.codes(), "Neo.ClientError.Security.Forbidden 42NFF");
+        p.reset().await;
+        // Nobody receives the rows of a DISCARD.
+        p.run(gql, &Parameters::new(), none()).await.success();
+        assert_eq!(p.pull(tag::DISCARD, -1).await.0.len(), 0);
+        p.leave().await;
+        assert_eq!(s.nodes().await, 3);
+        s.close().await;
+    }
+}
+
+// FR-BOLT-016, FR-API-008, FR-TX-004, TS-22 Several open results.
+lpg_test! {
+    async fn bolt_transactions(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(40).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let params = Parameters::new();
+        let int = Value::Int;
+
+        // Several results, pulled in another order, and one unknown.
+        p.ask(tag::BEGIN, &[none()]).await.success();
+        let gql = "MATCH (n:P) RETURN n.i AS i ORDER BY i";
+        for qid in 0..3 {
+            let m = p.run(gql, &params, none()).await.success();
+            assert_eq!(at(&m, "qid"), Some(&int(qid)));
+        }
+        for (qid, n) in [(1, 15), (0, 40), (1, 25), (-1, 1), (2, -1)] {
+            p.send(tag::PULL, &[map(&[("n", int(n)), ("qid", int(qid))])]).await;
+            let mut rows = Vec::new();
+            let last = loop {
+                match p.reply().await {
+                    Reply::Record(r) => rows.push(plain(r[0].clone())),
+                    r => break r.success(),
+                }
+            };
+            let from = match (qid, n) {
+                (1, 25) => 16,
+                (2, _) => 2,
+                _ => 1,
+            };
+            let to = if n == -1 { 40 } else { from + n - 1 };
+            assert_eq!(rows, (from..=to).map(int).collect::<Vec<_>>());
+            let ended = at(&last, "has_more").is_none();
+            assert_eq!(ended, to == 40, "{qid} {n}");
+        }
+        for qid in [1, 9] {
+            let r = p.ask(tag::PULL, &[map(&[("n", int(1)), ("qid", int(qid))])]).await;
+            assert_eq!(r.codes(), format!("{FORMAT} 08N06>22004"));
+            assert_eq!(p.ask(tag::COMMIT, &[]).await, Reply::Ignored);
+            p.reset().await;
+            p.ask(tag::BEGIN, &[none()]).await.success();
+        }
+        p.ask(tag::ROLLBACK, &[]).await.success();
+
+        // COMMIT stores the whole write of a statement that was not pulled,
+        // whether it has rows or not.
+        let write = |extra: &str| format!("FOR i IN $l INSERT (n:W {{i: i}}){extra}");
+        let l = Value::List((1..=3_000).map(int).collect());
+        let list = Parameters::from([("l".to_string(), l)]);
+        for extra in ["", " RETURN n.i AS i"] {
+            for pulled in [0, 7] {
+                p.ask(tag::BEGIN, &[none()]).await.success();
+                p.run(&write(extra), &list, none()).await.success();
+                if pulled > 0 && !extra.is_empty() {
+                    assert_eq!(p.pull(tag::PULL, pulled).await.0.len(), 7);
+                }
+                p.ask(tag::COMMIT, &[]).await.success();
+                assert_eq!(s.nodes().await, 3040, "{extra} {pulled}");
+                p.rows("MATCH (n:W) DELETE n").await;
+            }
+        }
+        // Without COMMIT, and for an auto-commit statement without PULL,
+        // nothing is stored.
+        for end in [tag::ROLLBACK, tag::RESET] {
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            p.run(&write(""), &list, none()).await.success();
+            p.ask(end, &[]).await.success();
+            assert_eq!(s.nodes().await, 40);
+        }
+        for extra in ["", " RETURN n.i AS i"] {
+            p.run(&write(extra), &list, none()).await.success();
+            p.reset().await;
+            assert_eq!(s.nodes().await, 40, "{extra}");
+        }
+        // DISCARD stores it.
+        p.run(&write(" RETURN n"), &list, none()).await.success();
+        p.pull(tag::DISCARD, -1).await.1.success();
+        assert_eq!(s.nodes().await, 3040);
+        p.rows("MATCH (n:W) DELETE n").await;
+
+        // Transactions are controlled by messages alone, sessions by none.
+        for gql in [
+            "START TRANSACTION",
+            "COMMIT",
+            "ROLLBACK",
+            "SESSION SET GRAPH /public/lpg",
+            "SESSION CLOSE",
+        ] {
+            // Twice: the second finds what the first may have cached.
+            for _ in 0..2 {
+                let r = p.run(gql, &params, none()).await.codes();
+                assert!(r.ends_with(" 42000"), "{gql}: {r}");
+                p.reset().await;
+                p.ask(tag::BEGIN, &[none()]).await.success();
+                p.run("INSERT (:W)", &params, none()).await.success();
+                let r = p.run(gql, &params, none()).await.codes();
+                assert!(r.ends_with(" 42000"), "{gql}: {r}");
+                assert_eq!(p.ask(tag::COMMIT, &[]).await, Reply::Ignored);
+                p.reset().await;
+                assert_eq!(s.nodes().await, 40);
+            }
+        }
+
+        // A read-only transaction.
+        let read = map(&[("mode", text("r"))]);
+        let denied = "Neo.ClientError.Statement.AccessMode 08N03>42N02";
+        for gql in ["INSERT (:W)", "CREATE GRAPH g ANY"] {
+            assert_eq!(p.run(gql, &params, read.clone()).await.codes(), denied);
+            p.reset().await;
+            p.ask(tag::BEGIN, &[read.clone()]).await.success();
+            assert_eq!(p.run(gql, &params, none()).await.codes(), denied);
+            p.reset().await;
+        }
+        p.ask(tag::BEGIN, &[read]).await.success();
+        p.run(gql, &params, none()).await.success();
+        p.ask(tag::COMMIT, &[]).await.success();
+
+        // Write skew: one of two serializable transactions fails, with a
+        // code that the drivers retry.
+        let mut q = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let count = "MATCH (n:On) RETURN count(*) AS n";
+        for p in [&mut p, &mut q] {
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            p.run(count, &params, none()).await.success();
+            p.pull(tag::PULL, -1).await.1.success();
+        }
+        let mut failed = Vec::new();
+        for p in [&mut p, &mut q] {
+            p.run("INSERT (:On)", &params, none()).await.success();
+            p.pull(tag::PULL, -1).await.1.success();
+        }
+        for p in [&mut p, &mut q] {
+            if let r @ Reply::Failure(_) = p.ask(tag::COMMIT, &[]).await {
+                failed.push(r.codes());
+            }
+        }
+        assert_eq!(failed, ["Neo.TransientError.Transaction.Outdated 25N11"]);
+        p.leave().await;
+        q.leave().await;
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// FR-BOLT-007, FR-BOLT-009, FR-BOLT-012, FR-BOLT-018.
+lpg_test! {
+    async fn bolt_places_principals_and_routes(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.direct("CREATE SCHEMA /s").await;
+        s.direct("CREATE GRAPH /s/g1 ANY").await;
+        let session = s.session().await;
+        for version in [V54, V61] {
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            let to = |db: &str| map(&[("db", text(db))]);
+            let new = version == V61;
+            let shown = |m: &Value, path: &str| {
+                assert_eq!(at(m, "db"), new.then(|| text(path)).as_ref());
+            };
+            // A graph, in a transaction and without.
+            let m = p.ask(tag::BEGIN, &[to("/s/g1")]).await.success();
+            shown(&m, "/s/g1");
+            p.run("INSERT (:In)", &Parameters::new(), none()).await.success();
+            let m = p.pull(tag::PULL, -1).await.1.success();
+            assert_eq!(at(&m, "db"), Some(&text("/s/g1")));
+            p.ask(tag::COMMIT, &[]).await.success();
+            let count = "MATCH (n:In) RETURN count(*) AS n";
+            for (db, n) in [("/s/g1", 1), ("s/g1", 1), ("", 0), (HOME, 0)] {
+                let o = p.query(count, &Parameters::new(), to(db)).await.unwrap();
+                assert_eq!(o.rows, [[Data::Value(Value::Int(n))]], "{db}");
+            }
+            // The next transaction is at home again.
+            assert_eq!(p.rows(count).await, [[Data::Value(Value::Int(0))]]);
+            // A schema.
+            let o = p.query("CREATE GRAPH g2 ANY", &Parameters::new(), to("/s")).await;
+            o.unwrap();
+            let o = p.query("DROP GRAPH /s/g2", &Parameters::new(), none()).await;
+            o.unwrap();
+            for db in ["neo4j", "/s/none", "/none/g1"] {
+                let r = p.ask(tag::BEGIN, &[to(db)]).await.codes();
+                let want = "Neo.ClientError.Database.DatabaseNotFound 42001>42N00";
+                assert!(want.starts_with(&r), "{r}");
+                p.reset().await;
+            }
+            p.query("MATCH (n:In) DELETE n", &Parameters::new(), to("/s/g1")).await.unwrap();
+
+            // Impersonation, and the metadata of a transaction.
+            let as_u2 = map(&[
+                ("imp_user", text("u2")),
+                ("tx_metadata", map(&[("app", text("x"))])),
+            ]);
+            p.ask(tag::BEGIN, &[as_u2.clone()]).await.success();
+            let asked = s.auth.impersonations.lock().unwrap().pop();
+            assert_eq!(asked, Some((OWNER.to_string(), "u2".to_string())));
+            let open = session.list_transactions().await.unwrap();
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].principal, "u2");
+            assert_eq!(open[0].metadata.get("app"), Some(&text("x")));
+            let own = "CREATE GRAPH mine ANY";
+            p.run(own, &Parameters::new(), none()).await.success();
+            p.ask(tag::ROLLBACK, &[]).await.success();
+            p.run("RETURN 1 AS x", &Parameters::new(), as_u2).await.success();
+            let open = session.list_transactions().await.unwrap();
+            assert_eq!(open[0].metadata.get("app"), Some(&text("x")));
+            p.pull(tag::PULL, -1).await.1.success();
+            let nobody = map(&[("imp_user", text("nobody"))]);
+            let r = p.ask(tag::BEGIN, &[nobody]).await.codes();
+            assert!("Neo.ClientError.Security.Forbidden 42NFF".starts_with(&r), "{r}");
+            p.reset().await;
+            // The next one is the user's again.
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            assert_eq!(session.list_transactions().await.unwrap()[0].principal, OWNER);
+            p.ask(tag::ROLLBACK, &[]).await.success();
+
+            // The routing table.
+            for (extra, path) in [(none(), HOME), (to("/s/g1"), "/s/g1")] {
+                let context = map(&[("address", text("elsewhere:1"))]);
+                let fields = [context, Value::List([].into()), extra];
+                let m = p.ask(tag::ROUTE, &fields).await.success();
+                let one = |role| {
+                    map(&[
+                        ("addresses", Value::List([text(ADDRESS)].into())),
+                        ("role", text(role)),
+                    ])
+                };
+                let servers = [one("WRITE"), one("READ"), one("ROUTE")];
+                let table = map(&[
+                    ("ttl", Value::Int(300)),
+                    ("db", text(path)),
+                    ("servers", Value::List(servers.into())),
+                ]);
+                assert_eq!(m, map(&[("rt", table)]));
+            }
+            for (fields, codes) in [
+                (
+                    [none(), Value::List([].into()), to("none")],
+                    "Neo.ClientError.Database.DatabaseNotFound 22000>22N51",
+                ),
+                (
+                    [none(), Value::List([].into()), text("db")],
+                    "Neo.ClientError.Request.Invalid 22G03>22N01",
+                ),
+            ] {
+                let r = p.ask(tag::ROUTE, &fields).await.codes();
+                assert!(codes.starts_with(&r), "{r}");
+                p.reset().await;
+            }
+            p.leave().await;
+        }
+        drop(session);
+        s.close().await;
+    }
+}
+
+// FR-BOLT-017.
+lpg_test! {
+    async fn bolt_bookmarks(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let params = Parameters::new();
+        let o = p.query("INSERT (:B)", &params, none()).await.unwrap();
+        let first = at(&o.summary, "bookmark").unwrap().clone();
+        let target = ctx.temp_dir().join("bookmark-backup");
+        std::fs::create_dir(&target).unwrap();
+        s.db.backup(&target).await.unwrap();
+        p.ask(tag::BEGIN, &[none()]).await.success();
+        p.run("INSERT (:B)", &params, none()).await.success();
+        let m = p.ask(tag::COMMIT, &[]).await.success();
+        let second = at(&m, "bookmark").unwrap().clone();
+        assert_ne!(first, second);
+        let with = |b: &Value| map(&[("bookmarks", Value::List([b.clone()].into()))]);
+        let count = "MATCH (n:B) RETURN count(*) AS n";
+        for b in [&first, &second] {
+            let o = p.query(count, &params, with(b)).await.unwrap();
+            assert_eq!(o.rows, [[Data::Value(Value::Int(2))]]);
+            // One of a read names a commit that is there.
+            let read = at(&o.summary, "bookmark").unwrap().clone();
+            p.ask(tag::BEGIN, &[with(&read)]).await.success();
+            p.ask(tag::ROLLBACK, &[]).await.success();
+        }
+        let Value::String(second_text) = &second else { panic!() };
+        let (id, stamp) = second_text.rsplit_once(':').unwrap();
+        let later = text(&format!("{id}:{}", stamp.parse::<u64>().unwrap() + 1_000_000));
+        let other = text(&second_text.replacen(|c: char| c.is_ascii_hexdigit(), "x", 1));
+        let unknown = "Neo.ClientError.Transaction.InvalidBookmark 08N12";
+        let missing = "Neo.TransientError.Transaction.BookmarkTimeout 08N13>08N13";
+        let bad = [
+            (text("a text"), unknown),
+            (text(""), unknown),
+            (text(&format!("{id}:+1")), unknown),
+            (text(&format!("{id}:01")), unknown),
+            (text(&format!("{}:1", id.to_uppercase())), unknown),
+            (text(&format!("{id}:99999999999999999999")), unknown),
+            (other, unknown),
+            (later, missing),
+        ];
+        for (b, codes) in &bad {
+            if *b == text(&format!("{id}:1")) {
+                continue;
+            }
+            assert_eq!(p.ask(tag::BEGIN, &[with(b)]).await.codes(), *codes, "{b:?}");
+            p.reset().await;
+            assert_eq!(p.run(count, &params, with(b)).await.codes(), *codes, "{b:?}");
+            p.reset().await;
+        }
+        p.leave().await;
+
+        // The database restored from the backup has the first commit, and
+        // not the second.
+        let restored = ctx.restore_database(&target).await;
+        let server = Server::new(restored.clone(), ADDRESS, Limits::default(), s.auth.clone());
+        let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+        let r = p.ask(tag::BEGIN, &[with(&second)]).await;
+        if restored.uuid().unwrap() == s.db.uuid().unwrap() {
+            assert_eq!(r.codes(), missing);
+        } else {
+            assert_eq!(r.codes(), unknown);
+        }
+        p.leave().await;
+        drop(server);
+        restored.close().await.unwrap();
+        s.close().await;
+    }
+}
+
+// FR-BOLT-015, FR-BOLT-021, FR-API-008, FR-LIM-004: what stops a statement.
+lpg_test! {
+    async fn bolt_stops_statements(ctx) {
+        let mut s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let params = Parameters::new();
+        let running = async |s: &Served| {
+            let session = s.session().await;
+            loop {
+                let open = session.list_transactions().await.unwrap();
+                if open.iter().any(|t| t.current_query.as_deref() == Some(LONG)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let fields = [text(LONG), none(), none()];
+        let all = [map(&[("n", Value::Int(-1))])];
+
+        // RESET overtakes the statement at work and the messages queued
+        // behind it.
+        for explicit in [false, true] {
+            if explicit {
+                p.ask(tag::BEGIN, &[none()]).await.success();
+                p.run("INSERT (:Lost)", &params, none()).await.success();
+            }
+            p.send(tag::RUN, &fields).await;
+            p.send(tag::PULL, &all).await;
+            running(&s).await;
+            p.send(tag::RUN, &fields).await;
+            p.send(tag::RESET, &[]).await;
+            let mut replies = Vec::new();
+            for _ in 0..4 {
+                replies.push(p.reply().await);
+            }
+            let failed = replies
+                .iter()
+                .position(|r| matches!(r, Reply::Failure(_)))
+                .expect("a failure");
+            assert_eq!(
+                replies[failed].clone().codes(),
+                "Neo.ClientError.Transaction.Terminated 25N14"
+            );
+            assert!(replies[failed + 1..3].iter().all(|r| *r == Reply::Ignored));
+            assert_eq!(replies[3], Reply::Success(none()));
+            s.idle().await;
+            assert_eq!(s.nodes().await, 200);
+            // The connection goes on with the same principal.
+            p.rows("RETURN 1 AS x").await;
+        }
+        // Of several, the last RESET is answered with SUCCESS.
+        p.send(tag::RUN, &fields).await;
+        p.send(tag::PULL, &all).await;
+        running(&s).await;
+        for _ in 0..3 {
+            p.send(tag::RESET, &[]).await;
+        }
+        let mut last = Vec::new();
+        for _ in 0..5 {
+            last.push(p.reply().await);
+        }
+        assert_eq!(last[2..], [Reply::Ignored, Reply::Ignored, Reply::Success(none())]);
+
+        // The time limit of the client.
+        let soon = map(&[("tx_timeout", Value::Int(50))]);
+        let timed = "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration 25N14";
+        p.ask(tag::BEGIN, &[soon.clone()]).await.success();
+        let r = p.query(LONG, &params, none()).await.unwrap_err();
+        assert_eq!(r.codes(), timed);
+        assert_eq!(p.ask(tag::COMMIT, &[]).await, Reply::Ignored);
+        p.reset().await;
+        let r = p.query(LONG, &params, soon).await.unwrap_err();
+        assert_eq!(r.codes(), timed);
+        p.leave().await;
+
+        // The default limits of the application; 0 lifts the time, and only
+        // the time.
+        let limits = Limits {
+            time: Some(Duration::from_millis(50)),
+            rows: Some(100),
+            ..Limits::default()
+        };
+        s.server = Server::new(s.db.clone(), ADDRESS, limits, s.auth.clone());
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        assert_eq!(p.query(LONG, &params, none()).await.unwrap_err().codes(), timed);
+        p.reset().await;
+        let forever = map(&[("tx_timeout", Value::Int(0))]);
+        p.ask(tag::BEGIN, &[forever]).await.success();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        p.run("RETURN 1 AS x", &params, none()).await.success();
+        p.ask(tag::ROLLBACK, &[]).await.success();
+        let many = "MATCH (n:P) RETURN n.i AS i";
+        let r = p.query(many, &params, none()).await.unwrap_err();
+        assert!(matches!(r, Reply::Failure(_)));
+        p.leave().await;
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// The fifth acceptance criterion: a connection that ends, in any state and
+// at any byte, leaves no lock, no write and no memory.
+lpg_test! {
+    async fn bolt_drops_leave_nothing(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        let params = Parameters::new();
+        // What the caches keep of the statements below.
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        p.ask(tag::BEGIN, &[none()]).await.success();
+        p.run("MATCH (n:P) SET n.i = 0 RETURN n", &params, none()).await.success();
+        p.leave().await;
+        for _ in 0..ctx.at_least(20) {
+            let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+            let mut script = Vec::new();
+            for (tag, fields) in [
+                (tag::BEGIN, vec![none()]),
+                (tag::RUN, vec![text("MATCH (n:P) SET n.i = 0 RETURN n"), none(), none()]),
+                (tag::PULL, vec![map(&[("n", Value::Int(10))])]),
+                (tag::RUN, vec![text(LONG), none(), none()]),
+                (tag::PULL, vec![map(&[("n", Value::Int(-1))])]),
+            ] {
+                generate::chunks(ctx.rng(), &request(tag, &fields, V61), &mut script);
+            }
+            let cut = ctx.next_in(0..=script.len());
+            p.write(&script[..cut]).await;
+            if ctx.next_in(0..2u8) == 0 {
+                // The bytes may be there or not.
+                for _ in 0..ctx.next_in(0..50u8) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if ctx.next_in(0..3u8) == 0 {
+                // The application drops the future instead.
+                p.serving.abort();
+                let _ = (&mut p.serving).await;
+                wait_until("the roll-back", || {
+                    s.db.inner.txs.transactions().is_empty()
+                });
+            } else {
+                p.leave().await;
+            }
+            s.idle().await;
+        }
+        // Every lock is free, and nothing was stored.
+        let r = s.direct("MATCH (n:P) RETURN sum(n.i) AS s").await;
+        assert_eq!(r[0][0], Value::Int(20_100));
+        s.direct("MATCH (n:P) SET n.i = 1").await;
+        s.close().await;
+    }
+}
+
+// The settings: the time to authenticate, which nothing extends, and the
+// empty chunks while a request waits for a lock.
+lpg_test! {
+    async fn bolt_time_limits(ctx) {
+        let mut s = serve(ctx, Accounts::default()).await;
+        s.direct("INSERT (:L {v: 0})").await;
+        let mut settings = Settings::default();
+        settings.authentication = Duration::from_millis(200);
+        let quick = s.server.clone().with_settings(settings);
+        for stage in 0..3 {
+            let mut p = if stage == 0 {
+                let (mut stream, theirs) = tokio::io::duplex(64);
+                let served = quick.serve(theirs);
+                tokio::time::timeout(Duration::from_secs(20), served).await.unwrap();
+                drop(tokio::io::AsyncWriteExt::shutdown(&mut stream).await);
+                continue;
+            } else {
+                Peer::shake(&quick, V61, ctx.rng()).await
+            };
+            if stage == 2 {
+                p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+            }
+            // Empty chunks do not extend it.
+            let started = std::time::Instant::now();
+            while !p.serving.is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                p.write(&[0, 0]).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            p.closed().await;
+        }
+        // An authoriser that does not answer.
+        let silent = Arc::new(Accounts { silent: true, ..Accounts::default() });
+        let server = Server::new(s.db.clone(), ADDRESS, Limits::default(), silent)
+            .with_settings(settings);
+        let mut p = Peer::shake(&server, V61, ctx.rng()).await;
+        p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        p.send(tag::LOGON, &[map(&Peer::token(OWNER))]).await;
+        p.closed().await;
+        // Once authenticated the connection may be idle; after LOGOFF the
+        // time counts again.
+        let mut p = Peer::connect(&quick, V61, OWNER, ctx.rng()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        p.rows("RETURN 1 AS x").await;
+        p.ask(tag::LOGOFF, &[]).await.success();
+        p.closed().await;
+
+        // While RUN waits for a lock.
+        settings = Settings::default();
+        settings.keep_alive = Some(Duration::from_millis(20));
+        s.server = s.server.clone().with_settings(settings);
+        let session = s.session().await;
+        let set = "MATCH (n:L) SET n.v = n.v + 1";
+        let tx = session.begin(TransactionOptions::default()).await.unwrap();
+        let mut st = tx.execute(set, Parameters::new()).await.unwrap();
+        while st.next().await.unwrap().is_some() {}
+        let mut p = Peer::shake(&s.server, V61, ctx.rng()).await;
+        let m = p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        // Whole seconds, rounded up.
+        assert_eq!(at(&m, "hints"), Some(&map(&[(
+            "connection.recv_timeout_seconds",
+            Value::Int(1),
+        )])));
+        p.ask(tag::LOGON, &[map(&Peer::token(OWNER))]).await.success();
+        p.no_ops = 0;
+        p.send(tag::RUN, &[text(set), none(), none()]).await;
+        let waited = tokio::time::timeout(Duration::from_millis(400), p.receive()).await;
+        assert!(waited.is_err(), "RUN did not wait: {waited:?}");
+        assert!(p.no_ops >= 3, "{} empty chunks", p.no_ops);
+        // RESET stops the wait.
+        p.send(tag::RESET, &[]).await;
+        let r = p.reply().await.codes();
+        assert_eq!(r, "Neo.ClientError.Transaction.Terminated 25N14");
+        assert_eq!(p.reply().await, Reply::Success(none()));
+        // And so does the end of the connection.
+        p.send(tag::RUN, &[text(set), none(), none()]).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        p.leave().await;
+        drop(st);
+        tx.rollback().await.unwrap();
+        drop(session);
+
+        // None of either, if the application wants none.
+        settings.keep_alive = None;
+        let server = s.server.clone().with_settings(settings);
+        let mut p = Peer::shake(&server, V61, ctx.rng()).await;
+        let m = p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        assert_eq!(keys(&m), ["server", "connection_id"]);
+        p.leave().await;
+
+        // A client that takes no answer.
+        s.fill(100).await;
+        settings.write = Duration::from_millis(200);
+        let server = s.server.clone().with_settings(settings);
+        let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+        let gql = "MATCH (a:P), (b:P), (c:P) RETURN a, b, c";
+        p.run(gql, &Parameters::new(), none()).await.success();
+        p.send(tag::PULL, &[map(&[("n", Value::Int(-1))])]).await;
+        let done = tokio::time::timeout(Duration::from_secs(20), &mut p.serving).await;
+        done.expect("the server gives up").unwrap();
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// Backpressure and memory: the queue, the output, large messages and rows.
+lpg_test! {
+    async fn bolt_bounds_its_memory(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        // Far more messages than the queue takes, before one answer is read.
+        let mut many = Vec::new();
+        for i in 0..1_000 {
+            let run = [text("RETURN $i AS i"), map(&[("i", Value::Int(i))]), none()];
+            generate::chunks(ctx.rng(), &request(tag::RUN, &run, V61), &mut many);
+            let pull = [map(&[("n", Value::Int(-1))])];
+            generate::chunks(ctx.rng(), &request(tag::PULL, &pull, V61), &mut many);
+        }
+        p.write(&many).await;
+        for i in 0..1_000 {
+            p.reply().await.success();
+            assert_eq!(p.reply().await, Reply::Record(vec![Data::Value(Value::Int(i))]));
+            p.reply().await.success();
+        }
+        // A parameter and a row larger than what is decoded and encoded on
+        // the task, sent and received whole.
+        for size in [INLINE - 100, INLINE + 1, 3 << 20] {
+            let long = text(&"x".repeat(size));
+            let list = Value::List((0..size as i64 / 16).map(Value::Int).collect());
+            let value = Value::List([long, list].into());
+            let params = Parameters::from([("x".to_string(), value.clone())]);
+            let o = p.query("RETURN $x AS x", &params, none()).await.unwrap();
+            assert!(plain(o.rows[0][0].clone()) == value, "{size}");
+        }
+        // A value whose memory is far above its bytes.
+        let bytes = [&[0xB3, tag::RUN][..], &{
+            let mut b = Vec::new();
+            crate::bolt::packstream::string(&mut b, "RETURN size($x) AS n").unwrap();
+            crate::bolt::packstream::map(&mut b, 1).unwrap();
+            crate::bolt::packstream::string(&mut b, "x").unwrap();
+            crate::bolt::packstream::list(&mut b, 100_000).unwrap();
+            b.extend(std::iter::repeat_n(0x90, 100_000));
+            b
+        }, &[0xA0]].concat();
+        p.send_raw(&bytes).await;
+        p.reply().await.success();
+        let rows = p.pull(tag::PULL, -1).await.0;
+        assert_eq!(rows, [[Data::Value(Value::Int(100_000))]]);
+        p.leave().await;
+        let used = |s: &Served| s.db.engine_handle().core().accountant.used();
+        let before = used(&s);
+
+        // A value above the cap is refused, and the connection goes on.
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let cap = s.db.engine_handle().core().accountant.cap();
+        let n = (cap / 8).min(Bounds::AUTHENTICATED.elements as u64 / 2) as usize;
+        if n as u64 * 24 > cap {
+            let mut m = vec![0xB3, tag::RUN, 0x81, b'x', 0xA1, 0x81, b'x'];
+            crate::bolt::packstream::list(&mut m, n).unwrap();
+            m.extend(std::iter::repeat_n(0x01, n));
+            m.push(0xA0);
+            p.send_raw(&m).await;
+            let r = p.reply().await.codes();
+            assert!(r.contains("51N72"), "{r}");
+            drop(m);
+            p.reset().await;
+        }
+        p.rows("RETURN 1 AS x").await;
+        p.leave().await;
+        // What the plan cache took is all that may be left.
+        assert!(used(&s) < before + (4 << 20), "{} after {before}", used(&s));
+
+        // A message longer than what is accepted before and after
+        // authentication ends the connection.
+        let long = vec![0xFF; Bounds::UNAUTHENTICATED.message + 1];
+        let mut p = Peer::shake(&s.server, V61, ctx.rng()).await;
+        p.send_raw(&long).await;
+        assert!(p.reply().await.codes().starts_with(INVALID));
+        p.closed().await;
+        // And after LOGOFF.
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        p.send(tag::LOGOFF, &[]).await;
+        p.send_raw(&long).await;
+        p.reply().await.success();
+        assert!(p.reply().await.codes().starts_with(INVALID));
+        p.closed().await;
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// Malformed messages: an answer or the end, never a panic, and the
+// connection of another client is not disturbed.
+lpg_test! {
+    async fn bolt_survives_malformed_messages(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        for _ in 0..ctx.at_least(60) {
+            let version = generate::version(ctx.rng());
+            let mut p = if ctx.next_in(0..4u8) == 0 {
+                Peer::shake(&s.server, version, ctx.rng()).await
+            } else {
+                Peer::connect(&s.server, version, OWNER, ctx.rng()).await
+            };
+            for _ in 0..ctx.next_in(1..8u8) {
+                let all = requests();
+                let (tag, fields) = ctx.pick(&all).clone();
+                let mut m = request(tag, &fields, version);
+                if ctx.next_in(0..3u8) > 0 {
+                    generate::damage(ctx.rng(), &mut m);
+                }
+                p.send_raw(&m).await;
+            }
+            p.send(tag::GOODBYE, &[]).await;
+            // `closed` allows no other message: read them first.
+            while p.receive().await.is_some() {}
+            p.closed().await;
+        }
+        // Bytes that are no handshake.
+        for _ in 0..ctx.at_least(20) {
+            let (mut stream, theirs) = tokio::io::duplex(256);
+            let bytes: Vec<u8> = (0..ctx.next_in(0..100u8)).map(|_| ctx.rng().random()).collect();
+            let serving = s.server.serve(theirs);
+            let writing = async move {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &bytes).await;
+                drop(stream);
+            };
+            let writing = tokio::spawn(writing);
+            serving.await;
+            writing.await.unwrap();
+        }
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+// FR-OBS-001: the category Bolt.
+lpg_test! {
+    async fn bolt_metrics(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let before = s.sink.snapshot();
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        p.rows("RETURN 1 AS x").await;
+        p.run("RETURN", &Parameters::new(), none()).await.failure();
+        p.reset().await;
+        let m = s.sink.snapshot();
+        assert_eq!(m.gauge(names::CONNECTIONS_IDLE), Some(1));
+        assert_eq!(m.gauge(names::CONNECTIONS_RUNNING), Some(0));
+        p.leave().await;
+        let m = s.sink.snapshot().since(&before);
+        assert_eq!(m.counter(names::CONNECTIONS_OPENED), 1);
+        assert_eq!(m.counter(names::CONNECTIONS_CLOSED), 1);
+        let started = m.counter(names::MESSAGES_STARTED);
+        assert!(started >= 6, "{started}");
+        assert_eq!(m.counter(names::MESSAGES_RECEIVED), started);
+        assert_eq!(m.counter(names::MESSAGES_FAILED), 1);
+        assert_eq!(m.counter(names::MESSAGES_DONE), started - 1);
+        assert_eq!(s.sink.snapshot().gauge(names::CONNECTIONS_IDLE), Some(0));
+        s.close().await;
+    }
+}

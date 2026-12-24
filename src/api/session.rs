@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use super::Parameters;
 use super::contents::ContentStream;
 use super::database::{DbInner, Kept, TxShared, Txs, WeakHost, ended};
-use super::stream::{End, ResultStream};
+use super::stream::{End, How, ResultStream};
 use super::threads::{self, Lane, blocking, blocking_on};
 use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
@@ -21,7 +21,7 @@ use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
 use crate::query::ast::{EndTransaction, ProgramActivity};
 use crate::query::binder::SessionCtx;
-use crate::query::bound::SessionCmd;
+use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
 use crate::query::lexer::{comment_features, only_ends_transaction};
 use crate::query::plan::Description;
@@ -557,6 +557,45 @@ pub(crate) struct Opened {
     pub(crate) only_rolls_back: bool,
 }
 
+/// What the request of a remote client has besides its text and parameters
+/// (TS-22 Sessions): it holds no session or transaction statement
+/// (FR-BOLT-016).
+#[derive(Default)]
+#[cfg_attr(
+    not(any(test, feature = "bolt")),
+    allow(dead_code, reason = "only the Bolt server endpoint makes one")
+)]
+pub(crate) struct Remote {
+    /// The statement must not modify data or the catalog.
+    pub(crate) read_only: bool,
+    /// The limits of its auto-commit transaction; `None` for the session's.
+    pub(crate) limits: Option<Limits>,
+    /// The metadata of its auto-commit transaction.
+    pub(crate) metadata: Parameters,
+}
+
+/// The error of a session or transaction statement in a [`Remote`] request.
+fn controls_remotely() -> Error {
+    Error::new(
+        codes::C42000,
+        "syntax error or access rule violation: a session or transaction statement in a Bolt \
+         request: use BEGIN, COMMIT, ROLLBACK and RESET",
+    )
+}
+
+/// The error of a statement that modifies data in read access mode, as
+/// Neo4j's: 08N03 with the cause 42N02.
+fn writes_in_read_mode() -> Error {
+    Error::new(
+        codes::C08N03,
+        "failed to write to graph: the access mode of the transaction is read",
+    )
+    .caused_by(Error::new(
+        codes::C42N02,
+        "writing in read access mode: the statement modifies data",
+    ))
+}
+
 /// What a request does to the session's transaction.
 fn end_of(e: Option<EndTransaction>) -> End {
     match e {
@@ -594,37 +633,46 @@ pub(crate) fn open_request(
     params: &Parameters,
     profiling: bool,
     via: Option<&Arc<TxShared>>,
+    remote: Option<Remote>,
 ) -> Result<Opened, Error> {
     let (s, status) = (&busy.session, &busy.status);
+    // A failed statement aborts its transaction (TS-20).
+    let fail = |e| {
+        if let Some(t) = s.active()
+            && let Ok(mut tx) = s.db.txs.checkout(&t)
+        {
+            tx.fail_active();
+        }
+        e
+    };
     // A statement the plan cache holds compiled is not parsed again here
     // (rmp #220).
     let cached =
         s.db.with_engine(|e| crate::query::exec::cached_activity(e, text))
             .ok()
             .flatten();
-    let (start, end) = match cached {
+    let (start, end, session) = match cached {
         Some(a) => a,
         None => {
-            let ast = match crate::query::parser::parse_program(text) {
-                Ok(a) => a,
-                Err(e) => {
-                    // A failed statement aborts its transaction (TS-20).
-                    if let Some(t) = s.active()
-                        && let Ok(mut tx) = s.db.txs.checkout(&t)
-                    {
-                        tx.fail_active();
-                    }
-                    return Err(e);
-                }
-            };
+            let ast = crate::query::parser::parse_program(text).map_err(fail)?;
+            let close = ast.session_close;
             match &ast.activity {
                 Some(Spanned(ProgramActivity::Transaction(t), _)) => {
-                    (t.start.is_some(), t.end.as_ref().map(|e| e.0))
+                    (t.start.is_some(), t.end.as_ref().map(|e| e.0), close)
                 }
-                _ => (false, None),
+                Some(Spanned(ProgramActivity::Session(_), _)) => (false, None, true),
+                None => (false, None, close),
             }
         }
     };
+    if remote.is_some() && (start || end.is_some() || session) {
+        return Err(fail(controls_remotely()));
+    }
+    let Remote {
+        read_only,
+        limits,
+        metadata,
+    } = remote.unwrap_or_default();
     // The busy flag keeps the session's other requests out, so what is read
     // here holds without the state's lock, which the application's code,
     // called when a transaction begins, must not run under.
@@ -652,8 +700,8 @@ pub(crate) fn open_request(
             let t = s.db.begin_tx(
                 &s.principal,
                 Isolation::Serializable,
-                &s.limits(),
-                Given(Parameters::new()),
+                &limits.unwrap_or_else(|| s.limits()),
+                Given(metadata),
                 status,
             )?;
             if start {
@@ -681,7 +729,7 @@ pub(crate) fn open_request(
         params,
         profiling,
         &ctx,
-        end == End::Auto,
+        (end == End::Auto, read_only),
     ) {
         Ok(c) => c,
         Err(e) if only_rolls_back && fails_as_aborted(&owned.tx, &e) => {
@@ -710,7 +758,7 @@ fn open_in(
     params: &Parameters,
     profiling: bool,
     ctx: &SessionCtx,
-    auto_commit: bool,
+    (auto_commit, read_only): (bool, bool),
 ) -> Result<Cursor, Error> {
     let mut guard = s.db.txs.checkout(t)?;
     let tx = &mut *guard;
@@ -729,8 +777,14 @@ fn open_in(
         exec::run(text, tx, ctx, params)?
     };
     // TS-23: every pair the plan can perform, asked before any effect.
-    let asked = cursor
-        .requests(tx)
+    let writes = cursor.is_catalog() || cursor.kind() != StatementKind::Read;
+    let allowed = if read_only && writes {
+        Err(writes_in_read_mode())
+    } else {
+        Ok(())
+    };
+    let asked = allowed
+        .and_then(|()| cursor.requests(tx))
         .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)));
     if let Err(e) = asked {
         tx.fail_active();
@@ -885,16 +939,17 @@ impl Session {
     ///
     /// As [`Session::execute`] and [`ContentStream::row`].
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
     )]
     pub(crate) fn execute_with_contents(
         &self,
         gql: &str,
         parameters: Parameters,
+        remote: Remote,
     ) -> impl Future<Output = Result<ContentStream, Error>> + Send {
         let parameters = Given(parameters);
-        async move { ContentStream::start(&self.inner, gql, parameters, None).await }
+        async move { ContentStream::start(&self.inner, gql, parameters, None, remote).await }
     }
 
     /// Runs the graph algorithm routine `name`, such as
@@ -1624,7 +1679,7 @@ impl Session {
                 let within = self.inner.active().is_some();
                 let status = busy.status.clone();
                 let stream =
-                    ResultStream::start_in(busy.clone(), &gql, parameters, false, None, None)
+                    ResultStream::start_in(busy.clone(), &gql, parameters, None, How::default())
                         .await?;
                 let end = ExportEnd {
                     t: stream.shared().1.clone(),
@@ -1754,6 +1809,78 @@ fn prop_tokens(e: &Engine, props: &[String]) -> Result<Vec<u64>, Error> {
         .collect()
 }
 
+/// What a Bolt `db` field names (FR-BOLT-007).
+#[cfg(feature = "bolt")]
+#[derive(Debug, Clone)]
+pub(crate) struct Place {
+    /// The current schema, if `db` names one.
+    schema: Option<u64>,
+    /// The current graph, if `db` names one.
+    graph: Option<u64>,
+    /// The path of the object, or of the home graph.
+    pub(crate) path: String,
+}
+
+/// What the Bolt server endpoint needs of its session (TS-22 Sessions).
+#[cfg(feature = "bolt")]
+impl Session {
+    /// A session of another principal, with the homes and limits of this one:
+    /// that of an impersonated transaction (FR-BOLT-012).
+    pub(crate) fn acting_as(&self, principal: String) -> Session {
+        let s = &self.inner;
+        let other = Session::new(s.db.clone(), principal, s.home_schema, s.home_graph);
+        other.set_limits(self.limits());
+        other
+    }
+
+    /// The object at the path `db`, or the home graph for `None`. `Ok(None)`
+    /// if `db` names neither a graph nor a schema.
+    ///
+    /// # Errors
+    ///
+    /// Those of a read of the catalog.
+    pub(crate) async fn place(&self, db: Option<&str>) -> Result<Option<Place>, Error> {
+        let busy = self.inner.acquire().await?;
+        let db = db.map(str::to_string);
+        self.request(busy, move |s, status| {
+            s.lookup(status, |e| {
+                let mut tx = e.begin(Isolation::Snapshot)?;
+                let Some(db) = db else {
+                    let path = tx.path(s.home_graph)?.unwrap_or_default().join("/");
+                    return Ok(Some(Place {
+                        schema: None,
+                        graph: None,
+                        path: format!("/{path}"),
+                    }));
+                };
+                let names: Vec<&str> = db.split('/').filter(|n| !n.is_empty()).collect();
+                let found = tx.resolve(&names)?;
+                let of = |kind| found.as_ref().filter(|o| o.kind == kind).map(|o| o.id);
+                let (schema, graph) = (of(Kind::Schema), of(Kind::Graph));
+                Ok((schema.or(graph).is_some()).then(|| Place {
+                    schema,
+                    graph,
+                    path: format!("/{}", names.join("/")),
+                }))
+            })
+        })
+        .await
+    }
+
+    /// Makes `place` current for the next transaction, and the homes what it
+    /// does not name.
+    pub(crate) fn go_to(&self, place: &Place) {
+        let mut st = self.inner.state();
+        st.current_schema = place.schema.unwrap_or(self.inner.home_schema);
+        st.current_graph = place.graph.unwrap_or(self.inner.home_graph);
+    }
+
+    /// Waits until the clean-up after a dropped stream has ended.
+    pub(crate) async fn settled(&self) {
+        drop(self.inner.acquire().await);
+    }
+}
+
 /// The session's active transaction, through the API (FR-GQL-005): GQL
 /// `COMMIT` and `ROLLBACK` in the session's text act on it too. Dropping
 /// the handle leaves the transaction active in its session.
@@ -1804,18 +1931,19 @@ impl Transaction {
     ///
     /// As [`Transaction::execute`] and [`ContentStream::row`].
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
     )]
     pub(crate) fn execute_with_contents(
         &self,
         gql: &str,
         parameters: Parameters,
+        remote: Remote,
     ) -> impl Future<Output = Result<ContentStream, Error>> + Send {
         let parameters = Given(parameters);
         async move {
             let (s, via) = (&self.session.inner, Some(&self.shared));
-            ContentStream::start(s, gql, parameters, via).await
+            ContentStream::start(s, gql, parameters, via, remote).await
         }
     }
 

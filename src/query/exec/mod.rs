@@ -1631,18 +1631,19 @@ fn prepare_cached(
     Ok(p)
 }
 
-/// The transaction start and end of `text` if the plan cache holds it
-/// compiled in any session: what the session reads before it chooses the
-/// statement's transaction, without parsing it again (rmp #220).
+/// The transaction start and end of `text`, and whether it closes the
+/// session, if the plan cache holds it compiled in any session: what the
+/// session reads before it chooses the statement's transaction, without
+/// parsing it again (rmp #220). A program of session commands has no plan,
+/// so the cache does not hold it.
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>)> {
-    engine
-        .core()
-        .plans
-        .any(text)
-        .map(|e| (e.compiled.control.start, e.compiled.control.end))
+) -> Option<(bool, Option<EndTransaction>, bool)> {
+    engine.core().plans.any(text).map(|e| {
+        let c = &e.compiled.control;
+        (c.start, c.end, c.close || !c.session.is_empty())
+    })
 }
 
 /// The heap bytes a compilation of `text` keeps ([`Prepared`]): what a

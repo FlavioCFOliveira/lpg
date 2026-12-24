@@ -20,10 +20,10 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::contents::{ContentBatch, Reader};
+use super::contents::{ContentBatch, Hold, Reader};
 use super::database::{DbInner, InUse, Kept, TxShared};
 use super::session::{
-    Busy, Opened, Owned, SessionInner, fails_as_aborted, open_request, stoppable,
+    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, open_request, stoppable,
 };
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
@@ -153,6 +153,17 @@ pub(super) enum Rows {
     Read(Box<ContentBatch>),
 }
 
+/// How a request is opened, besides its text and parameters.
+#[derive(Default)]
+pub(super) struct How {
+    /// PROFILE.
+    pub(super) profiling: bool,
+    /// Each pull also reads the contents of the elements in its rows.
+    pub(super) reader: Option<Box<Reader>>,
+    /// What the request of a remote client has.
+    pub(super) remote: Option<Remote>,
+}
+
 /// What a pull returns from its thread: the cursor, unless the statement
 /// has ended, the reader, its progress and its outcome.
 type Pulled = (
@@ -229,12 +240,23 @@ fn step(
         let before = counters::current();
         // The rows of the last batch whose contents are still to be read come
         // before the next one.
-        if let Some(rest) = reader.as_mut().and_then(|r| r.take_rest()) {
-            let read = reader.as_mut().expect("it had the rows");
-            let r = read.read(s, t, cursor.graphs(), &mut tx, rest);
+        if let Some(read) = reader.as_mut().filter(|r| r.has_rest()) {
+            let Some(rest) = read.take_rest(None) else {
+                continue;
+            };
+            let r = match read.peeked(rest) {
+                Ok(none) => Ok(none),
+                Err(rest) => read.read(s, t, cursor.graphs(), &mut tx, rest),
+            };
             return contents_step(s, t, end, tx, p, before, r);
         }
-        let r = cursor.next_batch(&mut tx);
+        let held = reader.as_ref().is_some_and(|r| r.hold == Hold::Ended);
+        let r = if held {
+            // It ended in an earlier step; a stop since then aborts it.
+            t.status.check().map(|()| None)
+        } else {
+            cursor.next_batch(&mut tx)
+        };
         #[cfg(test)]
         {
             p.max_running = p.max_running.max(cursor.max_running().unwrap_or(0));
@@ -267,15 +289,29 @@ fn step(
                     drop(tx);
                     return Err(stop(s, t, end, e));
                 }
-                let Some(read) = reader else {
+                let Some(read) = reader.as_mut() else {
                     return Ok(Step::Rows(Rows::Plain(b)));
                 };
+                let Some(rest) = read.take_rest(Some(b)) else {
+                    continue;
+                };
                 let before = counters::current();
-                let r = read.read(s, t, cursor.graphs(), &mut tx, (Arc::new(b), 0));
+                let r = match read.peeked(rest) {
+                    Ok(none) => Ok(none),
+                    Err(rest) => read.read(s, t, cursor.graphs(), &mut tx, rest),
+                };
                 return contents_step(s, t, end, tx, p, before, r);
             }
             Ok(None) => {
                 drop(tx);
+                if silent
+                    && end == End::Auto
+                    && !held
+                    && let Some(r) = reader.as_mut()
+                {
+                    r.hold = Hold::Ended;
+                    return Ok(Step::Rows(Rows::Read(Box::new(ContentBatch::empty()))));
+                }
                 let summary = Summary {
                     counters: {
                         let c = cursor.counters();
@@ -378,20 +414,27 @@ impl ResultStream {
         profiling: bool,
         via: Option<&Arc<TxShared>>,
     ) -> Result<ResultStream, Error> {
-        ResultStream::start_in(s.acquire().await?, gql, params, profiling, via, None).await
+        let how = How {
+            profiling,
+            ..How::default()
+        };
+        ResultStream::start_in(s.acquire().await?, gql, params, via, how).await
     }
 
     /// [`ResultStream::start`] for a request that has the session's busy
-    /// flag, of which the caller may keep a clone. With a `reader`, each pull
-    /// also reads the contents of the elements in its rows.
+    /// flag, of which the caller may keep a clone.
     pub(super) async fn start_in(
         busy: Busy,
         gql: &str,
         params: Given,
-        profiling: bool,
         via: Option<&Arc<TxShared>>,
-        reader: Option<Box<Reader>>,
+        how: How,
     ) -> Result<ResultStream, Error> {
+        let How {
+            profiling,
+            reader,
+            remote,
+        } = how;
         let s = &busy.session.clone();
         let span = tracing::info_span!(
             target: "lpg::query",
@@ -415,7 +458,7 @@ impl ResultStream {
             Lane::Request
         };
         let work = threads::blocking_on(lane, move || {
-            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref())?;
+            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)?;
             // Dropped unused, the statement and its transaction end before
             // the session is free.
             o.owned.busy = Some(busy);
@@ -466,7 +509,9 @@ impl ResultStream {
             stream.owned.busy = None;
             stream.succeeded(Summary::of_rollback(), None);
         } else if silent {
-            stream.next().await?;
+            // With a reader, the end of an auto-commit statement waits
+            // ([`Hold`]).
+            while stream.pull().await?.is_some() && stream.reader.is_none() {}
         }
         Ok(stream)
     }
@@ -667,8 +712,8 @@ impl ResultStream {
     /// a statement whose end committed nothing: one of an explicit transaction
     /// that goes on, or a `ROLLBACK`.
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
     )]
     pub(crate) fn commit_timestamp(&self) -> Option<u64> {
         self.committed

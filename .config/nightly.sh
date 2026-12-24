@@ -8,6 +8,8 @@
 #
 #     .config/nightly.sh [nextest options]
 #
+# Without options, the tests that the feature `bolt` adds then run too.
+#
 # The run has one root seed, LPG_TEST_SEED if set, otherwise drawn from
 # /dev/urandom; it is printed first and again at the end.
 set -u
@@ -19,5 +21,10 @@ export LPG_TEST_SEED LPG_TEST_NIGHTLY=1 LPG_TEST_MULTIPLIER=${LPG_TEST_MULTIPLIE
 echo "nightly: LPG_TEST_SEED=$LPG_TEST_SEED LPG_TEST_MULTIPLIER=$LPG_TEST_MULTIPLIER"
 cargo nextest run -p lpg --no-fail-fast "$@"
 rc=$?
+# With nextest options, a run with the feature `bolt` is one more call.
+if [[ $# -eq 0 ]]; then
+    # What the feature adds (TS-22), its suite included.
+    cargo nextest run -p lpg --no-fail-fast --features bolt -E "test(bolt)" || rc=$?
+fi
 echo "nightly: exit $rc, LPG_TEST_SEED=$LPG_TEST_SEED"
 exit $rc

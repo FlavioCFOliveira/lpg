@@ -609,8 +609,8 @@ impl Database {
     ///
     /// 08N09 after `close`.
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
     )]
     pub(crate) fn uuid(&self) -> Result<[u8; 16], Error> {
         self.inner.with_engine(|e| e.core().wal.database_uuid())
@@ -623,8 +623,8 @@ impl Database {
     ///
     /// 08N09 after `close`.
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
     )]
     pub(crate) fn last_commit(&self) -> Result<u64, Error> {
         self.inner.with_engine(|e| e.core().wal.published())

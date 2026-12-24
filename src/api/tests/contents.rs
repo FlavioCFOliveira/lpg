@@ -10,6 +10,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::*;
 use crate::api::contents::{ContentStream, Row};
+use crate::api::session::Remote;
 use crate::ops::bulk::export::{ContentsMap, Reading, read_contents};
 use crate::query::exec::Held;
 use crate::test_support::r#gen::values::mixed_property_value;
@@ -34,17 +35,22 @@ type Node = (BTreeSet<String>, BTreeMap<String, Value>);
 /// Type, source, target and properties.
 type Edge = (String, u64, u64, BTreeMap<String, Value>);
 
+fn by_name(props: &[(Arc<str>, Value)]) -> BTreeMap<String, Value> {
+    let own = |(k, v): &(Arc<str>, Value)| (k.to_string(), v.clone());
+    props.iter().map(own).collect()
+}
+
 fn node(row: &Row<'_>, id: u64) -> Option<Node> {
     let (labels, props) = row.node(id)?;
     Some((
-        labels.iter().cloned().collect(),
-        props.iter().cloned().collect(),
+        labels.iter().map(|l| l.to_string()).collect(),
+        by_name(props),
     ))
 }
 
 fn edge(row: &Row<'_>, id: u64) -> Option<Edge> {
     let (ty, src, dst, props) = row.edge(id)?;
-    Some((ty.clone(), *src, *dst, props.iter().cloned().collect()))
+    Some((ty.to_string(), *src, *dst, by_name(props)))
 }
 
 fn same(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> bool {
@@ -68,15 +74,6 @@ fn shows(row: &Row<'_>, was: &[Model; 2]) -> (usize, usize) {
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for v in row.values {
         crate::ops::bulk::export::elements(v, &mut nodes, &mut edges);
-        if let Value::Path(ids) = v {
-            for i in (1..ids.len()).step_by(2) {
-                let starts = was
-                    .iter()
-                    .find_map(|m| m.edges.get(&ids[i]))
-                    .is_some_and(|e| e.1 == ids[i - 1]);
-                assert_eq!(row.starts_at(ids[i], ids[i - 1]), starts);
-            }
-        }
     }
     let mut seen = (0, 0);
     let mut count = |present: bool| {
@@ -287,7 +284,7 @@ lpg_test! {
                 o.stream.drain().await.unwrap();
             }
             let q = format!("USE {name} {q}");
-            let stream = tx.execute_with_contents(&q, p).await
+            let stream = tx.execute_with_contents(&q, p, Remote::default()).await
                 .unwrap_or_else(|e| panic!("{q}: {e}"));
             open.push(Open { stream, was: now.clone(), left });
             for o in &mut open {
@@ -313,7 +310,7 @@ lpg_test! {
 /// The one row of `gql`, passed to `f`.
 async fn one<T>(s: &Session, gql: &str, p: Parameters, f: impl FnOnce(Row<'_>) -> T) -> T {
     let mut st = s
-        .execute_with_contents(gql, p)
+        .execute_with_contents(gql, p, Remote::default())
         .await
         .unwrap_or_else(|e| panic!("{gql}: {e}"));
     let r = f(st.row().await.unwrap().expect("a row"));
@@ -358,7 +355,8 @@ fn a_deleted_element_differs_from_an_empty_one() {
         ] {
             one(&s, q, p(), |r| {
                 let ids = ids(&r);
-                assert_eq!(r.starts_at(ids[1], ids[0]), forward, "{q}");
+                let start = r.edge(ids[1]).map(|e| e.1);
+                assert_eq!(start == Some(ids[0]), forward, "{q}");
                 assert!(r.node(ids[0]).is_some() && r.node(ids[2]).is_some());
             })
             .await;
@@ -366,7 +364,7 @@ fn a_deleted_element_differs_from_an_empty_one() {
         let q = "MATCH p = (a:P)-[e:R]->(b:P) SET b.k = 9 DELETE e RETURN p";
         one(&s, q, p(), |r| {
             let ids = ids(&r);
-            assert!(r.edge(ids[1]).is_none() && !r.starts_at(ids[1], ids[0]));
+            assert!(r.edge(ids[1]).is_none());
             assert_eq!(node(&r, ids[2]).unwrap().1["k"], Value::Int(9));
         })
         .await;
@@ -405,7 +403,11 @@ fn contents_need_traverse_and_read() {
         auth.clear();
         let x = Value::List(hidden.clone().into());
         let mut st = s
-            .execute_with_contents("MATCH (n:P) RETURN n, $x AS x", param("x", x.clone()))
+            .execute_with_contents(
+                "MATCH (n:P) RETURN n, $x AS x",
+                param("x", x.clone()),
+                Remote::default(),
+            )
             .await
             .unwrap();
         let opened = auth.requests().len();
@@ -445,7 +447,7 @@ fn contents_need_traverse_and_read() {
                 let q = "INSERT (:Undone) RETURN $x AS x";
                 // Auto-commit.
                 let mut st = s
-                    .execute_with_contents(q, param("x", v.clone()))
+                    .execute_with_contents(q, param("x", v.clone()), Remote::default())
                     .await
                     .unwrap();
                 assert_eq!(st.row().await.unwrap_err().code(), "42NFF");
@@ -455,7 +457,7 @@ fn contents_need_traverse_and_read() {
                 for drains in [false, true] {
                     let tx = begin(&s, Limits::default()).await;
                     let mut st = tx
-                        .execute_with_contents(q, param("x", v.clone()))
+                        .execute_with_contents(q, param("x", v.clone()), Remote::default())
                         .await
                         .unwrap();
                     let e = if drains {
@@ -482,7 +484,7 @@ fn contents_need_traverse_and_read() {
         let s = session(&db, "r2").await;
         assert_eq!(rows(&s, "INSERT (n) RETURN n").await.len(), 1);
         let mut st = s
-            .execute_with_contents("INSERT (n) RETURN n", Parameters::new())
+            .execute_with_contents("INSERT (n) RETURN n", Parameters::new(), Remote::default())
             .await
             .unwrap();
         assert_eq!(st.row().await.unwrap_err().code(), "42NFF");
@@ -526,7 +528,7 @@ fn a_stop_between_batches_ends_the_result() {
                 .await
                 .unwrap();
             let mut st = tx
-                .execute_with_contents(BIG, Parameters::new())
+                .execute_with_contents(BIG, Parameters::new(), Remote::default())
                 .await
                 .unwrap();
             assert!(st.row().await.unwrap().is_some());
@@ -560,7 +562,7 @@ fn a_stop_between_batches_ends_the_result() {
             .await
             .unwrap();
         let mut st = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         {
@@ -605,7 +607,7 @@ fn kept_results_are_charged_to_the_transaction() {
 
         let tx = begin(&s, limited(Some(1 << 20))).await;
         let mut st = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         acc.reset_guarded_peak();
@@ -621,7 +623,7 @@ fn kept_results_are_charged_to_the_transaction() {
         assert!(peak <= 1 << 20, "{peak}");
         // Kept, they do not fit.
         let mut st = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         assert!(st.row().await.unwrap().is_some());
@@ -636,7 +638,7 @@ fn kept_results_are_charged_to_the_transaction() {
         // They fit, and a statement that needs the rest of the limit fails.
         let tx = begin(&s, limited(Some(9 << 20))).await;
         let mut st = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         for _ in 0..100 {
@@ -649,7 +651,7 @@ fn kept_results_are_charged_to_the_transaction() {
         let all = acc.guarded() - idle;
         assert!(all >= 200 * len as u64, "{all}");
         let mut second = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         assert_eq!(second.drain().await.unwrap_err().code(), "51N73");
@@ -667,7 +669,7 @@ fn kept_results_are_charged_to_the_transaction() {
         big(&s, 1_200, len).await;
         let tx = begin(&s, limited(None)).await;
         let mut st = tx
-            .execute_with_contents(BIG, Parameters::new())
+            .execute_with_contents(BIG, Parameters::new(), Remote::default())
             .await
             .unwrap();
         assert_eq!(st.drain().await.unwrap_err().code(), "51N72");
@@ -761,7 +763,10 @@ fn a_commit_gives_its_timestamp_or_its_snapshot() {
             assert_eq!(st.commit_timestamp(), None);
             while st.next().await.unwrap().is_some() {}
             assert_eq!(st.commit_timestamp(), Some(last));
-            let mut st = s.execute_with_contents("RETURN 1 AS x", p()).await.unwrap();
+            let mut st = s
+                .execute_with_contents("RETURN 1 AS x", p(), Remote::default())
+                .await
+                .unwrap();
             assert_eq!(st.columns(), ["x"]);
             while st.row().await.unwrap().is_some() {
                 assert_eq!(st.commit_timestamp(), None);
@@ -840,11 +845,11 @@ lpg_test! {
                     };
                     let ts = if rng.random() {
                         let tx = s.begin(TransactionOptions::default()).await.unwrap();
-                        tx.execute_with_contents(q, Parameters::new()).await.unwrap()
+                        tx.execute_with_contents(q, Parameters::new(), Remote::default()).await.unwrap()
                             .drain().await.unwrap();
                         tx.commit_at().await.unwrap()
                     } else {
-                        let mut st = s.execute_with_contents(q, Parameters::new()).await.unwrap();
+                        let mut st = s.execute_with_contents(q, Parameters::new(), Remote::default()).await.unwrap();
                         st.drain().await.unwrap();
                         st.commit_timestamp().unwrap()
                     };

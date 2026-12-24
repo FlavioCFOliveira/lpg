@@ -1,27 +1,34 @@
 //! The Bolt protocol (TS-22), compiled only with the Cargo feature `bolt`.
 //!
-//! This is the wire layer that the server and the client endpoints share:
+//! [`Server`] is the server endpoint: it serves a [`Database`](crate::Database)
+//! over connections that the application accepts.
 //!
-//! - [`handshake`]: the magic bytes, the version proposals and the
-//!   manifest, for both roles, and [`Version`];
-//! - [`framing`]: messages to and from chunks;
-//! - [`packstream`]: the PackStream markers, read and written;
-//! - [`value`]: [`Value`](crate::Value) to PackStream structures and back,
-//!   and [`value::Data`], which also holds what only a server sends.
+//! # Implementation
 //!
-//! Nothing here touches a socket or a runtime: every part takes a byte
+//! The wire layer, which the server and the client endpoints share:
+//!
+//! - `handshake`: the magic bytes, the version proposals and the
+//!   manifest, for both roles, and `Version`;
+//! - `framing`: messages to and from chunks;
+//! - `packstream`: the PackStream markers, read and written;
+//! - `value`: [`Value`](crate::Value) to PackStream structures and back,
+//!   and `value::Data`, which also holds what only a server sends.
+//!
+//! Nothing in it touches a socket or a runtime: every part takes a byte
 //! slice and appends to a buffer of the caller. Bytes from a peer are
 //! hostile: a length is compared with the bytes that are left before
-//! anything is allocated, and [`packstream::Limits`] bounds the rest.
+//! anything is allocated, and `packstream::Limits` bounds the rest.
 
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the endpoints (rmp #512, #513)")
+    allow(dead_code, reason = "the client endpoint uses the rest (rmp #513)")
 )]
 
 pub(crate) mod framing;
 pub(crate) mod handshake;
+mod message;
 pub(crate) mod packstream;
+mod server;
 pub(crate) mod tag;
 pub(crate) mod value;
 
@@ -29,6 +36,7 @@ pub(crate) mod value;
 mod tests;
 
 pub(crate) use handshake::Version;
+pub use server::{Server, Settings};
 
 use crate::error::Error;
 use crate::gqlstatus::codes;
