@@ -1,0 +1,83 @@
+{
+ "connect.bolt": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "protocol": [
+   5,
+   8
+  ]
+ },
+ "connect.neo4j": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "database": "neo4j",
+  "protocol": [
+   5,
+   8
+  ],
+  "read": 1,
+  "write": 1
+ },
+ "value.param.uuid": {
+  "error": {
+   "class": "Neo4jError ProtocolError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float32": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float64": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int16": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int32": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int64": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int8": {
+  "error": {
+   "class": "Neo4jError",
+   "from": "driver"
+  }
+ },
+ "value.uuid_literal": [
+  [
+   {
+    "map": {
+     "originalType": "UUID",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ],
+ "value.vector_literal": [
+  [
+   {
+    "map": {
+     "originalType": "VECTOR(3, INTEGER8)",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ]
+}

@@ -203,8 +203,9 @@ for v in VERSIONS:
             with s.ready(*v) as w:
                 out[name] = w.call(*message)
         for key in ("vector_literal", "uuid_literal"):
-            text = s.queries[key].get(s.a.dialect)
-            if text is None:
+            try:
+                text = s.q(key)
+            except NotInDialect:
                 out[key] = "not in the dialect"
                 continue
             with s.ready(*v) as w:

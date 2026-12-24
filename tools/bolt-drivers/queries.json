@@ -42,7 +42,7 @@
     "cartesian": {"text": "MATCH (a:N), (b:N) RETURN count(*) AS c"},
     "schema_change": {"cypher": "CREATE INDEX lpg_index FOR (n:N) ON (n.z)", "memgraph": "CREATE INDEX ON :N(z)", "gql": null, "why": "GQL has no index statement; lpg manages indexes through the Rust API."},
     "schema_undo": {"cypher": "DROP INDEX lpg_index IF EXISTS", "memgraph": "DROP INDEX ON :N(z)", "gql": "", "why": "As schema_change."},
-    "transactions_metadata": {"cypher": "SHOW TRANSACTIONS YIELD metaData, currentQuery WHERE currentQuery CONTAINS 'metaData' RETURN metaData", "gql": "CALL show_transactions() YIELD metaData, currentQuery FILTER currentQuery LIKE '%metaData%' RETURN metaData", "memgraph": null, "why": "Listing the transactions is no part of GQL: Neo4j has SHOW TRANSACTIONS, lpg the procedure show_transactions (FR-OBS-003). Memgraph's SHOW TRANSACTIONS cannot be filtered or projected."},
+    "transactions_metadata": {"cypher": "SHOW TRANSACTIONS YIELD metaData, currentQuery WHERE currentQuery CONTAINS 'metaData' RETURN metaData", "gql": "CALL show_transactions() YIELD metaData, currentQuery FILTER LEFT(currentQuery, 4) = 'CALL' RETURN metaData", "memgraph": null, "why": "Listing the transactions is no part of GQL: Neo4j has SHOW TRANSACTIONS, lpg the procedure show_transactions (FR-OBS-003). Memgraph's SHOW TRANSACTIONS cannot be filtered or projected."},
     "gql_start_transaction": {"text": "START TRANSACTION"},
     "gql_commit": {"text": "COMMIT"},
     "gql_rollback": {"text": "ROLLBACK"},

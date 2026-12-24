@@ -97,8 +97,8 @@ def differences(expected, got):
 
 class Rules:
     """A file of allowed differences: for the scenarios, suites and paths that
-    match (shell patterns), and, with `got`, only when the server under test
-    gives that value there. A rule with `expect` allows nothing: it replaces
+    match (shell patterns), and, with `got` or `like`, only when the server
+    under test gives that value, or a text of that pattern, there. A rule with `expect` allows nothing: it replaces
     the record, so the server must give that value, and Neo4j's fails; see
     is_error for the value "<error>". "<database>" is the database's name."""
 
@@ -129,7 +129,8 @@ class Rules:
         for r in self.rules:
             if ("paths" in r and self.applies(r, suite, scenario)
                     and any(fnmatchcase(path, p) for p in r["paths"])
-                    and ("got" not in r or same_leaf(r["got"], got))):
+                    and ("got" not in r or same_leaf(r["got"], got))
+                    and ("like" not in r or fnmatchcase(str(got), r["like"]))):
                 self.used[r["id"]] += 1
                 return True
         return False

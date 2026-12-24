@@ -26,6 +26,10 @@ One list of scenarios runs on a Bolt server through the official Neo4j drivers f
 
 `LPG_BOLT_DATABASE` (default `/public/lpg`) is the database named in `db`, and `LPG_BOLT_DIALECT` (default `gql`) chooses the texts in `queries.json`.
 
+### Limits of the drivers with lpg
+
+- Java: `Driver.verifyAuthentication` gives an error (DatabaseNotFound) even with the right credentials, because the driver runs the Cypher statement `SHOW DEFAULT DATABASE` on the database `system`, and lpg accepts GQL only. To check credentials, call `verifyConnectivity()` on a driver that has them, or run a statement in a session that has them.
+
 ## Files
 
 | File | Content |
@@ -52,5 +56,5 @@ One list of scenarios runs on a Bolt server through the official Neo4j drivers f
 ## Change
 
 - New scenario: add it to `scenarios.json` and to every suite, then record both servers. If a driver cannot do it, give the reason under `not_possible`, with the name of its suite.
-- New difference of lpg: add a rule to `allowed-gql.json` only when a requirement decides it. Prefer `expect`, which checks lpg's own value, to `paths`, which only allows the difference.
+- New difference of lpg: add a rule to `allowed-gql.json` only when a requirement decides it. Prefer `expect`, which checks lpg's own value, to `paths`, which only allows the difference. In `suites`, write `java` and `java@*`: the pattern `java*` also matches `javascript`.
 - New Neo4j or driver version: change the image in the runner, or the pinned versions (for Java the SHA-256 of the jar, for .NET and JavaScript the lock file that their tools write), record again, and read the diff of `records/`.

@@ -1,0 +1,41 @@
+{
+ "connect.bolt": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "protocol": [
+   6,
+   0
+  ]
+ },
+ "connect.neo4j": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "database": "neo4j",
+  "protocol": [
+   6,
+   0
+  ],
+  "read": 1,
+  "write": 1
+ },
+ "value.param.uuid": {
+  "error": {
+   "class": "Neo4jError ProtocolError",
+   "from": "driver"
+  }
+ },
+ "value.uuid_literal": [
+  [
+   {
+    "unsupported": {
+     "message": null,
+     "minimum": [
+      6,
+      1
+     ],
+     "name": "UUID"
+    }
+   }
+  ]
+ ]
+}
