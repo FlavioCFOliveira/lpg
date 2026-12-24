@@ -265,10 +265,15 @@ impl Run {
             if !prefixes.iter().any(|p| category.starts_with(p)) {
                 continue;
             }
+            let started = Instant::now();
             for ids in persons.chunks(PERSONS) {
                 self.write(s, gql, list("personIds", ids))
                     .await
                     .unwrap_or_else(|e| panic!("{category}: {e}"));
+            }
+            // A slow statement is located by this line; nothing checks it.
+            if started.elapsed().as_secs() >= 10 {
+                eprintln!("NOTE: ldbc-bi: {category}: {:?}", started.elapsed());
             }
         }
     }

@@ -19,7 +19,9 @@ row is an ISO 8601 text in UTC. src/suites/ldbc_bi/ reads the file.
 --params  the directory that holds bi-1.csv, bi-2a.csv, ...
 --fixture a file of the form of fixture.txt, instead of --data and --params
 --rows    rows of each parameter file to run (default 10; a run of the
-          reference uses 30)
+          reference uses 30). When none of them has a result, the rows after
+          them run too, and the first three with a result are written: at SF1
+          the first row of bi-16a.csv with a result is row 30
 --batch   the batch applied between the two phases (default 2012-11-29, the
           one the reference validates)
 --work    the parent of the database directory (default: the directory of
@@ -333,19 +335,25 @@ def queries(db, phase, params, limit, out):
         with path.open(newline="") as f:
             table = csv.reader(f, delimiter="|")
             header = [h.split(":", 1) for h in next(table)]
-            rows = [r for _, r in zip(range(limit), table)]
-        started, empty = time.monotonic(), 0
+            rows = list(table)
+        started, count, empty = time.monotonic(), 0, 0
         for i, row in enumerate(rows):
+            # The rows after the limit only look for results.
+            if i >= limit and count - empty >= (3 if empty >= limit else 1):
+                break
             values = {name: typed(v, kind) for (name, kind), v in zip(header, row, strict=True)}
             try:
                 columns, result = db.run(statement, values)
             except RuntimeError as e:
                 raise SystemExit(f"BI{variant} row {i} {row}: {e}") from None
+            if i >= limit and not result:
+                continue
+            count += 1
             empty += not result
             line = {"phase": phase, "variant": variant, "row": i, "params": row,
                     "columns": columns, "rows": result}
             out.write(json.dumps(line, ensure_ascii=False) + "\n")
-        note(f"{phase} BI{variant}: {len(rows)} results, {empty} empty, "
+        note(f"{phase} BI{variant}: {count} results, {empty} empty, "
              f"{time.monotonic() - started:.1f} s")
 
 

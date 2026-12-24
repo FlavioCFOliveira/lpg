@@ -925,7 +925,14 @@ impl Planner<'_> {
     /// every property of an ONLINE range index with a distinct-key count
     /// takes the index's group size as the base instead of its default
     /// selectivity, as the seek of [`Planner::access`] does (rmp #143).
-    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr]) -> f64 {
+    ///
+    /// A slot in `bound` has one value per input row, so a predicate may
+    /// read it as it reads a parameter: `{id: x}` with `x` from a `FOR` or
+    /// an earlier `MATCH` is a seek, as `access` plans it (rmp #527).
+    /// PostgreSQL sizes such a scan with the join clauses its outer rows
+    /// give a value (`get_baserel_parampathinfo`, R-PG @ `0fd30e2`
+    /// `src/backend/optimizer/util/relnode.c`).
+    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr], bound: &BTreeSet<Slot>) -> f64 {
         let labels = required_labels(preds, slot);
         if labels.iter().any(Option::is_none) {
             return 0.0;
@@ -936,13 +943,13 @@ impl Planner<'_> {
             .map(|&l| self.est.nodes(g, l))
             .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
             .unwrap_or_else(|| self.est.all_nodes(g));
-        // Comparisons of the node's properties with values that read no
-        // slot: the equalities an index seek could take.
+        // Comparisons of the node's properties with values known before the
+        // node: the equalities an index seek could take.
         visited(2 * preds.len());
         let cmps: Vec<(u64, CmpOp, &Expr)> = preds
             .iter()
             .filter_map(|p| prop_cmp(p, slot))
-            .filter(|(_, _, e)| e.slots().is_empty() && !e.has_subquery())
+            .filter(|(_, _, e)| Self::independent(e, bound))
             .collect();
         let mut keyed: Vec<u64> = Vec::new();
         if let Some((rows, props)) = self.indexed_group(g, &labels, &cmps) {
@@ -955,13 +962,12 @@ impl Planner<'_> {
             }
             if let Some((k, CmpOp::Eq, e)) = prop_cmp(p, slot)
                 && keyed.contains(&k)
-                && e.slots().is_empty()
-                && !e.has_subquery()
+                && Self::independent(e, bound)
             {
                 // Counted by the group size.
                 continue;
             }
-            if p.slots() == [slot] {
+            if p.slots().iter().all(|s| *s == slot || bound.contains(s)) {
                 n *= match p {
                     Expr::Cmp(CmpOp::Eq, ..) => EQ_SELECTIVITY,
                     _ => OTHER_SELECTIVITY,
@@ -1071,7 +1077,10 @@ impl Planner<'_> {
                         if bound.contains(&p.nodes[v].slot) {
                             1.0
                         } else {
-                            self.node_estimate(g, p.nodes[v].slot, preds.of(p.nodes[v].slot))
+                            {
+                                let slot = p.nodes[v].slot;
+                                self.node_estimate(g, slot, preds.of(slot), bound)
+                            }
                         }
                     })
                     .collect(),

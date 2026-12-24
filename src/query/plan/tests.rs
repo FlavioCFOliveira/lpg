@@ -558,6 +558,75 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #527: an indexed equality with a slot bound before the pattern (a
+    /// `FOR` item, a value of an earlier `MATCH`) starts the pattern with the
+    /// seek, as one with a parameter does: in a cycle of `KNOWS` and
+    /// `STUDY_AT` through `University`, the label with the fewest nodes, the
+    /// entries read do not grow with the graph, and the rows equal those of
+    /// one statement per person.
+    fn an_indexed_equality_with_a_bound_value_starts_the_pattern(ctx) {
+        let mut rng = ctx.stream("rng");
+        let (_d, e) = db();
+        let persons = rng.random_range(300..400_usize);
+        let universities = persons / 10;
+        let person = e.token(TokenKind::Label, "Person").unwrap();
+        let university = e.token(TokenKind::Label, "University").unwrap();
+        let id = e.token(TokenKind::PropertyKey, "id").unwrap();
+        let knows = e.token(TokenKind::EdgeType, "KNOWS").unwrap();
+        let study = e.token(TokenKind::EdgeType, "STUDY_AT").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let us: Vec<u64> = (0..universities)
+            .map(|_| tx.create_node(&g, &[university], &[]).unwrap())
+            .collect();
+        let ps: Vec<u64> = (0..persons)
+            .map(|i| tx.create_node(&g, &[person], &[(id, Value::Int(i as i64))]).unwrap())
+            .collect();
+        for (i, &p) in ps.iter().enumerate() {
+            // Persons i and i + 1 of each pair share a university.
+            tx.create_edge(&g, p, us[i / 2 % universities], study, &[]).unwrap();
+            for d in [1, 2 + rng.random_range(0..5_usize)] {
+                tx.create_edge(&g, p, ps[(i + d) % persons], knows, &[]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        index(&e, SchemaKind::Range, "Person", &["id"]);
+        let cycle = "(a)-[:KNOWS]-(b:Person), (a)-[:STUDY_AT]->(:University)<-[:STUDY_AT]-(b) \
+                     RETURN a.id AS x, b.id AS y";
+        let ids: Vec<i64> = (0..4).map(|_| rng.random_range(0..persons) as i64).collect();
+        let run = |q: &str, name: &str, v: Value| {
+            let mut params = Params::new();
+            params.insert(name.into(), v);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = crate::query::exec::profile(q, &mut tx, &session(), &params).unwrap();
+            let got = crate::query::exec::collect(&mut c, &mut tx).unwrap();
+            tx.commit().unwrap();
+            (got, c.profile().unwrap())
+        };
+        let one = format!("MATCH (a:Person {{id: $id}}), {cycle}");
+        let mut want = Vec::new();
+        for &i in &ids {
+            want.extend(run(&one, "id", Value::Int(i)).0);
+        }
+        assert!(!want.is_empty(), "each person knows one of the same university");
+        let list = Value::List(ids.iter().map(|&i| Value::Int(i)).collect::<Vec<_>>().into());
+        for q in [
+            format!("FOR x IN $ids MATCH (a:Person {{id: x}}), {cycle}"),
+            format!("FOR x IN $ids MATCH (a:Person) WHERE x = a.id MATCH {cycle}"),
+            format!("FOR x IN $ids MATCH (c:Person {{id: x}}) MATCH (a:Person {{id: c.id}}), {cycle}"),
+        ] {
+            let (got, d) = run(&q, "ids", list.clone());
+            assert_eq!(sorted(got), sorted(want.clone()), "{q}");
+            assert!(has(&d, "NodeIndexSeek"), "{q}: {d:#?}");
+            assert!(!has(&d, "NodeByLabelScan"), "{q}: {d:#?}");
+            let entries: u64 = nodes(&d).iter().map(|n| n.profile.unwrap().entries_read).sum();
+            // A plan from `University` reads every person for each item.
+            assert!(entries < (persons * ids.len()) as u64, "{q}: {entries} entries: {d:#?}");
+        }
+    }
+}
+
 /// rmp #171: planning a `MATCH` of p node patterns, each with a label and
 /// a key equality, examines a number of predicates linear in p: four times
 /// the patterns cost about four times the visits (a scan of every
