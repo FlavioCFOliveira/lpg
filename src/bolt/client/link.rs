@@ -88,13 +88,6 @@ pub(super) struct Link<C> {
     pub(super) broken: bool,
 }
 
-/// Frees a message that was decoded, so that a large one is not held.
-fn release(d: &mut Dechunker) {
-    // `Dechunker::release` once the fixes of the wire layer are merged (rmp
-    // #511, finding F3); until then the next message frees this one.
-    let _ = d;
-}
-
 impl<C: AsyncRead + AsyncWrite + Unpin> Link<C> {
     /// The handshake. With `only`, no other version is proposed.
     pub(super) async fn open(
@@ -240,14 +233,14 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Link<C> {
         let bytes = self.dechunker.message();
         if bytes.len() < LARGE {
             let read = f(Reader::new(bytes, version, limits));
-            release(&mut self.dechunker);
+            self.dechunker.release();
             return read;
         }
         let mut whole = std::mem::replace(&mut self.dechunker, Dechunker::new(0));
         let read;
         (self.dechunker, read) = message::offload(move || {
             let read = f(Reader::new(whole.message(), version, limits));
-            release(&mut whole);
+            whole.release();
             (whole, read)
         })
         .await;
@@ -259,7 +252,6 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Link<C> {
     async fn reply(&mut self) -> Result<Reply, ClientError> {
         debug_assert!(self.unanswered > 0, "nothing was asked");
         loop {
-            // A call without input only frees the last message.
             let input = &self.input[self.from..self.to];
             match self.dechunker.advance(input) {
                 Ok((n, whole)) => {

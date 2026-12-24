@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 
 use super::{ClientError, Failure};
 use crate::api::Parameters;
-use crate::bolt::packstream::{self as ps, Item, Reader};
+use crate::bolt::packstream::{self as ps, Item, Limits, Reader};
 use crate::bolt::value::{self, Data};
 use crate::bolt::{Version, WireError, tag};
 use crate::query::exec::refused;
@@ -51,8 +51,8 @@ pub(super) async fn offload<T: Send + 'static>(f: impl FnOnce() -> T + Send + 's
 }
 
 fn encode(out: &mut Vec<u8>, v: &Value, version: Version) -> Result<(), ClientError> {
-    // The size of `v` was checked by the caller.
-    value::encode(out, v, version, None).map_err(|e| ClientError::Request(e.into()))
+    let left = Limits::AUTHENTICATED.message.saturating_sub(out.len());
+    value::encode(out, v, version, None, left).map_err(|e| ClientError::Request(e.into()))
 }
 
 /// The message `tag` with one dictionary.

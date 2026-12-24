@@ -46,7 +46,7 @@ fn message(tag: u8, fields: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
     ps::structure(&mut out, tag, fields.len() as u8);
     for f in fields {
-        value::encode(&mut out, f, Version::new(6, 1), None).expect("sent");
+        value::encode(&mut out, f, Version::new(6, 1), None, usize::MAX).expect("sent");
     }
     out
 }
@@ -450,7 +450,7 @@ lpg_test! {
                 .collect();
             let sendable = params
                 .values()
-                .all(|v| value::encode(&mut Vec::new(), v, version, None).is_ok());
+                .all(|v| value::encode(&mut Vec::new(), v, version, None, usize::MAX).is_ok());
             let batch = ctx.next_in(1..5u32);
             let (io, peer, rng) = pair(ctx);
             let messages: Vec<Vec<u8>> = records.iter().map(|(_, b)| b.clone()).collect();
@@ -753,6 +753,24 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// The empty chunks that a server sends while a request runs mean
+    /// nothing, wherever they are between messages.
+    async fn empty_chunks_are_ignored(ctx) {
+        for version in Version::SUPPORTED {
+            let session = session(version, ctx.rng());
+            let mut bytes = session[0].clone();
+            for m in &session[1..] {
+                bytes.extend([0, 0].repeat(ctx.next_in(1..5)));
+                crate::bolt::framing::frame(m, &mut bytes);
+            }
+            bytes.extend([0, 0]);
+            let (io, peer) = duplex(ctx.next_in(1..200usize));
+            both(use_all(io), replay(peer, bytes)).await.0.expect("ignored");
+        }
+    }
+}
+
 // ---- What is dropped ----
 
 lpg_test! {
@@ -970,13 +988,18 @@ async fn use_all(io: DuplexStream) -> Result<(), ClientError> {
     c.close().await
 }
 
-/// A server that sends `bytes`, whatever it receives, and closes.
-async fn replay(mut io: DuplexStream, bytes: Vec<u8>) {
+/// A server that sends `bytes`, whatever it receives, and closes. It reads
+/// meanwhile, as a server does.
+async fn replay(io: DuplexStream, bytes: Vec<u8>) {
+    let (mut read, mut write) = tokio::io::split(io);
+    let reader = tokio::spawn(async move {
+        let mut sink = Vec::new();
+        let _ = read.read_to_end(&mut sink).await;
+    });
     // The client may close first.
-    let _ = io.write_all(&bytes).await;
-    let _ = io.shutdown().await;
-    let mut sink = Vec::new();
-    let _ = io.read_to_end(&mut sink).await;
+    let _ = write.write_all(&bytes).await;
+    let _ = write.shutdown().await;
+    reader.await.expect("read");
 }
 
 fn joined(rng: &mut ChaCha8Rng, session: &[Vec<u8>]) -> Vec<u8> {
