@@ -112,19 +112,34 @@ fn int(n: u64) -> Value {
 // ---------------------------------------------------------------------
 // Layout workloads.
 
-const NODES: u64 = 200;
+pub(crate) const NODES: u64 = 200;
 const EDGES: u64 = 1_000;
 const SEED: u64 = 20_261_011;
 const ZIPF_ALPHA: f64 = 0.8;
 
 /// The generator's edges `(src, dst, type)`.
-fn layout_edges() -> Vec<(u64, u64, u32)> {
+pub(crate) fn layout_edges() -> Vec<(u64, u64, u32)> {
     let mut s = Sampler::new(NODES, ZIPF_ALPHA, SEED);
     (0..EDGES).map(|_| s.edge(4)).collect()
 }
 
+/// The out-degree of every node, the hub (highest out-degree, lowest id on
+/// ties) and a node of out-degree 1, as M-LAYOUT's degree-weighted and
+/// uniform starts; `None` when no node has out-degree 1.
+pub(crate) fn layout_starts(edges: &[(u64, u64, u32)]) -> Option<(Vec<u64>, u64, u64)> {
+    let mut degree = vec![0u64; usize::try_from(NODES).unwrap_or(0)];
+    for e in edges {
+        degree[usize::try_from(e.0).unwrap_or(0)] += 1;
+    }
+    let hub = (0..NODES)
+        .max_by_key(|n| (degree[*n as usize], std::cmp::Reverse(*n)))
+        .unwrap_or(0);
+    let low = (0..NODES).find(|n| degree[*n as usize] == 1)?;
+    Some((degree, hub, low))
+}
+
 /// End nodes of the trails of `len` edges from `start` (no edge twice).
-fn trail_ends(edges: &[(u64, u64, u32)], start: u64, len: usize) -> BTreeSet<u64> {
+pub(crate) fn trail_ends(edges: &[(u64, u64, u32)], start: u64, len: usize) -> BTreeSet<u64> {
     fn walk(
         edges: &[(u64, u64, u32)],
         at: u64,
@@ -162,11 +177,12 @@ fn layout_insert(edges: &[(u64, u64, u32)]) -> String {
     format!("INSERT {}", items.join(", "))
 }
 
-const L1: &str = "MATCH (a:N {id: $s})-[]->(b) RETURN COUNT(*) AS c";
-const L2: &str = "MATCH (a:N {id: $s})-[:T2]->(b) RETURN COUNT(*) AS c";
-const L3: &str = "MATCH (a:N {id: $s})-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
-const L4: &str = "MATCH (a:N {id: $s})-[]->()-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
-const L5: &str = "MATCH (a:N {id: $s}), (b:N {id: $t}) INSERT (a)-[:T0]->(b)";
+pub(crate) const L1: &str = "MATCH (a:N {id: $s})-[]->(b) RETURN COUNT(*) AS c";
+pub(crate) const L2: &str = "MATCH (a:N {id: $s})-[:T2]->(b) RETURN COUNT(*) AS c";
+pub(crate) const L3: &str = "MATCH (a:N {id: $s})-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
+pub(crate) const L4: &str =
+    "MATCH (a:N {id: $s})-[]->()-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
+pub(crate) const L5: &str = "MATCH (a:N {id: $s}), (b:N {id: $t}) INSERT (a)-[:T0]->(b)";
 
 // ---------------------------------------------------------------------
 // LDBC SNB Interactive short reads.
@@ -639,18 +655,8 @@ impl Bench for QueryBench {
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let (db, sess) = open(cx)?;
         let edges = layout_edges();
-        let mut degree = vec![0u64; usize::try_from(NODES).unwrap_or(0)];
-        for e in &edges {
-            degree[usize::try_from(e.0).unwrap_or(0)] += 1;
-        }
-        // The hub (highest out-degree, lowest id on ties) and a node of
-        // out-degree 1, as M-LAYOUT's degree-weighted and uniform starts.
-        let hub = (0..NODES)
-            .max_by_key(|n| (degree[*n as usize], std::cmp::Reverse(*n)))
-            .unwrap_or(0);
-        let low = (0..NODES)
-            .find(|n| degree[*n as usize] == 1)
-            .ok_or_else(|| wrong("no node of out-degree 1"))?;
+        let (degree, hub, low) =
+            layout_starts(&edges).ok_or_else(|| wrong("no node of out-degree 1"))?;
         let check = cx.run.block_on(async {
             match self.kind {
                 Kind::Layout | Kind::LayoutInsert => {

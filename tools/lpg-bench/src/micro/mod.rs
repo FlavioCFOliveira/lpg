@@ -69,7 +69,7 @@ mod codec;
 mod gql;
 mod ops;
 mod pool;
-mod queries;
+pub(crate) mod queries;
 mod wal;
 
 use std::collections::BTreeMap;

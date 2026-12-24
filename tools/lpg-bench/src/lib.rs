@@ -39,6 +39,7 @@ pub mod config;
 pub mod control;
 pub mod digest;
 pub mod env;
+pub mod external;
 pub(crate) mod exec;
 pub mod ext;
 pub mod feeds;
