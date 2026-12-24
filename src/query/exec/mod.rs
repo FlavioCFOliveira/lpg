@@ -34,7 +34,9 @@
 //!   input (as Neo4j's `Eager`).
 //! * **Failure.** Any error of a statement aborts its transaction: its
 //!   writes are discarded and later statements fail with 25N05, as a Bolt
-//!   failure ends an explicit Neo4j transaction.
+//!   failure ends an explicit Neo4j transaction. The error of a row comes
+//!   after the rows before it, and only if a consumer asks for more
+//!   ([`deferred`], rmp #523).
 //! * **PROFILE** ([`profile`]): each operator wrapped in a decorator that
 //!   measures it; a normal plan holds no decorator.
 //!
@@ -49,6 +51,7 @@ pub(crate) mod asserting;
 #[cfg(test)]
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
+pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;
 #[cfg(test)]
@@ -64,6 +67,8 @@ mod path;
 #[cfg(test)]
 mod path_tests;
 pub(crate) mod profile;
+#[cfg(test)]
+mod row_error_tests;
 #[cfg(test)]
 mod spill_ops_tests;
 #[cfg(test)]
@@ -186,9 +191,9 @@ impl Batch {
     }
 
     /// Keeps the rows `i` with `keep[i]`, in order, moved up in place;
-    /// `keep` has one flag per row.
+    /// `keep` has one flag per row, and the rows after its last are dropped.
     pub(crate) fn keep_rows(&mut self, keep: &[bool]) {
-        debug_assert_eq!(keep.len(), self.rows);
+        debug_assert!(keep.len() <= self.rows);
         let w = self.width;
         let mut k = 0;
         for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
@@ -560,7 +565,9 @@ pub(crate) trait Operator: Send {
     ///
     /// # Errors
     ///
-    /// The statement's errors.
+    /// The statement's errors. An operator that holds good rows when it meets
+    /// the error of a row returns them first ([`deferred`]). After an error
+    /// only `reset` may be called.
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error>;
 
     /// Starts again from the beginning, with the current argument row.

@@ -244,7 +244,15 @@ impl Cx<'_> {
     /// The operator's; 51N72 or 51N73 when the memory refuses.
     pub(crate) fn pull(&mut self, op: &mut dyn Operator) -> Result<Option<Batch>, Error> {
         let mark = self.mark();
-        let r = op.next_batch(self)?;
+        let r = match op.next_batch(self) {
+            Ok(r) => r,
+            Err(e) => {
+                // The statement may go on without the values of the failed
+                // call ([`super::deferred`]).
+                self.forget(mark);
+                return Err(e);
+            }
+        };
         let built = self.claim(mark);
         let Some(mut b) = r else {
             return Ok(None);

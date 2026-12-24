@@ -48,13 +48,14 @@ mod tests;
 
 pub(crate) use path::{BOTH, RepeatOp};
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
     CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
-    StatementKind,
+    StatementKind, VarKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -1219,8 +1220,14 @@ impl Planner<'_> {
         bound: &mut BTreeSet<Slot>,
     ) -> Result<Node, Error> {
         let mut i = 0;
-        while i < parts.len() {
-            let part = &parts[i];
+        // Items computed above the part before `parts[.0]` (`after_page`).
+        let mut late: Option<(usize, Vec<(Slot, Expr)>)> = None;
+        loop {
+            if let Some((_, items)) = late.take_if(|(at, _)| *at == i) {
+                let est = cur.est;
+                cur = over(Op::Project(items), cur, est);
+            }
+            let Some(part) = parts.get(i) else { break };
             i += 1;
             self.check()?;
             cur = match part {
@@ -1252,7 +1259,13 @@ impl Planner<'_> {
                     n.est = est;
                     n
                 }
-                Part::Project(pr) => self.project(cur, pr, bound),
+                Part::Project(pr) => {
+                    let (n, now, items) = self.after_page(pr, &parts[i..], writes(&cur));
+                    if !items.is_empty() {
+                        late = Some((i + n, items));
+                    }
+                    self.project(cur, &now, bound)
+                }
                 Part::Sort(keys) => match parts.get(i) {
                     Some(Part::Page {
                         offset,
@@ -1422,9 +1435,69 @@ impl Planner<'_> {
         count(limit).map_or(skipped, |l| skipped.min(l))
     }
 
+    /// Splits the projection `pr`, before the parts `rest`, around the `ORDER
+    /// BY` and the page that follow it: the parts they take, `pr` without the
+    /// items that are computed after them, and those items (rmp #523; TS-20
+    /// Errors of a row). They are the items that can fail and that no sort key
+    /// reads. A row outside the page is not in the result, so its items must
+    /// not fail the statement; the rows of a sort without a page come before
+    /// the first that fails. Neo4j 2026.09.0 computes them there (observed),
+    /// and PostgreSQL its volatile ones and, with a `LIMIT`, the expensive
+    /// ones (R-PG @ `9d8a5ab` `src/backend/optimizer/plan/planner.c`
+    /// `make_sort_input_target`;
+    /// studied, nothing copied). `DISTINCT` compares every item, so it moves
+    /// none. `written`: the rows come from a write, which can have deleted the
+    /// element of a property.
+    fn after_page<'p>(
+        &self,
+        pr: &'p Project,
+        rest: &[Part],
+        written: bool,
+    ) -> (usize, Cow<'p, Project>, Vec<(Slot, Expr)>) {
+        let (n, keys): (usize, &[(Expr, bool)]) = match rest {
+            [Part::Sort(k), Part::Page { .. }, ..] => (2, k),
+            [Part::Sort(k), ..] => (1, k),
+            [Part::Page { .. }, ..] => (1, &[]),
+            _ => (0, &[]),
+        };
+        if n == 0 || pr.distinct {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let keys: Vec<Slot> = keys.iter().flat_map(|(e, _)| e.slots()).collect();
+        let late = |(s, e): &(Slot, Expr)| {
+            let sure = match e {
+                Expr::Lit(_) | Expr::Param(_) | Expr::Slot(_) | Expr::SessionUser => true,
+                Expr::Prop(x, _) => {
+                    let element = |s: Slot| self.q.slots[s].kind != VarKind::Value;
+                    !written && matches!(**x, Expr::Slot(s) if element(s))
+                }
+                _ => false,
+            };
+            !sure && !keys.contains(s)
+        };
+        let grouped = !pr.aggregates.is_empty() || pr.having.is_some();
+        let from = if grouped { &pr.post } else { &pr.items };
+        if !from.iter().any(late) {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let mut now = pr.clone();
+        let from = if grouped {
+            &mut now.post
+        } else {
+            &mut now.items
+        };
+        let (items, kept) = std::mem::take(from).into_iter().partition(late);
+        *from = kept;
+        (n, Cow::Owned(now), items)
+    }
+
     fn project(&self, cur: Node, pr: &Project, bound: &mut BTreeSet<Slot>) -> Node {
         bound.extend(pr.output.iter().copied());
         let mut node = if pr.aggregates.is_empty() && pr.having.is_none() {
+            if pr.items.is_empty() {
+                // Every item is computed after the page (`after_page`).
+                return cur;
+            }
             let est = cur.est;
             over(Op::Project(pr.items.clone()), cur, est)
         } else {

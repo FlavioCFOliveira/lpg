@@ -36,6 +36,7 @@ use super::stream::{How, ResultStream, Rows, Summary};
 use crate::auth::Request;
 use crate::error::Error;
 use crate::ops::bulk::export::{ContentsMap, EdgeContents, NodeContents, Reading, read_contents};
+use crate::query::exec::deferred::is_row_error;
 use crate::query::exec::{Batch, Held, row_bytes};
 use crate::storage::graph::Graph;
 use crate::sync::Arc;
@@ -225,6 +226,12 @@ pub(crate) struct ContentStream {
     /// The rows read and not yet given out: of one pull, or of all the rest
     /// once drained.
     ready: VecDeque<ContentBatch>,
+    /// The error of the row after those of `ready`, met by a caller that only
+    /// asked whether there was one ([`ContentStream::more`]).
+    failed: Option<Error>,
+    /// Whether the caller has passed the row of `failed`
+    /// ([`ContentStream::skip`]).
+    passed: bool,
 }
 
 impl std::fmt::Debug for ContentStream {
@@ -253,6 +260,8 @@ impl ContentStream {
         Ok(ContentStream {
             stream: ResultStream::start_in(busy, gql, params, via, how).await?,
             ready: VecDeque::new(),
+            failed: None,
+            passed: false,
         })
     }
 
@@ -290,8 +299,13 @@ impl ContentStream {
         while self.ready.front().is_none_or(|b| b.at == b.end) {
             // Its memory is given back before more is read.
             self.ready.pop_front();
-            if self.ready.is_empty() && !self.pull().await? {
-                return Ok(None);
+            if self.ready.is_empty() {
+                if let Some(e) = self.failed.take() {
+                    return Err(e);
+                }
+                if !self.pull().await? {
+                    return Ok(None);
+                }
             }
         }
         Ok(self.ready.front().map(|b| Row {
@@ -334,13 +348,17 @@ impl ContentStream {
                 self.ready.pop_front();
             }
         }
+        self.passed |= n > 0 && self.failed.is_some();
         if let Some(reader) = self.stream.reader_mut() {
             reader.skip = reader.skip.saturating_add(n);
         }
     }
 
     /// Whether there is a row after those passed; at the end, an auto-commit
-    /// statement has committed. No contents are read.
+    /// statement has committed. No contents are read. A row that fails counts:
+    /// the call that asks for it gives its error, as Neo4j 2026.09.0 does
+    /// (rmp #523). The caller that passes it ([`ContentStream::skip`]) gets
+    /// the error here.
     ///
     /// Dropping the future does what [`ContentStream::row`] says.
     ///
@@ -351,6 +369,12 @@ impl ContentStream {
         loop {
             if self.ready.iter().any(|b| b.at < b.end) {
                 return Ok(true);
+            }
+            if self.failed.is_some() && !self.passed {
+                return Ok(true);
+            }
+            if let Some(e) = self.failed.take() {
+                return Err(e);
             }
             let Some(reader) = self.stream.reader_mut() else {
                 return Ok(false);
@@ -363,8 +387,14 @@ impl ContentStream {
             if let Some(reader) = self.stream.reader_mut() {
                 reader.peek = false;
             }
-            if !pulled? {
-                return Ok(false);
+            match pulled {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                // It is the next row, not one of those passed.
+                Err(e) if is_row_error(&e) && self.stream.reader().is_some_and(|r| r.skip == 0) => {
+                    self.failed = Some(e);
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -392,6 +422,10 @@ impl ContentStream {
             if let Some(b) = self.ready.pop_front() {
                 reader.rest = Some((b.rows.clone(), b.at));
             }
+        }
+        if let Some(e) = self.failed.take() {
+            self.ready.clear();
+            return Err(e);
         }
         loop {
             match self.pull().await {
