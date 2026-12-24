@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use super::Parameters;
+use super::contents::ContentStream;
 use super::database::{DbInner, Kept, TxShared, Txs, WeakHost, ended};
 use super::stream::{End, ResultStream};
 use super::threads::{self, Lane, blocking, blocking_on};
@@ -877,6 +878,25 @@ impl Session {
         async move { ResultStream::start(&self.inner, gql, parameters, false, None).await }
     }
 
+    /// [`Session::execute`], with the contents of the nodes and edges in the
+    /// rows ([`super::contents`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Session::execute`] and [`ContentStream::row`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+    )]
+    pub(crate) fn execute_with_contents(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<ContentStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move { ContentStream::start(&self.inner, gql, parameters, None).await }
+    }
+
     /// Runs the graph algorithm routine `name`, such as
     /// `gds.pageRank.stream`, with `parameters` keyed by the routine's
     /// parameter names (`configuration` for the GDS-named routines), as
@@ -1528,14 +1548,8 @@ impl crate::ops::bulk::export::Rows for StreamRows<'_> {
         let s = &self.session;
         let status = t.status.clone();
         let auth = |r: &[Request]| s.db.authorise_blocking(&s.principal, r, Some(&status));
-        crate::ops::bulk::export::read_contents(
-            self.engine,
-            &mut tx,
-            &row,
-            contents,
-            &mut self.asked,
-            &auth,
-        )?;
+        let mut how = crate::ops::bulk::export::Reading::new(self.engine, &mut self.asked, &auth);
+        crate::ops::bulk::export::read_contents(&mut how, &mut tx, &row, contents)?;
         drop(tx);
         Ok(Some(row))
     }
@@ -1610,7 +1624,8 @@ impl Session {
                 let within = self.inner.active().is_some();
                 let status = busy.status.clone();
                 let stream =
-                    ResultStream::start_in(busy.clone(), &gql, parameters, false, None).await?;
+                    ResultStream::start_in(busy.clone(), &gql, parameters, false, None, None)
+                        .await?;
                 let end = ExportEnd {
                     t: stream.shared().1.clone(),
                     busy,
@@ -1782,6 +1797,28 @@ impl Transaction {
         }
     }
 
+    /// [`Transaction::execute`], with the contents of the elements in the
+    /// rows, as [`Session::execute_with_contents`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::execute`] and [`ContentStream::row`].
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+    )]
+    pub(crate) fn execute_with_contents(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<ContentStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move {
+            let (s, via) = (&self.session.inner, Some(&self.shared));
+            ContentStream::start(s, gql, parameters, via).await
+        }
+    }
+
     /// Runs the graph algorithm routine `name` in this transaction, as
     /// [`Session::run_algorithm`].
     ///
@@ -1819,6 +1856,17 @@ impl Transaction {
     /// 25N05 after a failed statement; the commit's errors (25N11 for a
     /// serialization failure).
     pub async fn commit(self) -> Result<(), Error> {
+        self.commit_at().await.map(drop)
+    }
+
+    /// [`Transaction::commit`]; returns the timestamp of the commit, or of
+    /// the transaction's snapshot if it wrote nothing: what a bookmark names
+    /// (TS-22 Bookmarks).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::commit`].
+    pub(crate) async fn commit_at(self) -> Result<u64, Error> {
         let busy = self.session.inner.acquire().await?;
         self.check_active()?;
         let (s, t) = (self.session.inner.clone(), self.shared.clone());

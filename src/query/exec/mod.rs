@@ -158,6 +158,15 @@ impl Batch {
         &self.data[i * self.width..(i + 1) * self.width]
     }
 
+    /// A batch of the rows from `from` on, without the charges of this one.
+    pub(crate) fn uncharged_from(&self, from: usize) -> Batch {
+        Batch::from_parts(
+            self.width,
+            self.rows - from,
+            self.data[from * self.width..].to_vec(),
+        )
+    }
+
     /// Appends a row of `width` values.
     pub(crate) fn push(&mut self, row: &[Value]) {
         debug_assert_eq!(row.len(), self.width);
@@ -629,19 +638,31 @@ impl Held {
     /// 51N72 when the memory cap refuses the reservation after the merges;
     /// 51N73 when the memory limit refuses it after the spill.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        if self.grow_in(cx.tx, bytes)? {
+            cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
+        }
+        Ok(())
+    }
+
+    /// [`Held::grow`] for a holder that is no operator of a statement.
+    /// Returns whether it reserved.
+    ///
+    /// # Errors
+    ///
+    /// As [`Held::grow`].
+    pub(crate) fn grow_in(&mut self, tx: &mut Transaction, bytes: u64) -> Result<bool, Error> {
         // Saturating: a sum past `u64` is refused below, where a wrapped one
         // would be granted (rmp #416).
         self.used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
-            cx.tx.make_room(need)?;
-            let r = cx.tx.reserve_merging_reads(need)?;
+            tx.make_room(need)?;
+            let r = tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
-                .get_or_insert_with(|| cx.tx.operator_bytes.clone());
+                .get_or_insert_with(|| tx.operator_bytes.clone());
             c.fetch_add(need, crate::sync::atomic::Ordering::Relaxed);
-            cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
             match &mut self.res {
                 Some(h) => h.absorb(r),
                 None => self.res = Some(r),
@@ -649,8 +670,9 @@ impl Held {
             self.peak = self
                 .peak
                 .max(self.res.as_ref().map_or(0, Reservation::bytes));
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The most bytes reserved at once.
@@ -1342,6 +1364,11 @@ impl Cursor {
     #[cfg(test)]
     pub(crate) fn iterations(&self) -> usize {
         self.st.iterations
+    }
+
+    /// The graphs the statement names.
+    pub(crate) fn graphs(&self) -> &[Graph] {
+        &self.st.graphs
     }
 
     /// The statement's write counters.

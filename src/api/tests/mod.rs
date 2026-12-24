@@ -9,6 +9,7 @@ mod auth;
 mod authz;
 mod bulk;
 mod comparisons;
+mod contents;
 mod durations;
 mod limits;
 mod nan_unique;

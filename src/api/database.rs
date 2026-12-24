@@ -603,6 +603,33 @@ impl Database {
         }
     }
 
+    /// The database's UUID, which a restored copy shares with its source.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 after `close`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+    )]
+    pub(crate) fn uuid(&self) -> Result<[u8; 16], Error> {
+        self.inner.with_engine(|e| e.core().wal.database_uuid())
+    }
+
+    /// The highest published commit timestamp: a transaction that begins
+    /// from here on sees that commit and every earlier one.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 after `close`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the Bolt server endpoint is the first caller")
+    )]
+    pub(crate) fn last_commit(&self) -> Result<u64, Error> {
+        self.inner.with_engine(|e| e.core().wal.published())
+    }
+
     /// The engine, for the crate's tests.
     #[cfg(test)]
     pub(crate) fn engine_handle(&self) -> Engine {
@@ -1185,6 +1212,8 @@ impl Txs {
 
     /// Commits `t` (rmp #49 cancel against commit): a stopped transaction
     /// is aborted instead. `t` has ended when this returns, or panics.
+    /// Returns the timestamp of the commit, or of the transaction's snapshot,
+    /// the last commit it could see, if it wrote nothing.
     ///
     /// The kernel transaction is taken out first. Begun with it still here,
     /// the commit could lose it to a `close` or a drop that aborts what is
@@ -1194,7 +1223,7 @@ impl Txs {
     ///
     /// 25N14 for a stopped transaction; 25N05 for one already ended; the
     /// commit's errors.
-    pub(crate) fn commit_tx(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<(), Error> {
+    pub(crate) fn commit_tx(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<u64, Error> {
         let Some(tx) = t.take() else {
             // The thread that aborts it in place has it, or it has ended.
             self.abandon(t);
@@ -1213,9 +1242,10 @@ impl Txs {
         }
         let mut ending = Ending(self, t, None);
         let started = Instant::now();
-        tx.commit()?;
+        let snapshot = tx.snapshot();
+        let ts = tx.commit()?;
         ending.2 = Some(started.elapsed());
-        Ok(())
+        Ok(ts.unwrap_or(snapshot))
     }
 
     /// Aborts `tx`, the kernel transaction of `t`, and ends `t`, also when
@@ -1702,7 +1732,7 @@ mod shuttle_tests {
                 let commit = ::shuttle::thread::spawn(move || db2.txs.commit_tx(&tx));
                 db.close(Duration::ZERO).unwrap();
                 let stored = match commit.join().unwrap() {
-                    Ok(()) => Some(b"v".to_vec()),
+                    Ok(_) => Some(b"v".to_vec()),
                     Err(e) => {
                         assert_eq!(e.code(), "25N14", "{e}");
                         None
