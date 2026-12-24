@@ -138,17 +138,17 @@ fn near(rng: &mut impl RngExt) -> i64 {
     }
 }
 
-/// The duration of these components, or 22015 when one of them, one of the
-/// terms of the average length, or that length is outside `i64`: the
-/// oracle's result, which nothing passes in `i128`.
+/// The duration of these components, whose whole seconds among the
+/// nanoseconds are first added to the seconds, or 22015 when one of the
+/// terms of the average length, or that length, is outside `i64` (TS-21
+/// Durations; rmp #525): the oracle's result, which nothing passes in `i128`.
 fn exact([m, d, s, n]: [i128; 4]) -> Result<Value, String> {
     let carried = s + n.div_euclid(1_000_000_000);
     let (months, days) = (m * 2_629_746, d * 86_400);
-    let sums = [months + days, months + days + s, months + days + carried];
+    let dated = months + days;
     let fits = |x: &i128| i64::try_from(*x).is_ok();
-    if ![m, d, s, n, carried, months, days]
+    if ![carried, months, days, dated, dated + carried]
         .iter()
-        .chain(&sums)
         .all(fits)
     {
         return Err("22015".to_string());

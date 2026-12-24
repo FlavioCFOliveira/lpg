@@ -104,6 +104,7 @@ related:
       - **Aggregates.** `SUM` adds by component. `AVG` keeps the running mean of each component, carries the fractions as a quotient does, and then takes 86 400 s or more as days. A mix of durations and numbers raises 22G03.
       - **Differences from Neo4j**, all deliberate:
         - A result Neo4j returns after an integer wraps around (`duration({hours: 9223372036854775807})`), or as zero for a component that is not finite (a NaN factor or divisor, an infinite factor), raises 22015; division by the float zero raises 22012 (user decision of 2026-12-22).
+        - `*` by an integer is exact whenever the result fits: `DURATION 'PT1.5S' * 9007199254740992` is `PT13510798882111488S`. Neo4j raises 22015 when the nanoseconds times the integer pass an `INT64` (observed on 2026.09.0; rmp #525).
         - `DURATION_BETWEEN` of a local and a zoned value, or of a time and a value with a date, in either order, raises 22G14: one of them lacks what the other states (rmp #446; kept by the user decision of 2026-12-22). `YEAR TO MONTH` of two times raises it too, as in Neo4j.
         - A date or date-time outside the years −9999 to 9999, in the result or after one of the steps, raises 22008.
         - A duration text out of range raises 22G0H, also where Neo4j wraps around (`-PT-9223372036854775808S`).

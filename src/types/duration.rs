@@ -124,33 +124,47 @@ impl IsoDuration {
         (average, self.nanos, self.months, self.days, self.seconds)
     }
 
-    /// The sum by component, `None` out of range.
-    pub(crate) fn checked_add(self, o: IsoDuration) -> Option<IsoDuration> {
+    /// The duration of these components, whose whole seconds among the
+    /// nanoseconds go to the seconds before the range is checked: only the
+    /// result must fit, not the terms it is made of.
+    fn carried(months: i64, days: i64, seconds: i128, nanos: i128) -> Option<IsoDuration> {
+        let second = i128::from(SECOND_NANOS);
         IsoDuration::new(
-            self.months.checked_add(o.months)?,
-            self.days.checked_add(o.days)?,
-            self.seconds.checked_add(o.seconds)?,
-            i64::from(self.nanos) + i64::from(o.nanos),
+            months,
+            days,
+            i64::try_from(seconds + nanos.div_euclid(second)).ok()?,
+            nanos.rem_euclid(second) as i64,
         )
     }
 
-    /// The difference by component, `None` out of range.
+    /// The sum by component, exact, `None` out of range.
+    pub(crate) fn checked_add(self, o: IsoDuration) -> Option<IsoDuration> {
+        IsoDuration::carried(
+            self.months.checked_add(o.months)?,
+            self.days.checked_add(o.days)?,
+            i128::from(self.seconds) + i128::from(o.seconds),
+            i128::from(self.nanos) + i128::from(o.nanos),
+        )
+    }
+
+    /// The difference by component, exact, `None` out of range.
     pub(crate) fn checked_sub(self, o: IsoDuration) -> Option<IsoDuration> {
-        IsoDuration::new(
+        IsoDuration::carried(
             self.months.checked_sub(o.months)?,
             self.days.checked_sub(o.days)?,
-            self.seconds.checked_sub(o.seconds)?,
-            i64::from(self.nanos) - i64::from(o.nanos),
+            i128::from(self.seconds) - i128::from(o.seconds),
+            i128::from(self.nanos) - i128::from(o.nanos),
         )
     }
 
     /// The product by component, exact, `None` out of range.
     pub(crate) fn checked_mul(self, k: i64) -> Option<IsoDuration> {
-        IsoDuration::new(
+        let factor = i128::from(k);
+        IsoDuration::carried(
             self.months.checked_mul(k)?,
             self.days.checked_mul(k)?,
-            self.seconds.checked_mul(k)?,
-            i64::from(self.nanos).checked_mul(k)?,
+            i128::from(self.seconds) * factor,
+            i128::from(self.nanos) * factor,
         )
     }
 
