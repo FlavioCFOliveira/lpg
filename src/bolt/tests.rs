@@ -45,7 +45,7 @@ fn hex(text: &str) -> Vec<u8> {
 
 fn encoded(v: &Value, version: Version) -> Result<Vec<u8>, WireError> {
     let mut out = Vec::new();
-    value::encode(&mut out, v, version, None).map(|()| out)
+    value::encode(&mut out, v, version, None, usize::MAX).map(|()| out)
 }
 
 fn decoded(bytes: &[u8], version: Version) -> Result<Data, WireError> {
@@ -462,7 +462,7 @@ fn elements_have_the_structures_of_neo4j() {
         .iter()
         .fold(neo4j.clone(), |t, (k, id)| t.replace(k, id));
         let mut out = vec![0xAA];
-        value::encode(&mut out, &v, V5, Some(&two)).expect("sent");
+        value::encode(&mut out, &v, V5, Some(&two), usize::MAX).expect("sent");
         assert_eq!(out[1..], hex(&own), "{v:?}");
         // Neo4j's own bytes are read as the same element.
         let ids = [
@@ -512,7 +512,7 @@ fn a_path_lists_each_element_once() {
     // passed forward, back and forward.
     let mut out = Vec::new();
     let path = Value::Path(Arc::from([0, 0, 1, 0, 0, 0, 1]));
-    value::encode(&mut out, &path, V5, Some(&Two::new())).expect("sent");
+    value::encode(&mut out, &path, V5, Some(&Two::new()), usize::MAX).expect("sent");
     assert!(out.ends_with(&hex("96 01 01 FF 00 01 01")), "{out:02X?}");
     let Data::Path(p) = decoded(&out, V5).expect("a path") else {
         panic!("not a path");
@@ -573,7 +573,7 @@ fn a_zone_name_with_another_offset_is_sent_as_unsupported_or_refused() {
     let kept = Value::List(vec![Value::Int(1), Value::ZonedDateTime(Box::new(kept))].into());
     for version in Version::SUPPORTED {
         let mut out = vec![0xAA];
-        let sent = value::encode(&mut out, &kept, version, None);
+        let sent = value::encode(&mut out, &kept, version, None, usize::MAX);
         if version < V60 {
             assert_eq!(out, [0xAA], "nothing is left of the value");
             let e = Error::from(sent.expect_err("refused"));
@@ -603,7 +603,7 @@ lpg_test! {
             let version = generate::version(ctx.rng());
             let elements = generate::Elements::new(ctx.rng());
             let mut out = Vec::new();
-            value::encode(&mut out, &v, version, Some(&elements)).expect("sent");
+            value::encode(&mut out, &v, version, Some(&elements), usize::MAX).expect("sent");
             let back = decoded(&out, version).expect("read");
             assert!(same(&v, &back, &elements), "{v:?}\n{back:?}\n{out:02X?}");
             if let Ok(plain) = encoded(&v, version) {
@@ -853,7 +853,271 @@ fn memory_is_bounded_before_it_is_allocated() {
     assert!(info.bytes_max < 256, "{} bytes", info.bytes_max);
 }
 
+/// The least [`Limits::decoded`] with which `bytes` is read: the most that
+/// its reading counts at any time.
+fn counted(bytes: &[u8], version: Version) -> u64 {
+    let reads = |decoded| {
+        let limits = Limits {
+            decoded,
+            ..Limits::AUTHENTICATED
+        };
+        Reader::new(bytes, version, limits).data().is_ok()
+    };
+    let (mut low, mut high) = (0, limits::MAX_BYTES);
+    assert!(reads(high));
+    while low < high {
+        let middle = low.midpoint(high);
+        if reads(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
+#[test]
+fn decoding_takes_no_more_memory_than_it_counts() {
+    // Elements of few bytes that are many once decoded.
+    let elements = [
+        "01",                                                     // an integer
+        "90",                                                     // an empty list
+        "A0",                                                     // an empty dictionary
+        "80",                                                     // an empty string
+        "CC 00",                                                  // an empty byte string
+        "81 41",                                                  // a string of one byte
+        "91 01",                                                  // a list of one integer
+        "A1 80 01",                                               // a dictionary of one entry
+        "B3 49 00 00 00",                                         // a date-time
+        "B3 69 00 00 83 55 54 43",                                // a date-time of a zone
+        "B4 45 00 00 00 00",                                      // a duration
+        "B3 58 C9 1C 23 C1 0000000000000000 C1 0000000000000000", // a point
+        "E0 00000000000000000000000000000000",                    // a UUID
+        "B2 56 CC 01 C8 CC 01 00",                                // a vector
+        "B4 4E 00 90 A0 80",                                      // a node
+        "B8 52 00 00 00 80 A0 80 80 80",                          // a relationship
+        "B3 50 91 B4 4E 00 90 A0 80 90 90",                       // a path
+        "B4 3F 80 00 00 A0",                                      // an UnsupportedType
+    ];
+    let n = 5000usize;
+    // Many in one list, as values of one dictionary, and after an element
+    // that is not a `Value`, which turns the list into a `Data::List`.
+    let head = |marker: u8, n: usize| [&[marker][..], &(n as u32).to_be_bytes()].concat();
+    let uuid = hex("E0 00000000000000000000000000000000");
+    for e in elements {
+        let one = hex(e);
+        let list = [head(0xD6, n), one.repeat(n)].concat();
+        let entries = (0..n).flat_map(|i| [&[0x85], format!("{i:05}").as_bytes(), &one].concat());
+        let map = [head(0xDA, n), entries.collect()].concat();
+        let late = [head(0xD6, n + 1), one.repeat(n), uuid.clone()].concat();
+        for bytes in [list, map, late] {
+            // The zone is read from the system's files once.
+            let read = decoded(&bytes, V61).expect("read");
+            let mut back = None;
+            let info = allocation_counter::measure(|| back = decoded(&bytes, V61).ok());
+            let counted = counted(&bytes, V61);
+            assert_eq!(back.as_ref(), Some(&read));
+            assert!(
+                info.bytes_max <= counted,
+                "{e}: {} over {counted}",
+                info.bytes_max
+            );
+            // And not many times more than the value takes.
+            assert!(
+                counted < 4 * info.bytes_max,
+                "{e}: {counted} for {}",
+                info.bytes_max
+            );
+            if let Data::Value(v) = read {
+                let size = limits::measure(&v, u64::MAX).expect("in the limits");
+                assert!(size <= counted, "{e}: a value of {size} over {counted}");
+            }
+        }
+    }
+}
+
+lpg_test! {
+    /// A value that is read keeps to the limit of its reading, so the engine
+    /// does not refuse for its size what the endpoint accepted.
+    fn a_random_value_is_counted_at_least_as_the_engine_does(ctx) {
+        for _ in 0..ctx.at_least(500) {
+            let v = values::random_value(ctx.rng(), 0);
+            let version = generate::version(ctx.rng());
+            let mut read = Vec::new();
+            if let Ok(bytes) = encoded(&v, version) {
+                read.push((v, bytes));
+            }
+            let mut bytes = Vec::new();
+            if let Data::Value(v) = generate::sent(ctx.rng(), &mut bytes, version, 3) {
+                read.push((v, bytes));
+            }
+            for (v, bytes) in read {
+                let size = limits::measure(&v, u64::MAX).expect("in the limits");
+                assert!(size <= counted(&bytes, version), "{size}: {v:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_lists_reserve_only_what_arrives() {
+    // 255 lists, each of which announces every byte that is left, and then
+    // a reserved marker.
+    let size = 200_000u32;
+    let mut bytes = Vec::new();
+    for _ in 0..255 {
+        bytes.push(0xD6);
+        bytes.extend((size - 5 * 255).to_be_bytes());
+    }
+    bytes.push(0xC4);
+    bytes.resize(size as usize, 0xC0);
+    let limits = Limits {
+        decoded: u64::MAX,
+        ..Limits::AUTHENTICATED
+    };
+    let info = allocation_counter::measure(|| {
+        let mut r = Reader::new(&bytes, V5, limits);
+        assert_eq!(r.data(), Err(WireError::Malformed("a reserved marker")));
+    });
+    assert!(info.bytes_max < 8 << 20, "{} bytes", info.bytes_max);
+}
+
+/// One node with a property of `size` bytes, whatever the identifier.
+struct Large([(Arc<str>, Value); 1]);
+
+impl Large {
+    fn new(size: usize) -> Large {
+        Large([(Arc::from("p"), Value::Bytes(vec![7; size].into()))])
+    }
+}
+
+impl Contents for Large {
+    fn node(&self, _: u64) -> Option<NodeContent<'_>> {
+        Some(NodeContent {
+            labels: &[],
+            properties: &self.0,
+        })
+    }
+
+    fn edge(&self, _: u64) -> Option<EdgeContent<'_>> {
+        Some(EdgeContent {
+            kind: "T",
+            start: 0,
+            end: 0,
+            properties: &self.0,
+        })
+    }
+}
+
+#[test]
+fn a_value_that_grows_when_it_is_sent_stops_at_the_limit() {
+    let large = Large::new(1 << 20);
+    let max = 4usize << 20;
+    let string = Value::String("a".repeat(1 << 20).into());
+    let field = |i: usize| {
+        (
+            Arc::from(format!("{i:03}{}", "k".repeat(1 << 20))),
+            Value::Null,
+        )
+    };
+    let shared = Value::List(vec![string; 500].into());
+    for v in [
+        Value::List(vec![Value::Node(0); 500].into()),
+        Value::List(vec![Value::Edge(0); 500].into()),
+        Value::Path((0..501).collect()),
+        shared.clone(),
+        Value::List(vec![shared; 500].into()),
+        Value::Record((0..8).map(field).collect()),
+        Value::List(vec![Value::Null; max + 1].into()),
+        Value::Bytes(vec![7; max].into()),
+    ] {
+        let mut out = vec![0xAA];
+        let mut sent = Ok(());
+        let info = allocation_counter::measure(|| {
+            sent = value::encode(&mut out, &v, V5, Some(&large), max);
+        });
+        assert_eq!((sent, out.len()), (Err(WireError::TooLarge), 1));
+        // The buffer doubles, and the old one is copied: 2 + 1 times.
+        assert!(
+            info.bytes_max < 3 * max as u64 + 100_000,
+            "{}",
+            info.bytes_max
+        );
+    }
+    // The error is one of the result, not of the protocol.
+    let e = Error::from(WireError::TooLarge);
+    assert_eq!((e.code(), e.cause()), ("22N56", None));
+}
+
+lpg_test! {
+    /// The limit is exact: a value is sent if and only if it fits, and what
+    /// was in the buffer stays.
+    fn a_value_is_sent_if_and_only_if_it_fits(ctx) {
+        for _ in 0..ctx.at_least(1_000) {
+            let v = values::random_value(ctx.rng(), 0);
+            let version = generate::version(ctx.rng());
+            let elements = generate::Elements::new(ctx.rng());
+            let mut whole = vec![0xAA];
+            value::encode(&mut whole, &v, version, Some(&elements), usize::MAX).expect("sent");
+            let size = whole.len() - 1;
+            let max = ctx.next_in(0..size + 3);
+            let mut out = vec![0xAA];
+            let sent = value::encode(&mut out, &v, version, Some(&elements), max);
+            if size <= max {
+                assert_eq!((sent, &out), (Ok(()), &whole));
+            } else {
+                assert_eq!((sent, &out[..]), (Err(WireError::TooLarge), &[0xAA][..]), "{v:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn debug_shows_no_byte_of_a_message() {
+    let secret = "correct horse";
+    let mut message = Vec::new();
+    ps::string(&mut message, secret).expect("short");
+    let mut framed = Vec::new();
+    frame(&message, &mut framed);
+    let mut d = Dechunker::new(1000);
+    d.advance(&framed).expect("a message");
+    let mut r = Reader::new(&message, V5, Limits::UNAUTHENTICATED);
+    let mut shown = format!("{d:?} {r:?} {:?}", Item::Bytes(secret.as_bytes()));
+    shown += &format!("{:?} {:?}", r.item(), Item::Int(987_654_321));
+    // As text, and as the numbers of its first bytes.
+    for hidden in [secret, "99, 111", "63, 6f", "987654321"] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    assert!(
+        shown.contains("String(13 bytes)") && shown.contains("14 bytes"),
+        "{shown}"
+    );
+}
+
 // ---- Framing ----
+
+#[test]
+fn a_released_message_holds_no_memory() {
+    let mut framed = Vec::new();
+    frame(&vec![7; 64 << 20], &mut framed);
+    let mut d = Dechunker::new(usize::MAX);
+    let info = allocation_counter::measure(|| {
+        assert_eq!(d.advance(&framed), Ok((framed.len(), true)));
+        assert_eq!(d.message().len(), 64 << 20);
+        d.release();
+        assert!(d.message().is_empty());
+    });
+    assert!(
+        info.bytes_current <= 1 << 16,
+        "{} bytes",
+        info.bytes_current
+    );
+    // The next message is read as usual, and one that is not whole stays.
+    assert_eq!(d.advance(&[0, 2, 1]), Ok((3, false)));
+    d.release();
+    assert_eq!(d.advance(&[2, 0, 0]), Ok((3, true)));
+    assert_eq!(d.message(), [1, 2]);
+}
 
 /// The messages in `bytes`, given in pieces of random sizes.
 fn messages(rng: &mut ChaCha8Rng, d: &mut Dechunker, bytes: &[u8]) -> Vec<Vec<u8>> {

@@ -93,6 +93,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | `InvalidArgument` | 22N11 | Neo4j (601) |
 | A Bolt message that is malformed or holds a value the endpoint does not accept ([TS-22](bolt.md#ts-22-bolt-and-packstream)) | 08N06, with a cause: 22G03, 22N00, 22N11, 22N54 or 22N56 | Neo4j (348; causes 501, 601, 852, 865), measured on `neo4j:2026.09.0` (rmp #509) |
 | A value that the negotiated Bolt version cannot carry, before 6.0 (FR-BOLT-005) | 22N00 | Neo4j "unsupported value" (501), by description |
+| A value to send that is over the bytes it may take in a Bolt message ([TS-22](bolt.md#ts-22-bolt-and-packstream)) | 22N56 | Neo4j "protocol message length limit overflow" (865), by description |
 | A Bolt bookmark that is malformed or of another database; one of a commit that the database does not have | 08N12; 08N13 | Neo4j (369; 373), measured (rmp #509) |
 | An open that fails: `Locked`, `LockMissing`, `MigrationRequired`, `NewerFormat`, `Corruption` found at open | 51N40 | Neo4j "unable to start database" (3196), by description |
 | `Unusable`, `Corruption` found while open, any call after `close` | 08N09 | Neo4j "database unavailable" (352), by description |

@@ -1,0 +1,14 @@
+{
+  "about": "Where the Python and the Go driver show a different behaviour of the same server. `got` is what Go shows.",
+  "rules": [
+    {"id": "G1", "scenarios": ["*"], "paths": ["*/error/class"], "reason": "Each driver has its own classes for its own errors."},
+    {"id": "G2", "scenarios": ["auth.none_refused"], "paths": ["/error/message", "/error/description"], "reason": "Python sends LOGON without a scheme for no authentication; Go sends the scheme `none`."},
+    {"id": "G3", "scenarios": ["bookmark.malformed"], "paths": ["/empty/*"], "reason": "Go drops an empty bookmark; Python sends it."},
+    {"id": "G4", "scenarios": ["error.empty_text"], "paths": ["/empty/*"], "reason": "Python refuses an empty statement itself; Go sends it."},
+    {"id": "G5", "scenarios": ["error.in_transaction"], "paths": ["/next_run/*"], "reason": "After a failure in a transaction Python gives an error of its own; Go gives the server's error again. Neither sends the RUN."},
+    {"id": "G6", "scenarios": ["value.node_as_parameter"], "paths": ["*"], "reason": "Python refuses a node as a parameter; Go sends the fields of its struct as a map."},
+    {"id": "G7", "scenarios": ["value.param.duration_negative"], "paths": ["/duration/*"], "reason": "Python gives the seconds and the nanoseconds of a duration one sign before it sends them."},
+    {"id": "G8", "suites": ["python@5.*"], "scenarios": ["value.param.vector_*"], "paths": ["/error/*"], "reason": "Before 6.0 Python refuses a vector itself; Go sends it, and the server refuses it."},
+    {"id": "G9", "suites": ["python@5.0"], "scenarios": ["auth.verify"], "paths": ["/wrong*"], "reason": "Without LOGON (5.1) neither driver can verify other credentials on an open connection: Python says false, Go gives an error."}
+  ]
+}
