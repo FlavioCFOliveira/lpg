@@ -12,10 +12,12 @@
 
 use std::cell::RefCell;
 use std::future::poll_fn;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
+use std::time::Instant;
 
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
@@ -222,6 +224,21 @@ pub(crate) struct Peer {
     pub(crate) no_ops: usize,
     /// [`Server::serve`].
     pub(crate) serving: JoinHandle<()>,
+    /// The longest poll of the endpoint's future, in microseconds.
+    pub(crate) longest: Arc<AtomicU64>,
+}
+
+/// Serves `connection`, and keeps the time of the longest poll in `longest`.
+async fn serve_timed(server: Server, connection: DuplexStream, longest: Arc<AtomicU64>) {
+    let mut serving = pin!(server.serve(connection));
+    poll_fn(|cx| {
+        let started = Instant::now();
+        let r = serving.as_mut().poll(cx);
+        let took = started.elapsed().as_micros() as u64;
+        longest.fetch_max(took, Ordering::Relaxed);
+        r
+    })
+    .await;
 }
 
 impl Peer {
@@ -234,6 +251,7 @@ impl Peer {
             .expect("one of three");
         let (stream, theirs) = tokio::io::duplex(size);
         let server = server.clone();
+        let longest = Arc::new(AtomicU64::new(0));
         let mut peer = Peer {
             stream,
             version,
@@ -241,7 +259,8 @@ impl Peer {
             input: Vec::new(),
             chunks: Dechunker::new(Bounds::AUTHENTICATED.message),
             no_ops: 0,
-            serving: tokio::spawn(async move { server.serve(theirs).await }),
+            serving: tokio::spawn(serve_timed(server, theirs, longest.clone())),
+            longest,
         };
         // One proposal: the client of `src/bolt/handshake.rs` would take the
         // latest version.
@@ -260,6 +279,7 @@ impl Peer {
     pub(crate) async fn negotiate(server: &Server, rng: &mut ChaCha8Rng) -> Peer {
         let (stream, theirs) = tokio::io::duplex(1 << 10);
         let server = server.clone();
+        let longest = Arc::new(AtomicU64::new(0));
         let mut peer = Peer {
             stream,
             version: Version::new(6, 1),
@@ -267,7 +287,8 @@ impl Peer {
             input: Vec::new(),
             chunks: Dechunker::new(Bounds::AUTHENTICATED.message),
             no_ops: 0,
-            serving: tokio::spawn(async move { server.serve(theirs).await }),
+            serving: tokio::spawn(serve_timed(server, theirs, longest.clone())),
+            longest,
         };
         let mut out = Vec::new();
         let mut client = Client::start(&mut out);
@@ -485,6 +506,12 @@ impl Peer {
         let done = tokio::time::timeout(WAIT_BOUND, self.serving).await;
         done.expect("serve returns").expect("serve does not panic");
         drop(self.stream);
+    }
+
+    /// Frees the buffers of this side.
+    pub(crate) fn trim(&mut self) {
+        self.input = Vec::new();
+        self.chunks = Dechunker::new(Bounds::AUTHENTICATED.message);
     }
 
     /// Closes the connection and waits for [`Server::serve`].

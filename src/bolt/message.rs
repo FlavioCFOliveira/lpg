@@ -308,6 +308,70 @@ pub(super) fn read(message: &[u8], version: Version, limits: Limits) -> Result<R
     })
 }
 
+/// A message whose fields were read.
+pub(super) enum Ask {
+    Begin(Extra),
+    Run(Arc<str>, Parameters, Extra),
+    /// `ROUTE`: `db` and `imp_user`.
+    Route(Name, Name),
+    /// The fields of another message are few and small.
+    Other(Request),
+}
+
+/// Reads `message` within `limits`, and then its fields. Returns them with the
+/// bytes that they hold. `uuid` is the text of this database's.
+///
+/// # Errors
+///
+/// As [`read`]; the [`Fault`] of a field that is not what the message asks
+/// for.
+pub(super) fn ask(
+    message: &[u8],
+    version: Version,
+    limits: Limits,
+    uuid: &str,
+) -> Result<Result<(Ask, u64), Fault>, WireError> {
+    let mut r = read(message, version, limits)?;
+    let fields = |r: &mut Request| {
+        Ok(match r.tag {
+            tag::BEGIN => {
+                let extra = r.extra(uuid)?;
+                let n = held(&extra.metadata);
+                (Ask::Begin(extra), n)
+            }
+            tag::RUN => {
+                let (text, parameters) = r.query()?;
+                let extra = r.extra(uuid)?;
+                let n = text.len() as u64 + held(&parameters) + held(&extra.metadata);
+                (Ask::Run(text, parameters, extra), n)
+            }
+            tag::ROUTE => {
+                let (db, imp_user) = r.route()?;
+                (Ask::Route(db, imp_user), 0)
+            }
+            _ => (
+                Ask::Other(Request {
+                    tag: r.tag,
+                    fields: std::mem::take(&mut r.fields),
+                }),
+                0,
+            ),
+        })
+    };
+    Ok(fields(&mut r))
+}
+
+/// The bytes that `p` holds.
+fn held(p: &Parameters) -> u64 {
+    // The nodes of the tree are at least about half full.
+    let entry = 2 * size_of::<(String, Value)>();
+    let of = |(k, v): (&String, &Value)| {
+        // It was decoded within the limits, so it has a measure.
+        (k.capacity() + entry) as u64 + limits::measure(v, u64::MAX).unwrap_or(u64::MAX)
+    };
+    p.iter().map(of).fold(0, u64::saturating_add)
+}
+
 /// Whether `e` says that the values need more memory than they were given.
 pub(super) fn needs_memory(e: WireError) -> bool {
     e == WireError::Limit("the decoded message")
@@ -355,9 +419,31 @@ pub(super) enum Timeout {
 /// A name that a client may leave out.
 type Name = Option<Arc<str>>;
 
+/// What the bookmarks of a transaction ask for (TS-22 Bookmarks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bookmarks {
+    /// The latest commit that they name; 0 without a bookmark.
+    Upto(u64),
+    /// One is not a bookmark of this database.
+    Foreign,
+}
+
+/// The bookmark of the commit `at` of the database `uuid`.
+pub(super) fn bookmark(uuid: &str, at: u64) -> Value {
+    Value::string(&format!("{uuid}:{at}"))
+}
+
+/// The commit that `bookmark` names, `None` if it is not the text that
+/// [`bookmark`] gives.
+fn named(uuid: &str, bookmark: &str) -> Option<u64> {
+    let at = bookmark.strip_prefix(uuid)?.strip_prefix(':')?;
+    let plain = at.bytes().all(|b| b.is_ascii_digit()) && (at == "0" || !at.starts_with('0'));
+    if plain { at.parse().ok() } else { None }
+}
+
 /// What `BEGIN` and an auto-commit `RUN` say of a transaction.
 pub(super) struct Extra {
-    pub(super) bookmarks: Vec<Arc<str>>,
+    pub(super) bookmarks: Bookmarks,
     pub(super) timeout: Timeout,
     pub(super) metadata: Parameters,
     pub(super) read_only: bool,
@@ -367,12 +453,6 @@ pub(super) struct Extra {
 }
 
 impl Request {
-    /// The bytes of memory that the fields hold, `most` at most.
-    pub(super) fn memory(&self, most: u64) -> u64 {
-        let of = |v| limits::measure(v, most).unwrap_or(most);
-        self.fields.as_slice().iter().map(of).sum::<u64>().min(most)
-    }
-
     /// The next field. The number of fields was checked.
     fn next(&mut self) -> Value {
         self.fields.next().unwrap_or(Value::Null)
@@ -387,7 +467,7 @@ impl Request {
     }
 
     /// The query and the parameters of `RUN`.
-    pub(super) fn query(&mut self) -> Result<(Arc<str>, Parameters), Fault> {
+    fn query(&mut self) -> Result<(Arc<str>, Parameters), Fault> {
         let Value::String(text) = self.next() else {
             return Err(Fault::wrong_type(1, "the query", "a string"));
         };
@@ -396,9 +476,9 @@ impl Request {
     }
 
     /// The last field of `BEGIN` and `RUN`.
-    pub(super) fn extra(&mut self) -> Result<Extra, Fault> {
+    fn extra(&mut self, uuid: &str) -> Result<Extra, Fault> {
         let map = self.map("extra")?;
-        let bookmarks = bookmarks(&map, if self.tag == tag::RUN { 2 } else { 1 })?;
+        let bookmarks = bookmarks(&map, if self.tag == tag::RUN { 2 } else { 1 }, uuid)?;
         let timeout = match map.int("tx_timeout")? {
             Some(0) => Timeout::Never,
             Some(ms @ 1..) => Timeout::After(Duration::from_millis(ms.unsigned_abs())),
@@ -427,7 +507,7 @@ impl Request {
 
     /// The fields of `ROUTE`: `db` and `imp_user`. The routing context and
     /// the bookmarks say nothing to a single instance.
-    pub(super) fn route(&mut self) -> Result<(Name, Name), Fault> {
+    fn route(&mut self) -> Result<(Name, Name), Fault> {
         let typed = |v, want: fn(&Value) -> bool| {
             let wrong = [
                 (codes::C22G03, "invalid value type"),
@@ -472,19 +552,25 @@ fn parameters(map: &Map) -> Parameters {
         .collect()
 }
 
-fn bookmarks(map: &Map, outer: usize) -> Result<Vec<Arc<str>>, Fault> {
+fn bookmarks(map: &Map, outer: usize, uuid: &str) -> Result<Bookmarks, Fault> {
     let wrong = || Fault::wrong_type(outer, "bookmarks", "a list of strings");
+    let mut all = Bookmarks::Upto(0);
     match map.get("bookmarks") {
-        None => Ok(Vec::new()),
-        Some(Value::List(l)) => l
-            .iter()
-            .map(|b| match b {
-                Value::String(s) => Ok(s.clone()),
-                _ => Err(wrong()),
-            })
-            .collect(),
-        Some(_) => Err(wrong()),
+        None => {}
+        Some(Value::List(l)) => {
+            for b in l.iter() {
+                let Value::String(b) = b else {
+                    return Err(wrong());
+                };
+                all = match (all, named(uuid, b)) {
+                    (Bookmarks::Upto(a), Some(at)) => Bookmarks::Upto(a.max(at)),
+                    _ => Bookmarks::Foreign,
+                };
+            }
+        }
+        Some(_) => return Err(wrong()),
     }
+    Ok(all)
 }
 
 /// Checks `notifications_minimum_severity`. No statement of lpg has

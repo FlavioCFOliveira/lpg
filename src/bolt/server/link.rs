@@ -3,10 +3,11 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
+use std::task::{Context, Poll, ready};
 
-use tokio::io::{AsyncRead, AsyncReadExt, ReadHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, ReadHalf};
 use tokio::time::Instant;
 
 use super::Shared;
@@ -25,7 +26,8 @@ const MESSAGES: usize = 300;
 /// No message is received while the ones that wait have this many bytes.
 const BYTES: usize = 1 << 20;
 
-/// The bytes that one read may take.
+/// The bytes that one read may take, and the most that are read ahead while
+/// the queue has no room.
 const READ: usize = 8 << 10;
 
 /// A message of at most this many bytes is charged once it is whole, and a
@@ -59,6 +61,9 @@ struct State {
     busy: bool,
     /// The `RESET`s received and not yet answered.
     resets: u32,
+    /// Those of `resets` that are not in the queue yet: they were seen in
+    /// the bytes read ahead.
+    ahead: u32,
     /// The client is authenticated.
     authenticated: bool,
     /// When the client must be authenticated.
@@ -82,6 +87,7 @@ impl Link {
             bytes: 0,
             busy: false,
             resets: 0,
+            ahead: 0,
             authenticated: false,
             deadline,
             gone: false,
@@ -171,29 +177,101 @@ impl Link {
         let mut s = self.state();
         if let Received::Message { bytes, .. } = &r {
             s.bytes += bytes.len();
-            if s.authenticated && bytes[..] == [0xB0, tag::RESET] {
-                s.resets += 1;
+            if s.authenticated && bytes[..] == RESET {
+                if s.ahead > 0 {
+                    s.ahead -= 1;
+                } else {
+                    s.resets += 1;
+                }
             }
         }
         s.queue.push_back(r);
         s.changed = true;
     }
 
-    /// Waits until the next message may be received, and returns whether
-    /// the client is authenticated. With `alone`, the messages before it
-    /// must be answered: they may change that.
-    async fn room(&self, alone: bool) -> bool {
-        poll_fn(|_| {
-            let s = self.state();
-            let full = s.queue.len() >= MESSAGES || s.bytes >= BYTES;
-            if full || alone && (s.busy || !s.queue.is_empty()) {
-                Poll::Pending
-            } else {
-                Poll::Ready(s.authenticated)
+    /// Counts the `RESET`s of a client that is authenticated: `n` wait in
+    /// the bytes read ahead.
+    fn see(&self, n: u32) {
+        let mut s = self.state();
+        if s.authenticated && n > s.ahead {
+            s.resets += n - s.ahead;
+            s.ahead = n;
+            s.changed = true;
+        }
+    }
+
+    /// Whether the client is authenticated, if the next message may be
+    /// received now. With `alone`, the messages before it must be answered:
+    /// they may change that.
+    fn room(&self, alone: bool) -> Option<bool> {
+        let s = self.state();
+        let full = s.queue.len() >= MESSAGES || s.bytes >= BYTES;
+        let waits = full || alone && (s.busy || !s.queue.is_empty());
+        (!waits).then_some(s.authenticated)
+    }
+}
+
+/// The message `RESET`.
+const RESET: [u8; 2] = [0xB0, tag::RESET];
+
+/// The bytes received and not yet put into a message.
+struct Input<'a, C> {
+    from: &'a mut ReadHalf<C>,
+    /// [`READ`] bytes, of which those from `at` to `end` wait.
+    buffer: Vec<u8>,
+    at: usize,
+    end: usize,
+}
+
+impl<C: AsyncRead> Input<'_, C> {
+    /// Waits for the turn of the next message ([`Link::room`]); `None` if the
+    /// connection ends.
+    ///
+    /// It goes on reading meanwhile, as far as the buffer has room, so that
+    /// the end of the connection, and a `RESET`, stop what runs also when the
+    /// queue is full.
+    async fn turn(&mut self, link: &Link, alone: bool) -> Option<bool> {
+        poll_fn(|cx| {
+            if let Some(authenticated) = link.room(alone) {
+                return Poll::Ready(Some(authenticated));
+            }
+            loop {
+                if self.at > 0 {
+                    self.buffer.copy_within(self.at..self.end, 0);
+                    (self.at, self.end) = (0, self.end - self.at);
+                }
+                if self.end == READ {
+                    return Poll::Pending;
+                }
+                if ready!(self.poll_more(cx)) == 0 {
+                    return Poll::Ready(None);
+                }
+                link.see(resets(&self.buffer[..self.end]));
             }
         })
         .await
     }
+
+    /// Reads more bytes behind those that wait, and returns how many; 0 if
+    /// the connection ends. The buffer has room.
+    fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
+        let mut free = ReadBuf::new(&mut self.buffer[self.end..]);
+        let read = ready!(Pin::new(&mut *self.from).poll_read(cx, &mut free));
+        let n = read.map_or(0, |()| free.filled().len());
+        self.end += n;
+        Poll::Ready(n)
+    }
+}
+
+/// The `RESET`s in `bytes`, which begin between two messages.
+fn resets(mut bytes: &[u8]) -> u32 {
+    let mut chunks = Dechunker::new(READ);
+    let mut n = 0;
+    while let Ok((taken, true)) = chunks.advance(bytes) {
+        n += u32::from(chunks.message() == RESET);
+        bytes = &bytes[taken..];
+    }
+    n
 }
 
 /// Puts the messages of `input` in the queue of `link`, until the
@@ -211,28 +289,38 @@ pub(super) async fn receive<C: AsyncRead>(
 ) {
     let mut buffer = vec![0; READ];
     buffer[..left.len()].copy_from_slice(left);
-    let (mut at, mut end) = (0, left.len());
+    let mut input = Input {
+        from: input,
+        buffer,
+        at: 0,
+        end: left.len(),
+    };
     let mut alone = true;
     let mut chunks = Dechunker::new(Limits::UNAUTHENTICATED.message);
     loop {
-        let limits = if link.room(alone).await {
-            alone = false;
-            Limits::AUTHENTICATED
-        } else {
-            alone = true;
-            Limits::UNAUTHENTICATED
+        let Some(authenticated) = input.turn(link, alone).await else {
+            return link.lose();
         };
-        chunks.set_limit(limits.message);
-        let mut size = 0;
+        alone = !authenticated;
+        if authenticated {
+            chunks.set_limit(Limits::AUTHENTICATED.message);
+        } else {
+            // It may have the buffer of a larger message, after a `LOGOFF`.
+            chunks = Dechunker::new(Limits::UNAUTHENTICATED.message);
+        }
         let mut charge: Option<Reservation> = None;
         loop {
-            if at == end {
-                match input.read(&mut buffer).await {
-                    Ok(n) if n > 0 => (at, end) = (0, n),
+            if input.at == input.end {
+                match input.from.read(&mut input.buffer).await {
+                    Ok(n) if n > 0 => (input.at, input.end) = (0, n),
                     _ => return link.lose(),
                 }
             }
-            size += end - at;
+            let new = &input.buffer[input.at..input.end];
+            // What the message takes, and not what the client sent: empty
+            // chunks take nothing. Before authentication the limit of a
+            // message keeps it below `WHOLE`.
+            let size = chunks.message().len() + new.len();
             if size > WHOLE {
                 // Three times: the buffer doubles when it grows, and the
                 // message is copied out of it.
@@ -249,9 +337,9 @@ pub(super) async fn receive<C: AsyncRead>(
                     }
                 }
             }
-            match chunks.advance(&buffer[at..end]) {
+            match chunks.advance(new) {
                 Ok((taken, whole)) => {
-                    at += taken;
+                    input.at += taken;
                     if whole {
                         break;
                     }

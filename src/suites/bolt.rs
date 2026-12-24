@@ -263,9 +263,18 @@ async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
         } else {
             Caller::Rust(db.session(OWNER, None, None).await.unwrap())
         };
-        let kind = *ctx.pick(&[Kind::SyncData, Kind::WriteAt, Kind::ReadAt]);
-        let nth = storage.count(kind) + ctx.next_in(1..=6u64);
-        storage.fail_nth(kind, nth, Fault::Eio);
+        // A device without space refuses a reservation, and the database
+        // stays usable (FR-REC-007).
+        let (kind, fault, most) = *ctx.pick(&[
+            (Kind::SyncData, Fault::Eio, 6),
+            (Kind::WriteAt, Fault::Eio, 6),
+            (Kind::ReadAt, Fault::Eio, 6),
+            (Kind::WriteAt, Fault::NoSpace, 6),
+            // A file rarely grows.
+            (Kind::Reserve, Fault::NoSpace, 1),
+        ]);
+        let nth = storage.count(kind) + ctx.next_in(1..=most);
+        storage.fail_nth(kind, nth, fault);
         let engine = db.engine_handle();
         let mut refused = Vec::new();
         let mut durable = false;
@@ -813,6 +822,73 @@ lpg_test! {
         c.close().await.unwrap();
         open_transactions(&db, 0).await;
         drop((server, holder));
+        db.close().await.unwrap();
+    }
+}
+
+// A RESET, or a connection that ends, while a transaction commits: the
+// commit is kept whole or not at all, SUCCESS says that it is kept, and a
+// failure that it is not, with a code that no driver retries.
+lpg_test! {
+    async fn stops_during_a_commit_are_told_the_truth(ctx) {
+        const ROWS: i64 = 300;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let server = server(&db);
+        let mut rng = ctx.stream("peers");
+        let mut watch = Peer::connect(&server, V61, OWNER, &mut rng).await;
+        let l = Value::List((0..ROWS).map(Value::Int).collect());
+        let l = Parameters::from([("l".to_string(), l)]);
+        let gql = "FOR i IN $l INSERT (:N {i: i, t: 'a text of some bytes'})";
+        let all = map(&[("n", Value::Int(-1))]);
+        let mut stored = 0;
+        let mut tally = [0; 4];
+        for round in 0..ctx.at_least(40) {
+            let mut p = Peer::connect(&server, V61, OWNER, &mut rng).await;
+            let explicit = ctx.next_in(0..2u8) == 0;
+            if explicit {
+                p.ask(tag::BEGIN, &[map(&[])]).await.success();
+            }
+            p.run(gql, &l, map(&[])).await.success();
+            if explicit {
+                p.pull(tag::PULL, -1).await.1.success();
+                p.send(tag::COMMIT, &[]).await;
+            } else {
+                p.send(tag::PULL, std::slice::from_ref(&all)).await;
+            }
+            // The commit runs on another thread: it may not have begun, be at
+            // work, or have ended.
+            if ctx.next_in(0..4u8) > 0 {
+                let wait = ctx.next_in(0..4_000u64);
+                tokio::time::sleep(Duration::from_micros(wait)).await;
+            }
+            let kept = if ctx.next_in(0..2u8) == 0 {
+                p.send(tag::RESET, &[]).await;
+                let r = p.reply().await;
+                p.reply().await.success();
+                let kept = matches!(r, Reply::Success(_));
+                if !kept && r != Reply::Ignored {
+                    let codes = r.codes();
+                    assert_eq!(codes, "Neo.ClientError.Transaction.Terminated 25N14", "{round}");
+                }
+                p.leave().await;
+                Some(kept)
+            } else {
+                p.leave().await;
+                None
+            };
+            open_transactions(&db, 0).await;
+            let rows = watch.query("MATCH (n:N) RETURN n", &Parameters::new(), map(&[])).await;
+            let n = rows.expect("the rows").rows.len() as i64;
+            assert!(n == stored || n == stored + ROWS, "{round}: {n} after {stored}");
+            let now = n > stored;
+            assert!(kept.is_none_or(|k| k == now), "{round}: told {kept:?}, stored {now}");
+            tally[usize::from(kept.is_none()) * 2 + usize::from(now)] += 1;
+            stored = n;
+        }
+        eprintln!("NOTE: RESET discarded, kept, end discarded, kept: {tally:?}");
+        watch.leave().await;
+        drop(server);
         db.close().await.unwrap();
     }
 }

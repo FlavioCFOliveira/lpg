@@ -5,6 +5,7 @@
 //! of Neo4j 2026.09.0 (`tools/bolt-drivers/records/neo4j/raw.json`, rmp
 //! #514), and where a requirement of lpg decides otherwise, from it.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rand::RngExt;
@@ -18,13 +19,14 @@ use crate::bolt::{Version, tag};
 use crate::obs::names::bolt as names;
 use crate::obs::recording::RecordingSink;
 use crate::storage::error::Error as StorageError;
+use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::test_support::bolt::{
     Accounts, PASSWORD, Peer, Reply, at, map, names as keys, plain, request, text,
 };
 use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::bolt as generate;
-use crate::test_support::{OWNER, TestContext, lpg_test, wait_until};
+use crate::test_support::{OWNER, TestContext, WAIT_BOUND, lpg_test, wait_until};
 use crate::types::Value;
 use crate::{Database, Options, Session};
 
@@ -53,10 +55,15 @@ struct Served {
 /// A database whose cap is at least 64 MiB and whose reservations are not
 /// refused at random, with an endpoint.
 async fn serve(ctx: &mut TestContext, auth: Accounts) -> Served {
+    serve_within(ctx, auth, 64 << 20).await
+}
+
+/// [`serve`] with a cap of at least `cap` bytes.
+async fn serve_within(ctx: &mut TestContext, auth: Accounts, cap: u64) -> Served {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
-    ctx.env().cap = ctx.env().cap.max(64 << 20);
+    ctx.env().cap = ctx.env().cap.max(cap);
     let auth = Arc::new(auth);
     let sink = Arc::new(RecordingSink::default());
     let mut options = Options::new(auth.clone());
@@ -1543,6 +1550,329 @@ lpg_test! {
         assert_eq!(m.counter(names::MESSAGES_FAILED), 1);
         assert_eq!(m.counter(names::MESSAGES_DONE), started - 1);
         assert_eq!(s.sink.snapshot().gauge(names::CONNECTIONS_IDLE), Some(0));
+        s.close().await;
+    }
+}
+
+// ---- The findings of the audit of rmp #512 (A1 to A6) ----
+
+impl Served {
+    /// The bytes of the memory cap that are taken.
+    fn used(&self) -> u64 {
+        self.db.engine_handle().core().accountant.used()
+    }
+
+    /// Takes what is left of the memory cap.
+    fn fill_cap(&self) -> Vec<Reservation> {
+        let engine = self.db.engine_handle();
+        let mut held = Vec::new();
+        let mut n = 32 << 20;
+        while n > 0 {
+            match engine.core().pool.reserve(n) {
+                Ok(r) => held.push(r),
+                Err(_) => n /= 2,
+            }
+        }
+        held
+    }
+
+    /// Waits until no transaction is open.
+    async fn settled(&self) {
+        let wait = async {
+            while !self.db.inner.txs.transactions().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let done = tokio::time::timeout(WAIT_BOUND, wait).await;
+        done.expect("the transactions end");
+    }
+}
+
+/// What other work of the engine may take meanwhile.
+const NOISE: u64 = 1 << 20;
+
+// A1: what is stored is never told to be a failure that a driver retries,
+// also when the database closes between the commit and its answer.
+lpg_test! {
+    async fn bolt_tells_of_every_commit(ctx) {
+        let none_ = Parameters::new();
+        let mut told = 0;
+        for round in 0..ctx.at_least(60) {
+            let dir = crate::test_support::graph_dir();
+            let auth = Arc::new(Accounts::default());
+            let options = || Options::new(auth.clone());
+            let (path, storage) = (dir.path(), crate::test_support::no_flush);
+            let db = Database::create(path, storage(), 64 << 20, OWNER, options());
+            let db = db.await.unwrap();
+            let server = Server::new(db.clone(), ADDRESS, Limits::default(), auth.clone());
+            let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+            let explicit = ctx.next_in(0..2u8) == 0;
+            if explicit {
+                p.ask(tag::BEGIN, &[none()]).await.success();
+            }
+            p.run("INSERT (:P)", &none_, none()).await.success();
+            if explicit {
+                p.pull(tag::PULL, -1).await.1.success();
+                p.send(tag::COMMIT, &[]).await;
+            } else {
+                p.send(tag::PULL, &[map(&[("n", Value::Int(-1))])]).await;
+            }
+            for _ in 0..ctx.next_in(0..4u8) {
+                tokio::task::yield_now().await;
+            }
+            db.close().await.unwrap();
+            let answer = p.receive().await;
+            p.leave().await;
+            drop((server, db));
+
+            let db = Database::open(path, storage(), 64 << 20, options()).await.unwrap();
+            let session = db.session(OWNER, None, None).await.unwrap();
+            let mut st = session.execute("MATCH (n:P) RETURN n", Parameters::new()).await.unwrap();
+            let stored = st.next().await.unwrap().is_some();
+            drop((st, session));
+            db.close().await.unwrap();
+            match answer {
+                Some(Reply::Success(m)) => {
+                    assert!(stored, "{round}: SUCCESS, and nothing is stored");
+                    assert!(at(&m, "bookmark").is_some());
+                    told += 1;
+                }
+                Some(r) => {
+                    let codes = r.codes();
+                    assert!(!stored || !codes.contains("Transient"), "{round}: stored, and {codes}");
+                }
+                None => {}
+            }
+        }
+        eprintln!("NOTE: {told} commits told");
+    }
+}
+
+// A2: empty chunks take no memory, and a client that is not authenticated
+// takes nothing from the memory cap.
+lpg_test! {
+    async fn bolt_empty_chunks_are_free(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let zeros = vec![0; 4 << 20];
+        let mut peers = Vec::new();
+        for state in 0..3 {
+            let mut p = if state == 0 {
+                Peer::shake(&s.server, V61, ctx.rng()).await
+            } else {
+                Peer::connect(&s.server, V61, OWNER, ctx.rng()).await
+            };
+            if state == 2 {
+                p.ask(tag::LOGOFF, &[]).await.success();
+            }
+            let before = s.used();
+            p.write(&zeros).await;
+            // The first bytes of a message that never ends.
+            let hello = request(tag::HELLO, &[map(&[("x", text(&"y".repeat(4_000)))])], V61);
+            let mut part = Vec::new();
+            crate::bolt::framing::frame(&hello, &mut part);
+            p.write(&part[..part.len() - 2]).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!p.serving.is_finished());
+            let more = s.used().saturating_sub(before);
+            assert!(more < NOISE, "{state}: {more} bytes");
+            peers.push(p);
+        }
+        for p in peers {
+            p.leave().await;
+        }
+        s.close().await;
+    }
+}
+
+// A3: the metadata of a transaction is charged for as long as it is open.
+lpg_test! {
+    async fn bolt_charges_the_metadata_of_transactions(ctx) {
+        const EACH: usize = 8 << 20;
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(20).await;
+        let meta = map(&[("tx_metadata", map(&[("x", text(&"m".repeat(EACH)))]))]);
+        let before = s.used();
+        for explicit in [true, false] {
+            let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+            if explicit {
+                p.ask(tag::BEGIN, std::slice::from_ref(&meta)).await.success();
+            } else {
+                let gql = "MATCH (n:P) RETURN n.i AS i";
+                p.run(gql, &Parameters::new(), meta.clone()).await.success();
+                p.pull(tag::PULL, 1).await.1.success();
+            }
+            assert_eq!(s.session().await.list_transactions().await.unwrap().len(), 1);
+            let more = s.used().saturating_sub(before);
+            assert!(more >= EACH as u64, "{explicit}: only {more} bytes");
+            p.reset().await;
+            let more = s.used().saturating_sub(before);
+            assert!(more < NOISE, "{explicit}: {more} bytes are left");
+            p.leave().await;
+        }
+        s.close().await;
+    }
+}
+
+/// A3: a large answer is charged while it is there, and its buffer is freed
+/// with it.
+#[test]
+fn bolt_frees_large_answers() {
+    let config = crate::test_support::random::Config::from_env().unwrap();
+    let out = crate::test_support::runner::run_with(
+        &std::rc::Rc::new(config),
+        "bolt::server::tests::bolt_frees_large_answers",
+        &[],
+        // One thread, whose allocations are counted.
+        Some(crate::test_support::env::Flavour::CurrentThread),
+        |ctx: &mut TestContext| {
+            const NAME: usize = 4 << 20;
+            let rt = ctx.runtime();
+            let s = rt.block_on(serve(ctx, Accounts::default()));
+            let mut p = rt.block_on(Peer::connect(&s.server, V61, OWNER, ctx.rng()));
+            let gql = format!("RETURN 1 AS {}", "a".repeat(NAME));
+            let wrong = format!("RETURN {}", "a".repeat(NAME));
+            let ask = |p: &mut Peer| {
+                rt.block_on(async {
+                    p.run(&gql, &Parameters::new(), none()).await.success();
+                    p.reset().await;
+                    p.run(&wrong, &Parameters::new(), none()).await.failure();
+                    p.reset().await;
+                    p.trim();
+                });
+            };
+            // Another connection fills what the database keeps.
+            let mut first = rt.block_on(Peer::connect(&s.server, V61, OWNER, ctx.rng()));
+            ask(&mut first);
+            rt.block_on(first.leave());
+            let info = allocation_counter::measure(|| ask(&mut p));
+            assert!(info.bytes_max > NAME as u64);
+            assert!(
+                info.bytes_current < 256 << 10,
+                "{} bytes are kept",
+                info.bytes_current
+            );
+            rt.block_on(async {
+                let before = s.used();
+                p.send(tag::RUN, &[text(&gql), none(), none()]).await;
+                // The transaction begins when the request was read, and what
+                // that took was given back. Then the text is charged, and the
+                // names, twice, and the message.
+                let charged = async {
+                    while s.db.inner.txs.transactions().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    while s.used() < before + 3 * NAME as u64 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                let done = tokio::time::timeout(WAIT_BOUND, charged).await;
+                done.expect("the answer that waits is charged");
+                p.reply().await.success();
+                p.leave().await;
+                s.close().await;
+            });
+        },
+    );
+    assert_eq!(out, crate::test_support::runner::Outcome::Ran);
+}
+
+// A4: a RESET, and the end of the connection, stop what runs also when the
+// queue is full or a LOGOFF waits.
+lpg_test! {
+    async fn bolt_sees_the_end_behind_a_full_queue(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.fill(200).await;
+        // No empty chunk tells that the client is gone.
+        let settings = Settings { keep_alive: None, ..Settings::default() };
+        let server = s.server.clone().with_settings(settings);
+        let all = [map(&[("n", Value::Int(-1))])];
+        for behind in [1, 350, 0] {
+            for resets in [0, 1, 2] {
+                let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+                p.ask(tag::RUN, &[text(LONG), none(), none()]).await.success();
+                p.send(tag::PULL, &all).await;
+                for _ in 0..behind {
+                    p.send(tag::PULL, &all).await;
+                }
+                if behind == 0 {
+                    p.send(tag::LOGOFF, &[]).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(s.db.inner.txs.transactions().len(), 1);
+                if resets == 0 {
+                    p.leave().await;
+                    s.settled().await;
+                    continue;
+                }
+                for _ in 0..resets {
+                    p.send(tag::RESET, &[]).await;
+                }
+                let r = p.reply().await.codes();
+                assert_eq!(r, "Neo.ClientError.Transaction.Terminated 25N14");
+                for _ in 0..behind.max(1) + resets - 1 {
+                    assert_eq!(p.reply().await, Reply::Ignored);
+                }
+                p.reply().await.success();
+                p.rows("RETURN 1 AS x").await;
+                p.reset().await;
+                p.leave().await;
+            }
+        }
+        s.close().await;
+    }
+}
+
+// A5: the fields of a large message are not read on the caller's runtime.
+lpg_test! {
+    async fn bolt_large_messages_do_not_hold_the_runtime(ctx) {
+        let s = serve_within(ctx, Accounts::default(), 1 << 30).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let done = p.query("INSERT (:P)", &Parameters::new(), none()).await.unwrap();
+        let mark = at(&done.summary, "bookmark").unwrap().clone();
+        // As metadata they are read there too, but the transaction frees them
+        // on the thread that ends it.
+        let many = Value::Record((0..200_000).map(|i| (Arc::from(format!("k{i}")), Value::Int(i))).collect());
+        let marks = map(&[("bookmarks", Value::List(vec![mark; 200_000].into()))]);
+        for (what, params, extra) in [
+            ("parameters", many, none()),
+            ("bookmarks", none(), marks),
+        ] {
+            // The least of some, since another process may take the processor.
+            let mut least = u64::MAX;
+            for _ in 0..5 {
+                p.longest.store(0, Ordering::Relaxed);
+                let run = [text("RETURN 1 AS x"), params.clone(), extra.clone()];
+                p.ask(tag::RUN, &run).await.success();
+                p.pull(tag::PULL, -1).await.1.success();
+                least = least.min(p.longest.load(Ordering::Relaxed));
+            }
+            eprintln!("NOTE: {what}: {least} us");
+            assert!(least < 15_000, "{what}: {least} us");
+        }
+        p.leave().await;
+        s.close().await;
+    }
+}
+
+// A6: a message without fields is answered also when nothing is left of the
+// memory cap, and the connection goes on.
+lpg_test! {
+    async fn bolt_resets_when_the_cap_is_reached(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        for _ in 0..3 {
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            let held = s.fill_cap();
+            assert_eq!(p.ask(tag::RESET, &[]).await.success(), none());
+            drop(held);
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            let held = s.fill_cap();
+            p.ask(tag::ROLLBACK, &[]).await.success();
+            p.ask(tag::RESET, &[]).await.success();
+            drop(held);
+            p.rows("RETURN 1 AS x").await;
+        }
+        p.leave().await;
         s.close().await;
     }
 }

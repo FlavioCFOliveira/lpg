@@ -9,10 +9,10 @@ use super::output::{Ended, Io, Output, after};
 use super::{INLINE, Running, Shared};
 use crate::api::contents::ContentStream;
 use crate::api::{
-    Limits, Place, Remote, Session, StatementType, Summary, Transaction, TransactionOptions,
-    blocking,
+    Limits, Parameters, Place, Remote, Session, StatementType, Summary, Transaction,
+    TransactionOptions, blocking,
 };
-use crate::bolt::message::{self, Extra, Fault, Meta, Request, Timeout};
+use crate::bolt::message::{self, Ask, Bookmarks, Extra, Fault, Meta, Request, Timeout};
 use crate::bolt::packstream::Limits as Bounds;
 use crate::bolt::{Version, WireError, tag};
 use crate::error::Error;
@@ -78,8 +78,9 @@ impl State {
 /// The result of a statement, open until its last row is given out.
 struct Open {
     stream: ContentStream,
-    /// The memory of the statement's parameters.
-    _charge: Option<Reservation>,
+    /// The memory of the statement's parameters and, for an auto-commit
+    /// statement, of the metadata of its transaction.
+    charge: Option<Reservation>,
 }
 
 /// An explicit transaction.
@@ -93,6 +94,8 @@ struct Explicit {
     results: Vec<(i64, Open)>,
     /// The `qid` of the next result.
     next: i64,
+    /// The memory of its metadata.
+    charge: Option<Reservation>,
 }
 
 /// An auto-commit statement with an open result.
@@ -107,6 +110,9 @@ struct Client {
     session: Session,
     /// Its home graph.
     home: Place,
+    /// The text of the database's UUID, for the bookmarks: to read it later
+    /// could fail, also after a commit.
+    uuid: Arc<str>,
 }
 
 pub(super) struct Worker<'a, C> {
@@ -122,6 +128,8 @@ pub(super) struct Worker<'a, C> {
     transaction: Option<Explicit>,
     /// The message to send.
     message: Vec<u8>,
+    /// Its memory, if it is large.
+    large: Option<Reservation>,
 }
 
 impl<'a, C: AsyncWrite> Worker<'a, C> {
@@ -143,6 +151,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             auto: None,
             transaction: None,
             message: Vec::new(),
+            large: None,
         }
     }
 
@@ -216,12 +225,12 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             Ok(Answer::Success(fields)) => {
                 message::success(&mut self.message, self.version, fields);
                 shared.count(names::MESSAGES_DONE, 1);
-                self.io.send(&self.message).await
+                self.send().await
             }
             Ok(Answer::Ignored) => {
                 message::ignored(&mut self.message);
                 shared.count(names::MESSAGES_DONE, 1);
-                self.io.send(&self.message).await
+                self.send().await
             }
             Err(Stop::Fault(f)) => {
                 shared.count(names::MESSAGES_FAILED, 1);
@@ -232,6 +241,21 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let took = millis(started, Instant::now());
         shared.count(names::ACCUMULATED_PROCESSING_TIME, took);
         answered
+    }
+
+    /// Sends the answer in `message`, and keeps no large buffer after it.
+    async fn send(&mut self) -> Result<(), Ended> {
+        if self.message.len() > INLINE && self.large.is_none() {
+            // A long text of an error. It is there already, and the answer is
+            // sent also when the memory cap is reached.
+            self.large = self.shared.try_reserve(self.message.capacity() as u64);
+        }
+        let sent = self.io.send(&self.message).await;
+        if self.message.capacity() > INLINE {
+            self.message = Vec::new();
+        }
+        self.large = None;
+        sent
     }
 
     /// Answers `FAILURE`: what is open is rolled back first, so that no lock
@@ -250,21 +274,25 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             "failure"
         );
         message::failure(&mut self.message, self.version, &fault);
-        self.io.send(&self.message).await?;
+        self.send().await?;
         if closes { Err(Ended) } else { Ok(()) }
     }
 
     /// Drops the open results, rolls back the open transaction, and waits
     /// until both have released what they held.
     async fn end(&mut self) {
+        // The charges end after what they stand for.
         if let Some(a) = self.auto.take() {
-            drop(a.open);
+            let Open { stream, charge } = a.open;
+            drop(stream);
             self.io.finish(a.session.settled()).await;
+            drop(charge);
         }
         if let Some(t) = self.transaction.take() {
             drop(t.results);
             // It fails for one that has ended.
             let _ = self.io.finish(t.transaction.rollback()).await;
+            drop(t.charge);
         }
         if self.client.is_some() {
             self.state = State::Ready;
@@ -324,8 +352,24 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         if let Some(e) = refused {
             return Err(e.into());
         }
-        let (mut r, kept) = self.decode(bytes).await?;
+        // A message without fields takes no memory: `RESET` must work also
+        // when the cap is reached.
+        let (ask, kept) = if want == 0 {
+            let read = message::read(&bytes, self.version, Bounds::UNAUTHENTICATED);
+            (Ask::Other(read.map_err(Fault::from)?), None)
+        } else {
+            self.decode(bytes).await?
+        };
         drop(charge);
+        let mut r = match ask {
+            Ask::Begin(extra) => return self.begin(extra, kept).await,
+            Ask::Run(text, parameters, extra) => {
+                return self.run_query(text, parameters, extra, kept).await;
+            }
+            Ask::Route(db, imp_user) => return self.route(db, imp_user).await,
+            Ask::Other(r) => r,
+        };
+        drop(kept);
         match request {
             tag::HELLO => self.hello(&mut r, manifest).await,
             tag::LOGON => {
@@ -353,8 +397,6 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                     Answer::Ignored
                 })
             }
-            tag::BEGIN => self.begin(&mut r).await,
-            tag::RUN => self.run_query(&mut r, kept).await,
             tag::PULL => self.portion(&mut r, false).await,
             tag::DISCARD => self.portion(&mut r, true).await,
             tag::COMMIT => self.commit().await,
@@ -362,22 +404,22 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                 self.end().await;
                 Ok(Answer::Success(vec![]))
             }
-            tag::ROUTE => self.route(&mut r).await,
             // `TELEMETRY` (FR-BOLT-010).
             _ => Ok(Answer::Success(vec![])),
         }
     }
 
-    /// Reads a message, with the memory that its values take. That memory is
+    /// Reads a message and its fields, with the memory that they take. It is
     /// reserved before a value is made: too little of it, and the message is
     /// read again with four times as much, which is at most a third more
     /// work.
-    async fn decode(&mut self, bytes: Vec<u8>) -> Result<(Request, Option<Reservation>), Stop> {
+    async fn decode(&mut self, bytes: Vec<u8>) -> Result<(Ask, Option<Reservation>), Stop> {
         let version = self.version;
-        if self.client.is_none() {
+        let Some(client) = &self.client else {
             let r = message::read(&bytes, version, Bounds::UNAUTHENTICATED);
-            return Ok((r.map_err(Fault::from)?, None));
-        }
+            return Ok((Ask::Other(r.map_err(Fault::from)?), None));
+        };
+        let (session, uuid) = (client.session.clone(), client.uuid.clone());
         let mut most = LEAST.max(DECODED * bytes.len() as u64);
         let bytes = Arc::new(bytes);
         loop {
@@ -388,20 +430,22 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                 ..Bounds::AUTHENTICATED
             };
             let read = if bytes.len() <= INLINE {
-                message::read(&bytes, version, limits)
+                message::ask(&bytes, version, limits, &uuid)
             } else {
-                let bytes = bytes.clone();
-                let work = blocking(move || message::read(&bytes, version, limits));
-                let client = self.client.as_ref().expect("checked above");
-                self.io.wait(&client.session, work).await?
+                let (bytes, uuid) = (bytes.clone(), uuid.clone());
+                let work = blocking(move || message::ask(&bytes, version, limits, &uuid));
+                self.io.wait(&session, work).await?
             };
             match read {
-                Ok(r) => {
-                    if most > LEAST {
-                        let used = r.memory(most).max(RESULT);
-                        kept.shrink(kept.bytes().saturating_sub(used));
+                Ok(fields) => {
+                    let (ask, held) = fields?;
+                    match held.checked_sub(kept.bytes()) {
+                        Some(more) if more > 0 => {
+                            kept.absorb(self.io.finish(self.shared.reserve(more)).await?);
+                        }
+                        _ => kept.shrink(kept.bytes() - held.max(RESULT)),
                     }
-                    return Ok((r, Some(kept)));
+                    return Ok((ask, Some(kept)));
                 }
                 Err(e) if message::needs_memory(e) && most < Bounds::AUTHENTICATED.decoded => {
                     most = most.saturating_mul(4);
@@ -451,7 +495,12 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let home = session.place(None);
         let home = self.io.ask(home).await.ok_or(Stop::Ended)??;
         let home = home.ok_or_else(|| Fault::no_place(false))?;
-        self.client = Some(Client { session, home });
+        let uuid = Arc::from(self.shared.uuid()?);
+        self.client = Some(Client {
+            session,
+            home,
+            uuid,
+        });
         self.state = State::Ready;
         self.io.link.authenticated(None);
         Ok(())
@@ -462,19 +511,17 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
     /// (FR-BOLT-007).
     async fn place(
         &mut self,
-        bookmarks: &[Arc<str>],
+        bookmarks: Bookmarks,
         imp_user: Option<&str>,
         db: Option<&str>,
         route: bool,
     ) -> Result<(Session, Place), Stop> {
         let client = self.client.as_ref().expect("the state is after LOGON");
-        for b in bookmarks {
-            let Some(at) = self.shared.bookmark_of(b)? else {
-                return Err(Fault::bookmark().into());
-            };
-            if at > self.shared.db.last_commit()? {
-                return Err(Fault::later_bookmark().into());
-            }
+        match bookmarks {
+            Bookmarks::Upto(0) => {}
+            Bookmarks::Upto(at) if at <= self.shared.db.last_commit()? => {}
+            Bookmarks::Upto(_) => return Err(Fault::later_bookmark().into()),
+            Bookmarks::Foreign => return Err(Fault::bookmark().into()),
         }
         let session = match imp_user {
             None => client.session.clone(),
@@ -507,7 +554,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         Limits { time, ..given }
     }
 
-    async fn begin(&mut self, r: &mut Request) -> Result<Answer, Stop> {
+    async fn begin(&mut self, extra: Extra, kept: Option<Reservation>) -> Result<Answer, Stop> {
         let Extra {
             bookmarks,
             timeout,
@@ -515,10 +562,11 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             read_only,
             db,
             imp_user,
-        } = r.extra()?;
-        let placed = self.place(&bookmarks, imp_user.as_deref(), db.as_deref(), false);
+        } = extra;
+        let placed = self.place(bookmarks, imp_user.as_deref(), db.as_deref(), false);
         let (session, place) = placed.await?;
         session.go_to(&place);
+        let charge = kept.filter(|_| !metadata.is_empty());
         let options = TransactionOptions {
             limits: Some(self.limits(timeout)),
             metadata,
@@ -537,6 +585,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             read_only,
             results: Vec::new(),
             next: 0,
+            charge,
         });
         self.state = State::Transaction;
         Ok(Answer::Success(fields))
@@ -544,12 +593,12 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
 
     async fn run_query(
         &mut self,
-        r: &mut Request,
+        text: Arc<str>,
+        parameters: Parameters,
+        extra: Extra,
         kept: Option<Reservation>,
     ) -> Result<Answer, Stop> {
         let started = Instant::now();
-        let (text, parameters) = r.query()?;
-        let extra = r.extra()?;
         let mut fields = Vec::with_capacity(3);
         let first = |s: Instant| ("t_first", millis_since(s));
         if let Some(t) = &mut self.transaction {
@@ -568,12 +617,14 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
                 .transaction
                 .execute_with_contents(&text, parameters, remote);
             let stream = self.io.wait(&t.session, run).await?;
+            let large = self.shared.reserve_names(named(&stream));
+            self.large = self.io.finish(large).await?;
             fields.push(("fields", columns(&stream)));
             fields.push(("qid", Value::Int(t.next)));
             fields.push(first(started));
             let open = Open {
                 stream,
-                _charge: kept_by_result(kept),
+                charge: kept,
             };
             t.results.push((t.next, open));
             t.next += 1;
@@ -587,7 +638,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             db,
             imp_user,
         } = extra;
-        let placed = self.place(&bookmarks, imp_user.as_deref(), db.as_deref(), false);
+        let placed = self.place(bookmarks, imp_user.as_deref(), db.as_deref(), false);
         let (session, place) = placed.await?;
         session.go_to(&place);
         let remote = Remote {
@@ -597,20 +648,23 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         };
         let run = session.execute_with_contents(&text, parameters, remote);
         let stream = self.io.wait(&session, run).await?;
-        fields.push(("fields", columns(&stream)));
-        fields.push(first(started));
-        if self.version >= Version::new(5, 8) {
-            fields.push(("db", Value::string(&place.path)));
-        }
-        self.auto = Some(Auto {
+        let db = Value::string(&place.path);
+        let auto = self.auto.insert(Auto {
             session,
             db: place.path,
             open: Open {
                 stream,
-                _charge: kept_by_result(kept),
+                charge: kept,
             },
         });
         self.state = State::Streaming;
+        let large = self.shared.reserve_names(named(&auto.open.stream));
+        self.large = self.io.finish(large).await?;
+        fields.push(("fields", columns(&auto.open.stream)));
+        fields.push(first(started));
+        if self.version >= Version::new(5, 8) {
+            fields.push(("db", db));
+        }
         Ok(Answer::Success(fields))
     }
 
@@ -619,7 +673,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let (n, qid) = r.portion()?;
         let started = Instant::now();
         // The result is taken out, so that a failure drops it.
-        let (session, db, open, qid) = if let Some(a) = self.auto.take() {
+        let (session, db, mut open, qid) = if let Some(a) = self.auto.take() {
             // Neo4j ignores the `qid` of an auto-commit statement.
             (a.session, a.db, a.open, None)
         } else {
@@ -632,8 +686,10 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             let (qid, open) = t.results.remove(i);
             (t.session.clone(), t.db.clone(), open, Some((i, qid)))
         };
+        // It ends after the statement, also if that fails.
+        let charge = open.charge.take();
         let given = self.give(&session, open, n, discards).await;
-        let (open, more) = match given {
+        let (mut open, more) = match given {
             Ok(x) => x,
             Err(e) => {
                 if qid.is_none() {
@@ -645,6 +701,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             }
         };
         if more {
+            open.charge = charge;
             match qid {
                 None => self.auto = Some(Auto { session, db, open }),
                 Some((i, qid)) => {
@@ -658,7 +715,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         if qid.is_none() {
             self.state = State::Ready;
             if let Some(at) = open.stream.commit_timestamp() {
-                fields.push(("bookmark", self.shared.bookmark(at)?));
+                fields.push(("bookmark", self.bookmark(at)));
             }
         }
         let summary = open.stream.summary().expect("the result has ended");
@@ -764,15 +821,22 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         let done = t.transaction.commit_at();
         let at = self.io.wait(&t.session, done).await;
         let at = at.map_err(|e| self.shared.commit_failed(e.into()))?;
-        Ok(Answer::Success(vec![(
-            "bookmark",
-            self.shared.bookmark(at)?,
-        )]))
+        Ok(Answer::Success(vec![("bookmark", self.bookmark(at))]))
     }
 
-    async fn route(&mut self, r: &mut Request) -> Result<Answer, Stop> {
-        let (db, imp_user) = r.route()?;
-        let placed = self.place(&[], imp_user.as_deref(), db.as_deref(), true);
+    /// The bookmark of the commit `at`. It cannot fail: the transaction is
+    /// stored, and a client that is told otherwise may run it again.
+    fn bookmark(&self, at: u64) -> Value {
+        let client = self.client.as_ref().expect("the state is after LOGON");
+        message::bookmark(&client.uuid, at)
+    }
+
+    async fn route(
+        &mut self,
+        db: Option<Arc<str>>,
+        imp_user: Option<Arc<str>>,
+    ) -> Result<Answer, Stop> {
+        let placed = self.place(Bookmarks::Upto(0), imp_user.as_deref(), db.as_deref(), true);
         let (_, place) = placed.await?;
         let server = |role| {
             let address = Value::string(&self.shared.address);
@@ -829,15 +893,14 @@ impl From<Ended> for Stop {
     }
 }
 
-/// The memory of the parameters of an open result, or [`RESULT`] if that is
-/// more than they took.
-fn kept_by_result(kept: Option<Reservation>) -> Option<Reservation> {
-    debug_assert!(kept.as_ref().is_none_or(|k| k.bytes() >= RESULT));
-    kept
-}
-
 fn columns(stream: &ContentStream) -> Value {
     Value::List(stream.columns().iter().map(|c| Value::string(c)).collect())
+}
+
+/// The bytes of [`columns`].
+fn named(stream: &ContentStream) -> usize {
+    let of = |c: &String| c.len() + size_of::<Value>();
+    stream.columns().iter().map(of).sum()
 }
 
 fn millis_since(at: Instant) -> Value {
@@ -905,31 +968,31 @@ impl Shared {
         }
     }
 
-    /// The bookmark of the commit `at` (TS-22 Bookmarks).
-    fn bookmark(&self, at: u64) -> Result<Value, Error> {
+    /// The memory of the answer to a `RUN` whose column names take `bytes`,
+    /// if it is large.
+    ///
+    /// # Errors
+    ///
+    /// As [`Shared::reserve`].
+    async fn reserve_names(&self, bytes: usize) -> Result<Option<Reservation>, Error> {
+        if bytes <= INLINE {
+            return Ok(None);
+        }
+        // The names, and the message, whose buffer doubles as it grows.
+        self.reserve(3 * bytes as u64).await.map(Some)
+    }
+
+    /// The database's UUID, in its hyphenated lower-case form.
+    fn uuid(&self) -> Result<String, Error> {
         let id = u128::from_be_bytes(self.db.uuid()?);
         let part = |shift: u32, bits: u32| (id >> shift) & ((1 << bits) - 1);
-        Ok(Value::string(&format!(
-            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}:{at}",
+        Ok(format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
             part(96, 32),
             part(80, 16),
             part(64, 16),
             part(48, 16),
             part(0, 48),
-        )))
-    }
-
-    /// The commit that `bookmark` names, `None` if it is not one of this
-    /// database.
-    fn bookmark_of(&self, bookmark: &str) -> Result<Option<u64>, Error> {
-        let named = bookmark
-            .rsplit_once(':')
-            .and_then(|(_, at)| at.parse::<u64>().ok());
-        let Some(at) = named else {
-            return Ok(None);
-        };
-        // Only the one text that this database gives for it.
-        let own = self.bookmark(at)?;
-        Ok((own == Value::string(bookmark)).then_some(at))
+        ))
     }
 }
