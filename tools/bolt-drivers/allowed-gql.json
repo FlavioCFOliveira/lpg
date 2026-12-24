@@ -1,0 +1,461 @@
+{
+  "about": "Where lpg must differ from the record of Neo4j, or may. Each rule has the requirement that decides it. `expect` replaces the recorded value at a path: the server must give the new one, and Neo4j's fails. `paths` allows a difference there, with `got` only that value. compare.py explains the patterns and the values in angle brackets. A difference that no rule names fails the run: add a rule only with a requirement.",
+  "rules": [
+    {
+      "id": "text",
+      "requirement": "FR-BOLT-006",
+      "reason": "The wording of a message is lpg's own. The code, the GQLSTATUS and the causes' GQLSTATUS are still compared.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/message",
+        "*/description"
+      ]
+    },
+    {
+      "id": "agent",
+      "requirement": "none: no requirement fixes the text",
+      "reason": "The server names itself.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/agent",
+        "*/server"
+      ]
+    },
+    {
+      "id": "database",
+      "requirement": "FR-BOLT-007, FR-DB-005",
+      "reason": "The database is a catalog reference; the default graph is not named `neo4j`.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/db",
+        "*/database"
+      ],
+      "got": "<database>"
+    },
+    {
+      "id": "name-case",
+      "requirement": "FR-BOLT-007",
+      "reason": "The names of the catalog are case-sensitive (IW023), so another case names nothing.",
+      "scenarios": [
+        "db.name_case"
+      ],
+      "expect": {
+        "": "<error>"
+      }
+    },
+    {
+      "id": "bolt-4",
+      "requirement": "FR-BOLT-003",
+      "reason": "Neo4j still accepts Bolt 4.0 to 4.4; lpg refuses them.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "handshake.only.4.[0-4]"
+      ],
+      "expect": {
+        "": "00 00 00 00"
+      }
+    },
+    {
+      "id": "bolt-4-manifest",
+      "requirement": "FR-BOLT-003",
+      "reason": "The manifest does not offer 4.4 to 4.0.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "manifest.offer"
+      ],
+      "expect": {
+        "/versions": [
+          "00 04 04 05",
+          "00 02 08 05",
+          "00 01 01 06"
+        ]
+      }
+    },
+    {
+      "id": "bolt-4-choice",
+      "requirement": "FR-BOLT-003",
+      "reason": "4.4 was not offered, so its choice closes the connection.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "manifest.choice.4.4"
+      ],
+      "expect": {
+        "": [
+          [
+            "closed"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "statements",
+      "requirement": "FR-BOLT-016",
+      "reason": "lpg knows the statements of GQL that control a transaction or a session, and refuses them in RUN with an error of its own; for Neo4j they are syntax errors.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "tx.gql_statements"
+      ],
+      "paths": [
+        "*/code",
+        "*/gql_status",
+        "*/causes*",
+        "*/position*",
+        "*/classification"
+      ]
+    },
+    {
+      "id": "bookmark-foreign",
+      "requirement": "FR-BOLT-017",
+      "reason": "Neo4j ignores a bookmark of another database; lpg refuses it.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "bookmark.foreign"
+      ],
+      "expect": {
+        "/autocommit": "<error 08N12|Neo.ClientError.Transaction.InvalidBookmark>",
+        "/begin": "<error 08N12|Neo.ClientError.Transaction.InvalidBookmark>"
+      }
+    },
+    {
+      "id": "bookmark-future",
+      "requirement": "FR-BOLT-017",
+      "reason": "The commit never arrives on a single instance: the same error, without a wait.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "bookmark.future"
+      ],
+      "expect": {
+        "/autocommit_waited": false,
+        "/begin_waited": false
+      }
+    },
+    {
+      "id": "bookmark-empty",
+      "requirement": "FR-BOLT-017",
+      "reason": "A text of fewer than 3 characters is an internal error in Neo4j (50N00); for lpg it is a bookmark that is not its own. The Go driver does not send an empty one.",
+      "suites": [
+        "python*"
+      ],
+      "scenarios": [
+        "bookmark.malformed"
+      ],
+      "expect": {
+        "/empty/autocommit": "<error 08N12|Neo.ClientError.Transaction.InvalidBookmark>",
+        "/empty/begin": "<error 08N12|Neo.ClientError.Transaction.InvalidBookmark>"
+      }
+    },
+    {
+      "id": "bookmark-short",
+      "requirement": "FR-BOLT-017",
+      "reason": "As bookmark-empty.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "extra.bookmarks_malformed"
+      ],
+      "expect": {
+        "/BEGIN": "<error 08N12>",
+        "/RUN": "<error 08N12>"
+      }
+    },
+    {
+      "id": "route",
+      "requirement": "FR-BOLT-009",
+      "reason": "Neo4j returns the address of the client's routing context; lpg returns the address that the application advertises.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "route.address"
+      ],
+      "expect": {
+        "/0/0/1/rt/servers/0/addresses/0": "<address>",
+        "/0/0/1/rt/servers/1/addresses/0": "<address>",
+        "/0/0/1/rt/servers/2/addresses/0": "<address>"
+      }
+    },
+    {
+      "id": "route-hello",
+      "requirement": "FR-BOLT-009",
+      "reason": "As route, for the routing context of HELLO.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "auth.hello_routing_context"
+      ],
+      "expect": {
+        "/2/0/1/rt/servers/0/addresses/0": "<address>",
+        "/2/0/1/rt/servers/1/addresses/0": "<address>",
+        "/2/0/1/rt/servers/2/addresses/0": "<address>"
+      }
+    },
+    {
+      "id": "telemetry",
+      "requirement": "FR-BOLT-010",
+      "reason": "Neo4j refuses an unknown API number; lpg accepts and ignores TELEMETRY.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "telemetry.9",
+        "telemetry.text"
+      ],
+      "expect": {
+        "/0": [
+          [
+            "SUCCESS",
+            {}
+          ]
+        ],
+        "/1": [
+          [
+            "SUCCESS",
+            {
+              "db": "<database>",
+              "fields": [
+                "x"
+              ],
+              "t_first": "<int>"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "id": "commit",
+      "requirement": "FR-TX-001, FR-TX-002, rmp #512 DECISION of 2026-12-24",
+      "reason": "COMMIT with a result that nobody pulled: Neo4j answers SUCCESS with a bookmark and stores nothing; lpg stores the whole write before it answers.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "commit.write_with_rows_not_pulled"
+      ],
+      "expect": {
+        "/3/stored": [
+          [
+            1
+          ]
+        ]
+      }
+    },
+    {
+      "id": "snapshot",
+      "requirement": "FR-TX-003, FR-TX-010",
+      "reason": "Neo4j reads what is committed at each read; an lpg transaction reads its snapshot.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "tx.repeatable_read"
+      ],
+      "expect": {
+        "/second/int": "1"
+      }
+    },
+    {
+      "id": "write-skew",
+      "requirement": "FR-TX-008, FR-TX-009",
+      "reason": "Neo4j commits both; the second commit fails in lpg.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "concurrent.write_skew"
+      ],
+      "expect": {
+        "/second_commit": "<error 25N11|50N42>"
+      }
+    },
+    {
+      "id": "write-conflict",
+      "requirement": "FR-TX-008",
+      "reason": "The second writer waits, as in Neo4j, and then fails in lpg, because the value changed after its snapshot (TS-15, write-write rule).",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "concurrent.write_conflict"
+      ],
+      "expect": {
+        "/second": "<error 25N11|50N42>",
+        "/k/int": "1"
+      }
+    },
+    {
+      "id": "impersonation",
+      "requirement": "FR-BOLT-012",
+      "reason": "Community Neo4j has no impersonation; lpg asks the application, whose answer decides.",
+      "scenarios": [
+        "impersonation.*",
+        "extra.imp_user",
+        "extra.imp_user_empty",
+        "route.imp_user"
+      ],
+      "paths": [
+        "*"
+      ]
+    },
+    {
+      "id": "vector-uuid",
+      "requirement": "FR-BOLT-005, BR-BOLT-001",
+      "reason": "A value without a representation before Bolt 6.0 is an error, never the dictionary that Neo4j sends in its place.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "version.5.*.messages"
+      ],
+      "expect": {
+        "/vector_literal": "<error>",
+        "/uuid_literal": "<error>"
+      }
+    },
+    {
+      "id": "vector-uuid-6",
+      "requirement": "NG-3; bolt.md, Received values that lpg does not have",
+      "reason": "lpg has no vector and no UUID, so the statement fails on every version. Remove this rule for a type when lpg supports it.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "version.6.*.messages"
+      ],
+      "expect": {
+        "/vector_literal": "<error>",
+        "/uuid_literal": "<error>"
+      }
+    },
+    {
+      "id": "vector-uuid-drivers",
+      "requirement": "FR-BOLT-005, BR-BOLT-001",
+      "reason": "As vector-uuid and vector-uuid-6. On 5.x this rule stays when lpg supports the types.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "value.vector_literal",
+        "value.uuid_literal"
+      ],
+      "expect": {
+        "": "<error>"
+      }
+    },
+    {
+      "id": "vector-uuid-parameters",
+      "requirement": "BR-BOLT-001",
+      "reason": "A vector or a UUID as a parameter is refused, not converted (bolt.md, Received values that lpg does not have). A driver refuses it itself on a version without the type.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "value.param.vector_*",
+        "value.param.uuid"
+      ],
+      "expect": {
+        "": "<error>"
+      }
+    },
+    {
+      "id": "vector-raw",
+      "requirement": "BR-BOLT-001",
+      "reason": "As vector-uuid-parameters.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.vector_*"
+      ],
+      "expect": {
+        "/6.0": "<error 08N06>",
+        "/6.1": "<error 08N06>"
+      }
+    },
+    {
+      "id": "uuid-raw",
+      "requirement": "BR-BOLT-001",
+      "reason": "As vector-uuid-parameters.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.uuid"
+      ],
+      "expect": {
+        "/6.1": "<error 08N06>"
+      }
+    },
+    {
+      "id": "utf-8",
+      "requirement": "BR-BOLT-001",
+      "reason": "Neo4j replaces invalid UTF-8 by U+FFFD without a word; lpg refuses the message.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.string_not_utf8",
+        "value.string_surrogate"
+      ],
+      "expect": {
+        "/5.8": "<error 08N06>"
+      }
+    },
+    {
+      "id": "date-range",
+      "requirement": "TS-21",
+      "reason": "lpg's dates end with the year 9999.",
+      "suites": [
+        "raw"
+      ],
+      "scenarios": [
+        "value.date_far_future"
+      ],
+      "expect": {
+        "/5.8": "<error 08N06>"
+      }
+    },
+    {
+      "id": "schema",
+      "requirement": "FR-API-004, BR-GQL-001",
+      "reason": "GQL has no statement for indexes; lpg manages them through the Rust API.",
+      "suites": [
+        "python*",
+        "go*"
+      ],
+      "scenarios": [
+        "summary.schema"
+      ],
+      "paths": [
+        "*"
+      ]
+    }
+  ]
+}
