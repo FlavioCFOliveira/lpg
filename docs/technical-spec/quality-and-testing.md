@@ -693,6 +693,7 @@ related:
         | Difference | Reason |
         |---|---|
         | Neo4j returns infinite and NaN results of arithmetic and divides by 0.0; lpg fails | User decision of 2026-10-08 (22003); division by zero is an error in ISO/IEC 39075 |
+        | Neo4j multiplies or divides a duration by NaN and takes a component that is NaN for 0; lpg fails with 22015 | User decision of 2026-12-22, [TS-21](values-and-types.md) |
         | Neo4j computes `-x` as `0 - x`, so it has no `-(0.0)` | IEEE 754 negation changes the sign |
         | Neo4j orders nodes, edges and paths by identifier with `<`; lpg gives NULL | Decision on rmp #201 |
         | Two assignments to one property in one row: Neo4j keeps the last, lpg fails with 22G0M | ISO/IEC 39075 (IA017) |
@@ -707,6 +708,9 @@ related:
         | `DISTINCT` and grouping of several NaN: one value in lpg; in Neo4j, two stored NaN are two values and two NaN of one constant are one | openCypher, CIP2016-06-14: any two NaN are equivalent, and `DISTINCT` and grouping use equivalence; [TS-21](values-and-types.md). Memgraph 3.8.0 also counts two stored NaN as two. Not compared |
         | The least integer and the float equal to it | Neo4j finds the two properties equal and the float the less |
         | Neo4j does not evaluate a definition that nothing reads, so a failing one does not fail its statement | lpg evaluates it. Accepted only when Neo4j's answer is exactly that of the statement without the definition (rmp #524) |
+        | With `LIMIT 0` and an order or an offset, also before a `NEXT`, Neo4j fails for a row that the page does not hold | Its operators read the rows below (`TopPipe.scala`, `SkipPipe.scala`, studied only). The page is empty, so no row can be lost. Accepted of Neo4j only, and only when the same result without its page fails in the reference; lpg must return no row and no error |
+        | Neo4j evaluates adjacent `FILTER`s in an order of its own, so a row that the second removes need not fail in the first | lpg evaluates them as written. Accepted only when Neo4j's answer is exactly that of the statement with the filters in the opposite order (rmp #524) |
+        | `left` and `right` with a length above 2<sup>31</sup> - 1: Neo4j fails | Its length is a Java `int` (`CypherFunctions.java`, studied only); lpg's is an `INT64`, and gives the whole string |
         | An internal error of Neo4j (`Neo.DatabaseError`) | It is no answer. Counted; the reference still judges lpg |
         | A statement that Neo4j does not finish in 20 s, or whose answer passes 64 MiB | Not compared; counted as such |
         | `OPTIONAL MATCH p = (n:L)`, or `p = (n) (()-[]->()-[]->()){1,2} ()`, that fails for a bound `n` | Neo4j returns the path of `n` alone, and NULL for the other variables; a failed optional match binds nothing |
@@ -840,7 +844,9 @@ related:
       | Comparative baseline (#517) | None: it runs the harness of #516 and adds no code | `.config/compare3.sh run` |
       | Benchmarks of the endpoints (#518) | Framework tests `b518_bolt::*` | They are benchmarks: `algs/bolt/`, `algs/micro/bolt.alg` |
       | Deferred engine points (#22) | Framework test `b122_micro::latch_and_space` | `algs/engine/` `wal-volume.alg`, `backup-wal.alg`, `commit-section.alg`, `readers.alg`, `rounds.alg`, `scale.alg`; `algs/micro/latch.alg`, `space.alg` |
-      | Rows before an error (#523) | `test_support::oracle::tests::a_failing_row_fails_only_what_needs_it`, `the_oracle_reports_an_error_on_a_row_that_is_not_needed`; the tests of #523 itself | `query.rows` in `algs/micro/queries.alg` |
+      | Rows before an error (#523) | `test_support::oracle::tests::a_failing_row_fails_only_what_needs_it`, `no_rule_of_the_oracle_hides_a_lost_row`; `query::exec::row_error_tests::*`, `api::tests::row_errors::*` | `query.rows` in `algs/micro/queries.alg` |
+      | Result range of duration arithmetic (#525) | `types::tests::duration_arithmetic_checks_only_its_result`; the statement oracles, whose reference checks only the result | None: it changes a check, not a path that a benchmark measures alone |
+      | Filter before a quantified step (#526) | `query::exec::row_error_tests::a_node_outside_the_match_cannot_fail_a_quantified_step` | None: it moves a filter earlier in a plan that no benchmark holds |
       | Frameworks (#524) | Framework tests `b524_runners::*`, `b122_micro::the_row_path_checks_its_rows` | None: it changes no product code |
     - **Concept map.** Rows 1 to 11 are the parts of DECISION 98's concept map; rows 12 to 16 give the origin of the other parts.
 

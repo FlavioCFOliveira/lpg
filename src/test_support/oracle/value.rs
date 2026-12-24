@@ -453,7 +453,10 @@ fn parts(d: &IsoDuration) -> [i128; 4] {
 /// A duration of fractional components: the fraction of each goes to the
 /// next smaller unit, and each is cut toward zero.
 pub(crate) fn from_fractions(c: [f64; 4]) -> Eval<Value> {
-    if c.iter().any(|x| !x.is_finite()) {
+    // Neo4j takes a NaN for 0, and it passes to the smaller units; the range
+    // check below refuses an infinity (`DurationValue.approximate`, studied
+    // only).
+    if c.iter().any(|x| !x.is_finite()) && !neo4j() {
         return Err(DURATION_RANGE);
     }
     // Through nanoseconds: the order of the operations decides the last
@@ -887,7 +890,9 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             let Value::Int(n) = xs[1] else {
                 return Err(TYPE);
             };
-            let Ok(n) = usize::try_from(n) else {
+            // Neo4j's length is a Java `int`.
+            let Some(n) = (usize::try_from(n).ok()).filter(|n| !neo4j() || *n <= i32::MAX as usize)
+            else {
                 return Err(Fault::Code("22011"));
             };
             let n = n.min(s.len());

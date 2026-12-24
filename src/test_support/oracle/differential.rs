@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Clause, Dialect, Expr, Query, print};
+use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
@@ -211,16 +211,84 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Known("Neo4j does not evaluate a definition that nothing reads");
     }
+    // It evaluates adjacent filters in an order of its own, so a row that
+    // one of them removes may not fail in another.
+    let turned = Statement {
+        query: with_filters_turned(&s.query),
+        risky: s.risky,
+    };
+    if matches!(verdict(expected(g, &turned), &got), Finding::Agree) {
+        return Finding::Known("Neo4j evaluates adjacent filters in another order");
+    }
+    // Its operator `Top` reads all rows also for a limit of 0, and `Skip`
+    // those of the offset (`TopPipe.scala`, `SkipPipe.scala`, Neo4j @
+    // eccd584a, studied only).
+    if got.0.is_err()
+        && above_empty_pages(&s.query).into_iter().any(|query| {
+            let all = Statement {
+                query,
+                risky: s.risky,
+            };
+            matches!(verdict(expected(g, &all), &got), Finding::Agree)
+        })
+    {
+        return Finding::Known("Neo4j reads the rows below a LIMIT 0 with an order or an offset");
+    }
     found
+}
+
+/// `q` with each run of adjacent `FILTER`s in the opposite order.
+fn with_filters_turned(q: &Query) -> Query {
+    let mut q = q.clone();
+    for run in
+        (q.clauses).chunk_by_mut(|a, b| matches!((a, b), (Clause::Filter(_), Clause::Filter(_))))
+    {
+        if matches!(run[0], Clause::Filter(_)) {
+            run.reverse();
+        }
+    }
+    q
+}
+
+/// For each result of `q` with `LIMIT 0` and an order or an offset, the
+/// statement that ends there and returns every row.
+fn above_empty_pages(q: &Query) -> Vec<Query> {
+    let mut out = Vec::new();
+    for i in 0..q.clauses.len() {
+        let mut clauses = q.clauses[..=i].to_vec();
+        if let Some(Clause::Return(r)) = clauses.last_mut()
+            && r.page.limit == Some(0)
+            && (r.page.offset.is_some() || !r.page.keys.is_empty())
+        {
+            (r.page.offset, r.page.limit) = (None, None);
+            out.push(Query { clauses });
+        }
+    }
+    out
 }
 
 /// `q` without the `LET` definitions and the columns of an inner result that
 /// no later clause names. A column stays when its result needs it: under
-/// `DISTINCT`, in a group, or as the only one.
+/// `DISTINCT`, in a group, or as the only one. An `EXISTS` reads no value
+/// and no order of its subquery's result.
 fn without_unread(q: &Query) -> Query {
     let mut q = q.clone();
+    q.walk_mut(&mut |e| {
+        if let Expr::Exists(sub) = e {
+            if let Some(Clause::Return(r)) = sub.clauses.last_mut()
+                && !r.items.iter().any(|(e, _)| e.aggregates())
+            {
+                r.page.keys.clear();
+                for (e, _) in &mut r.items {
+                    *e = Expr::Lit(Value::Null, false);
+                }
+            }
+            **sub = without_unread(sub);
+        }
+    });
     loop {
-        let before = q.clone();
+        // As text: a NaN in the statement is not equal to itself.
+        let before = format!("{q:?}");
         for i in 0..q.clauses.len() {
             let after = format!("{:?}", &q.clauses[i + 1..]);
             let named = |v: &str| after.contains(&format!("{v:?}"));
@@ -242,10 +310,49 @@ fn without_unread(q: &Query) -> Query {
         }
         q.clauses
             .retain(|c| !matches!(c, Clause::Let(defs) if defs.is_empty()));
-        if q == before {
+        if format!("{q:?}") == before {
             return q;
         }
     }
+}
+
+/// Only what nothing reads goes, also inside an `EXISTS`, and a NaN does not
+/// keep the search for it from its end.
+#[test]
+fn what_nothing_reads_is_left_out() {
+    let result = |e: Expr, alias: &str| {
+        Clause::Return(Return {
+            distinct: false,
+            items: vec![(e, alias.to_owned())],
+            having: None,
+            select: false,
+            page: Page::default(),
+        })
+    };
+    let var = |v: &str| Expr::Var(v.to_owned());
+    let lit = |v: Value| Expr::Lit(v, false);
+    let one = |v: &str, e: Expr| (v.to_owned(), e);
+    let nan = || lit(Value::Float(f64::NAN));
+    let exists = |e: Expr| {
+        Expr::Exists(Box::new(Query {
+            clauses: vec![result(e, "c")],
+        }))
+    };
+    let q = Query {
+        clauses: vec![
+            Clause::Let(vec![one("a", nan()), one("b", nan()), one("d", nan())]),
+            Clause::Let(vec![one("x", var("d")), one("y", exists(var("a")))]),
+            result(Expr::List(vec![var("b"), var("y")]), "r"),
+        ],
+    };
+    let want = Query {
+        clauses: vec![
+            Clause::Let(vec![one("b", nan())]),
+            Clause::Let(vec![one("y", exists(lit(Value::Null)))]),
+            result(Expr::List(vec![var("b"), var("y")]), "r"),
+        ],
+    };
+    assert_eq!(format!("{:?}", without_unread(&q)), format!("{want:?}"));
 }
 
 /// Whether an `OPTIONAL MATCH` has more than one path pattern.

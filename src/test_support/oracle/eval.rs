@@ -711,7 +711,7 @@ impl Reference {
             Ok(v) => Ok(Ok(v)),
             Err(Fault::Code(c)) => {
                 codes.insert(c);
-                codes.extend(self.others(parts, env));
+                codes.extend(self.others(parts, env)?);
                 Ok(Err(codes))
             }
             Err(skip) => Err(skip),
@@ -719,7 +719,9 @@ impl Reference {
     }
 
     /// The codes of every subexpression of `parts` that fails for `env`.
-    fn others(&mut self, parts: &[&Expr], env: &Env) -> Codes {
+    /// Refuses, as elsewhere, one that the reference cannot judge: whether an
+    /// engine fails on it is not known.
+    fn others(&mut self, parts: &[&Expr], env: &Env) -> Eval<Codes> {
         let (hidden, met) = (self.hidden.clone(), std::mem::take(&mut self.met));
         let mut codes = Codes::new();
         let mut left: Vec<&Expr> = parts.to_vec();
@@ -728,13 +730,22 @@ impl Reference {
             if e.aggregates() && self.group.is_none() {
                 continue;
             }
-            if let Err(Fault::Code(c)) = self.expr(e, env) {
-                codes.insert(c);
+            // The result of an aggregate may be open.
+            let done = match e {
+                Expr::Agg(..) => self.cell(e, env).map(drop),
+                e => self.expr(e, env).map(drop),
+            };
+            match done {
+                Ok(()) => {}
+                Err(Fault::Code(c)) => {
+                    codes.insert(c);
+                }
+                Err(skip) => return Err(skip),
             }
         }
         codes.append(&mut self.met);
         (self.hidden, self.met) = (hidden, met);
-        codes
+        Ok(codes)
     }
 
     /// The values that each of the `SET` items assigns.
@@ -918,7 +929,7 @@ impl Reference {
         let mut c = c.clone();
         let parts: Vec<Expr> = c.exprs_mut().into_iter().map(|e| e.clone()).collect();
         for env in &envs {
-            codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env));
+            codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env)?);
         }
         match c {
             Clause::Set(_) => codes.extend(["22G0M"]),
@@ -1692,12 +1703,12 @@ impl Reference {
             match self.row(&[h], env, |me| me.holds(h, env))? {
                 Ok(true) => {}
                 Ok(false) => {
-                    let codes = self.others(&items, env);
+                    let codes = self.others(&items, env)?;
                     self.hidden.extend(codes);
                     return Ok(None);
                 }
                 Err(mut codes) => {
-                    codes.extend(self.others(&items, env));
+                    codes.extend(self.others(&items, env)?);
                     return Ok(Some(Err(Bad {
                         before: 0,
                         codes,
