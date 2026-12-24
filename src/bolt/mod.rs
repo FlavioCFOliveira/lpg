@@ -22,6 +22,7 @@
 pub(crate) mod framing;
 pub(crate) mod handshake;
 pub(crate) mod packstream;
+pub(crate) mod tag;
 pub(crate) mod value;
 
 #[cfg(test)]
