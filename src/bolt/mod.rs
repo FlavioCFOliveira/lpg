@@ -1,7 +1,8 @@
 //! The Bolt protocol (TS-22), compiled only with the Cargo feature `bolt`.
 //!
-//! [`Client`] is the client endpoint. Under it is the wire layer that the
-//! server and the client endpoints share:
+//! [`Server`] is the server endpoint: it serves a [`Database`](crate::Database)
+//! over connections that the application accepts. [`Client`] is the client
+//! endpoint. Under them is the wire layer that both share:
 //!
 //! - `handshake`: the magic bytes, the version proposals and the
 //!   manifest, for both roles, and `Version`;
@@ -15,15 +16,12 @@
 //! hostile: a length is compared with the bytes that are left before
 //! anything is allocated, and `packstream::Limits` bounds the rest.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the endpoints (rmp #512, #513)")
-)]
-
 mod client;
 pub(crate) mod framing;
 pub(crate) mod handshake;
+mod message;
 pub(crate) mod packstream;
+mod server;
 pub(crate) mod tag;
 pub(crate) mod value;
 
@@ -34,6 +32,7 @@ pub use client::{
     Auth, Client, ClientError, ClientOptions, Failure, Records, Summary, Transaction, TxOptions,
 };
 pub(crate) use handshake::Version;
+pub use server::{Server, Settings};
 pub use value::{Data, Edge, Node, Path, PathStep, Unsupported, Vector};
 
 use crate::error::Error;

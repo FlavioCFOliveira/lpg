@@ -1547,7 +1547,7 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
 ///
 /// # Errors
 ///
-/// 42002 for a parameter not given.
+/// 42002, with the cause 42N81, for a parameter not given.
 fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
     let mut values = Vec::with_capacity(names.len());
     for name in names {
@@ -1557,7 +1557,11 @@ fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error
                 return Err(Error::new(
                     codes::C42002,
                     format!("invalid reference: the parameter ${name} is not given"),
-                ));
+                )
+                .caused_by(Error::new(
+                    codes::C42N81,
+                    format!("expected the parameter ${name}"),
+                )));
             }
         }
     }
@@ -1631,18 +1635,19 @@ fn prepare_cached(
     Ok(p)
 }
 
-/// The transaction start and end of `text` if the plan cache holds it
-/// compiled in any session: what the session reads before it chooses the
-/// statement's transaction, without parsing it again (rmp #220).
+/// The transaction start and end of `text`, and whether it closes the
+/// session, if the plan cache holds it compiled in any session: what the
+/// session reads before it chooses the statement's transaction, without
+/// parsing it again (rmp #220). A program of session commands has no plan,
+/// so the cache does not hold it.
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>)> {
-    engine
-        .core()
-        .plans
-        .any(text)
-        .map(|e| (e.compiled.control.start, e.compiled.control.end))
+) -> Option<(bool, Option<EndTransaction>, bool)> {
+    engine.core().plans.any(text).map(|e| {
+        let c = &e.compiled.control;
+        (c.start, c.end, c.close || !c.session.is_empty())
+    })
 }
 
 /// The heap bytes a compilation of `text` keeps ([`Prepared`]): what a

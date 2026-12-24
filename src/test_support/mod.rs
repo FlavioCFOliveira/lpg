@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::storage::{FsStorage, Storage, StorageFile, StorageLock};
 
 pub(crate) mod algo;
+#[cfg(feature = "bolt")]
+pub(crate) mod bolt;
 pub(crate) mod child;
 pub(crate) mod concurrent;
 pub(crate) mod conformance;

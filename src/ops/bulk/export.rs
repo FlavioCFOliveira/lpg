@@ -26,6 +26,7 @@ use crate::index::SchemaDef;
 use crate::query::exec::{Held, value_bytes};
 use crate::storage::engine::Engine;
 use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::sync::Arc;
 use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
@@ -283,23 +284,38 @@ pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>, Error> {
 /// transaction ([`Contents`]).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ContentsMap {
-    pub(crate) nodes: HashMap<u64, super::model::Labelled>,
+    pub(crate) nodes: HashMap<u64, NodeContents>,
     pub(crate) edges: HashMap<u64, EdgeContents>,
 }
 
+/// Properties by name.
+type Named = Vec<(Arc<str>, Value)>;
+
+/// A node's labels and properties.
+pub(crate) type NodeContents = (Vec<Arc<str>>, Named);
+
 /// An edge's type, start, end and properties.
-pub(crate) type EdgeContents = (String, u64, u64, Vec<(String, Value)>);
+pub(crate) type EdgeContents = (Arc<str>, u64, u64, Named);
+
+/// Copies of the names of `props`.
+pub(super) fn with_names(props: &[(Arc<str>, Value)]) -> Vec<(String, Value)> {
+    let own = |(k, v): &(Arc<str>, Value)| (k.to_string(), v.clone());
+    props.iter().map(own).collect()
+}
 
 impl Contents for ContentsMap {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>) {
-        self.nodes.get(&id).cloned().unwrap_or_default()
+        self.nodes.get(&id).map_or_else(Default::default, |(l, p)| {
+            (l.iter().map(|l| l.to_string()).collect(), with_names(p))
+        })
     }
 
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>) {
         self.edges
             .get(&id)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), 0, 0, Vec::new()))
+            .map_or_else(Default::default, |(ty, src, dst, p)| {
+                (ty.to_string(), *src, *dst, with_names(p))
+            })
     }
 }
 
@@ -438,12 +454,31 @@ impl<'a> Reading<'a> {
 }
 
 /// The heap bytes of properties by name.
-fn props_heap(props: &Vec<(String, Value)>) -> usize {
-    let slots = props.capacity() * size_of::<(String, Value)>();
+fn props_heap(props: &Named) -> usize {
+    let slots = props.capacity() * size_of::<(Arc<str>, Value)>();
     let held = props
         .iter()
-        .map(|(k, v)| k.capacity() + value_bytes(v) - size_of::<Value>());
+        .map(|(k, v)| shared_heap(k) + value_bytes(v) - size_of::<Value>());
     slots + held.sum::<usize>()
+}
+
+/// The heap bytes of a shared name: two counters, and the text up to a
+/// multiple of their alignment.
+fn shared_heap(name: &str) -> usize {
+    16 + name.len().next_multiple_of(8)
+}
+
+/// The name of token `id`, shared.
+fn shared_name(engine: &Engine, id: u64) -> Result<Arc<str>, Error> {
+    token_name(engine, id).map(Arc::from)
+}
+
+/// `props` by shared names.
+fn shared_names(engine: &Engine, props: Vec<(u64, Value)>) -> Result<Named, Error> {
+    props
+        .into_iter()
+        .map(|(k, v)| Ok((shared_name(engine, k)?, v)))
+        .collect()
 }
 
 /// Reads the contents of the nodes and edges `values` hold into `into`,
@@ -475,14 +510,14 @@ pub(crate) fn read_contents(
             continue;
         }
         if let Some((labels, props)) = how.find(tx, |tx, g| tx.node(g, id))? {
-            let labels: Vec<String> = labels
+            let labels: Vec<Arc<str>> = labels
                 .into_iter()
-                .map(|t| token_name(how.engine, t))
+                .map(|t| shared_name(how.engine, t))
                 .collect::<Result<_, _>>()?;
-            let props = named(how.engine, props)?;
-            how.charge::<super::model::Labelled>(tx, || {
-                labels.capacity() * size_of::<String>()
-                    + labels.iter().map(String::capacity).sum::<usize>()
+            let props = shared_names(how.engine, props)?;
+            how.charge::<NodeContents>(tx, || {
+                labels.capacity() * size_of::<Arc<str>>()
+                    + labels.iter().map(|l| shared_heap(l)).sum::<usize>()
                     + props_heap(&props)
             })?;
             into.nodes.insert(id, (labels, props));
@@ -493,9 +528,9 @@ pub(crate) fn read_contents(
             continue;
         }
         if let Some(e) = how.find(tx, |tx, g| tx.edge(g, id))? {
-            let ty = token_name(how.engine, e.ty)?;
-            let props = named(how.engine, e.props)?;
-            how.charge::<EdgeContents>(tx, || ty.capacity() + props_heap(&props))?;
+            let ty = shared_name(how.engine, e.ty)?;
+            let props = shared_names(how.engine, e.props)?;
+            how.charge::<EdgeContents>(tx, || shared_heap(&ty) + props_heap(&props))?;
             into.edges.insert(id, (ty, e.src, e.dst, props));
         }
     }

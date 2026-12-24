@@ -225,9 +225,9 @@ pub struct Authenticated {
 ///
 /// Rust API sessions receive their principal from the application and are
 /// not authenticated (FR-SES-001): only [`Authoriser::authorise`] is
-/// called through the Rust API. `authenticate` and `impersonate` are for the
-/// Bolt endpoints, which are not implemented yet: nothing calls them, and
-/// their default implementations refuse.
+/// called through the Rust API. The Bolt server endpoint (`bolt::Server`,
+/// Cargo feature `bolt`) calls `authenticate` and `impersonate`, whose
+/// default implementations refuse.
 ///
 /// # What is asked
 ///
@@ -258,7 +258,25 @@ pub struct Authenticated {
 ///   principal can therefore learn that a name it may not access exists.
 pub trait Authoriser: Send + Sync {
     /// The principal of `credentials` under `scheme`, or `None` for a
-    /// refusal.
+    /// refusal. The Bolt server endpoint asks it for each `HELLO` of Bolt
+    /// 5.0 and each `LOGON` of the later versions (FR-BOLT-011).
+    ///
+    /// `scheme` is the client's text, such as `basic`, `bearer`, `kerberos`,
+    /// `none` or a name of the application's own. `credentials` holds the
+    /// two fields of a Bolt authentication token in one text:
+    ///
+    /// * for `basic`, `principal:credentials`, as in RFC 7617, which is the
+    ///   user name, a colon and the password: split it at the first colon. A
+    ///   user name with a colon is refused before this call;
+    /// * for another scheme, the same if the token has a principal that is
+    ///   not empty, and else the credentials alone: a token of `bearer`, an
+    ///   empty text for `none`.
+    ///
+    /// The other fields of a token, such as `realm`, are not passed. The
+    /// endpoint puts no part of the credentials in a message or an event;
+    /// nor should the application. Compare a secret in constant time. The
+    /// endpoint drops the future when its time limit for authentication
+    /// passes or the client leaves.
     fn authenticate<'a>(
         &'a self,
         scheme: &'a str,
@@ -268,8 +286,15 @@ pub trait Authoriser: Send + Sync {
         Box::pin(async { None })
     }
 
-    /// The principal `principal` may act as, given the impersonation
-    /// target `target`, or `None` for a refusal.
+    /// The principal that `principal` acts as when it asks to impersonate
+    /// `target`, or `None` for a refusal (FR-BOLT-012). The Bolt server
+    /// endpoint asks it for each transaction whose `BEGIN` or auto-commit
+    /// `RUN` has an `imp_user`, and for each `ROUTE` with one. The
+    /// transaction then belongs to the principal returned, with the home
+    /// schema and graph of `principal`.
+    ///
+    /// The endpoint drops the future when the client sends `RESET` or
+    /// leaves.
     fn impersonate<'a>(
         &'a self,
         principal: &'a str,

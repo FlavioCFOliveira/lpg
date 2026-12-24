@@ -6,7 +6,7 @@ An embeddable Rust library (crate) for Labeled Property Graph (LPG) databases, q
 
 - A library that an application links into its own process. The primary interface is an in-process, asynchronous Rust API that runs GQL and returns results.
 - A persistent graph database engine: on-disk storage with an in-memory cache, ACID transactions and a full, persistent GQL catalog.
-- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are not implemented yet: version 0.1.0 does not contain them.
+- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are behind the cargo feature `bolt`, which is off by default. Version 0.1.0 does not contain them.
 
 The crate is not a server process. It does not open sockets, negotiate TLS or accept connections; the application does, and hands the crate a connection through an abstraction the crate defines.
 
@@ -20,7 +20,7 @@ This section states what the crate is meant to contain. "Status" says what the c
 
 - GQL sessions, transactions and catalog semantics, exposed through the Rust API.
 - Full conformance to ISO/IEC 39075:2024 as the target: minimum conformance plus all optional features, delivered in phases, with a public list of supported feature IDs.
-- Bolt versions 5.0 to the latest 6.x, carrying GQL only (not implemented yet).
+- Bolt versions 5.0 to the latest 6.x, carrying GQL only (cargo feature `bolt`).
 - A graph-algorithm library for analytics.
 - Online backup and restore, bulk import and export, and on-disk format migration.
 
@@ -35,7 +35,7 @@ This section states what the crate is meant to contain. "Status" says what the c
 
 The crate defines the following abstractions (traits). The application implements them:
 
-- **Transport**: Bolt server and client connections (not present until the Bolt endpoints are implemented).
+- **Transport**: Bolt server and client connections (a stream that implements tokio's `AsyncRead` and `AsyncWrite`).
 - **Authentication and authorisation**: receives an authentication scheme and credentials, and returns a principal or a refusal, which only the Bolt endpoints use; authorises each catalog and data action before the crate performs it.
 - **Storage**: optional; the crate provides a default filesystem implementation.
 - **Metrics sink**: receives the crate's metrics.

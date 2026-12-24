@@ -18,6 +18,11 @@
 //!   kept, one element at a time. Those of a batch are handed over in parts of
 //!   about [`PART`] bytes, one row at least, so 1 024 rows of large nodes need
 //!   no more memory at once than a few of them.
+//! * **Rows nobody receives.** [`ContentStream::skip`] passes rows, and
+//!   [`ContentStream::more`] tells whether there is another one, without
+//!   reading contents: a Bolt `DISCARD`, or a `COMMIT` with an open result,
+//!   does not fail because the principal may not read an element of a row that
+//!   it never asked for.
 //! * **Draining.** [`ContentStream::drain`] reads the rest and keeps it,
 //!   charged with its rows, so the transaction can run another statement. A
 //!   result kept has no spill to fall back on: one beyond the limit fails with
@@ -26,12 +31,11 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::database::TxShared;
-use super::session::SessionInner;
-use super::stream::{ResultStream, Rows, Summary};
+use super::session::{Remote, SessionInner};
+use super::stream::{How, ResultStream, Rows, Summary};
 use crate::auth::Request;
 use crate::error::Error;
-use crate::ops::bulk::export::{ContentsMap, EdgeContents, Reading, read_contents};
-use crate::ops::bulk::model::Labelled;
+use crate::ops::bulk::export::{ContentsMap, EdgeContents, NodeContents, Reading, read_contents};
 use crate::query::exec::{Batch, Held, row_bytes};
 use crate::storage::graph::Graph;
 use crate::sync::Arc;
@@ -56,12 +60,52 @@ pub(super) struct Reader {
     /// Whether the rows are kept ([`ContentStream::drain`]): they are charged,
     /// and a batch is not divided.
     keep: bool,
+    /// The rows to pass without reading their contents.
+    skip: u64,
+    /// The next pull only finds whether there is a row, which stays in
+    /// `rest`.
+    peek: bool,
+    /// Where an auto-commit statement without result columns is.
+    pub(super) hold: Hold,
+}
+
+/// An auto-commit statement without result columns runs when it is opened,
+/// and commits when its end is asked for, as in Neo4j: a Bolt `RESET` between
+/// `RUN` and `PULL` still discards its writes (FR-BOLT-015).
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// Not yet at its end.
+    #[default]
+    Runs,
+    /// At its end, before its commit.
+    Ended,
 }
 
 impl Reader {
-    /// Takes the rows still to be read.
-    pub(super) fn take_rest(&mut self) -> Option<Rest> {
-        self.rest.take()
+    /// Whether the next step has something to do with rows of the last batch.
+    pub(super) fn has_rest(&self) -> bool {
+        self.rest.is_some()
+    }
+
+    /// Takes the rows still to be read, or `new` ones: those left after the
+    /// rows to pass. `None` when none is left.
+    pub(super) fn take_rest(&mut self, new: Option<Batch>) -> Option<Rest> {
+        let (rows, from) = new.map(|b| (Arc::new(b), 0)).or_else(|| self.rest.take())?;
+        let left = rows.len() - from;
+        let pass = usize::try_from(self.skip).map_or(left, |n| n.min(left));
+        self.skip -= pass as u64;
+        (pass < left).then(|| (rows, from + pass))
+    }
+
+    /// With [`Reader::peek`], keeps `rest` for the next pull: the outcome of
+    /// this one, which has no rows.
+    pub(super) fn peeked(&mut self, rest: Rest) -> Result<ContentBatch, Rest> {
+        if !self.peek {
+            return Err(rest);
+        }
+        let none = ContentBatch::none(rest.0.clone());
+        self.rest = Some(rest);
+        Ok(none)
     }
 
     /// Reads the contents of `rest`, or of its first rows, in `tx`, the
@@ -133,6 +177,24 @@ pub(super) struct ContentBatch {
     _held: Held,
 }
 
+impl ContentBatch {
+    /// No row of `rows`.
+    fn none(rows: Arc<Batch>) -> ContentBatch {
+        ContentBatch {
+            rows,
+            at: 0,
+            end: 0,
+            contents: ContentsMap::default(),
+            _held: Held::default(),
+        }
+    }
+
+    /// No row at all.
+    pub(super) fn empty() -> ContentBatch {
+        ContentBatch::none(Arc::new(Batch::new(0)))
+    }
+}
+
 /// A row of a [`ContentStream`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Row<'a> {
@@ -145,7 +207,7 @@ impl<'a> Row<'a> {
     /// The labels and properties of node `id`, which the row holds; `None` if
     /// no graph of the transaction does, because it was deleted or never
     /// existed.
-    pub(crate) fn node(&self, id: u64) -> Option<&'a Labelled> {
+    pub(crate) fn node(&self, id: u64) -> Option<&'a NodeContents> {
         self.contents.nodes.get(&id)
     }
 
@@ -153,12 +215,6 @@ impl<'a> Row<'a> {
     /// [`Row::node`].
     pub(crate) fn edge(&self, id: u64) -> Option<&'a EdgeContents> {
         self.contents.edges.get(&id)
-    }
-
-    /// Whether edge `id` of a path, which follows node `before` in it, starts
-    /// there: `false` for one that points the other way or was deleted.
-    pub(crate) fn starts_at(&self, id: u64, before: u64) -> bool {
-        self.edge(id).is_some_and(|(_, src, ..)| *src == before)
     }
 }
 
@@ -186,11 +242,16 @@ impl ContentStream {
         gql: &str,
         params: Given,
         via: Option<&Arc<TxShared>>,
+        remote: Remote,
     ) -> Result<ContentStream, Error> {
-        let reader = Some(Box::<Reader>::default());
+        let how = How {
+            profiling: false,
+            reader: Some(Box::<Reader>::default()),
+            remote: Some(remote),
+        };
         let busy = s.acquire().await?;
         Ok(ContentStream {
-            stream: ResultStream::start_in(busy, gql, params, false, via, reader).await?,
+            stream: ResultStream::start_in(busy, gql, params, via, how).await?,
             ready: VecDeque::new(),
         })
     }
@@ -239,12 +300,71 @@ impl ContentStream {
         }))
     }
 
+    /// The current row, if it was read.
+    #[cfg_attr(not(feature = "bolt"), allow(dead_code))]
+    pub(crate) fn current(&self) -> Option<Row<'_>> {
+        let b = self.ready.front().filter(|b| b.at < b.end)?;
+        Some(Row {
+            values: b.rows.row(b.at),
+            contents: &b.contents,
+        })
+    }
+
     /// Passes the current row, if there is one.
     pub(crate) fn advance(&mut self) {
         if let Some(b) = self.ready.front_mut() {
             b.at += 1;
             if b.at >= b.end {
                 self.ready.pop_front();
+            }
+        }
+    }
+
+    /// Passes the next `n` rows, or all of them if there are fewer, without
+    /// reading the contents of any that were not read yet. The statement
+    /// produces them at the next call that needs a row.
+    pub(crate) fn skip(&mut self, mut n: u64) {
+        while n > 0
+            && let Some(b) = self.ready.front_mut()
+        {
+            let pass = usize::try_from(n).map_or(b.end - b.at, |n| n.min(b.end - b.at));
+            b.at += pass;
+            n -= pass as u64;
+            if b.at >= b.end {
+                self.ready.pop_front();
+            }
+        }
+        if let Some(reader) = self.stream.reader_mut() {
+            reader.skip = reader.skip.saturating_add(n);
+        }
+    }
+
+    /// Whether there is a row after those passed; at the end, an auto-commit
+    /// statement has committed. No contents are read.
+    ///
+    /// Dropping the future does what [`ContentStream::row`] says.
+    ///
+    /// # Errors
+    ///
+    /// As [`ResultStream::next`].
+    pub(crate) async fn more(&mut self) -> Result<bool, Error> {
+        loop {
+            if self.ready.iter().any(|b| b.at < b.end) {
+                return Ok(true);
+            }
+            let Some(reader) = self.stream.reader_mut() else {
+                return Ok(false);
+            };
+            if reader.has_rest() && reader.skip == 0 {
+                return Ok(true);
+            }
+            reader.peek = true;
+            let pulled = self.pull().await;
+            if let Some(reader) = self.stream.reader_mut() {
+                reader.peek = false;
+            }
+            if !pulled? {
+                return Ok(false);
             }
         }
     }
