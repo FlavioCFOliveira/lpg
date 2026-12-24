@@ -2,7 +2,38 @@
 //!
 //! [`Server`] is the server endpoint: it serves a [`Database`](crate::Database)
 //! over connections that the application accepts. [`Client`] is the client
-//! endpoint. Under them is the wire layer that both share:
+//! endpoint.
+//!
+//! # Neo4j drivers
+//!
+//! The official drivers for Python, Go, Java, JavaScript and .NET work with
+//! [`Server`], with the schemes `bolt` and `neo4j`; the tests compare their
+//! results with those of Neo4j 2026.09.0. What differs:
+//!
+//! - **Statements are GQL**, not Cypher: `INSERT`, not `CREATE`. Transactions
+//!   are controlled with the methods of the driver; `START TRANSACTION`,
+//!   `COMMIT`, `ROLLBACK` and the `SESSION` statements fail with 42000.
+//! - **Java:** `Driver.verifyAuthentication` fails even with the right
+//!   credentials, because it runs a Cypher statement on Neo4j's database
+//!   `system`. Use `verifyConnectivity`, which checks them too.
+//! - **Database names** are paths of the catalog, such as `/public/lpg`, the
+//!   default graph, and are case-sensitive.
+//! - **Routing:** the routing table holds only the address that the application
+//!   gave to [`Server::new`]. It must be one that the clients can reach.
+//! - **Transactions are serializable:** two that conflict do not both commit.
+//!   The one that fails has a transient error, which the transaction functions
+//!   of the drivers try again.
+//! - **`COMMIT` with a result that was not read** stores the whole write. Neo4j
+//!   can drop the rest of it.
+//! - **Bookmarks** of another database, or of a commit that does not exist, are
+//!   refused at once.
+//! - **Vectors and UUIDs** are refused as parameters. Dates end with the year
+//!   9999.
+//! - **Not sent:** notifications.
+//!
+//! # Layers
+//!
+//! Under the endpoints is the wire layer that both share:
 //!
 //! - `handshake`: the magic bytes, the version proposals and the
 //!   manifest, for both roles, and `Version`;

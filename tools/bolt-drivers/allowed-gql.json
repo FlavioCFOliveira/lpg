@@ -592,16 +592,16 @@
     {
       "id": "reference-status",
       "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
-      "reason": "The GQLSTATUS of ISO for a name that resolves to nothing is 42002; Neo4j's is 42001. The causes are Neo4j's, and are compared.",
+      "reason": "The GQLSTATUS of ISO for a name that resolves to nothing is 42002; Neo4j's is 42001. The causes are Neo4j's, and are compared. Before 5.7 Bolt carries no GQLSTATUS and the drivers fill in 50N42, for Neo4j too.",
       "suites": [
-        "python*",
-        "go*",
+        "python",
+        "go",
         "java",
-        "java@*",
         "javascript",
-        "javascript@*",
         "dotnet",
-        "dotnet@*"
+        "*@5.7",
+        "*@5.8",
+        "*@6.*"
       ],
       "scenarios": [
         "error.missing_parameter",
@@ -614,16 +614,16 @@
     {
       "id": "column-status",
       "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
-      "reason": "lpg's GQLSTATUS for a broken syntax rule is 42000; the position and the cause are Neo4j's, and are compared.",
+      "reason": "lpg's GQLSTATUS for a broken syntax rule is 42000; the position and the cause are Neo4j's, and are compared. Before 5.7 Bolt carries no GQLSTATUS and the drivers fill in 50N42, for Neo4j too.",
       "suites": [
-        "python*",
-        "go*",
+        "python",
+        "go",
         "java",
-        "java@*",
         "javascript",
-        "javascript@*",
         "dotnet",
-        "dotnet@*"
+        "*@5.7",
+        "*@5.8",
+        "*@6.*"
       ],
       "scenarios": [
         "stream.duplicate_columns"
@@ -635,7 +635,29 @@
     {
       "id": "type-status",
       "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
-      "reason": "The wrong type of an operand is a data exception of ISO, 22G03, whether the operand is a literal or a parameter: it is found when the expression is evaluated, so it has no position and its code is that of a type error.",
+      "reason": "The wrong type of an operand is a data exception of ISO, 22G03, whether the operand is a literal or a parameter: it is found when the expression is evaluated, so it has no position and its code is that of a type error. Before 5.7 Bolt carries no GQLSTATUS and the drivers fill in 50N42, for Neo4j too.",
+      "suites": [
+        "python",
+        "go",
+        "java",
+        "javascript",
+        "dotnet",
+        "*@5.7",
+        "*@5.8",
+        "*@6.*"
+      ],
+      "scenarios": [
+        "error.type",
+        "error.type_runtime"
+      ],
+      "expect": {
+        "/error/gql_status": "22G03"
+      }
+    },
+    {
+      "id": "type-code",
+      "requirement": "FR-BOLT-006; interfaces.md, GQLSTATUS codes",
+      "reason": "As type-status, for every version.",
       "suites": [
         "python*",
         "go*",
@@ -651,7 +673,6 @@
         "error.type_runtime"
       ],
       "expect": {
-        "/error/gql_status": "22G03",
         "/error/code": "Neo.ClientError.Statement.TypeError"
       }
     },

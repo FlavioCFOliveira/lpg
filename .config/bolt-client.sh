@@ -2,7 +2,7 @@
 # The Bolt client against Neo4j, on every version from 5.0 to 6.1 (TS-22,
 # NFR-VER-005; rmp #513).
 #
-#     src/bolt/client/neo4j.sh [nextest options]
+#     .config/bolt-client.sh [nextest options]
 #
 # It starts Neo4j in a container of its own, with at most 2 500 MiB, on a
 # port of 127.0.0.1 that Docker chooses, and removes the container and its
@@ -12,7 +12,7 @@
 # LPG_TEST_SEED reproduces a run and LPG_TEST_MULTIPLIER scales it; the seed
 # is printed.
 set -u
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/.."
 image=${LPG_ORACLE_IMAGE:-neo4j:2026.09.0}
 if [[ -z ${LPG_TEST_SEED:-} ]]; then
     LPG_TEST_SEED=$(printf '%X' "0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')")

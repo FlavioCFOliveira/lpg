@@ -69,9 +69,6 @@ pub(crate) const MAX_DEPTH: usize = 256;
 /// shape on a 2 MiB stack.
 pub(crate) const STACK_BUDGET: usize = 1 << 20;
 
-/// The address of a local variable of the calling frame: a measure of
-/// the stack in use.
-#[inline(never)]
 /// The 42001 of a text that `GQL.g4` does not accept at `at`, with Neo4j's
 /// `cause`: 42N45 where the text ends, else 42I06.
 fn invalid_syntax(what: &str, cause: GqlStatus, at: Position) -> Error {
@@ -81,6 +78,9 @@ fn invalid_syntax(what: &str, cause: GqlStatus, at: Position) -> Error {
         .caused_by(cause)
 }
 
+/// The address of a local variable of the calling frame: a measure of
+/// the stack in use.
+#[inline(never)]
 fn stack_address() -> usize {
     let marker = 0u8;
     std::ptr::from_ref(std::hint::black_box(&marker)).addr()

@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf, ReadHalf};
+use tokio::io::{AsyncRead, ReadBuf, ReadHalf};
 use tokio::time::Instant;
 
 use super::Shared;
@@ -175,9 +175,10 @@ impl Link {
 
     fn put(&self, r: Received) {
         let mut s = self.state();
-        if let Received::Message { bytes, .. } = &r {
+        if let Received::Message { bytes, refused, .. } = &r {
             s.bytes += bytes.len();
-            if s.authenticated && bytes[..] == RESET {
+            // A refused message is cut to its tag, and is not a `RESET`.
+            if s.authenticated && refused.is_none() && bytes[..] == RESET {
                 if s.ahead > 0 {
                     s.ahead -= 1;
                 } else {
@@ -220,6 +221,12 @@ impl Link {
 /// The message `RESET`.
 const RESET: [u8; 2] = [0xB0, tag::RESET];
 
+/// The reads after which the reader lets the others of its task run: well
+/// below the 128 operations that tokio lets a task do at a time (tokio
+/// 1.54.2 `src/task/coop/mod.rs` `Budget::initial`). Without it, a client that
+/// sends without pause would leave nothing for the time limit and the answers.
+const READS: u32 = 16;
+
 /// The value null in PackStream.
 const NULL: u8 = 0xC0;
 
@@ -232,6 +239,8 @@ struct Input<'a, C> {
     end: usize,
     /// The bytes before this one were counted by [`Link::see`].
     seen: usize,
+    /// The reads left before the next pause ([`READS`]).
+    reads: u32,
 }
 
 impl<C: AsyncRead> Input<'_, C> {
@@ -271,9 +280,8 @@ impl<C: AsyncRead> Input<'_, C> {
     /// Reads the first bytes after those before, which are used up; false if
     /// the connection ends.
     async fn refill(&mut self) -> bool {
-        let read = self.from.read(&mut self.buffer).await.unwrap_or(0);
-        (self.at, self.end, self.seen) = (0, read, 0);
-        read > 0
+        (self.at, self.end, self.seen) = (0, 0, 0);
+        poll_fn(|cx| self.poll_more(cx)).await > 0
     }
 
     /// Puts `e` in the queue, after which no message can be received, and
@@ -288,6 +296,12 @@ impl<C: AsyncRead> Input<'_, C> {
     /// Reads more bytes behind those that wait, and returns how many; 0 if
     /// the connection ends. The buffer has room.
     fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<usize> {
+        if self.reads == 0 {
+            self.reads = READS;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        self.reads -= 1;
         let mut free = ReadBuf::new(&mut self.buffer[self.end..]);
         let read = ready!(Pin::new(&mut *self.from).poll_read(cx, &mut free));
         let n = read.map_or(0, |()| free.filled().len());
@@ -328,6 +342,7 @@ pub(super) async fn receive<C: AsyncRead>(
         at: 0,
         end: left.len(),
         seen: 0,
+        reads: READS,
     };
     let mut alone = true;
     let mut chunks = Dechunker::new(Limits::UNAUTHENTICATED.message);
