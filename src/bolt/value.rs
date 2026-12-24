@@ -72,18 +72,25 @@ pub(crate) struct EdgeContent<'a> {
 /// read from `contents`. A parameter has none: a graph element in it is an
 /// error, since it cannot be a parameter.
 ///
+/// `max` is the most bytes that `v` may append. A value holds an element by
+/// its identifier and a shared part once, and the message holds the content
+/// at each occurrence, so a small value can be a very large message.
+///
 /// # Errors
 ///
-/// [`WireError::Unsendable`] for a value that the version cannot carry;
-/// `out` is then as before the call.
+/// [`WireError::Unsendable`] for a value that the version cannot carry,
+/// [`WireError::TooLarge`] for one of more than `max` bytes; `out` is then
+/// as before the call.
 pub(crate) fn encode(
     out: &mut Vec<u8>,
     v: &Value,
     version: Version,
     contents: Option<&dyn Contents>,
+    max: usize,
 ) -> Result<(), WireError> {
     let start = out.len();
     let done = Encoder {
+        end: start.saturating_add(max),
         out,
         version,
         contents,
@@ -97,6 +104,8 @@ pub(crate) fn encode(
 
 struct Encoder<'a> {
     out: &'a mut Vec<u8>,
+    /// The length that `out` may reach.
+    end: usize,
     version: Version,
     contents: Option<&'a dyn Contents>,
 }
@@ -105,6 +114,31 @@ impl<'a> Encoder<'a> {
     fn contents(&self) -> Result<&'a dyn Contents, WireError> {
         self.contents
             .ok_or(WireError::Unsendable("a graph element as a parameter"))
+    }
+
+    /// Checks that `n` more bytes fit, before something that takes at least
+    /// as many is written. Heads and numbers, of a few bytes, are written
+    /// first and checked with what follows them.
+    fn fits(&self, n: usize) -> Result<(), WireError> {
+        if n > self
+            .end
+            .checked_sub(self.out.len())
+            .ok_or(WireError::TooLarge)?
+        {
+            return Err(WireError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, s: &str) -> Result<(), WireError> {
+        self.fits(s.len())?;
+        ps::string(self.out, s)
+    }
+
+    /// The head of a list, whose `n` elements take at least a byte each.
+    fn list(&mut self, n: usize) -> Result<(), WireError> {
+        self.fits(n)?;
+        ps::list(self.out, n)
     }
 
     fn ints(&mut self, tag: u8, fields: &[i64]) {
@@ -120,10 +154,13 @@ impl<'a> Encoder<'a> {
             Value::Bool(b) => ps::bool(self.out, *b),
             Value::Int(i) => ps::int(self.out, *i),
             Value::Float(f) => ps::float(self.out, *f),
-            Value::String(s) => ps::string(self.out, s)?,
-            Value::Bytes(b) => ps::bytes(self.out, b)?,
+            Value::String(s) => self.string(s)?,
+            Value::Bytes(b) => {
+                self.fits(b.len())?;
+                ps::bytes(self.out, b)?;
+            }
             Value::List(l) => {
-                ps::list(self.out, l.len())?;
+                self.list(l.len())?;
                 for x in l.iter() {
                     self.value(x)?;
                 }
@@ -165,7 +202,7 @@ impl<'a> Encoder<'a> {
                 }
             }
         }
-        Ok(())
+        self.fits(0)
     }
 
     fn zoned(&mut self, z: &ZonedDateTime) -> Result<(), WireError> {
@@ -177,20 +214,20 @@ impl<'a> Encoder<'a> {
                 return Err(WireError::Unsendable(WHAT));
             }
             ps::structure(self.out, UNSUPPORTED, 4);
-            ps::string(self.out, "ZONED DATETIME")?;
+            self.string("ZONED DATETIME")?;
             // No version can carry it.
             ps::int(self.out, 255);
             ps::int(self.out, 255);
             ps::map(self.out, 1)?;
-            ps::string(self.out, "message")?;
-            return ps::string(self.out, WHAT);
+            self.string("message")?;
+            return self.string(WHAT);
         }
         let (seconds, nanos) = instant(z.zoned.timestamp());
         if let Some(name) = z.zone_name() {
             ps::structure(self.out, DATE_TIME_ZONE_ID, 3);
             ps::int(self.out, seconds);
             ps::int(self.out, nanos);
-            ps::string(self.out, name)
+            self.string(name)
         } else {
             let offset = i64::from(z.zoned.offset().seconds());
             self.ints(DATE_TIME, &[seconds, nanos, offset]);
@@ -199,16 +236,17 @@ impl<'a> Encoder<'a> {
     }
 
     fn fields(&mut self, r: &[(Arc<str>, Value)]) -> Result<(), WireError> {
+        self.fits(r.len().saturating_mul(2))?;
         ps::map(self.out, r.len())?;
         for (name, v) in r {
-            ps::string(self.out, name)?;
+            self.string(name)?;
             self.value(v)?;
         }
         Ok(())
     }
 
     fn element_id(&mut self, id: u64) -> Result<(), WireError> {
-        ps::string(self.out, &id.to_string())
+        self.string(&id.to_string())
     }
 
     fn node(&mut self, id: u64, content: Option<NodeContent<'_>>) -> Result<(), WireError> {
@@ -218,9 +256,9 @@ impl<'a> Encoder<'a> {
         });
         ps::structure(self.out, NODE, 4);
         ps::int(self.out, id.cast_signed());
-        ps::list(self.out, labels.len())?;
+        self.list(labels.len())?;
         for l in labels {
-            ps::string(self.out, l)?;
+            self.string(l)?;
         }
         self.fields(properties)?;
         self.element_id(id)
@@ -238,13 +276,13 @@ impl<'a> Encoder<'a> {
             self.element_id(start)?;
             self.element_id(end)
         } else {
-            ps::string(self.out, "")?;
-            ps::string(self.out, "")
+            self.string("")?;
+            self.string("")
         }
     }
 
     fn kind_and_fields(&mut self, content: Option<EdgeContent<'_>>) -> Result<(), WireError> {
-        ps::string(self.out, content.map_or("", |c| c.kind))?;
+        self.string(content.map_or("", |c| c.kind))?;
         self.fields(content.map_or(&[], |c| c.properties))
     }
 
@@ -263,21 +301,24 @@ impl<'a> Encoder<'a> {
             (order, at)
         }
         let contents = self.contents()?;
+        // The steps alone take two bytes each: checked before the elements
+        // are indexed.
+        self.fits(p.len())?;
         let (nodes, node_at) = distinct(p.iter().copied().step_by(2));
         let (edges, edge_at) = distinct(p.iter().copied().skip(1).step_by(2));
         ps::structure(self.out, PATH, 3);
-        ps::list(self.out, nodes.len())?;
+        self.list(nodes.len())?;
         for &id in &nodes {
             self.node(id, contents.node(id))?;
         }
-        ps::list(self.out, edges.len())?;
+        self.list(edges.len())?;
         for &id in &edges {
             ps::structure(self.out, UNBOUND_RELATIONSHIP, 4);
             ps::int(self.out, id.cast_signed());
             self.kind_and_fields(contents.edge(id))?;
             self.element_id(id)?;
         }
-        ps::list(self.out, p.len() - 1)?;
+        self.list(p.len() - 1)?;
         for step in p.windows(3).step_by(2) {
             let index = edge_at[&step[1]] + 1;
             let forward = contents.edge(step[1]).is_some_and(|e| e.start == step[0]);
@@ -425,6 +466,23 @@ const RANGE_TIME: WireError = WireError::Range("the time of day");
 const RANGE_DATE: WireError = WireError::Range("a date outside the years -9999 to 9999");
 const FIELDS: WireError = WireError::Malformed("a structure with a wrong number of fields");
 
+/// The bytes of the counters of an `Arc`.
+const ARC: usize = 16;
+
+/// The elements that a container reserves at its head. An announced size is
+/// only bounded by the bytes that are left, and nested lists can all
+/// announce the same ones, so more is reserved as elements arrive.
+const FIRST: usize = 1024;
+
+/// Appends `v` to a vector that will hold `n` elements. It doubles when it
+/// is full, but never beyond `n`.
+fn push<T>(to: &mut Vec<T>, v: T, n: usize) {
+    if to.len() == to.capacity() {
+        to.reserve_exact(to.len().max(1).min(n.saturating_sub(to.len())));
+    }
+    to.push(v);
+}
+
 impl Reader<'_> {
     /// The next value, as a parameter of a statement.
     ///
@@ -472,10 +530,13 @@ impl Reader<'_> {
     /// [`WireError::Unsupported`]; for a value that a [`Value`] cannot hold,
     /// [`WireError::Range`]; for a key twice, [`WireError::RepeatedKey`].
     pub(crate) fn data(&mut self) -> Result<Data, WireError> {
+        self.charge(size_of::<Data>())?;
         self.data_at(0)
     }
 
     /// The next value, inside `levels` lists and dictionaries of its value.
+    /// The caller has counted the value itself; this counts what it points
+    /// to.
     fn data_at(&mut self, levels: usize) -> Result<Data, WireError> {
         let v = match self.item()? {
             Item::Null => Value::Null,
@@ -483,7 +544,7 @@ impl Reader<'_> {
             Item::Int(i) => Value::Int(i),
             Item::Float(f) => Value::Float(f),
             Item::Bytes(b) => {
-                self.charge(16 + b.len())?;
+                self.shared(b.len())?;
                 Value::Bytes(Arc::from(b))
             }
             Item::String(s) => Value::String(self.owned(s)?),
@@ -500,16 +561,42 @@ impl Reader<'_> {
         Ok(Data::Value(v))
     }
 
+    /// Counts an `Arc` slice of `n` bytes: two counters, and the bytes up
+    /// to a multiple of its alignment.
+    fn shared(&mut self, n: usize) -> Result<(), WireError> {
+        self.charge(ARC + n.next_multiple_of(8))
+    }
+
+    /// Counts a value of type `T` in a box, and makes it.
+    fn boxed<T>(&mut self, v: T) -> Result<Box<T>, WireError> {
+        self.charge(size_of::<T>())?;
+        Ok(Box::new(v))
+    }
+
+    /// A zoned date-time in its box. [`limits::measure`] counts 96 bytes,
+    /// more than it has.
+    fn zoned(&mut self, z: ZonedDateTime) -> Result<Box<ZonedDateTime>, WireError> {
+        self.charge(96usize.saturating_sub(size_of::<ZonedDateTime>()))?;
+        self.boxed(z)
+    }
+
     /// A string to keep, its bytes counted.
     fn owned(&mut self, s: &str) -> Result<Arc<str>, WireError> {
-        self.charge(16 + s.len())?;
+        self.shared(s.len())?;
         Ok(Arc::from(s))
     }
 
-    /// Room for `n` elements of a container, counted.
+    /// A vector for the `n` elements of a container, filled by [`push`].
+    /// They are counted twice, for while the vector moves as it grows or
+    /// is copied into a slice; [`Reader::settle`] gives one back.
     fn room<T>(&mut self, n: usize) -> Result<Vec<T>, WireError> {
-        self.charge(n.saturating_mul(size_of::<T>()))?;
-        Ok(Vec::with_capacity(n))
+        self.charge(n.saturating_mul(2 * size_of::<T>()))?;
+        Ok(Vec::with_capacity(n.min(FIRST)))
+    }
+
+    /// Ends the filling of a [`Reader::room`] of `n` elements.
+    fn settle<T>(&mut self, n: usize) {
+        self.refund(n * size_of::<T>());
     }
 
     fn level(&mut self, levels: usize) -> Result<(), WireError> {
@@ -521,44 +608,54 @@ impl Reader<'_> {
 
     fn list(&mut self, n: usize, levels: usize) -> Result<Data, WireError> {
         self.level(levels)?;
+        self.charge(ARC)?;
         let mut values: Vec<Value> = self.room(n)?;
         let mut mixed: Vec<Data> = Vec::new();
         for _ in 0..n {
             match self.data_at(levels)? {
-                Data::Value(v) if mixed.is_empty() => values.push(v),
+                Data::Value(v) if mixed.is_empty() => push(&mut values, v, n),
                 d => {
                     if mixed.is_empty() {
                         mixed = self.room(n)?;
-                        mixed.extend(std::mem::take(&mut values).into_iter().map(Data::Value));
+                        for v in std::mem::take(&mut values) {
+                            push(&mut mixed, Data::Value(v), n);
+                        }
+                        self.refund(2 * n * size_of::<Value>());
                     }
-                    mixed.push(d);
+                    push(&mut mixed, d, n);
                 }
             }
         }
         self.leave();
         Ok(if mixed.is_empty() {
-            Data::Value(Value::List(values.into()))
+            let list = Value::List(values.into());
+            self.settle::<Value>(n);
+            Data::Value(list)
         } else {
+            self.settle::<Data>(n);
             Data::List(mixed)
         })
     }
 
     fn map(&mut self, n: usize, levels: usize) -> Result<Data, WireError> {
         self.level(levels)?;
+        self.charge(ARC)?;
         let mut values: Vec<(Arc<str>, Value)> = self.room(n)?;
         let mut mixed: Vec<(Arc<str>, Data)> = Vec::new();
         for _ in 0..n {
             let key = self.string()?;
             let key = self.owned(key)?;
             match self.data_at(levels)? {
-                Data::Value(v) if mixed.is_empty() => values.push((key, v)),
+                Data::Value(v) if mixed.is_empty() => push(&mut values, (key, v), n),
                 d => {
                     if mixed.is_empty() {
                         mixed = self.room(n)?;
-                        let before = std::mem::take(&mut values);
-                        mixed.extend(before.into_iter().map(|(k, v)| (k, Data::Value(v))));
+                        for (k, v) in std::mem::take(&mut values) {
+                            push(&mut mixed, (k, Data::Value(v)), n);
+                        }
+                        self.refund(2 * n * size_of::<(Arc<str>, Value)>());
                     }
-                    mixed.push((key, d));
+                    push(&mut mixed, (key, d), n);
                 }
             }
         }
@@ -572,8 +669,11 @@ impl Reader<'_> {
             return Err(WireError::RepeatedKey);
         }
         Ok(if mixed.is_empty() {
-            Data::Value(Value::Record(values.into()))
+            let record = Value::Record(values.into());
+            self.settle::<(Arc<str>, Value)>(n);
+            Data::Value(record)
         } else {
+            self.settle::<(Arc<str>, Data)>(n);
             Data::Map(mixed)
         })
     }
@@ -595,11 +695,23 @@ impl Reader<'_> {
             return Err(FIELDS);
         }
         let v = match tag {
-            NODE => return Ok(Data::Node(Box::new(self.node()?))),
-            RELATIONSHIP => return Ok(Data::Edge(Box::new(self.edge()?))),
-            PATH => return Ok(Data::Path(Box::new(self.path()?))),
+            NODE => {
+                let v = self.node()?;
+                return Ok(Data::Node(self.boxed(v)?));
+            }
+            RELATIONSHIP => {
+                let v = self.edge()?;
+                return Ok(Data::Edge(self.boxed(v)?));
+            }
+            PATH => {
+                let v = self.path()?;
+                return Ok(Data::Path(self.boxed(v)?));
+            }
             VECTOR => return Ok(Data::Vector(self.vector()?)),
-            UNSUPPORTED => return Ok(Data::Unsupported(Box::new(self.unsupported()?))),
+            UNSUPPORTED => {
+                let v = self.unsupported()?;
+                return Ok(Data::Unsupported(self.boxed(v)?));
+            }
             DATE => Value::Date(date(self.int()?)?),
             LOCAL_TIME => Value::LocalTime(time(self.int()?)?),
             TIME => Value::ZonedTime(ZonedTime {
@@ -615,8 +727,7 @@ impl Reader<'_> {
             DATE_TIME => {
                 let ts = timestamp(self.int()?, self.int()?)?;
                 let z = ZonedDateTime::with_offset(ts, offset(self.int()?)?);
-                self.charge(72)?;
-                Value::ZonedDateTime(Box::new(z))
+                Value::ZonedDateTime(self.zoned(z)?)
             }
             DATE_TIME_ZONE_ID => {
                 let ts = timestamp(self.int()?, self.int()?)?;
@@ -626,12 +737,13 @@ impl Reader<'_> {
                 let zone = temporal::zone(name)
                     .filter(|z| z.iana_name() == Some(name))
                     .ok_or(WireError::Range("an unknown time zone"))?;
-                self.charge(72)?;
-                Value::ZonedDateTime(Box::new(ZonedDateTime::new(ts.to_zoned(zone))))
+                Value::ZonedDateTime(self.zoned(ZonedDateTime::new(ts.to_zoned(zone)))?)
             }
-            DURATION => IsoDuration::new(self.int()?, self.int()?, self.int()?, self.int()?)
-                .ok_or(WireError::Range("a duration"))?
-                .into(),
+            DURATION => {
+                let d = IsoDuration::new(self.int()?, self.int()?, self.int()?, self.int()?)
+                    .ok_or(WireError::Range("a duration"))?;
+                Value::Duration(self.boxed(d)?)
+            }
             _ => {
                 let srid = u32::try_from(self.int()?).ok().and_then(Srid::from_code);
                 let srid = srid.ok_or(WireError::Range("an unknown SRID"))?;
@@ -641,7 +753,7 @@ impl Reader<'_> {
                     *c = self.float()?;
                 }
                 let p = Point::new(srid, coords).ok_or(WireError::Range("a point"))?;
-                Value::Point(Box::new(p))
+                Value::Point(self.boxed(p)?)
             }
         };
         Ok(Data::Value(v))
@@ -655,10 +767,11 @@ impl Reader<'_> {
         self.enter()?;
         let mut out: Vec<(Arc<str>, Data)> = self.room(n)?;
         for _ in 0..n {
-            let key = self.string()?;
-            out.push((self.owned(key)?, self.data()?));
+            let entry = (self.owned_string()?, self.data_at(0)?);
+            push(&mut out, entry, n);
         }
         self.leave();
+        self.settle::<(Arc<str>, Data)>(n);
         if limits::repeats(out.iter().map(|(k, _)| &**k)) {
             return Err(WireError::RepeatedKey);
         }
@@ -681,9 +794,10 @@ impl Reader<'_> {
         self.enter()?;
         let mut out = self.room(n)?;
         for _ in 0..n {
-            out.push(one(self)?);
+            push(&mut out, one(self)?, n);
         }
         self.leave();
+        self.settle::<T>(n);
         Ok(out)
     }
 
@@ -704,7 +818,6 @@ impl Reader<'_> {
     }
 
     fn node(&mut self) -> Result<Node, WireError> {
-        self.charge(size_of::<Node>())?;
         Ok(Node {
             id: self.int()?,
             labels: self.elements(Self::owned_string)?,
@@ -714,7 +827,6 @@ impl Reader<'_> {
     }
 
     fn edge(&mut self) -> Result<Edge, WireError> {
-        self.charge(size_of::<Edge>())?;
         let (id, start, end) = (self.int()?, self.int()?, self.int()?);
         Ok(Edge {
             id,
@@ -771,8 +883,9 @@ impl Reader<'_> {
                 e.end = (end.id, Arc::clone(&end.element_id));
             }
             at = step.node;
-            steps.push(step);
+            push(&mut steps, step, pairs.len());
         }
+        self.settle::<PathStep>(pairs.len());
         Ok(Path {
             nodes,
             edges,
@@ -805,7 +918,6 @@ impl Reader<'_> {
     }
 
     fn unsupported(&mut self) -> Result<Unsupported, WireError> {
-        self.charge(size_of::<Unsupported>())?;
         let name = self.owned_string()?;
         let minimum = (self.int()?, self.int()?);
         let message = self.properties()?.into_iter().find_map(|(k, v)| match v {

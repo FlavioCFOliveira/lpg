@@ -1,0 +1,4 @@
+# The official Neo4j driver for Python. Hashes: https://pypi.org/pypi/neo4j/6.4.1/json
+# and https://pypi.org/pypi/pytz/2026.6/json, read on 2026-12-24.
+neo4j==6.4.1 --hash=sha256:f56a281c74355522fc2642df8919bec450115431531b8f3f6fe1cc17acb57a27
+pytz==2026.6 --hash=sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3
