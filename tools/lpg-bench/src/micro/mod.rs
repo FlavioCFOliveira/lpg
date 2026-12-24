@@ -71,6 +71,7 @@ mod latch;
 mod ops;
 mod pool;
 pub(crate) mod queries;
+mod rows;
 mod space;
 mod wal;
 
@@ -297,6 +298,7 @@ const MAKERS: &[Maker] = &[
     gql::make,
     ops::make,
     queries::make,
+    rows::make,
     latch::make,
     space::make,
     #[cfg(feature = "bolt")]
@@ -351,6 +353,7 @@ pub const NAMES: &[&str] = &[
     "query.layout",
     "query.layout_insert",
     "query.snb_short",
+    "query.rows",
     "latch.read",
     "space.estimate",
     "space.extent",

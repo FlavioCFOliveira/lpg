@@ -81,7 +81,10 @@ fn every_micro_benchmark_checks_its_result() {
     );
 }
 
-/// The statements over the synthetic graph; `Wide` is 10 MB of text.
+/// The statements over the synthetic graph; `Wide` and `Tall` are 10 MB of
+/// text. A scan of all 5 000 nodes holds up to 1.3 MB of its own for moments,
+/// also without Bolt, so that `Tall` cannot show what a slow reader costs
+/// (rmp #524); the 500 rows of `Wide` hold at most 0.5 MB.
 fn tasks() -> String {
     format!(
         "Scalars: MATCH (n:N) RETURN n.id AS id, n.id * 5E-1 AS half, 'x' AS x\n\
@@ -89,11 +92,13 @@ fn tasks() -> String {
          Nodes: MATCH (n:N) RETURN n, n.id AS id\n\
          Edges: MATCH (:N)-[e]->(:N) RETURN e\n\
          None: MATCH (n:Absent) RETURN n\n\
-         Wide: MATCH (n:N) RETURN n.id AS id, '{}' AS wide\n\
+         Wide: MATCH (n:N) RETURN n.id AS id, '{}' AS wide LIMIT 500\n\
+         Tall: MATCH (n:N) RETURN n.id AS id, '{}' AS wide\n\
          Notes: MATCH (n:BoltNote) RETURN n.id AS id, n.text AS text ORDER BY id\n\
          NoteNodes: MATCH (n:BoltNote) RETURN n\n\
          Now: RETURN CURRENT_TIMESTAMP AS t\n\
          Wrong: MATCH (n:N) RETURN n.id AS id # expected: rows=1\n",
+        "w".repeat(20_000),
         "w".repeat(2_000)
     )
 }
@@ -126,7 +131,7 @@ fn every_transport_returns_what_the_api_returns() {
              [ \"Readers\" { BoltQuery(Scalars) BoltQuery(Nodes) } : 3 ] : 4\n\
              { BoltInsert } : 10\n[ \"Writers\" { BoltInsert } : 5 ] : 4\n\
              { BoltQuery(Notes) } : 2\nBoltQuery(NoteNodes)\n\
-             BoltSlowRead(Wide, rows=500, pause=1ms, bound=2M)\n\
+             BoltQuery(Tall)\nBoltSlowRead(Wide, rows=50, pause=1ms, bound=2M)\n\
              CheckIntegrity\nCloseBolt\nOpenBolt\nBoltQuery(Notes)\nCloseDatabase\n",
         );
         b.execute().unwrap_or_else(|e| panic!("{transport}: {e}"));
@@ -148,7 +153,7 @@ fn every_transport_returns_what_the_api_returns() {
         assert_eq!(records("BoltInsert"), vec![1; 30]);
         // The transport is counted, and only where there is one.
         let mut runs = b.run_data().points().records();
-        let mut counted = 0;
+        let (mut counted, mut slow) = (0, 0);
         let mut figures = Vec::new();
         for r in runs.by_ref() {
             let Some(e) = r.extras else { continue };
@@ -158,12 +163,19 @@ fn every_transport_returns_what_the_api_returns() {
             assert_eq!(of("bolt.server.write_bytes"), of("bolt.client.read_bytes"));
             assert_eq!(of("bolt.server.read_bytes"), of("bolt.client.write_bytes"));
             counted += usize::from(of("bolt.client.read_bytes").is_some());
+            // Between the reader's stops the bound holds too.
+            if r.stats.name.starts_with("BoltSlowRead(") {
+                let peak = r.stats.resources.alloc.as_ref().unwrap().peak_above_start();
+                assert!(peak <= 2 << 20, "{transport}: a peak of {peak} bytes");
+                slow += 1;
+            }
             if r.stats.name == "BoltQuery(Nodes)" {
                 figures.push(f);
             }
         }
         runs.finish().unwrap();
         assert_eq!(counted > 0, transport != "inprocess", "{transport}");
+        assert_eq!(slow, 1, "{transport}");
         let extra = |name: &str| -> Vec<f64> {
             figures
                 .iter()
@@ -217,9 +229,9 @@ fn a_difference_fails_the_run() {
             &format!("BoltSlowRead({params}, pause=1ms)\n"),
         )
     };
-    let e = slow("Wide, rows=500, bound=16K");
+    let e = slow("Wide, rows=50, bound=16K");
     assert!(e.contains("live heap bytes above the start"), "{e}");
-    let e = slow("Wide, rows=500, bound=8M");
+    let e = slow("Wide, rows=50, bound=8M");
     assert!(e.contains("too small to show a bound"), "{e}");
     let e = slow("Scalars, rows=100000, bound=1K");
     assert!(e.contains("0 stops"), "{e}");

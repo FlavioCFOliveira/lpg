@@ -193,6 +193,26 @@ fn layout_and_snb_short_checks() {
     micro("m-queries", &refs);
 }
 
+/// rmp #524: projection, filter and `LIMIT` over a list give the rows of the
+/// reference, below, at and above the size of a batch of the executor.
+#[test]
+fn the_row_path_checks_its_rows() {
+    let mut specs: Vec<String> = Vec::new();
+    for case in [
+        "project",
+        "filter",
+        "filter_project",
+        "limit",
+        "filter_limit",
+    ] {
+        for rows in [100, 1_024, 2_500] {
+            specs.push(format!("query.rows case:{case} rows:{rows} batch:3"));
+        }
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-rows", &refs);
+}
+
 /// A sub-microsecond operation is measured in batches; `RepMicro` shows
 /// the batch size and the probe cost share.
 #[test]
