@@ -2,6 +2,26 @@
 
 All notable changes to `lpg` are recorded in this file. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Versions 0.x are unstable: the API and the on-disk format may change between them.
 
+## [Unreleased]
+
+### Added
+
+- **Bolt endpoints**, behind the cargo feature `bolt`, which is off by default. They speak Bolt 5.0 to 5.4, 5.6 to 5.8, 6.0 and 6.1, and carry GQL only. The application opens or accepts the connections and does the TLS. The documentation of the module `bolt` lists the differences from Neo4j that a driver can see.
+  - `bolt::Server` serves a `Database` to Neo4j drivers. The official drivers for Python, Go, Java, JavaScript and .NET are tested with it.
+  - `bolt::Client` runs statements and transactions on a Bolt server.
+- `Authoriser::authenticate`, which only the Bolt server calls: it receives a scheme and credentials, and returns a principal or a refusal.
+
+### Changed
+
+- Errors carry the causes that Neo4j sends: 42N45 or 42I06 for a syntax error, 42N62 for an undefined variable, 42N38 for a repeated column name, 42N81 for a missing parameter, 22N27 for a wrong type, 22N28 for a division by zero and 22N80 for a repeated unique value. The GQLSTATUS of the errors is the same as before.
+
+### Fixed
+
+- A statement returns the rows that come before a row that fails, and then the error. Before, those rows were lost, and a `LIMIT` that did not need the failing row failed too.
+- A row that `OFFSET` or `LIMIT` leaves out can no longer fail the statement through an expression of `RETURN`.
+- A node that the pattern excludes can no longer fail the statement through a predicate inside a quantified step.
+- A duration plus or minus a duration, or times an integer, fails with 22015 only when the result is out of range. Before, `DURATION 'PT1.5S' * 9007199254740992` failed.
+
 ## [0.1.0] - 2026-12-24
 
 The first release. This entry describes what the version contains. The [release notes](docs/releases/0.1.0.md) hold a minimal program, the guarantees and their limits, and how the version was verified.
@@ -93,4 +113,5 @@ The Bolt protocol endpoints are not part of this version.
 - `+` adds numbers, instants and durations; `||` joins character strings, lists and paths.
 - Deleting a node that still has edges, without `DETACH`, fails at the statement with G1001, not at the commit.
 
+[Unreleased]: https://github.com/FlavioCFOliveira/lpg/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/FlavioCFOliveira/lpg/releases/tag/v0.1.0

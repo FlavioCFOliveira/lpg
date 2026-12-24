@@ -6,7 +6,7 @@ An embeddable Rust library (crate) for Labeled Property Graph (LPG) databases, q
 
 - A library that an application links into its own process. The primary interface is an in-process, asynchronous Rust API that runs GQL and returns results.
 - A persistent graph database engine: on-disk storage with an in-memory cache, ACID transactions and a full, persistent GQL catalog.
-- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are behind the cargo feature `bolt`, which is off by default. Version 0.1.0 does not contain them.
+- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are behind the cargo feature `bolt`, which is off by default. Version 0.1.0 does not contain them. The documentation of the module `bolt` shows how to use them, and lists the differences from Neo4j that a driver can see.
 
 The crate is not a server process. It does not open sockets, negotiate TLS or accept connections; the application does, and hands the crate a connection through an abstraction the crate defines.
 

@@ -3,7 +3,7 @@
 //!
 //! The tests do nothing without `LPG_BOLT_NEO4J=host:port`, the address of a
 //! Bolt connector whose user `neo4j` has the password [`PASSWORD`]; its
-//! graph is DELETED. `src/bolt/client/neo4j.sh` starts such a server in a
+//! graph is DELETED. `.config/bolt-client.sh` starts such a server in a
 //! container and runs them, one at a time. The statements are GQL that Neo4j
 //! accepts too, except where a comment says why.
 
