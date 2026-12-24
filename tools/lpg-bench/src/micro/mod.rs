@@ -67,9 +67,11 @@ mod bolt;
 mod btree;
 mod codec;
 mod gql;
+mod latch;
 mod ops;
 mod pool;
 mod queries;
+mod space;
 mod wal;
 
 use std::collections::BTreeMap;
@@ -295,6 +297,8 @@ const MAKERS: &[Maker] = &[
     gql::make,
     ops::make,
     queries::make,
+    latch::make,
+    space::make,
     #[cfg(feature = "bolt")]
     bolt::make,
 ];
@@ -347,6 +351,9 @@ pub const NAMES: &[&str] = &[
     "query.layout",
     "query.layout_insert",
     "query.snb_short",
+    "latch.read",
+    "space.estimate",
+    "space.extent",
     #[cfg(feature = "bolt")]
     "bolt.encode",
     #[cfg(feature = "bolt")]
