@@ -39,8 +39,8 @@ pub trait MetricsSink: Send + Sync {
     fn histogram(&self, name: &'static str, value: u64);
 }
 
-/// Metric names, one module per FR-OBS-001 category. The Bolt category
-/// comes with the Bolt endpoints (Sprint 6).
+/// Metric names, one module per FR-OBS-001 category. The Bolt category is
+/// absent: the Bolt endpoints are not implemented yet.
 pub mod names {
     /// Transactions.
     pub mod transactions {

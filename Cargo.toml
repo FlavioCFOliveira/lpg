@@ -9,9 +9,15 @@ readme = "README.md"
 license = "MIT"
 keywords = ["graph", "database", "gql", "embedded", "lpg"]
 categories = ["database-implementations"]
-# The published crate holds the library, its tests and the specification.
-# `docs/standards/` holds files under other owners' terms (the ISO/IEC 39075
-# inserts), read only by tests that check generated tables against them.
+# The published crate holds the library with its test code, the licences and
+# the specification. Left out: files that neither the build nor a user of the
+# crate needs, and files under other owners' terms:
+# * the data of the tests (`tests/`, `src/*/testdata/`, `tools/`): the test
+#   code compiles without it, and the suite runs from the repository only,
+#   where `.config/standards.sh` downloads the ISO inserts it also reads;
+# * `docs/standards/`, except the Unicode licence, whose notice must go with
+#   the tables generated from Unicode data (`src/query/unicode/tables.rs`,
+#   `src/query/lexer/unicode.rs`).
 exclude = [
     "/.claude/",
     "/.config/",
@@ -19,7 +25,12 @@ exclude = [
     "/CLAUDE.md",
     "/deny.toml",
     "/docs/evidence/",
-    "/docs/standards/",
+    "/docs/standards/iso-iec-39075/",
+    "/docs/standards/unicode-15.0.0/Derived*.txt",
+    "/src/algo/testdata/",
+    "/src/query/testdata/",
+    "/tests/",
+    "/tools/",
 ]
 
 [dependencies]
