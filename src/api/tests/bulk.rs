@@ -83,7 +83,40 @@ fn a_query_result_with_a_node_and_an_integer_column() {
     });
 }
 
-trait Mkdir {
+/// rmp #459: in the CSV of a single column of strings a null and an empty
+/// string differ, although `""` is written for an empty field that is a
+/// whole record.
+#[test]
+fn a_null_and_an_empty_string_differ_in_a_single_csv_column() {
+    both(|| async {
+        let d = crate::test_support::graph_dir();
+        let auth = TestAuth::new();
+        let db = create(&d.path().join("db").tap_mkdir(), &auth).await;
+        let s = session(&db, OWNER).await;
+        rows(&s, "INSERT (:P {s: 'a'}), (:P)").await;
+        let out = d.path().join("out").tap_mkdir();
+        let q = "MATCH (n:P) RETURN n.s AS s";
+        for (i, insert) in ["", "INSERT (:P {s: ''})"].into_iter().enumerate() {
+            if !insert.is_empty() {
+                rows(&s, insert).await;
+            }
+            let (csv, report) = (format!("r{i}.csv"), format!("rep{i}"));
+            s.export(query(q), Format::Csv, &out, &[&csv])
+                .await
+                .unwrap();
+            rows(&s, &format!("CREATE GRAPH /public/g{i} ANY")).await;
+            let nodes = vec![InputFile::new(&csv)];
+            let req = ImportRequest::csv(&format!("/public/g{i}"), &out, nodes, vec![], &report);
+            s.import(req).await.unwrap();
+            let count = |of: &str| format!("USE /public/g{i} MATCH (n) WHERE {of} RETURN count(n)");
+            assert_eq!(int(&s, &count("n.s IS NULL")).await, 1);
+            assert_eq!(int(&s, &count("n.s = ''")).await, i as i64);
+        }
+        db.close().await.unwrap();
+    });
+}
+
+pub(super) trait Mkdir {
     fn tap_mkdir(self) -> Self;
 }
 

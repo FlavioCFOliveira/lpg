@@ -166,6 +166,11 @@ fn get_varint(p: &[u8], at: &mut usize, end: usize) -> Option<u64> {
         }
         let b = p[*at];
         *at += 1;
+        // The tenth byte holds the highest bit alone: any other bit would
+        // be lost (rmp #460).
+        if shift == 63 && b > 1 {
+            return None;
+        }
         v |= u64::from(b & 0x7F) << shift;
         if b < 0x80 {
             return Some(v);
@@ -364,6 +369,12 @@ pub(crate) fn right(p: &[u8]) -> u64 {
 /// Sets the right sibling.
 pub(crate) fn set_right(p: &mut [u8], r: u64) {
     put_u64(p, RIGHT, r);
+}
+
+/// Whether page `p`, which is not deleted, has a right sibling exactly when
+/// it has a high key: only the right-most page of a level has neither.
+pub(crate) fn links_agree(p: &[u8]) -> bool {
+    (right(p) == NONE) == high_key(p).is_none()
 }
 
 /// The high key, or `None` for +∞. `None` also for a malformed length;
@@ -1204,17 +1215,33 @@ pub(crate) enum Change<'a> {
 pub(crate) enum Applied {
     /// The leaf was changed. Holds the replaced or removed value's overflow
     /// chain, if any, which the caller frees.
-    Done(Option<u64>),
+    Done(Option<Chain>),
     /// A delete found no such key; the leaf is unchanged.
     NotFound,
     /// The change does not fit; the leaf is unchanged.
     Full,
 }
 
+/// The overflow chain of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Chain {
+    /// Its first page.
+    pub(crate) first: u64,
+    /// The length of the value in bytes.
+    pub(crate) len: u64,
+}
+
+impl Chain {
+    /// The pages of the chain: every page but the last is full.
+    pub(crate) fn pages(self) -> u64 {
+        self.len.div_ceil(OVERFLOW_CAP as u64)
+    }
+}
+
 /// The overflow chain a value holds, if any.
-fn chain_of(v: Value<'_>) -> Option<u64> {
+pub(crate) fn chain_of(v: Value<'_>) -> Option<Chain> {
     match v {
-        Value::Overflow { first, .. } => Some(first),
+        Value::Overflow { len, first } => Some(Chain { first, len }),
         Value::Inline(_) => None,
     }
 }
@@ -1425,7 +1452,7 @@ fn leaf_apply_reencode(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
     /// Applied; holds the replaced or removed value's overflow chain.
-    Done(Option<u64>),
+    Done(Option<Chain>),
     /// A delete or a delete stamp found no such key.
     NotFound,
 }
@@ -1433,10 +1460,7 @@ pub(crate) enum Edit {
 /// Applies `change` for `key` to decoded entries `es`.
 fn edit_entries(es: &mut Entries, key: &[u8], change: Change<'_>) -> Edit {
     let (i, exists) = es.search(key);
-    let old = |es: &Entries| match es.value(i) {
-        Value::Overflow { first, .. } => Some(first),
-        Value::Inline(_) => None,
-    };
+    let old = |es: &Entries| chain_of(es.value(i));
     match change {
         Change::Put(value, stamps) if exists => {
             let o = old(es);

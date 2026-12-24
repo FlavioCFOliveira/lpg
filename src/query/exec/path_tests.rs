@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rand::{RngExt, SeedableRng};
 
+use super::bounds_tests::{bounded, isolated};
 use super::tests::support::{error, rows, rows_in, session};
 use super::{Params, explain};
 use crate::obs::names::store_size::SPILL_BYTES;
@@ -536,6 +537,112 @@ fn shortest_paths_on_fixed_graphs() {
     );
 }
 
+/// rmp #472: a predicate with a subquery beside a selective path pattern
+/// reads the elements the pattern bound. The expected rows are those of
+/// Neo4j 2026.09.0 for the same statements (`VALUE` as `head(COLLECT …)`).
+/// A predicate that would read an element matched later is refused.
+#[test]
+fn a_subquery_reads_the_elements_of_a_selective_pattern() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (a {uid: 0}), (b {uid: 1}), (c {uid: 2}), \
+         (a)-[:S]->(b), (b)-[:S]->(a), (a)-[:S]->(c)",
+    );
+    let cases: [(&str, &[&[i64]]); 4] = [
+        (
+            "MATCH ANY (n1)-[]->(n2) WHERE EXISTS { MATCH (n2)-[]->(n1) } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 1], &[1, 0]],
+        ),
+        (
+            "MATCH p = ANY SHORTEST (n1)-[]->+(n2) WHERE NOT EXISTS { MATCH (n2)-[]->() } \
+             RETURN n1.uid AS a, n2.uid AS b, PATH_LENGTH(p) AS l ORDER BY a",
+            &[&[0, 2, 1], &[1, 2, 2]],
+        ),
+        (
+            "MATCH ANY SHORTEST (n1)-[]->+(n2) \
+             WHERE n2.uid = VALUE { MATCH (q) WHERE q <> n1 RETURN MAX(q.uid) AS m } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 2], &[1, 2]],
+        ),
+        (
+            "MATCH ALL SHORTEST (n1)-[e]->+(n2) \
+             WHERE SIZE(e) = VALUE { MATCH (n1)-[]->() RETURN COUNT(*) AS c } \
+             RETURN n1.uid AS a, n2.uid AS b ORDER BY a",
+            &[&[0, 0], &[1, 0]],
+        ),
+    ];
+    for (text, want) in cases {
+        let want: Vec<Vec<Value>> = want
+            .iter()
+            .map(|r| r.iter().map(|i| Value::Int(*i)).collect())
+            .collect();
+        assert_eq!(rows(&e, text), want, "{text}");
+    }
+    for text in [
+        "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) RETURN a",
+        "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a",
+        "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x",
+        "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a",
+        "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) RETURN a",
+        "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) })-[]->(b) \
+         RETURN a",
+    ] {
+        let e = error(&e, text);
+        assert_eq!(e.code(), "42001", "{text}");
+        assert!(e.to_string().contains("G041"), "{text}: {e}");
+    }
+    // An element matched before may be read, as may the element itself.
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (x), ANY (a {uid: x.uid})-[]->(b WHERE EXISTS { MATCH (b)-[]->() }) \
+             RETURN x.uid AS a, b.uid AS b ORDER BY a"
+        ),
+        vec![
+            vec![Value::Int(0), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(0)]
+        ]
+    );
+}
+
+/// rmp #482: a node pattern matches no NULL, so a variable that an
+/// `OPTIONAL MATCH` left NULL gives no row, and no write. The expected rows
+/// are those of Neo4j 2026.09.0 (`VALUE` as `COUNT { … }`).
+#[test]
+fn a_node_pattern_matches_no_null() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (a:A {uid: 0}), (b:B {uid: 1}), (a)-[:S]->(b)");
+    for text in [
+        "MATCH (n) RETURN n.uid AS u",
+        "RETURN n NEXT MATCH (n) RETURN n.uid AS u",
+        "MATCH (n), (m) RETURN m.uid AS v",
+        "MATCH ANY (n) RETURN 1 AS x",
+        "MATCH (n), ANY (a)-[]->(b) RETURN 1 AS x",
+        "MATCH ANY (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH (n)-[]->{0,2}(m) RETURN m.uid AS v",
+        "MATCH p = (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH p = ANY (n) RETURN PATH_LENGTH(p) AS l",
+        "MATCH (n) INSERT (:Made)",
+    ] {
+        let text = format!("OPTIONAL MATCH (n:Nope) {text}");
+        assert_eq!(rows(&e, &text), Vec::<Vec<Value>>::new(), "{text}");
+    }
+    let one = |text: &str| rows(&e, text).remove(0);
+    assert_eq!(one("MATCH (m:Made) RETURN COUNT(*) AS c"), [Value::Int(0)]);
+    assert_eq!(
+        one("OPTIONAL MATCH (n:Nope) RETURN EXISTS { MATCH (n) } AS e, \
+             VALUE { MATCH (n) RETURN COUNT(*) AS c } AS c"),
+        [Value::Bool(false), Value::Int(0)]
+    );
+    let text = "OPTIONAL MATCH (n:Nope) OPTIONAL MATCH (n), (m) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Null, Value::Null]]);
+    // A node that is there still matches.
+    let text = "OPTIONAL MATCH (n:A) MATCH (n), (m:B) RETURN n.uid AS u, m.uid AS v";
+    assert_eq!(rows(&e, text), [[Value::Int(0), Value::Int(1)]]);
+}
+
 /// rmp #201 AC 1 and 2: `PATH_LENGTH` and `ELEMENTS` of a one-edge path;
 /// paths of a shortest path search carry their nodes and edges; path
 /// equality compares element sequences, and `<` on paths is UNKNOWN;
@@ -793,4 +900,131 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     );
     let p = e.check_integrity().unwrap();
     assert!(p.is_empty(), "{p:?}");
+}
+
+/// Runs `text` under the measured memory limit ([`bounded`]) with the
+/// smallest operator quota; returns its number of rows, or `None` when the
+/// memory refused, and the spill bytes it wrote.
+fn spilled_within(
+    e: &Engine,
+    sink: &RecordingSink,
+    name: &str,
+    text: &str,
+    params: &Params,
+) -> (Option<usize>, u64) {
+    *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+    let before = sink.snapshot();
+    let r = bounded(e, name, text, params);
+    *e.core().spill_quota_override.lock().unwrap() = None;
+    let spilled = sink.snapshot().since(&before).counter(SPILL_BYTES);
+    (r.ok(), spilled)
+}
+
+/// rmp #415: the rows of a shortest-path search come back from their spool
+/// with the large values of the input row, which are charged decoded. The
+/// list of 100 000 integers fits; decoding the one of 600 000 would take
+/// more than the limit.
+#[test]
+fn path_rows_with_large_values_come_back_from_a_spill() {
+    isolated(
+        "query::exec::path_tests::path_rows_with_large_values_come_back_from_a_spill",
+        || {
+            let (_d, e, sink) = sunk(64 << 20);
+            rows(
+                &e,
+                "INSERT (:Z {i: 0})-[:K]->(:Z {i: 1})-[:K]->(:Z {i: 2})-[:K]->(:Z {i: 3})",
+            );
+            let list = |n: i64| (0..n).map(|i| Value::Int(i % 100)).collect::<Vec<_>>();
+            for selector in ["ANY", "ALL"] {
+                let text = format!(
+                    "MATCH (a:Z {{i: 0}}) LET x = $p || [a.i] \
+                     MATCH p = {selector} SHORTEST (a)-[:K]->{{1,}}(b) \
+                     RETURN x, PATH_LENGTH(p) AS n"
+                );
+                for n in [100_000, 600_000] {
+                    let p = Params::from([("p".to_string(), Value::List(list(n).into()))]);
+                    let name = format!("{selector} SHORTEST with a list of {n}");
+                    let (r, spilled) = spilled_within(&e, &sink, &name, &text, &p);
+                    if n > 100_000 {
+                        continue;
+                    }
+                    assert_eq!(r, Some(3), "{name}");
+                    // At least a byte an element in each of the three rows.
+                    assert!(spilled > 300_000, "{name}: {spilled} spill bytes");
+                    *e.core().spill_quota_override.lock().unwrap() =
+                        Some(crate::storage::sort::MIN_MEMORY);
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let got = rows_in(&mut tx, &text, &p).unwrap();
+                    tx.abort();
+                    let mut want = list(n);
+                    want.push(Value::Int(0));
+                    let want = Value::List(want.into());
+                    for (row, len) in got.iter().zip(1..) {
+                        assert!(row[0] == want, "{name}: the list of row {len}");
+                        assert_eq!(row[1], Value::Int(len), "{name}");
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// rmp #415: a depth-first frame of many iterations is written and read back
+/// within the memory limit, and no iteration is lost. Node 0 has `n` edges
+/// to a sink and one to each of two hubs with `n` edges to it: whichever hub
+/// comes first, the frame of node 0 spills with iterations left.
+#[test]
+fn large_frames_come_back_from_a_spill() {
+    isolated(
+        "query::exec::path_tests::large_frames_come_back_from_a_spill",
+        || {
+            for n in [30_000i64, 100_000] {
+                let (_d, e, sink) = sunk(64 << 20);
+                rows(
+                    &e,
+                    "INSERT (:Z {i: 0})-[:K]->(:Z {i: 1}), (:Z {i: 2}), (:Y)",
+                );
+                let p = Params::from([(
+                    "p".to_string(),
+                    Value::List((0..n).map(Value::Int).collect()),
+                )]);
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                rows_in(
+                    &mut tx,
+                    "MATCH (a:Z), (y:Y) FOR i IN $p INSERT (a)-[:K]->(y)",
+                    &p,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                rows(&e, "MATCH (a:Z {i: 0}), (b:Z {i: 2}) INSERT (a)-[:K]->(b)");
+                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) \
+                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, \
+                            SUM(CARDINALITY(r)) AS g";
+                let name = format!("frames of {n} iterations");
+                let (r, spilled) = spilled_within(&e, &sink, &name, text, &Params::new());
+                if n > 30_000 {
+                    continue;
+                }
+                assert_eq!(r, Some(1), "{name}");
+                assert!(spilled > 0, "{name}: no spill file");
+                let (got, _) = run_mode(
+                    &e,
+                    &sink,
+                    text,
+                    Some(crate::storage::sort::MIN_MEMORY),
+                    None,
+                );
+                // n + 2 trails of one edge and n through each hub.
+                let len = n + 2 + 2 * 2 * n;
+                assert_eq!(
+                    got,
+                    vec![vec![
+                        Value::Int(3 * n + 2),
+                        Value::Int(len),
+                        Value::Int(len)
+                    ]]
+                );
+            }
+        },
+    );
 }

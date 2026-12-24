@@ -28,7 +28,37 @@
 //!   proper prefix sorts first; **records**: the field count, the sorted
 //!   names, then the values in name order (Neo4j `MapValue`).
 
-use super::{Group, Value, duration_parts, nanos_of_day, sorted_fields, temporal};
+use super::{Group, Value, nanos_of_day, sorted_fields, temporal};
+
+/// What the encoder writes to: the bytes ([`Vec`]), or only their number
+/// ([`Length`]).
+pub(crate) trait Out {
+    fn push(&mut self, b: u8);
+    fn extend_from_slice(&mut self, b: &[u8]);
+}
+
+impl Out for Vec<u8> {
+    fn push(&mut self, b: u8) {
+        Vec::push(self, b);
+    }
+
+    fn extend_from_slice(&mut self, b: &[u8]) {
+        Vec::extend_from_slice(self, b);
+    }
+}
+
+/// The number of bytes an encoding takes, none of which is kept.
+struct Length(u64);
+
+impl Out for Length {
+    fn push(&mut self, _: u8) {
+        self.0 += 1;
+    }
+
+    fn extend_from_slice(&mut self, b: &[u8]) {
+        self.0 += b.len() as u64;
+    }
+}
 
 /// The group byte.
 fn group_byte(g: Group) -> u8 {
@@ -38,22 +68,22 @@ fn group_byte(g: Group) -> u8 {
     }
 }
 
-fn put_i64(out: &mut Vec<u8>, v: i64) {
+fn put_i64(out: &mut impl Out, v: i64) {
     out.extend_from_slice(&((v as u64) ^ (1 << 63)).to_be_bytes());
 }
 
-fn put_i32(out: &mut Vec<u8>, v: i32) {
+fn put_i32(out: &mut impl Out, v: i32) {
     out.extend_from_slice(&((v as u32) ^ (1 << 31)).to_be_bytes());
 }
 
-fn put_i128(out: &mut Vec<u8>, v: i128) {
+fn put_i128(out: &mut impl Out, v: i128) {
     out.extend_from_slice(&((v as u128) ^ (1 << 127)).to_be_bytes());
 }
 
 /// `b` escaped and terminated (module documentation). The catalog's name
 /// keys use it too, so that they are prefix-free (TS-17, format version
 /// 2).
-pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bytes(out: &mut impl Out, b: &[u8]) {
     for &x in b {
         out.push(x);
         if x == 0 {
@@ -65,7 +95,7 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 
 /// The sortable bits of a float coordinate: −0.0 as +0.0, every NaN as
 /// one value above +∞.
-fn put_f64(out: &mut Vec<u8>, f: f64) {
+fn put_f64(out: &mut impl Out, f: f64) {
     let bits = if f.is_nan() {
         u64::MAX
     } else {
@@ -133,7 +163,7 @@ fn number_form(v: &Value) -> (u8, i32, u64) {
 }
 
 /// Appends the key encoding of `v` to `out`.
-pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) {
+pub(crate) fn encode(v: &Value, out: &mut impl Out) {
     out.push(group_byte(v.group()));
     match v {
         Value::Null => {}
@@ -179,8 +209,8 @@ pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) {
                 }
             }
         }
-        Value::YearToMonth(_) | Value::DayToSecond(_) => {
-            let (avg, nanos, months, days, seconds) = duration_parts(v).expect("a duration");
+        Value::Duration(d) => {
+            let (avg, nanos, months, days, seconds) = d.order_parts();
             put_i128(out, avg);
             out.extend_from_slice(&nanos.to_be_bytes());
             put_i64(out, months);
@@ -222,6 +252,17 @@ pub(crate) fn encode(v: &Value, out: &mut Vec<u8>) {
             }
         }
     }
+}
+
+/// The bytes that [`encode`] writes for `values` together, counted by the
+/// encoder without writing them: what a buffer for them is charged (rmp
+/// #433).
+pub(crate) fn size(values: &[Value]) -> u64 {
+    let mut n = Length(0);
+    for v in values {
+        encode(v, &mut n);
+    }
+    n.0
 }
 
 /// The key encoding of the composite key `values` (TS-18): the

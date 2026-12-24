@@ -91,11 +91,12 @@ const LIMIT: u64 = 4096;
 /// One call of the table: the inventory number, the routine, its
 /// positional arguments and its configuration (none: a function without
 /// a configuration parameter).
-struct Call {
-    alg: u16,
-    proc: &'static str,
-    args: Vec<Value>,
-    config: Option<Value>,
+#[derive(Clone)]
+pub(super) struct Call {
+    pub(super) alg: u16,
+    pub(super) proc: &'static str,
+    pub(super) args: Vec<Value>,
+    pub(super) config: Option<Value>,
 }
 
 /// The exit graph: 11 nodes `(:G:A)` (uids 0 to 4) and `(:G:B)` (5 to
@@ -104,16 +105,16 @@ struct Call {
 /// edges `:C` back (a matching, so bipartite), each with `weight`,
 /// `capacity`, `cost` and `neg` (`weight`, but −20 on 9 → 0, which closes
 /// a negative cycle).
-struct Graph {
+pub(super) struct Graph {
     _dir: tempfile::TempDir,
     db: Database,
-    s: Session,
+    pub(super) s: Session,
     ids: Vec<Value>,
     key: String,
 }
 
 impl Graph {
-    async fn new() -> Graph {
+    pub(super) async fn new() -> Graph {
         Graph::with_edges(
             &EDGES,
             NODES,
@@ -218,7 +219,7 @@ impl Graph {
             key,
         }
     }
-    fn n(&self, i: usize) -> Value {
+    pub(super) fn n(&self, i: usize) -> Value {
         self.ids[i].clone()
     }
 
@@ -309,7 +310,7 @@ impl Graph {
 
 /// The statement of a call: [`call_text`] for a routine with a
 /// configuration, else its positional arguments only.
-fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
+pub(super) fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
     match config {
         Some(c) => call_text(call.proc, &call.args, c),
         None => {
@@ -324,7 +325,7 @@ fn text_of(call: &Call, config: Option<&Value>) -> (String, Parameters) {
 }
 
 /// The table: one call per routine (module documentation).
-fn table(g: &Graph) -> Vec<Call> {
+pub(super) fn table(g: &Graph) -> Vec<Call> {
     let r = |pairs: &[(&str, Value)]| Some(record(pairs));
     let w = || ("relationshipWeightProperty", txt("weight"));
     let dag = || ("relationshipTypes", txt("D"));
@@ -786,7 +787,25 @@ fn all_97_entries_meet_the_exit_conditions() {
 
             // Determinism and workers: bit-equal at 1 to 16, twice each.
             let conc = call.config.as_ref().map(|_| 1);
+            let trace = super::trace::Recording::start();
             let (first, w1) = g.run(call, conc).await;
+            let events = trace.take();
+            drop(trace);
+            // The blocks of the widest call of the scheduler: the nodes, and
+            // for ALG-029 the spur positions of a round, one search each.
+            let blocks = if call.alg == 29 {
+                let spurs = events.iter().filter_map(|e| {
+                    let (from, to) = e
+                        .strip_prefix("round: ")?
+                        .rsplit_once(' ')?
+                        .1
+                        .split_once("..")?;
+                    Some(to.parse::<usize>().unwrap() - from.parse::<usize>().unwrap())
+                });
+                spurs.max().expect("the rounds of ALG-029")
+            } else {
+                NODES
+            };
             let mut workers = vec![w1];
             for c in 1..=16usize {
                 for rep in 1..=2 {
@@ -799,7 +818,7 @@ fn all_97_entries_meet_the_exit_conditions() {
                     }
                     if parallel {
                         assert!(
-                            w == crate::workers::cap(c).min(NODES),
+                            w == crate::workers::cap(c).min(blocks),
                             "ALG-{:03} {}: {w} workers at concurrency {c}",
                             call.alg,
                             call.proc
@@ -1141,6 +1160,13 @@ fn every_entry_gives_the_recorded_rows_on_random_graphs() {
                             &call.args,
                             0,
                         );
+                        super::oracle::dump(
+                            call.proc,
+                            key,
+                            &record(&[]),
+                            &call.args,
+                            out.as_deref(),
+                        );
                         match &out {
                             Ok(rows) => super::oracle::check(call.proc, key, Ok(rows)),
                             Err(e) => super::oracle::check(call.proc, key, Err(e.code())),
@@ -1149,6 +1175,77 @@ fn every_entry_gives_the_recorded_rows_on_random_graphs() {
                 }
             }
         }
+    });
+}
+
+/// rmp #416, #418: every routine with each of its integer settings, and
+/// each integer argument, at the largest INTEGER, 2^62 and 10^18. A run
+/// ends with rows or with a refusal: never with an internal error, which a
+/// panic becomes, nor past its reservation, which `mem_check` asserts in
+/// every run. The time limit ends the runs that only repeat a round.
+#[test]
+fn every_integer_setting_is_bounded_at_its_extremes() {
+    use super::config::{COMMON, Ty};
+    const REFUSALS: [&str; 6] = ["22N11", "22G03", "22003", "25N14", "51N72", "51N73"];
+    current(async {
+        let g = Graph::new().await;
+        let mut wrong = Vec::new();
+        let mut calls = 0;
+        for call in table(&g) {
+            let entry = super::ENTRIES
+                .iter()
+                .find(|e| e.stream == call.proc || e.write == Some(call.proc));
+            let keys: Vec<&str> = COMMON
+                .iter()
+                .chain(entry.map_or(&[][..], |e| e.keys))
+                .filter(|k| matches!(k.ty, Ty::Int { .. }))
+                .map(|k| k.name)
+                .collect();
+            for x in [i64::MAX, 1 << 62, 1_000_000_000_000_000_000] {
+                let mut cases: Vec<(String, Call)> = Vec::new();
+                if let (Some(c), Some(_)) = (&call.config, entry) {
+                    for k in &keys {
+                        let mut one = call.clone();
+                        one.config = Some(crate::test_support::algo::with(c, k, int(x)));
+                        cases.push(((*k).to_string(), one));
+                    }
+                }
+                for (i, a) in call.args.iter().enumerate() {
+                    if matches!(a, Value::Int(_)) {
+                        let mut one = call.clone();
+                        one.args[i] = int(x);
+                        cases.push((format!("argument {i}"), one));
+                    }
+                }
+                for (what, one) in cases {
+                    calls += 1;
+                    let (text, ps) = text_of(&one, one.config.as_ref());
+                    let tx =
+                        g.s.begin(TransactionOptions {
+                            limits: Some(crate::Limits {
+                                time: Some(std::time::Duration::from_millis(200)),
+                                memory: Some(16 << 20),
+                                ..crate::Limits::default()
+                            }),
+                            ..TransactionOptions::default()
+                        })
+                        .await
+                        .unwrap();
+                    let out = match tx.execute(&text, ps).await {
+                        Ok(stream) => drain(stream).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.rollback().await;
+                    if let Err(e) = out
+                        && !REFUSALS.contains(&e.code())
+                    {
+                        wrong.push(format!("{} {what} = {x}: {e}", one.proc));
+                    }
+                }
+            }
+        }
+        assert!(calls > 300, "{calls} calls");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
 
@@ -1284,12 +1381,13 @@ fn large_degree_calls_stay_within_their_reservations() {
 
 /// The host of the bench API's two steps (rmp #196): an application
 /// procedure that projects the requested call once and computes on it
-/// twice, keeping the rows of both computations.
+/// twice, or once if `once`, keeping the rows of each computation.
 #[cfg(feature = "bench")]
 #[derive(Default)]
 struct TwoStep {
     request: std::sync::Mutex<Option<(&'static str, Parameters)>>,
     out: std::sync::Mutex<Vec<Vec<Vec<Value>>>>,
+    once: bool,
 }
 
 #[cfg(feature = "bench")]
@@ -1315,7 +1413,7 @@ impl crate::proc::ReadProcedure for TwoStep {
         let (proc, params) = self.take();
         let mut p = crate::bench::algo::project(cx, proc, params)?;
         assert!(p.phase().is_some());
-        for _ in 0..2 {
+        for _ in 0..if self.once { 1 } else { 2 } {
             let (rows, _) = crate::bench::algo::compute(cx, &mut p)?;
             self.keep(rows)?;
         }
@@ -1332,7 +1430,7 @@ impl crate::proc::WriteProcedure for TwoStep {
     ) -> Result<crate::proc::Rows, crate::error::Error> {
         let (proc, params) = self.take();
         let mut p = crate::bench::algo::project(&mut cx.read, proc, params)?;
-        for _ in 0..2 {
+        for _ in 0..if self.once { 1 } else { 2 } {
             let (rows, _) = crate::bench::algo::compute_write(cx, &mut p)?;
             self.keep(rows)?;
         }
@@ -1531,9 +1629,9 @@ impl crate::proc::WriteProcedure for Steps {
 /// sets, adopted by the scheduler's workers), so their page hits are
 /// accounted as those of the equivalent GQL `CALL`s. Each scenario runs on
 /// a cold pool (the database reopened); the counts are printed
-/// (`--nocapture`) for the task's log. Misses are not compared: one page
-/// read outside the algorithm moves between statements from run to run
-/// (measured 2026-12-14).
+/// (`--nocapture`) for the task's log. The counts are those of the whole
+/// pool, so the garbage collector is paused: every commit wakes it, a
+/// read's too, and its page reads fell into the next statement (rmp #254).
 #[cfg(feature = "bench")]
 #[test]
 fn bench_steps_account_page_hits_as_a_call_statement() {
@@ -1563,6 +1661,7 @@ fn bench_steps_account_page_hits_as_a_call_statement() {
             )
             .await
             .expect("open");
+            crate::tx::tests::pause_gc(&db.engine_handle());
             let s = db.session(OWNER, None, None).await.expect("session");
             let host = Arc::new(Steps::default());
             db.register_procedure(
@@ -1708,5 +1807,132 @@ fn bench_steps_account_page_hits_as_a_call_statement() {
             let (h1, m1, _) = steps(first)[0];
             assert_eq!(steps(second)[0], (h1 + m1, 0, 0), "write {write}");
         }
+    });
+}
+
+/// rmp #254 (TS-25 Retry on disk): under a cap where the computation on the
+/// arrays in memory fails for memory and a `CALL` runs again on disk, the
+/// bench API's steps do too, and return the rows of the `CALL`, twice from
+/// one projection. They failed with 51N72. Two projection phases show that a
+/// `CALL`, or the steps, ran again.
+#[cfg(feature = "bench")]
+#[test]
+fn the_two_step_path_retries_on_disk_as_call_does() {
+    use crate::obs::names::algorithms::PROJECTION_DURATION;
+    use crate::obs::recording::RecordingSink;
+    current(async {
+        let dir = graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let options = || Options::new(Arc::new(AllowAll)).with_metrics(sink.clone());
+        let db = Database::create(dir.path(), no_flush(), 64 << 20, OWNER, options())
+            .await
+            .expect("create");
+        let s = db.session(OWNER, None, None).await.expect("session");
+        let ints = |n: i64| {
+            let mut p = Parameters::new();
+            p.insert(
+                "p".to_string(),
+                Value::List((0..n).map(Value::Int).collect()),
+            );
+            p
+        };
+        // One node with 40 000 edges to 100 others, and 10 000 without any:
+        // the state for the neighbours of one node does not fit beside the
+        // arrays.
+        for (text, n) in [
+            ("INSERT (:V&H {exit: 0})", 0),
+            ("FOR i IN $p INSERT (:V&L {exit: 0})", 100),
+            ("FOR i IN $p INSERT (:V {exit: 0})", 10_000),
+            ("MATCH (h:H), (l:L) FOR i IN $p INSERT (h)-[:E]->(l)", 400),
+        ] {
+            rows(&s, text, if n == 0 { Parameters::new() } else { ints(n) })
+                .await
+                .expect(text);
+        }
+        drop(s);
+        db.close().await.unwrap();
+
+        let mut repeated = [0, 0];
+        for cap in (12..=32).map(|i| i << 18) {
+            for write in [false, true] {
+                let db = Database::open(dir.path(), no_flush(), cap, options())
+                    .await
+                    .expect("open");
+                // What a second computation of a write mode finds in the
+                // transaction, the writes of the first, a `CALL` does not.
+                let host = Arc::new(TwoStep {
+                    once: write,
+                    ..TwoStep::default()
+                });
+                let sig = |name| crate::proc::Signature::new(name, vec![], &[]);
+                db.register_procedure(sig("test.two_step_read"), host.clone())
+                    .unwrap();
+                db.register_write_procedure(sig("test.two_step_write"), host.clone())
+                    .unwrap();
+                let s = db.session(OWNER, None, None).await.expect("session");
+                let mut config = vec![("maxIterations", int(3)), ("concurrency", int(1))];
+                let (proc, steps) = if write {
+                    config.push(("writeProperty", txt("exit")));
+                    ("gds.labelPropagation.write", "CALL test.two_step_write()")
+                } else {
+                    ("gds.labelPropagation.stream", "CALL test.two_step_read()")
+                };
+                let config = record(&config);
+                let projections = |base| {
+                    sink.snapshot()
+                        .since(base)
+                        .samples(PROJECTION_DURATION)
+                        .len()
+                };
+                let base = sink.snapshot();
+                let tx = s.begin(TransactionOptions::default()).await.unwrap();
+                let (text, ps) = call_text(proc, &[], &config);
+                let by_call = match tx.execute(&text, ps).await {
+                    Ok(r) => drain(r).await,
+                    Err(e) => Err(e),
+                };
+                let _ = tx.rollback().await;
+                let n = projections(&base);
+                let base = sink.snapshot();
+                let mut ps = Parameters::new();
+                ps.insert("configuration".to_string(), config);
+                *host.request.lock().unwrap() = Some((proc, ps));
+                let tx = s.begin(TransactionOptions::default()).await.unwrap();
+                let by_steps = match tx.execute(steps, Parameters::new()).await {
+                    Ok(r) => drain(r).await,
+                    Err(e) => Err(e),
+                };
+                let _ = tx.rollback().await;
+                println!(
+                    "cap {} KiB, {proc}: CALL {:?} rows, {n} projections; steps {:?}, {}",
+                    cap >> 10,
+                    by_call
+                        .as_ref()
+                        .map(Vec::len)
+                        .map_err(|e| e.code().to_string()),
+                    by_steps.as_ref().map(|_| ()).map_err(|e| e.to_string()),
+                    projections(&base)
+                );
+                let outs = std::mem::take(&mut *host.out.lock().unwrap());
+                if let (Ok(by_call), 2) = (&by_call, n) {
+                    by_steps.unwrap_or_else(|e| panic!("cap {cap}, {proc}: {e}"));
+                    assert_eq!(outs.len(), if write { 1 } else { 2 });
+                    for rows in &outs {
+                        if write {
+                            // The columns hold the times of the phases.
+                            assert_eq!(rows.len(), by_call.len());
+                        } else {
+                            assert_eq!(first_difference(by_call, rows), None, "cap {cap}");
+                        }
+                    }
+                    // Near the cap where both fit, the steps may fit alone.
+                    repeated[usize::from(write)] += usize::from(projections(&base) == 2);
+                }
+                drop(s);
+                db.close().await.unwrap();
+            }
+        }
+        println!("{repeated:?} calls and steps both ran again on disk");
+        assert!(repeated.iter().all(|n| *n > 0), "{repeated:?}");
     });
 }

@@ -8,8 +8,9 @@
 //! `crates/zu-common/src/unicode.rs` (algorithm and tests) and
 //! `crates/zu-common/src/unicode/generated.rs` (tables, Unicode 16.0.0,
 //! machine-written by zu from the Unicode Character Database).
-//! Adapted: the normal form is the AST's [`NormalForm`]; zu's identifier
-//! tables and functions are not copied (lpg's lexer has its own, TS-19).
+//! Adapted: the normal form is the AST's [`NormalForm`]; the canonical order
+//! sorts each run of marks with the standard library; zu's identifier tables
+//! and functions are not copied (lpg's lexer has its own, TS-19).
 
 mod tables;
 
@@ -110,18 +111,15 @@ fn decompose_char(out: &mut Vec<char>, c: char, compatibility: bool) {
 /// Sorts each run of combining marks by combining class, stably, which
 /// is what makes two strings that differ only in the order they wrote
 /// their marks in normalize to the same string. A starter ends a run,
-/// and marks of equal class keep their order, so the sort has to be an
-/// insertion sort and cannot be a general one.
+/// and marks of equal class keep their order.
+///
+/// zu sorts by insertion, which is quadratic in a run, and a string may be
+/// one run of any length (rmp #417): each run goes to the standard library's
+/// stable sort, which also inserts when the run is short.
 fn canonical_order(chars: &mut [char]) {
-    for i in 1..chars.len() {
-        let class = ccc(chars[i]);
-        if class == 0 {
-            continue;
-        }
-        let mut j = i;
-        while j > 0 && ccc(chars[j - 1]) > class {
-            chars.swap(j - 1, j);
-            j -= 1;
+    for run in chars.split_mut(|c| ccc(*c) == 0) {
+        if run.len() > 1 {
+            run.sort_by_key(|c| ccc(*c));
         }
     }
 }
@@ -155,6 +153,29 @@ fn compose(chars: Vec<char>) -> Vec<char> {
         out.push(c);
     }
     out
+}
+
+/// The bytes [`normalize`] allocates for `s` at most, its answer included
+/// (rmp #415).
+///
+/// A normal form may be 11 times as long as the string (Unicode Standard
+/// Annex #15, "Maximum Expansion Factors"), so its characters are counted,
+/// at the cost of decomposing twice; a string of ASCII is only copied.
+pub(crate) fn normalize_bytes(s: &str, form: NormalForm) -> u64 {
+    if s.is_ascii() {
+        return s.len() as u64;
+    }
+    let (mut n, mut utf8, mut one) = (0, 0, Vec::new());
+    for c in s.chars() {
+        one.clear();
+        decompose_char(&mut one, c, compatibility(form));
+        n += one.len();
+        utf8 += one.iter().map(|c| c.len_utf8()).sum::<usize>();
+    }
+    // The decomposed characters, in a vector that starts at the string's
+    // bytes and doubles; the composed ones; the answer, which doubles.
+    let chars = if n > s.len() { 2 * n } else { s.len() };
+    (4 * (chars + n) + 2 * utf8) as u64
 }
 
 /// The string in the normal form asked for.
@@ -217,6 +238,24 @@ mod tests {
         assert_eq!(normalize("\u{e9}", NormalForm::Nfd), "e\u{301}");
         assert!(is_normalized("\u{e9}", NormalForm::Nfc));
         assert!(!is_normalized("\u{e9}", NormalForm::Nfd));
+    }
+
+    /// rmp #417: one run of a million marks, alternately above and below,
+    /// is ordered by class, each class in the order of the text; sorting it
+    /// by insertion took 2.5 * 10^11 exchanges.
+    #[test]
+    fn a_long_run_of_marks_is_ordered() {
+        const N: usize = 250_000;
+        // Classes 230, 220, 230 and 220.
+        let marks = "\u{301}\u{323}\u{300}\u{331}".repeat(N);
+        let want = format!(
+            "e{}{}o{}{}",
+            "\u{323}\u{331}".repeat(N),
+            "\u{301}\u{300}".repeat(N),
+            "\u{323}\u{331}".repeat(N),
+            "\u{301}\u{300}".repeat(N),
+        );
+        assert!(normalize(&format!("e{marks}o{marks}"), NormalForm::Nfd) == want);
     }
 
     #[test]

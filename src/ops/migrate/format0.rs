@@ -3,9 +3,9 @@
 //! migration micro-benchmark (feature `bench`, rmp #122).
 //!
 //! Format 0 is the current format less the page number binding of task
-//! #23 (TS-12), the smallest page-format difference. It stands for the
-//! format before the current one; the real format 1 has no migration (rmp
-//! #75). Its page checksum is the CRC-32C of bytes 4 to 8 191 alone.
+//! #23 (TS-12), the smallest page-format difference, and less the database
+//! UUID in page 0 (rmp #489). It stands for the format before the current
+//! one; the real format 1 has no migration (rmp #75). Its page checksum is the CRC-32C of bytes 4 to 8 191 alone.
 
 use std::io;
 use std::path::Path;
@@ -52,6 +52,29 @@ pub(crate) const TEST_FORMATS: Formats = Formats {
 /// [`Error::Corruption`] for a page that fails its current checksum or a
 /// `CONTROL` without a valid slot; [`Error::Io`].
 pub(crate) fn downgrade(dir: &Path, s: &dyn Storage) -> Result<()> {
+    rewrite(dir, s, 0, |p, _| {
+        let crc = crc32c::crc32c(&p[4..]);
+        p[0..4].copy_from_slice(&crc.to_le_bytes());
+    })
+}
+
+/// Rewrites the cleanly closed current-format database at `dir` as one of
+/// format 3: the version fields and page 0 without the database UUID, since
+/// the other pages of both formats are the same. The trailers of its WAL
+/// segments stay: format 3 did not read those bytes.
+///
+/// # Errors
+///
+/// As [`downgrade`].
+#[cfg(test)]
+pub(crate) fn downgrade_to_3(dir: &Path, s: &dyn Storage) -> Result<()> {
+    rewrite(dir, s, 3, page::seal)
+}
+
+/// Sets format version `to` in page 0 and in both `CONTROL` slots, clears
+/// the database UUID of page 0, which no format before 4 holds, and seals
+/// every page with `seal`.
+fn rewrite(dir: &Path, s: &dyn Storage, to: u32, seal: fn(&mut [u8], u64)) -> Result<()> {
     let control = s.open(&dir.join(CONTROL))?;
     let mut both = vec![0u8; 2 * SLOT_SIZE];
     read_full(&*control, &mut both, 0)?;
@@ -72,17 +95,17 @@ pub(crate) fn downgrade(dir: &Path, s: &dyn Storage) -> Result<()> {
             return Err(Error::Corruption(format!("page {p} is not intact")));
         }
         if p == 0 {
-            buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+            buf[32..36].copy_from_slice(&to.to_le_bytes());
+            buf[80..96].fill(0);
         }
-        let crc = crc32c::crc32c(&buf[4..]);
-        buf[0..4].copy_from_slice(&crc.to_le_bytes());
+        seal(&mut buf, p);
         data.write_at(&buf, p * PAGE_BYTES)?;
     }
     data.sync_data()?;
     for i in 0..2 {
         let slot = &mut both[i * SLOT_SIZE..(i + 1) * SLOT_SIZE];
         if let Some((mut c, seq)) = decode(slot) {
-            c.format_version = 0;
+            c.format_version = to;
             slot.copy_from_slice(&encode(&c, seq));
         }
     }

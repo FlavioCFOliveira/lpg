@@ -13,13 +13,18 @@
 //!
 //! Every change of the reserved total is published to the database's
 //! metrics sink as the gauge [`ACCOUNTED_BYTES`], as the store-size gauges
-//! are published on each change ([`super::datafile`]). Before task #15 the
+//! are published on each change ([`super::datafile`]). One thread at a time
+//! calls the sink; a change made meanwhile is published by that thread, so
+//! no thread waits for another's call ([`MemoryAccountant::publish`], rmp
+//! #409). Before task #15 the
 //! gauge was set only when the pool was created, so it read 6 875 136
 //! while the accountant held 49 956 864 bytes (laboratory report, #15
 //! "Open point 6").
 
+use crate::sync::Arc;
+#[cfg(test)]
+use crate::sync::PoisonError;
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::{Arc, Mutex, PoisonError};
 use std::fmt;
 
 use crate::obs::MetricsSink;
@@ -51,11 +56,19 @@ pub(crate) struct MemoryAccountant {
     cranky_on: std::sync::atomic::AtomicBool,
     /// Receives [`ACCOUNTED_BYTES`] after every change, if set.
     sink: Option<Arc<dyn MetricsSink>>,
-    /// Serialises the gauge publications. Each change publishes the total it
-    /// reads under this latch after making the change, so the last
-    /// publication reads the total after the last change: the gauge never
-    /// stays at a stale value once the changes stop.
-    publish: Mutex<()>,
+    /// Changes not known to be published: 0 when no thread calls the sink.
+    /// The change that raises it from 0 makes its thread the publisher,
+    /// until it can set it back to 0 ([`MemoryAccountant::publish`]).
+    unpublished: AtomicU64,
+}
+
+/// Lets the next change publish if the sink panics; forgotten otherwise.
+struct Publishing<'a>(&'a AtomicU64);
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 impl fmt::Debug for MemoryAccountant {
@@ -84,7 +97,7 @@ impl MemoryAccountant {
             #[cfg(test)]
             cranky_on: std::sync::atomic::AtomicBool::new(false),
             sink: None,
-            publish: Mutex::new(()),
+            unpublished: AtomicU64::new(0),
         })
     }
 
@@ -104,22 +117,44 @@ impl MemoryAccountant {
             #[cfg(test)]
             cranky_on: std::sync::atomic::AtomicBool::new(false),
             sink: Some(sink),
-            publish: Mutex::new(()),
+            unpublished: AtomicU64::new(0),
         });
         a.publish();
         a
     }
 
-    /// Sends the reserved total to the sink.
+    /// Sends the reserved total to the sink, after a change of it. If
+    /// another thread is in the sink, that thread sends the total once more
+    /// instead and this call returns at once: totals in between may be left
+    /// out, the last never is, and the calls never overlap.
+    ///
+    /// The publisher calls the sink again only for a change made during its
+    /// last call, so it leaves once a call passes without one.
     fn publish(&self) {
-        if let Some(sink) = &self.sink {
-            // A panic in a sink cannot leave `()` inconsistent.
-            let _one_at_a_time = self.publish.lock().unwrap_or_else(PoisonError::into_inner);
-            // Relaxed suffices: the change this publication follows is
-            // ordered before the latch by program order, and the latch
-            // orders every earlier publication's change before this load.
-            sink.gauge(ACCOUNTED_BYTES, self.used.load(Ordering::Relaxed));
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        // One atomic decides, so its modification order does: an increment
+        // finds 0 and publishes, or comes before the exchange that would set
+        // 0, which then fails. Release and Acquire order the change of
+        // `used` before the load that publishes it, and one publisher's
+        // calls before the next one's.
+        if self.unpublished.fetch_add(1, Ordering::AcqRel) != 0 {
+            return;
         }
+        let on_panic = Publishing(&self.unpublished);
+        let mut seen = 1;
+        loop {
+            sink.gauge(ACCOUNTED_BYTES, self.used.load(Ordering::Relaxed));
+            match self
+                .unpublished
+                .compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        std::mem::forget(on_panic);
     }
 
     /// The memory cap in bytes.
@@ -472,7 +507,7 @@ mod tests {
     #[cfg(all(shuttle, not(loom)))]
     #[test]
     fn shuttle_concurrent_charges_never_exceed_the_cap() {
-        shuttle::check_random(
+        crate::test_support::concurrent::check_random(
             || {
                 let a = MemoryAccountant::new(10);
                 let threads: Vec<_> = (0..3u64)
@@ -540,6 +575,99 @@ mod tests {
         });
         let _held = a.try_reserve(7).unwrap();
         assert_eq!(sink.snapshot().gauge(ACCOUNTED_BYTES), Some(7));
+    }
+
+    /// rmp #409: while one thread's call of the sink blocks, a release on
+    /// another thread returns, and the total it leaves is sent once the
+    /// call ends. Independent of load: a release that waits for the call
+    /// never returns, and the test fails after `WAIT_BOUND`.
+    #[test]
+    fn a_blocked_sink_holds_up_only_the_thread_that_calls_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        #[derive(Default)]
+        struct Blocking {
+            block: AtomicBool,
+            entered: AtomicBool,
+            go: AtomicBool,
+            last: AtomicU64,
+        }
+        impl MetricsSink for Blocking {
+            fn counter(&self, _: &'static str, _: u64) {}
+            fn gauge(&self, _: &'static str, value: u64) {
+                if self.block.swap(false, Ordering::SeqCst) {
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !self.go.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                self.last.store(value, Ordering::SeqCst);
+            }
+            fn histogram(&self, _: &'static str, _: u64) {}
+        }
+        let sink = Arc::new(Blocking::default());
+        let a = MemoryAccountant::with_sink(100, sink.clone());
+        let r = a.try_reserve(60).unwrap();
+        sink.block.store(true, Ordering::SeqCst);
+        let returned = std::thread::scope(|s| {
+            let kept = s.spawn(|| a.try_reserve(10).unwrap());
+            while !sink.entered.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let (tx, rx) = crate::sync::mpsc::channel();
+            s.spawn(move || {
+                drop(r);
+                tx.send(()).unwrap();
+            });
+            let returned = rx.recv_timeout(crate::test_support::WAIT_BOUND);
+            let blocked = sink.last.load(Ordering::SeqCst);
+            // Lets the threads end whatever the result.
+            sink.go.store(true, Ordering::SeqCst);
+            returned.expect("the release waits for the blocked call");
+            assert_eq!(blocked, 60, "the call has not returned");
+            kept.join().unwrap()
+        });
+        assert_eq!(a.used(), 10);
+        assert_eq!(sink.last.load(Ordering::SeqCst), 10);
+        drop(returned);
+        assert_eq!(sink.last.load(Ordering::SeqCst), 0);
+    }
+
+    /// `loom` model of two threads that change the total (rmp #409): in
+    /// every interleaving the calls of the sink never overlap and the last
+    /// one sends the final total.
+    #[cfg(loom)]
+    #[test]
+    fn loom_the_last_total_is_always_published() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        #[derive(Default)]
+        struct Last {
+            inside: AtomicBool,
+            value: AtomicU64,
+        }
+        impl MetricsSink for Last {
+            fn counter(&self, _: &'static str, _: u64) {}
+            fn gauge(&self, _: &'static str, value: u64) {
+                let sc = std::sync::atomic::Ordering::SeqCst;
+                assert!(!self.inside.swap(true, sc), "two calls overlap");
+                loom::thread::yield_now();
+                self.value.store(value, sc);
+                self.inside.store(false, sc);
+            }
+            fn histogram(&self, _: &'static str, _: u64) {}
+        }
+        loom::model(|| {
+            let sink = Arc::new(Last::default());
+            let a = MemoryAccountant::with_sink(100, sink.clone());
+            let t = {
+                let a = Arc::clone(&a);
+                loom::thread::spawn(move || assert!(a.try_charge(1)))
+            };
+            assert!(a.try_charge(6));
+            a.release(4);
+            t.join().unwrap();
+            assert_eq!(a.used(), 3);
+            assert_eq!(sink.value.load(std::sync::atomic::Ordering::SeqCst), 3);
+        });
     }
 
     /// 16 threads reserve and release concurrently; every successful

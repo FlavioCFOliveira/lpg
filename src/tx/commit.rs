@@ -331,7 +331,9 @@ impl Engine {
     /// tree of `built` in step 6: a new tree, or, with `Some(old)`, into the
     /// existing tree `old` of the same identifier
     /// ([`Transaction::commit_installing`]; the fast initial load,
-    /// [`crate::ops::bulk`]).
+    /// [`crate::ops::bulk`]). With a tree to install, the caller holds an
+    /// install step ([`Engine::install_step`]): this commit is not in a
+    /// backup's WAL range (`storage::btree::bulk`).
     ///
     /// The commit takes the small path (TS-16) unless the write set spilled
     /// or the batch has more entries than one eighth of the pool's frames;
@@ -476,9 +478,6 @@ impl Engine {
             .collect();
         self.reserve_space(&store, &estimate, tx.created.len() + install.len())?;
         drop(estimate);
-        // A commit that installs a bulk-built tree is not in a backup's WAL
-        // range (`storage::btree::bulk`): it waits while a backup runs.
-        let _installs = (!install.is_empty()).then(|| core.install_step());
         #[cfg(test)]
         {
             let hook = core
@@ -1206,9 +1205,13 @@ impl LogicalBatches {
                 core.data
                     .ensure(store.logical_bound(&writes, creates.len())?)?;
             }
+            // Below `ts`, which a re-apply finds published: the stamps of
+            // this commit's writes are how the next re-apply knows them
+            // applied (`Store::apply_logical`), so none may be frozen
+            // before `L_DONE` (rmp #378).
             let horizon =
                 super::mvcc::horizon(&core.mvcc.snapshots, core.wal.progress.published_ts());
-            st.set_freeze_horizon(horizon);
+            st.set_freeze_horizon(horizon.min(ts - 1));
             let r = store.apply_logical(st, Some(&core.wal), creates, &writes, ts);
             st.set_freeze_horizon(0);
             r
@@ -1442,6 +1445,9 @@ pub(crate) fn reapply(core: &crate::storage::engine::Core, l: LargeCommit) -> Re
     })
     .and_then(|()| b.flush(core, &mut st))
     .and_then(|()| {
+        #[cfg(test)]
+        core.large_batches
+            .store(b.batches, crate::sync::atomic::Ordering::Relaxed);
         // Tests only: `u64::MAX` stops a whole re-apply before its `L_DONE`,
         // so the next open applies the commit a second time.
         #[cfg(test)]

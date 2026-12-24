@@ -89,6 +89,43 @@ fn frame_geometry() {
     const { assert!(SEGMENT_SPAN <= SEGMENT_SIZE) };
 }
 
+/// rmp #489: a segment's trailer names its database; any flipped bit of it,
+/// or a segment without one, is corruption.
+#[test]
+fn a_segment_trailer_names_its_database_and_detects_every_flipped_bit() {
+    let dir = crate::test_support::test_dirs().remove(0);
+    let f = FsStorage.create(&dir.path().join("segment")).unwrap();
+    f.set_len(SEGMENT_SIZE).unwrap();
+    let uuid = [0xA5; 16];
+    let check = |uuid| match check_database(&*f, "s", uuid) {
+        Ok(()) => String::new(),
+        Err(Error::Corruption(e)) => e,
+        Err(e) => panic!("{e}"),
+    };
+    assert!(check(&uuid).contains("fails its checksum"));
+    let t = encode_trailer(&uuid);
+    f.write_at(&t, SEGMENT_SPAN).unwrap();
+    assert_eq!(check(&uuid), "");
+    assert!(check(&[0xA4; 16]).contains("belongs to another database"));
+    for bit in 0..TRAILER * 8 {
+        let mut bad = t;
+        bad[bit / 8] ^= 1 << (bit % 8);
+        f.write_at(&bad, SEGMENT_SPAN).unwrap();
+        assert!(check(&uuid).contains("fails its checksum"), "bit {bit}");
+    }
+}
+
+/// rmp #320: a new segment is written from whole pages of zeros, wherever
+/// the linker places them, so that the cost of the kernel's copy does not
+/// change with code that is not lpg's.
+#[test]
+fn the_zeros_of_a_new_segment_start_at_a_page_boundary() {
+    assert_eq!(ZEROS.0.as_ptr().addr() % 4096, 0);
+    assert_eq!(size_of_val(&ZEROS), ZERO_CHUNK);
+    assert_eq!(SEGMENT_SIZE % ZERO_CHUNK as u64, 0);
+    assert!(ZEROS.0.iter().all(|&b| b == 0));
+}
+
 #[test]
 fn segment_names_round_trip_and_reject_near_misses() {
     let n = segment_name(3, 0x00FF_FF00);
@@ -799,5 +836,57 @@ fn loom_waits_under_the_commit_latch_never_deadlock_and_keep_group_order() {
         checkpoint.join().unwrap();
         progress.stop();
         writer.join().unwrap();
+    });
+}
+
+/// `loom` model of a commit that races the stop of the writer (rmp #413),
+/// over the real [`Progress`]: the committer joins a group and waits for
+/// it while the writer is stopped. In every interleaving the wait ends:
+/// with success only if the writer made the group durable, else with
+/// [`Error::WriterStopped`].
+#[cfg(loom)]
+#[test]
+fn loom_no_commit_waits_for_a_stopped_writer() {
+    use crate::sync::{Arc, Mutex};
+    loom::model(|| {
+        let progress = Arc::new(Progress::new(
+            Arc::new(AtomicU64::new(0)),
+            Counters::default(),
+        ));
+        // The commit latch over the open group: its number and members.
+        let latch = Arc::new(Mutex::new((1u64, 0u64)));
+        let writer = {
+            let (p, latch) = (Arc::clone(&progress), Arc::clone(&latch));
+            loom::thread::spawn(move || {
+                let mut written = 0;
+                while p.wait_for_group(Duration::ZERO) != Work::Stop {
+                    let mut l = latch.lock().unwrap();
+                    let (seq, commits) = *l;
+                    *l = (seq + 1, 0);
+                    drop(l);
+                    p.group_durable(seq, seq * FRAME_BYTES, Counters::default(), commits);
+                    written = seq;
+                }
+                written
+            })
+        };
+        let committer = {
+            let (p, latch) = (Arc::clone(&progress), Arc::clone(&latch));
+            loom::thread::spawn(move || {
+                let mut l = latch.lock().unwrap();
+                l.1 += 1;
+                let seq = l.0;
+                p.note_join(seq);
+                drop(l);
+                match p.wait_durable(seq) {
+                    Ok(()) => true,
+                    Err(Error::WriterStopped) => false,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        };
+        progress.stop();
+        let durable = committer.join().unwrap();
+        assert_eq!(writer.join().unwrap() == 1, durable);
     });
 }

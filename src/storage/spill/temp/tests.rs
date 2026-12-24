@@ -815,3 +815,66 @@ lpg_test! {
         e.close().unwrap();
     }
 }
+
+/// rmp #406: a killed process leaves its private folder and its open spill
+/// files in the temporary directory, and deleting the database does not
+/// remove them: they stay under `lpg-<dev>-<ino>.<pid>`, where `<dev>` and
+/// `<ino>`, in hexadecimal, are the device and inode numbers of the
+/// database directory, and only an open of that database removes them.
+#[test]
+fn a_killed_process_leaves_its_folder_until_the_database_opens() {
+    use crate::test_support::child;
+    use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader};
+    const DIR: &str = "LPG_TEST_SPILL_DIR";
+    let plan = |root: &Path| TempPlan {
+        dirs: Some(vec![root.join("temp")]),
+        ..TempPlan::default()
+    };
+    if child::role().is_some() {
+        let root = PathBuf::from(std::env::var_os(DIR).unwrap());
+        let e = engine(&root.join("db"), &plan(&root));
+        let mut b = Quota::new(e.pool(), 0);
+        let mut spool = RowSpool::new(e.spill_dir(OP_KIND));
+        for _ in 0..5_000 {
+            spool.push(&[7; 200], &mut b).unwrap();
+        }
+        assert!(spool.spilled());
+        println!("SPILLED");
+        loop {
+            std::thread::park();
+        }
+    }
+    let test = child::test_path(
+        module_path!(),
+        "a_killed_process_leaves_its_folder_until_the_database_opens",
+    );
+    for delete in [true, false] {
+        let g = graph_dir();
+        let (db, temp) = (g.path().join("db"), g.path().join("temp"));
+        std::fs::create_dir(&temp).unwrap();
+        let mut c = child::spawn(&test, "spill", &[(DIR, OsStr::new(g.path()))]);
+        let pid = c.child.id();
+        let seen = BufReader::new(c.child.stdout.take().unwrap())
+            .lines()
+            .any(|l| l.unwrap().ends_with("SPILLED"));
+        let stderr = c.kill();
+        assert!(seen, "the child did not spill: {stderr}");
+        let m = std::fs::metadata(&db).unwrap();
+        let want = format!("lpg-{:x}-{:x}.{pid}", m.dev(), m.ino());
+        assert_eq!(names(&temp), [want.as_str()]);
+        let files = names(&temp.join(&want));
+        assert!(!files.is_empty(), "the open spill files are left");
+        if delete {
+            std::fs::remove_dir_all(&db).unwrap();
+            println!("after the kill and the deletion of the database: {want}/{files:?}");
+            assert_eq!(names(&temp), [want.as_str()]);
+            assert_eq!(names(&temp.join(&want)), files);
+        } else {
+            let e = reopen(&db, &plan(g.path()));
+            assert!(!temp.join(&want).exists(), "the open removes the leftover");
+            e.close().unwrap();
+            assert!(names(&temp).is_empty());
+        }
+    }
+}

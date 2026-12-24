@@ -39,7 +39,7 @@ fn intact(e: &Engine, what: &str) {
 fn exact(e: &Engine, what: &str) {
     assert_eq!(
         e.core().catalog.stats().exact(),
-        crate::storage::graph::recount(e.core()).unwrap(),
+        crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
         "{what}"
     );
 }
@@ -168,7 +168,7 @@ impl crate::ops::bulk::model::Source for Star {
             };
             f(Ok(&NodeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i + 1),
+                pos: Pos::Ordinal(1, i + 1),
                 id: Some(id),
                 space: String::new(),
                 labels,
@@ -187,7 +187,7 @@ impl crate::ops::bulk::model::Source for Star {
         for i in 0..STAR_EDGES {
             f(Ok(&EdgeIn {
                 file: file.clone(),
-                pos: Pos::Ordinal(i + 1),
+                pos: Pos::Ordinal(1, i + 1),
                 id: None,
                 start: (String::new(), "h".into()),
                 end: (String::new(), format!("n{}", i % STAR_LEAVES)),

@@ -17,7 +17,7 @@ use crate::{Entity, IndexKind, TransactionOptions};
 /// Everything recorded: one line per span, span record and event, with
 /// its target, name and every field.
 #[derive(Clone, Default)]
-struct Recorder {
+pub(super) struct Recorder {
     lines: Arc<Mutex<Vec<String>>>,
     next: Arc<AtomicUsize>,
 }
@@ -70,14 +70,14 @@ impl Subscriber for Recorder {
 }
 
 impl Recorder {
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 }
 
 /// Runs `f` on a `current_thread` runtime with `r` as the default
 /// subscriber; the API carries it to its blocking threads.
-fn recorded<Fut: Future<Output = ()>>(r: &Recorder, f: Fut) {
+pub(super) fn recorded<Fut: Future<Output = ()>>(r: &Recorder, f: Fut) {
     tracing::subscriber::with_default(r.clone(), || current(f));
 }
 
@@ -407,4 +407,181 @@ fn only_user_transactions_count_as_committed() {
         drop(s);
         db.close().await.unwrap();
     });
+}
+
+/// Everything the background threads recorded: the process's global
+/// subscriber, since a scoped one is not seen by the engine's threads.
+pub(super) fn background() -> &'static Recorder {
+    static GLOBAL: std::sync::OnceLock<Recorder> = std::sync::OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        let r = Recorder::default();
+        tracing::subscriber::set_global_default(r.clone()).expect("no other global subscriber");
+        r
+    })
+}
+
+impl Recorder {
+    /// Whether an event of the target `lpg::background` holds all of
+    /// `needles`.
+    pub(super) fn has_background(&self, needles: &[&str]) -> bool {
+        self.lines().iter().any(|l| {
+            l.starts_with("event lpg::background") && needles.iter().all(|n| l.contains(n))
+        })
+    }
+}
+
+/// A sink that panics when the thread named `thread` calls it, once armed.
+struct PanickingSink {
+    thread: &'static str,
+    armed: crate::sync::atomic::AtomicBool,
+}
+
+impl PanickingSink {
+    fn call(&self) {
+        if self.armed.load(Ordering::SeqCst) && std::thread::current().name() == Some(self.thread) {
+            panic!("the sink refuses {}", self.thread);
+        }
+    }
+}
+
+impl crate::obs::MetricsSink for PanickingSink {
+    fn counter(&self, _: &'static str, _: u64) {
+        self.call();
+    }
+
+    fn gauge(&self, _: &'static str, _: u64) {
+        self.call();
+    }
+
+    fn histogram(&self, _: &'static str, _: u64) {
+        self.call();
+    }
+}
+
+/// rmp #420 (TS-02 Background threads): a panic in each background thread,
+/// here from the application's metrics sink, makes the database unusable
+/// and is reported as an error event that names the thread and the panic;
+/// no call hangs. Before the fix the thread ended without a word and the
+/// writes went on.
+#[test]
+fn a_panic_in_a_background_thread_is_reported_and_closes_the_database() {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::SchemaKind;
+    use crate::storage::engine::{Engine, Tuning};
+    use crate::storage::error::Error;
+    use crate::test_support::wait_until;
+    use crate::tx::Isolation;
+    let log = background();
+    for thread in [
+        "lpg-wal",
+        "lpg-checkpoint",
+        "lpg-gc",
+        "lpg-cleaner",
+        "lpg-index-build",
+    ] {
+        let d = graph_dir();
+        let sink = Arc::new(PanickingSink {
+            thread,
+            armed: crate::sync::atomic::AtomicBool::new(false),
+        });
+        let tuning = Tuning {
+            checkpoint_commits: if thread == "lpg-checkpoint" {
+                4
+            } else {
+                u64::MAX
+            },
+            ..Tuning::default()
+        };
+        let cap = 8 << 20;
+        let e =
+            Engine::create_tuned(d.path(), no_flush(), cap, OWNER, sink.clone(), tuning).unwrap();
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+        let t = e.create_trees(1).unwrap()[0];
+        sink.armed.store(true, Ordering::SeqCst);
+        if thread == "lpg-index-build" {
+            let r = e.create_index(
+                DEFAULT_GRAPH_ID,
+                SchemaKind::Range,
+                crate::index::Entity::Node,
+                l,
+                &[p],
+            );
+            assert!(e.wait_index(r.unwrap()).is_err(), "the build did not end");
+        }
+        // Writes until one fails, at most 32 MiB, four times the cap; with
+        // deletes for the collector, and without them for the cleaner, which
+        // works only once the pool is full.
+        let deletes = thread != "lpg-cleaner";
+        let mut failed = None;
+        for i in 0..4_000u32 {
+            let r = e.begin(Isolation::Serializable).and_then(|mut tx| {
+                tx.put(t, &i.to_be_bytes(), &[1; 8_000])?;
+                if deletes && i > 0 {
+                    tx.delete(t, &(i - 1).to_be_bytes())?;
+                }
+                tx.commit()
+            });
+            if let Err(err) = r {
+                failed = Some(err);
+                break;
+            }
+        }
+        wait_until(&format!("{thread}: the panic is reported"), || {
+            log.has_background(&[
+                &format!("thread={thread}"),
+                &format!("panic=the sink refuses {thread}"),
+                "unusable=true",
+                "a background thread panicked",
+            ])
+        });
+        assert!(failed.is_some(), "{thread}: every later write succeeded");
+        let err = e.check().unwrap_err();
+        assert!(matches!(err, Error::Unusable), "{thread}: {err}");
+        assert_eq!(err.gqlstatus().code(), "08N09", "{thread}");
+        drop(e);
+    }
+}
+
+/// rmp #420: a garbage-collection pass that fails without a panic is
+/// counted in `transaction.gc_failures` and reported as an event; the
+/// database stays usable and the next pass does the work.
+#[test]
+fn a_failed_garbage_collection_pass_is_counted_and_reported() {
+    use crate::storage::engine::{Engine, Tuning};
+    use crate::test_support::wait_until;
+    use crate::tx::Isolation;
+    let log = background();
+    let d = graph_dir();
+    let sink = Arc::new(RecordingSink::default());
+    let e = Engine::create_tuned(
+        d.path(),
+        no_flush(),
+        CAP,
+        OWNER,
+        sink.clone(),
+        Tuning::default(),
+    )
+    .unwrap();
+    let t = e.create_trees(1).unwrap()[0];
+    e.core().mvcc.gc_fail_read.store(true, Ordering::SeqCst);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    tx.put(t, b"a", b"1").unwrap();
+    tx.commit().unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    tx.delete(t, b"a").unwrap();
+    tx.commit().unwrap();
+    wait_until("a failed pass is counted", || {
+        sink.snapshot().counter(transactions::GC_FAILURES) == 1
+    });
+    wait_until("the failed pass is reported", || {
+        log.has_background(&[
+            "thread=lpg-gc",
+            "unusable=false",
+            "a garbage-collection pass failed",
+        ])
+    });
+    e.check().unwrap();
+    crate::tx::gc::pass(e.core()).unwrap();
+    assert!(e.check_integrity_except(&[t.id()]).unwrap().is_empty());
 }

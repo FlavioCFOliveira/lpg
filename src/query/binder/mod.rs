@@ -43,7 +43,7 @@ use super::ast;
 use super::bound::{
     Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
-use super::expr::Slot;
+use super::expr::{Expr, Slot};
 use super::features::{gate, unsupported};
 use super::span::{Span, Spanned};
 #[cfg(any(test, fuzzing))]
@@ -106,12 +106,19 @@ pub(crate) fn bind(
     for code in super::lexer::comment_features(text) {
         gate(code)?;
     }
-    if let Some(span) = p.invalid_escapes.first() {
-        return Err(Error::new(
-            codes::C42001,
-            "invalid syntax: an escape that names no Unicode scalar value",
-        )
-        .at(Position::of(text, span.start.offset as usize)));
+    if let Some((invalid, span)) = p.invalid.first() {
+        let e = match invalid {
+            ast::Invalid::Escape => Error::new(
+                codes::C42001,
+                "invalid syntax: an escape that names no Unicode scalar value",
+            ),
+            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
+            ast::Invalid::LeadingZero => Error::new(
+                codes::C42001,
+                "invalid syntax: an integer literal with a leading zero",
+            ),
+        };
+        return Err(e.at(Position::of(text, span.start.offset as usize)));
     }
     let mut b = Binder::new(text, tx, session);
     let mut out = Program {
@@ -183,6 +190,25 @@ pub(crate) struct Binder<'a> {
     writes: bool,
     /// Binding a query, where only reads are allowed (rmp #50).
     reads_only: bool,
+    /// The element predicates being bound, an outer one before those in its
+    /// subqueries. A subquery does not list the slots it reads
+    /// (`Expr::slots`), so [`Binder::lookup`] watches for them (rmp
+    /// #472).
+    watched: Vec<Watched>,
+    /// The pairs of edges the patterns bound so far compare, at most
+    /// [`crate::query::plan::MAX_EDGE_PAIRS`].
+    edge_pairs: usize,
+}
+
+/// An element predicate being bound.
+struct Watched {
+    /// Its element.
+    own: Slot,
+    /// The first slot of its graph pattern, and the first after it.
+    first: Slot,
+    end: Slot,
+    /// The slots of the graph pattern it read, its own element's aside.
+    foreign: std::cell::RefCell<Vec<Slot>>,
 }
 
 impl<'a> Binder<'a> {
@@ -203,6 +229,8 @@ impl<'a> Binder<'a> {
             reads: false,
             writes: false,
             reads_only: false,
+            watched: Vec::new(),
+            edge_pairs: 0,
         }
     }
 
@@ -256,11 +284,38 @@ impl<'a> Binder<'a> {
 
     /// The visible variable `name`.
     fn lookup(&self, name: &str) -> Option<Slot> {
-        self.scope
+        let slot = self
+            .scope
             .iter()
             .rev()
             .find(|(n, _)| &**n == name)
-            .map(|(_, s)| *s)
+            .map(|(_, s)| *s)?;
+        for w in &self.watched {
+            if slot != w.own && (w.first..w.end).contains(&slot) {
+                w.foreign.borrow_mut().push(slot);
+            }
+        }
+        Some(slot)
+    }
+
+    /// Binds a predicate of the element `own` of the graph pattern whose
+    /// slots start at `first`, and lists the slots of that pattern it reads,
+    /// in a subquery too, its own element's aside.
+    fn element_value(
+        &mut self,
+        own: Slot,
+        first: Slot,
+        e: &Spanned<ast::Expr>,
+    ) -> Result<(Expr, Vec<Slot>), Error> {
+        self.watched.push(Watched {
+            own,
+            first,
+            end: self.slots.len(),
+            foreign: std::cell::RefCell::default(),
+        });
+        let bound = self.bind_value(e);
+        let foreign = self.watched.pop().map(|w| w.foreign.into_inner());
+        Ok((bound?, foreign.unwrap_or_default()))
     }
 
     /// The index of graph `id` in the statement's graph list.

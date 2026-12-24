@@ -12,7 +12,7 @@ fn insert() -> String {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("docs/standards/iso-iec-39075/ed-1/ISO_IEC_39075(en)-features.xml"),
     )
-    .expect("the features insert")
+    .expect("the features insert, which `.config/standards.sh` downloads")
 }
 
 /// The text of each `<tag>` element of `body`, in order.

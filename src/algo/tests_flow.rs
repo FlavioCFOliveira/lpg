@@ -472,7 +472,7 @@ fn spanning_tree_counts_are_exact() {
         let m = nalgebra::DMatrix::from_fn(k, k, |i, j| lap[i * k + j] as f64);
         let f = m.determinant();
         eprintln!("LAB 151 karate: exact {exact}, nalgebra f64 {f}");
-        assert_eq!(super::trees::exact_det(&lap, k), Some(exact));
+        assert_eq!(super::trees::exact_det(&lap, k, &|| true), Some(exact));
         assert_ne!(
             f.round() as i64,
             exact,
@@ -1067,7 +1067,7 @@ fn tsp_matching_is_minimum_above_twenty_points() {
         .map(|a| pts.iter().map(|b| dist(*a, *b)).collect())
         .collect();
     let all: Vec<usize> = (0..24).collect();
-    let m = super::cycles::min_matching(&dm, &all);
+    let m = super::cycles::min_matching(&dm, &all, &|| true);
     assert_eq!(m.len(), 12);
     let covered: BTreeSet<usize> = m.iter().flat_map(|(a, b)| [*a, *b]).collect();
     assert_eq!(covered.len(), 24, "perfect");
@@ -1092,7 +1092,7 @@ fn tsp_matching_is_minimum_above_twenty_points() {
             .map(|a| p.iter().map(|b| dist(*a, *b)).collect())
             .collect();
         let ids: Vec<usize> = (0..q).collect();
-        let w: f64 = super::cycles::min_matching(&dm, &ids)
+        let w: f64 = super::cycles::min_matching(&dm, &ids, &|| true)
             .iter()
             .map(|(a, b)| dm[*a][*b])
             .sum();
@@ -1105,7 +1105,7 @@ fn tsp_matching_is_minimum_above_twenty_points() {
     // The 1.5 bound with more than 20 odd vertices: Christofides' tour on
     // the 24 points is at most 1.5 times the minimum spanning tree's
     // weight plus the matching's (both at most the optimum).
-    let tour = super::cycles::christofides(&dm);
+    let tour = super::cycles::christofides(&dm, &|| true);
     assert_eq!(tour.len(), 25);
     assert_eq!(tour.iter().collect::<BTreeSet<_>>().len(), 24);
 }
@@ -1539,7 +1539,7 @@ crate::test_support::lpg_test! {
             for c in [1, 3, 16] {
                 let mut net = test_network(n, &edges, &sources, &targets);
                 let sched = super::sched::Sched::new(n, c, true, None);
-                super::flow::push_relabel(&mut net, &sched, &|| Ok(())).expect("no check");
+                super::flow::push_relabel(&mut net, &sched, &mut |_| Ok(())).expect("no check");
                 let bits: Vec<u64> = net.res.iter().map(|x| x.to_bits()).collect();
                 match &first {
                     None => first = Some(bits),

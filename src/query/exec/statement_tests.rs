@@ -7,6 +7,8 @@ use rand::RngExt;
 
 use super::tests::support::{error, rows, session};
 use super::{Params, collect, profile};
+use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+use crate::index::{Entity, SchemaKind};
 use crate::query::plan::Description;
 use crate::test_support::lpg_test;
 use crate::tx::Isolation;
@@ -283,7 +285,7 @@ fn let_and_filter() {
         );
     }
     assert_eq!(
-        rows(&e, "LET a = 1, b = a + 1 RETURN a, b"),
+        rows(&e, "LET a = 1, c = 3 LET b = a + 1 RETURN a, b"),
         vec![vec![int(1), int(2)]]
     );
     assert_eq!(rows(&e, "LET VALUE a = 5 RETURN a"), vec![vec![int(5)]]);
@@ -419,5 +421,250 @@ fn epoch_construction_errors() {
     assert_eq!(
         error(&e, "RETURN (DATE({epochMillis: 0})).`hour` AS h").code(),
         "22G05"
+    );
+}
+
+/// rmp #417, #497: the items of a row's `SET` or `REMOVE` are written
+/// together, and every value is the one from before the `SET`, also through
+/// another variable of the same element. Items may alternate between more
+/// elements than are held at once.
+#[test]
+fn items_of_a_row_are_written_together() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:S {id: 0, a: 1, b: 2})-[:T {w: 1}]->(:S {id: 1})",
+    );
+    // Every kind of item on one node, which two variables name.
+    let r = rows(
+        &e,
+        "MATCH (n:S), (m:S) WHERE n.id = 0 AND m.id = 0 \
+         SET n.a = 10, m.c = n.a + 1, n:X, n.b = NULL, m.d = 4, m:X \
+         RETURN n.a AS a, n.b AS b, n.c AS c, m.d AS d",
+    );
+    assert_eq!(r, vec![vec![int(10), Value::Null, int(2), int(4)]]);
+    assert_eq!(
+        rows(&e, "MATCH (n:X&S) RETURN n.id AS id, n.c AS c"),
+        vec![vec![int(0), int(2)]]
+    );
+    // One element by two names: still one assignment per property.
+    for set in [
+        "n.a = 1, m.a = 2",
+        "n = {a: 1}, m.b = 2",
+        "n.b = 2, m = {a: 1}",
+    ] {
+        let gql = format!("MATCH (n:S), (m:S) WHERE n.id = 0 AND m.id = 0 SET {set}");
+        assert_eq!(error(&e, &gql).code(), "22G0M", "{set}");
+    }
+    // An edge, and the removal of properties and of a label.
+    rows(&e, "MATCH ()-[t:T]->() SET t.w = 2, t.v = t.w + 1");
+    assert_eq!(
+        rows(&e, "MATCH ()-[t:T]->() RETURN t.w AS w, t.v AS v"),
+        vec![vec![int(2), int(2)]]
+    );
+    rows(
+        &e,
+        "MATCH (n:X)-[t:T]->() REMOVE n.a, n:X, n.c, t.w, n.none, n:None",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (n:S)-[t:T]->() \
+             RETURN n.a AS a, n.c AS c, n.d AS d, t.w AS w, t.v AS v"
+        ),
+        vec![vec![Value::Null, Value::Null, int(4), Value::Null, int(2)]]
+    );
+    assert!(rows(&e, "MATCH (n:X) RETURN n.id AS id").is_empty());
+    // Twelve nodes, two rounds of items over them.
+    let nodes: Vec<String> = (0..12).map(|i| format!("(n{i}:R {{id: {i}}})")).collect();
+    let round = |p: &str| -> Vec<String> { (0..12).map(|i| format!("n{i}.{p} = {i}")).collect() };
+    rows(
+        &e,
+        &format!(
+            "INSERT {} SET {}, {}",
+            nodes.join(", "),
+            round("p").join(", "),
+            round("q").join(", ")
+        ),
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (n:R) WHERE n.p = n.id AND n.q = n.id RETURN count(*) AS c"
+        ),
+        vec![vec![int(12)]]
+    );
+}
+
+/// rmp #497: every item of a `SET` reads the values from before the `SET`,
+/// as an SQL `UPDATE`, in each form of item and of value. Each case starts
+/// from `(a:S {id: 0, w: 1, v: 5, s: 'a'})-[:T {w: 1}]->(b:S {id: 1, w: 7})` and
+/// states what the query after the `SET` gives.
+#[test]
+fn the_items_of_a_set_read_the_values_from_before_it() {
+    let yes = Value::Bool(true);
+    let no = Value::Bool(false);
+    let two = "MATCH (n:S), (m:S) WHERE n.id = 0 AND m.id = 0";
+    let n = "MATCH (n:S {id: 0})";
+    let cases: Vec<(String, &str, Vec<Value>)> = vec![
+        // Items of one variable, on a node and on an edge.
+        (
+            format!("{n} SET n.w = 2, n.v = n.w + 1"),
+            "MATCH (n:S {id: 0}) RETURN n.w AS w, n.v AS v",
+            vec![int(2), int(2)],
+        ),
+        (
+            "MATCH ()-[t:T]->() SET t.w = 2, t.v = t.w + 1".into(),
+            "MATCH ()-[t:T]->() RETURN t.w AS w, t.v AS v",
+            vec![int(2), int(2)],
+        ),
+        (
+            format!("{n} SET n.w = n.v, n.v = n.w"),
+            "MATCH (n:S {id: 0}) RETURN n.w AS w, n.v AS v",
+            vec![int(5), int(1)],
+        ),
+        // Two variables on one element, and on two.
+        (
+            format!("{two} SET n.w = 2, m.v = m.w + 1, n.u = m.v"),
+            "MATCH (n:S {id: 0}) RETURN n.w AS w, n.v AS v, n.u AS u",
+            vec![int(2), int(2), int(5)],
+        ),
+        (
+            "MATCH (a:S)-[:T]->(b:S) SET a.w = b.w, b.w = a.w".into(),
+            "MATCH (a:S)-[:T]->(b:S) RETURN a.w AS a, b.w AS b",
+            vec![int(7), int(1)],
+        ),
+        // All properties: an item that replaces them, and one that reads
+        // them afterwards; the element that is replaced may be another one.
+        (
+            "MATCH (a:S)-[:T]->(b:S) SET a = {id: a.id, x: a.w}, b.x = a.w, b.y = a.v".into(),
+            "MATCH (a:S)-[:T]->(b:S) RETURN a.w AS w, a.x AS ax, b.x AS bx, b.y AS y",
+            vec![Value::Null, int(1), int(1), int(5)],
+        ),
+        (
+            "MATCH (a:S)-[:T]->(b:S) SET a.w = 2, b = {id: 1, x: a.w, y: a.w + b.w}".into(),
+            "MATCH (b:S {id: 1}) RETURN b.w AS w, b.x AS x, b.y AS y",
+            vec![Value::Null, int(1), int(8)],
+        ),
+        // A label test after the item that adds the label.
+        (
+            format!(
+                "{two} SET n:X, n.x = EXISTS {{ MATCH (n:X) }}, \
+                 m.y = CASE WHEN EXISTS {{ MATCH (m:X) }} THEN 1 ELSE 0 END"
+            ),
+            "MATCH (n:X) RETURN n.x AS x, n.y AS y",
+            vec![no.clone(), int(0)],
+        ),
+        // Subqueries.
+        (
+            format!(
+                "{n} SET n.w = 7, \
+                 n.x = VALUE {{ MATCH (m:S) WHERE m.w = 7 RETURN COUNT(*) AS q }}, \
+                 n.y = EXISTS {{ MATCH (m:S) WHERE m.w = 1 }}"
+            ),
+            "MATCH (n:S {id: 0}) RETURN n.x AS x, n.y AS y",
+            vec![int(1), yes],
+        ),
+        // A function, COALESCE, NULLIF and a list.
+        (
+            format!("{n} SET n.s = 'b', n.x = UPPER(n.s)"),
+            "MATCH (n:S {id: 0}) RETURN n.s AS s, n.x AS x",
+            vec![Value::string("b"), Value::string("A")],
+        ),
+        (
+            format!("{n} SET n.w = NULL, n.x = COALESCE(n.w, -1), n.y = NULLIF(n.w, 5)"),
+            "MATCH (n:S {id: 0}) RETURN n.w AS w, n.x AS x, n.y AS y",
+            vec![Value::Null, int(1), int(1)],
+        ),
+        (
+            format!("{n} SET n.w = 2, n.x = [n.w, n.v]"),
+            "MATCH (n:S {id: 0}) RETURN n.x AS x",
+            vec![ints(&[1, 5])],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (set, query, want) in cases {
+        let (_d, e) = db();
+        rows(
+            &e,
+            "INSERT (:S {id: 0, w: 1, v: 5, s: 'a'})-[:T {w: 1}]->(:S {id: 1, w: 7})",
+        );
+        rows(&e, &set);
+        let got = rows(&e, query);
+        if got != vec![want.clone()] {
+            wrong.push(format!("{set}\n  got  {got:?}\n  want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// rmp #497: no row of a `SET` reads what another row wrote, so the order
+/// of the rows does not matter. Where two rows assign different values to
+/// one property, the later row's value stays.
+#[test]
+fn the_rows_of_a_set_do_not_see_each_other() {
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, got: Vec<Vec<Value>>, want: &[i64]| {
+        let want: Vec<Vec<Value>> = (0..)
+            .zip(want)
+            .map(|(id, v)| vec![int(id), int(*v)])
+            .collect();
+        if got != want {
+            wrong.push(format!("{what}: got {got:?}, want {want:?}"));
+        }
+    };
+    let values = "MATCH (n:C) RETURN n.id AS id, n.v AS v ORDER BY id";
+    // Each node of a chain takes its neighbour's value, in both orders.
+    for order in ["ASC", "DESC"] {
+        let (_d, e) = db();
+        rows(
+            &e,
+            "INSERT (:C {id: 0, v: 10})-[:N]->(:C {id: 1, v: 11})\
+             -[:N]->(:C {id: 2, v: 12})-[:N]->(:C {id: 3, v: 13})",
+        );
+        let chain = format!("MATCH (a:C)-[:N]->(b:C) LET i = a.id ORDER BY i {order}");
+        rows(&e, &format!("{chain} SET b.v = a.v"));
+        check(order, rows(&e, values), &[10, 10, 11, 12]);
+        rows(&e, &format!("{chain} SET a.v = b.v"));
+        check(order, rows(&e, values), &[10, 11, 12, 12]);
+        // A subquery sees no row's write either.
+        rows(
+            &e,
+            &format!("{chain} SET a.v = VALUE {{ MATCH (m:C) RETURN MAX(m.v) AS q }} + 1"),
+        );
+        check(order, rows(&e, values), &[13, 13, 13, 12]);
+    }
+    // Several rows for one node: each computes the same value.
+    let (_d, e) = db();
+    rows(&e, "INSERT (:C {id: 0, v: 1})");
+    rows(&e, "MATCH (n:C) FOR i IN [1, 2, 3] SET n.v = n.v + 1");
+    check("one value", rows(&e, values), &[2]);
+    // Different values: the last row's stays.
+    rows(&e, "MATCH (n:C) FOR i IN [10, 30, 20] SET n.v = n.v + i");
+    check("different values", rows(&e, values), &[22]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// rmp #497: a constraint is checked on the record that all the items of a
+/// row leave, not on one that an item before a read leaves.
+#[test]
+fn a_constraint_is_checked_after_the_last_item_of_a_set() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:U {k: 1}), (:A {k: 1})");
+    let u = e.token(TokenKind::Label, "U").unwrap();
+    let k = e.token(TokenKind::PropertyKey, "k").unwrap();
+    e.create_constraint(DEFAULT_GRAPH_ID, SchemaKind::Unique, Entity::Node, u, &[k])
+        .unwrap();
+    // `:U` alone would repeat the key 1.
+    rows(&e, "MATCH (n:A) SET n:U, n.k = n.k + 1");
+    assert_eq!(
+        rows(&e, "MATCH (n:U) RETURN n.k AS k ORDER BY k"),
+        vec![vec![int(1)], vec![int(2)]]
+    );
+    let err = error(&e, "MATCH (n:A) SET n.x = 3, n.k = n.k - 1");
+    assert_eq!(err.code(), "22N79");
+    assert_eq!(
+        rows(&e, "MATCH (n:A) RETURN n.k AS k, n.x AS x"),
+        vec![vec![int(2), Value::Null]]
     );
 }

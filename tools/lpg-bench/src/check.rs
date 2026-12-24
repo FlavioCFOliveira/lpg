@@ -31,7 +31,10 @@
 //!   routine's projection step alone runs on the empty graph
 //!   (`lpg_bench.algo_phases` with no computation), which checks the
 //!   routine, its parameter names and its configuration; a function
-//!   routine (no projection) is called. A call with a `gql:` value that
+//!   routine (no projection) is called. The labels, edge types and
+//!   properties it names are first registered in the empty database
+//!   ([`hold_names`]): whether the data holds them is not checked. A call
+//!   with a `gql:` value that
 //!   returns no row on an empty database is listed as not checkable.
 //!
 //! Parameter sources: every `$name` placeholder of a task-file entry a run
@@ -555,6 +558,44 @@ async fn rows(
     Ok(out)
 }
 
+/// Makes the check database hold every string of `values` as a label, an
+/// edge type and a property name, and leaves it empty. A routine refuses a
+/// configuration that names one no element ever had (rmp #480). Whether
+/// the data of the run holds the name is not checked: the check reads no
+/// dataset.
+async fn hold_names(
+    s: &lpg::Session,
+    values: impl Iterator<Item = &Value>,
+) -> Result<(), lpg::Error> {
+    let mut left: Vec<&Value> = values.collect();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    while let Some(v) = left.pop() {
+        match v {
+            Value::String(n) if !n.is_empty() => {
+                names.insert(n);
+            }
+            Value::List(l) => left.extend(l.iter()),
+            Value::Record(f) => {
+                for (k, v) in f.iter() {
+                    names.insert(k);
+                    left.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    for n in names {
+        let n = n.replace('`', "``");
+        let gql = format!("INSERT (a:`{n}` {{`{n}`: 1}})-[:`{n}`]->(a)");
+        rows(s, &gql, Parameters::new()).await?;
+    }
+    rows(s, "MATCH (n) DETACH DELETE n", Parameters::new()).await?;
+    Ok(())
+}
+
 async fn run_job(s: &lpg::Session, job: Job, config: &Config, r: &mut CheckReport) {
     match job {
         Job::Explain {
@@ -644,6 +685,13 @@ async fn run_job(s: &lpg::Session, job: Job, config: &Config, r: &mut CheckRepor
                     return;
                 }
             };
+            if let Err(e) = hold_names(s, params.values()).await {
+                r.problems.push(lpg_problem(
+                    &format!("{origin}: register its names in the check database"),
+                    &e,
+                ));
+                return;
+            }
             let outcome = if function {
                 match s.run_algorithm(&routine, params).await {
                     Ok(mut st) => loop {
@@ -781,5 +829,20 @@ mod tests {
         assert_eq!(c.get_str("log.step"), Some("5"));
         let reg = Registry::builtin();
         assert!(check_text("a=1\n{ SetProp(x, y=z) }\n", &[], &reg, Path::new(".")).ok());
+    }
+
+    /// A call may name what only the data holds; a wrong key of its
+    /// configuration is still a problem (rmp #480).
+    #[test]
+    fn names_of_the_data_pass_and_a_wrong_key_does_not() {
+        let reg = Registry::builtin();
+        let check = |p: &str| {
+            let alg = format!("a=1\nAlgorithm(042, nodeLabels=A, relationshipTypes=T{p})\n");
+            check_text(&alg, &[], &reg, Path::new("."))
+        };
+        let r = check(", relationshipWeightProperty=w");
+        assert!(r.ok(), "{:?}", r.problems);
+        assert_eq!(r.checked, 1);
+        assert_eq!(check(", noSuchKey=1").problems.len(), 1);
     }
 }

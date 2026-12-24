@@ -27,18 +27,65 @@
 //!   earlier waiters, and reports a deadlock only for a cycle through the
 //!   start point (R-PG `src/backend/storage/lmgr/deadlock.c:444-530`); it
 //!   runs after `deadlock_timeout` and may pick another victim, which TS-15
-//!   rejects.
-//! - **Waking.** A transaction that ends releases every lock it holds and
+//!   rejects. The search follows each transaction once and reads each queue
+//!   at most twice, once per mode, so its work grows with the requests and
+//!   the holders it reaches and not with their square
+//!   ([`Table::closes_cycle`]). Whether a cycle exists does not depend on
+//!   the order of the search, so the victim is the requester that closes it.
+//! - **Stops.** A waiting request also ends when its transaction is
+//!   cancelled, terminated or timed out: the stop sets the status, then
+//!   wakes the waiters ([`LockTable::wake`]). The stopped request leaves the queue, which may grant the
+//!   requests behind it, as PostgreSQL's `LockErrorCleanup` removes a
+//!   cancelled waiter with `RemoveFromWaitQueue`, which wakes the waiters
+//!   behind it (R-PG @ `71e406c` `src/backend/storage/lmgr/proc.c:821-860`,
+//!   `lock.c:2077`, `1824`).
+//!   A request granted before it sees the stop keeps its lock, which the
+//!   transaction's abort releases.
+//! - **Release.** A transaction that ends releases every lock it holds and
 //!   grants, resource by resource, the waiting requests the queue rule now
-//!   allows; the waiters wake on one condition variable.
+//!   allows. It gives the table's mutex back after every [`RELEASE_CHUNK`]
+//!   locks, as PostgreSQL's `LockReleaseAll` holds one partition's lock at a
+//!   time (R-PG @ `5bd2e23` `src/backend/storage/lmgr/lock.c:2506-2600`), so
+//!   others can see some of its locks released and the rest still held.
+//!   That is safe:
+//!   - Strict two-phase locking orders two transactions by a lock that one
+//!     releases and the other takes. The release starts only once the
+//!     commit is published or the transaction aborted, and takes no lock
+//!     after it, so whoever takes one of its locks comes after its end
+//!     whichever locks are still to be released.
+//!   - A request for a lock still to be released waits, and the release
+//!     reaches that lock: nothing in between can fail or wait for another
+//!     transaction.
+//!   - The releasing transaction waits for no lock, so it has no edge of
+//!     the waits-for graph and an edge to it closes no cycle.
+//!   - One resource is released, and its waiters granted, in one critical
+//!     section, so the queue order holds.
+//!   - An escalation ([`LockTable::release_where`]) releases locks that the
+//!     graph's X lock, which it keeps, covers: every other writer of the
+//!     graph needs the graph's S lock first.
+//! - **Waking.** The waiters wait on one condition variable, whose mutex,
+//!   the gate, is not the table's. A waiter takes the gate while it holds
+//!   the table, checks its status, gives the table back and waits. Whoever
+//!   ends a wait first changes the table (a grant) or the status (a stop),
+//!   then passes through the gate and wakes the waiters. The waiter thus
+//!   either saw the change or already waits, and no wake-up is lost. The
+//!   gate is held for one status check, never while the table is taken, so
+//!   a stop, which can come from the `Drop` of a public handle on an
+//!   asynchronous thread, waits for no work on the table (rmp #409).
+//!   Releasing in chunks alone would not give that: the mutex is not fair,
+//!   so the releasing thread may take it again before a thread that waits
+//!   for it runs, and the map holds it too while it grows or shrinks.
 //!
 //! The table is one mutex over the whole map, with no file I/O, so `loom`
 //! explores it as it runs (TS-30).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 
 use crate::storage::error::{Error, Result};
 use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use crate::tx::bulk_latch::BulkLatches;
+use crate::tx::status::Reason;
 
 /// A transaction identifier.
 pub(crate) type TxId = u64;
@@ -209,6 +256,50 @@ struct Table {
     waits_on: HashMap<TxId, Resource>,
     /// The resources each transaction holds or waits for.
     owned: HashMap<TxId, Vec<Resource>>,
+    /// Tests only: holders and requests the deadlock searches read.
+    #[cfg(test)]
+    searched: std::cell::Cell<usize>,
+}
+
+/// Locks released before the table's mutex is given back (module
+/// documentation, Release). One under `loom`, so that its small models
+/// cross a chunk.
+const RELEASE_CHUNK: usize = if cfg!(loom) { 1 } else { 256 };
+
+/// What a deadlock search has read of one resource's lists.
+struct Scanned {
+    /// The queue position of each waiting transaction.
+    at: HashMap<TxId, usize>,
+    /// Per [`Mode`]: whether the holders were read for a request in it.
+    holders: [bool; 2],
+    /// Per [`Mode`]: the end of the queue's prefix read for a request in it.
+    queue: [usize; 2],
+}
+
+impl Scanned {
+    fn new(e: &Entry) -> Scanned {
+        let at = e.waiting.iter().enumerate().map(|(i, w)| (w.tx, i));
+        Scanned {
+            at: at.collect(),
+            holders: [false; 2],
+            queue: [0; 2],
+        }
+    }
+
+    /// What the request of `tx` adds to what was read for its mode: the
+    /// request, whether to read the holders, and the part of the queue. The
+    /// rest was read for an earlier request of the same mode, whose
+    /// blockers there are the same.
+    fn unread(&mut self, e: &Entry, tx: TxId) -> (Waiter, bool, Range<usize>) {
+        let i = self.at[&tx];
+        let w = e.waiting[i];
+        let m = w.mode as usize;
+        let holders = !std::mem::replace(&mut self.holders[m], true);
+        let from = self.queue[m];
+        let to = if w.upgrade { from } else { from.max(i) };
+        self.queue[m] = to;
+        (w, holders, from..to)
+    }
 }
 
 /// Entry slots below which the table keeps its capacity when it empties.
@@ -232,38 +323,104 @@ impl Table {
 }
 
 impl Table {
-    /// The transactions `tx` waits for, if it waits.
-    fn waits_for(&self, tx: TxId, out: &mut Vec<TxId>) {
-        let Some(res) = self.waits_on.get(&tx) else {
-            return;
-        };
-        let e = &self.entries[res];
-        let i = e
-            .waiting
-            .iter()
-            .position(|w| w.tx == tx)
-            .expect("a waiting transaction is queued");
-        e.blockers(e.waiting[i], i, out);
-    }
-
     /// Whether a request `w` that would wait on `res` closes a cycle of the
     /// waits-for graph: a depth-first search from the requester's
     /// blockers that reaches the requester (TS-15 Deadlocks).
+    ///
+    /// Each transaction is followed once. Of each resource, the holders are
+    /// read once per mode and each queue position once per mode, whatever
+    /// number of its waiters the search follows ([`Scanned`]): the edges
+    /// left out lead to transactions already seen.
     fn closes_cycle(&self, res: &Resource, w: Waiter) -> bool {
         let e = &self.entries[res];
         let at = if w.upgrade { 0 } else { e.waiting.len() };
-        let mut stack = Vec::new();
-        e.blockers(w, at, &mut stack);
-        let mut seen = HashSet::new();
-        while let Some(t) = stack.pop() {
-            if t == w.tx {
-                return true;
-            }
-            if seen.insert(t) {
-                self.waits_for(t, &mut stack);
+        // Read apart from `scanned`: these edges leave the requester out,
+        // and another waiter's edge to it is what closes a cycle.
+        let mut next = Vec::new();
+        e.blockers(w, at, &mut next);
+        self.count(e.granted.len() + at);
+        let mut seen: HashSet<TxId> = next.iter().copied().collect();
+        let mut scanned: HashMap<&Resource, Scanned> = HashMap::new();
+        while let Some(t) = next.pop() {
+            let Some(res) = self.waits_on.get(&t) else {
+                continue;
+            };
+            let e = &self.entries[res];
+            let s = scanned.entry(res).or_insert_with(|| {
+                self.count(e.waiting.len());
+                Scanned::new(e)
+            });
+            let (r, holders, queue) = s.unread(e, t);
+            let granted = if holders { &e.granted[..] } else { &[] };
+            self.count(granted.len() + queue.len());
+            let blockers = granted.iter().copied().chain(
+                e.waiting
+                    .range(queue)
+                    .map(|earlier| (earlier.tx, earlier.mode)),
+            );
+            for (b, _) in blockers.filter(|&(_, m)| m.conflicts(r.mode)) {
+                if b == w.tx {
+                    return true;
+                }
+                if seen.insert(b) {
+                    next.push(b);
+                }
             }
         }
         false
+    }
+
+    /// Tests only: adds `n` to [`Table::searched`].
+    fn count(&self, n: usize) {
+        #[cfg(test)]
+        self.searched.set(self.searched.get() + n);
+        #[cfg(not(test))]
+        let _ = n;
+    }
+
+    /// Releases the lock of `tx` on `res` and grants the waiting requests
+    /// this allows. Returns whether `tx` held one, and whether any request
+    /// was granted.
+    fn release(&mut self, tx: TxId, res: &Resource) -> (bool, bool) {
+        let held = self.entries.get_mut(res).is_some_and(|e| {
+            let n = e.granted.len();
+            e.granted.retain(|g| g.0 != tx);
+            e.granted.len() < n
+        });
+        let woke = self.grant_waiters(res);
+        self.remove_unused(res);
+        (held, woke)
+    }
+
+    /// Removes the entry of `res` if no lock on it is held or awaited.
+    fn remove_unused(&mut self, res: &Resource) {
+        if self
+            .entries
+            .get(res)
+            .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
+        {
+            self.entries.remove(res);
+        }
+    }
+
+    /// Removes the waiting request of `tx` on `res` from the queue and
+    /// grants the requests this allows; an `upgrade` keeps its S lock.
+    /// Returns whether any was granted.
+    fn leave(&mut self, tx: TxId, res: &Resource, upgrade: bool) -> bool {
+        self.waits_on.remove(&tx);
+        if let Some(e) = self.entries.get_mut(res) {
+            e.waiting.retain(|w| w.tx != tx);
+        }
+        if !upgrade && let Some(owned) = self.owned.get_mut(&tx) {
+            // Its last request: a transaction makes one at a time.
+            owned.pop();
+            if owned.is_empty() {
+                self.owned.remove(&tx);
+            }
+        }
+        let woke = self.grant_waiters(res);
+        self.remove_unused(res);
+        woke
     }
 
     /// Grants, in queue order, every waiting request on `res` that the
@@ -311,8 +468,15 @@ pub(crate) enum Granted {
 #[derive(Debug, Default)]
 pub(crate) struct LockTable {
     table: Mutex<Table>,
+    /// The mutex of `cv` (module documentation, Waking). Taken after
+    /// `table`, never before it.
+    gate: Mutex<()>,
     /// Waiters wait here; every release that grants wakes them all.
     cv: Condvar,
+    /// The latches between a backup and bulk builds, here so that a stop,
+    /// which has the lock table, ends their waits too
+    /// ([`LockTable::wake`]).
+    pub(crate) bulk: BulkLatches,
 }
 
 impl LockTable {
@@ -321,15 +485,47 @@ impl LockTable {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the waiters of the table, after the change that may end their
+    /// waits. The caller does not hold the table's mutex.
+    fn notify(&self) {
+        // A waiter that has not seen the change and does not wait yet holds
+        // the gate, so this comes after its wait has begun.
+        drop(self.gate());
+        self.cv.notify_all();
+    }
+
+    /// [`LockTable::lock_unless`] for a transaction nothing stops.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Deadlock`].
+    #[cfg(test)]
+    pub(crate) fn lock(&self, tx: TxId, res: &Resource, mode: Mode) -> Result<Granted> {
+        self.lock_unless(tx, res, mode, || None)
+    }
+
     /// Locks `res` in `mode` for `tx`, waiting while the queue rule
-    /// requires (TS-15).
+    /// requires (TS-15) and `stopped` returns `None`. Whoever makes
+    /// `stopped` return a reason then calls [`LockTable::wake`].
     ///
     /// # Errors
     ///
     /// [`Error::Deadlock`] if waiting would close a cycle of waiting
     /// transactions; the request is then not queued and `tx` keeps the
     /// locks it holds, which the caller releases when it aborts.
-    pub(crate) fn lock(&self, tx: TxId, res: &Resource, mode: Mode) -> Result<Granted> {
+    /// [`Error::Stopped`] if `stopped` returns a reason before the request
+    /// is granted; the request has then left the queue.
+    pub(crate) fn lock_unless(
+        &self,
+        tx: TxId,
+        res: &Resource,
+        mode: Mode,
+        stopped: impl Fn() -> Option<Reason>,
+    ) -> Result<Granted> {
         let mut t = self.table();
         let held = t.entries.get(res).and_then(|e| e.held(tx));
         if held == Some(Mode::X) || held == Some(mode) {
@@ -357,9 +553,7 @@ impl LockTable {
             });
         }
         if t.closes_cycle(res, w) {
-            if t.entries[res].granted.is_empty() && t.entries[res].waiting.is_empty() {
-                t.entries.remove(res);
-            }
+            t.remove_unused(res);
             return Err(Error::Deadlock);
         }
         let e = t.entries.get_mut(res).expect("entry created above");
@@ -375,7 +569,19 @@ impl LockTable {
             t.owned.entry(tx).or_default().push(res.clone());
         }
         loop {
-            t = self.cv.wait(t).unwrap_or_else(PoisonError::into_inner);
+            let gate = self.gate();
+            if let Some(r) = stopped() {
+                drop(gate);
+                let woke = t.leave(tx, res, w.upgrade);
+                drop(t);
+                if woke {
+                    self.notify();
+                }
+                return Err(Error::Stopped(r));
+            }
+            drop(t);
+            drop(self.cv.wait(gate).unwrap_or_else(PoisonError::into_inner));
+            t = self.table();
             if !t.waits_on.contains_key(&tx) {
                 return Ok(if w.upgrade {
                     Granted::Upgraded
@@ -386,67 +592,68 @@ impl LockTable {
         }
     }
 
+    /// Wakes the waiters so that each checks its status again
+    /// ([`LockTable::lock_unless`], [`BulkLatches`]). It never takes the
+    /// table's mutex, so it waits for no work on the table (module
+    /// documentation, Waking).
+    pub(crate) fn wake(&self) {
+        self.notify();
+        self.bulk.wake();
+    }
+
     /// Releases every lock `tx` holds (TS-16 step 10, or its abort) and
-    /// grants the waiting requests this allows.
+    /// grants the waiting requests this allows, in chunks (module
+    /// documentation, Release). `tx` waits for no lock.
     pub(crate) fn release_all(&self, tx: TxId) {
-        let mut t = self.table();
-        let Some(owned) = t.owned.remove(&tx) else {
-            return;
+        let owned = {
+            let mut t = self.table();
+            debug_assert!(!t.waits_on.contains_key(&tx), "{tx} ends while it waits");
+            t.owned.remove(&tx)
         };
-        let mut woke = false;
-        for res in owned {
-            if let Some(e) = t.entries.get_mut(&res) {
-                e.granted.retain(|g| g.0 != tx);
-                e.waiting.retain(|w| w.tx != tx);
-            }
-            woke |= t.grant_waiters(&res);
-            if t.entries
-                .get(&res)
-                .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
-            {
-                t.entries.remove(&res);
-            }
-        }
-        t.waits_on.remove(&tx);
-        t.shrink();
-        drop(t);
-        if woke {
-            self.cv.notify_all();
+        if let Some(owned) = owned {
+            self.release(tx, owned);
         }
     }
 
     /// Releases every lock `tx` holds on a resource `pick` selects (lock
     /// escalation, TS-15 Escalation) and grants the waiting requests this
-    /// allows. Returns the charges of the locks released
+    /// allows, in chunks (module documentation, Release). `tx` waits for no
+    /// lock. Returns the charges of the locks released
     /// ([`Resource::charge`]).
     pub(crate) fn release_where(&self, tx: TxId, pick: impl Fn(&Resource) -> bool) -> u64 {
-        let mut t = self.table();
-        let Some(owned) = t.owned.remove(&tx) else {
+        // Only the thread of `tx` reads its list, so the list can be away
+        // from the table while the locks it names are held.
+        let Some(owned) = self.table().owned.remove(&tx) else {
             return 0;
         };
         let (gone, keep): (Vec<Resource>, Vec<Resource>) = owned.into_iter().partition(|r| pick(r));
-        t.owned.insert(tx, keep);
-        let mut woke = false;
+        self.table().owned.insert(tx, keep);
+        self.release(tx, gone)
+    }
+
+    /// Releases the locks of `tx` on `gone`, [`RELEASE_CHUNK`] of them per
+    /// critical section, and wakes the waiters after each that granted.
+    /// Returns the charges of the locks released.
+    fn release(&self, tx: TxId, gone: Vec<Resource>) -> u64 {
+        let mut gone = gone.into_iter();
         let mut released = 0;
-        for res in gone {
-            if let Some(e) = t.entries.get_mut(&res)
-                && e.held(tx).is_some()
-            {
-                e.granted.retain(|g| g.0 != tx);
-                released += res.charge();
+        while gone.len() > 0 {
+            let mut woke = false;
+            let mut t = self.table();
+            for res in gone.by_ref().take(RELEASE_CHUNK) {
+                let (held, granted) = t.release(tx, &res);
+                if held {
+                    released += res.charge();
+                }
+                woke |= granted;
             }
-            woke |= t.grant_waiters(&res);
-            if t.entries
-                .get(&res)
-                .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
-            {
-                t.entries.remove(&res);
+            if gone.len() == 0 {
+                t.shrink();
             }
-        }
-        t.shrink();
-        drop(t);
-        if woke {
-            self.cv.notify_all();
+            drop(t);
+            if woke {
+                self.notify();
+            }
         }
         released
     }

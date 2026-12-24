@@ -15,7 +15,7 @@
 //!   adapted: the transaction and the statement state are passed to each
 //!   call ([`Cx`]), so an operator tree owns nothing borrowed.
 //! * **Cursor** ([`Cursor`]): owns the operator tree and the statement
-//!   state and is `Send`, so it can move into `spawn_blocking` with an
+//!   state and is `Send`, so it can move to a request thread with an
 //!   owned transaction (TS-02 "Owned transactions", #39 point 4; the
 //!   transaction becomes owned in rmp #47). [`Cursor::set_check`] installs
 //!   the status check the cursor calls before each batch and that loops
@@ -47,7 +47,14 @@
 #[cfg(test)]
 pub(crate) mod asserting;
 #[cfg(test)]
+pub(crate) mod bounds_tests;
+pub(crate) mod charge;
+#[cfg(test)]
+mod duration_tests;
+#[cfg(test)]
 mod element_cache_tests;
+#[cfg(test)]
+mod flight_tests;
 #[cfg(test)]
 mod for_tests;
 #[cfg(test)]
@@ -72,6 +79,10 @@ mod value_query_tests;
 pub(crate) mod write;
 #[cfg(test)]
 mod write_delete_tests;
+#[cfg(test)]
+mod write_limit_tests;
+#[cfg(test)]
+mod wrong_data_tests;
 
 /// The operators' spill counters, for the RAM-bound test (rmp #96).
 #[cfg(test)]
@@ -95,6 +106,8 @@ use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
 use crate::tx::Transaction;
 use crate::types::Value;
+use crate::types::limits::{self, Refused};
+use charge::{Charges, Ledger};
 
 /// The most rows of a batch (TS-20).
 pub(crate) const BATCH: usize = 1024;
@@ -109,6 +122,8 @@ pub(crate) struct Batch {
     width: usize,
     rows: usize,
     data: Vec<Value>,
+    /// What it holds in the statement's memory charges ([`charge`]).
+    charges: Charges,
 }
 
 impl Batch {
@@ -118,7 +133,14 @@ impl Batch {
             width,
             rows: 0,
             data: Vec::new(),
+            charges: Charges::default(),
         }
+    }
+
+    /// Adds the charges of the values it shares with `from`, whose rows it
+    /// was filled from ([`charge`]).
+    pub(crate) fn inherit(&mut self, from: &Batch) {
+        self.charges.inherit(&from.charges);
     }
 
     /// The number of rows.
@@ -129,11 +151,6 @@ impl Batch {
     /// Whether the batch has no row.
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Whether the batch is full.
-    pub(crate) fn is_full(&self) -> bool {
-        self.len() >= BATCH
     }
 
     /// Row `i`.
@@ -151,7 +168,12 @@ impl Batch {
     /// A batch of the `rows` rows of `width` slots in `data`.
     pub(crate) fn from_parts(width: usize, rows: usize, data: Vec<Value>) -> Batch {
         debug_assert_eq!(data.len(), rows * width);
-        Batch { width, rows, data }
+        Batch {
+            width,
+            rows,
+            data,
+            charges: Charges::default(),
+        }
     }
 
     /// Keeps the rows `i` with `keep[i]`, in order, moved up in place;
@@ -199,11 +221,12 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
         Value::Record(r) => {
             16 + r
                 .iter()
-                .map(|(n, v)| n.len() + 16 + value_bytes(v))
+                // The name is a pointer in the field and a counted copy.
+                .map(|(n, v)| 32 + n.len() + value_bytes(v))
                 .sum::<usize>()
         }
         Value::Path(p) => 16 + 8 * p.len(),
-        Value::Point(_) => 32,
+        Value::Duration(_) | Value::Point(_) => 32,
         Value::ZonedDateTime(_) => 96,
         _ => 0,
     }
@@ -249,7 +272,10 @@ pub(crate) struct State {
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
-    pub(crate) subs: Vec<Option<Box<dyn Operator>>>,
+    pub(crate) subs: Vec<Option<Tree>>,
+    /// The plan levels on the stack: those of the statement's plan and, in a
+    /// statement that a routine runs, of the statements that called it.
+    pub(crate) levels: usize,
     /// Per subplan: whether a value query runs once per execution
     /// ([`crate::query::plan::Plan::once`], rmp #227).
     pub(crate) once: Vec<bool>,
@@ -279,6 +305,8 @@ pub(crate) struct State {
     /// The algorithm phases of the profiled operator running now
     /// ([`profile::AlgoPhases`]).
     pub(crate) algo_phases: profile::AlgoPhases,
+    /// The memory of the batches in flight and of the values built.
+    pub(crate) ledger: Ledger,
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
@@ -468,7 +496,8 @@ impl ElementCache {
 
 impl State {
     /// Counts one iteration of a loop and runs the status check every
-    /// [`CHECK_EVERY`] iterations.
+    /// [`CHECK_EVERY`] iterations. The bytes an iteration walks are counted
+    /// apart ([`Cx::walked`]).
     ///
     /// # Errors
     ///
@@ -481,6 +510,16 @@ impl State {
             c(self.iterations)?;
         }
         Ok(())
+    }
+
+    /// Runs the status check now: before a step that takes long whatever its
+    /// place in the loop.
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    pub(crate) fn check_now(&self) -> Result<(), Error> {
+        self.check.as_ref().map_or(Ok(()), |c| c(self.iterations))
     }
 
     /// The argument row: the innermost `Apply`'s, or a row of NULLs.
@@ -499,6 +538,13 @@ pub(crate) struct Cx<'a> {
 }
 
 /// A pull-based operator (module documentation).
+///
+/// **Stack.** A call takes a frame per level of the plan, which may have
+/// [`crate::query::plan::MAX_PLAN_DEPTH`] levels, so `next_batch` keeps its
+/// frame small: an operator with a lot of state pulls its first batch in
+/// `next_batch` and works in functions that are never inlined. A blocking
+/// operator pulls the rest of its input from such a function: the blocking
+/// operators below it, already run, end the recursion there.
 pub(crate) trait Operator: Send {
     /// The next batch, `None` when exhausted. A returned batch is never
     /// empty.
@@ -511,10 +557,47 @@ pub(crate) trait Operator: Send {
     /// Starts again from the beginning, with the current argument row.
     fn reset(&mut self);
 
+    /// Moves its inputs to `out` ([`take`]); the operator is then only
+    /// dropped ([`Tree`]).
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>);
+
     /// The most bytes the operator has reserved at once (blocking
     /// operators; PROFILE).
     fn held(&self) -> u64 {
         0
+    }
+}
+
+/// What [`take`] leaves in the place of an input.
+struct Taken;
+
+impl Operator for Taken {
+    fn next_batch(&mut self, _: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        Ok(None)
+    }
+
+    fn reset(&mut self) {}
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
+}
+
+/// Takes the operator out of `input` ([`Operator::take_inputs`]).
+pub(crate) fn take(input: &mut Box<dyn Operator>) -> Box<dyn Operator> {
+    // `Taken` has no size: its box allocates nothing.
+    std::mem::replace(input, Box::new(Taken))
+}
+
+/// An operator tree, dropped without recursion: a result stream may be
+/// dropped before its end on any thread of the application, whose stack may
+/// be too small for a frame per level.
+pub(crate) struct Tree(pub(crate) Box<dyn Operator>);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let mut rest = vec![take(&mut self.0)];
+        while let Some(mut op) = rest.pop() {
+            op.take_inputs(&mut rest);
+        }
     }
 }
 
@@ -536,18 +619,23 @@ impl Held {
     /// covers them.
     ///
     /// A refusal of the pool first merges the transaction's read
-    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]):
-    /// rows held here have no spill to fall back on.
+    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]),
+    /// and one of the memory limit first writes the transaction's write set
+    /// out (rmp #455, [`crate::tx::Transaction::make_room`]): rows held here
+    /// have no spill to fall back on.
     ///
     /// # Errors
     ///
-    /// 51N72 when the memory cap refuses the reservation after the merges.
+    /// 51N72 when the memory cap refuses the reservation after the merges;
+    /// 51N73 when the memory limit refuses it after the spill.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
-        self.used += bytes;
+        // Saturating: a sum past `u64` is refused below, where a wrapped one
+        // would be granted (rmp #416).
+        self.used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
-            cx.tx.check_memory(need)?;
+            cx.tx.make_room(need)?;
             let r = cx.tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
@@ -570,8 +658,12 @@ impl Held {
         self.peak
     }
 
+    /// The bytes reserved now.
+    pub(crate) fn reserved(&self) -> u64 {
+        self.res.as_ref().map_or(0, Reservation::bytes)
+    }
+
     /// The bytes recorded as held ([`Held::grow`]).
-    #[cfg(feature = "bench")]
     pub(crate) fn used(&self) -> u64 {
         self.used
     }
@@ -693,21 +785,38 @@ impl Workspace {
 
     /// Reserves `need` more: first against the transaction's memory limit,
     /// then from the pool, which evicts before it refuses. With
-    /// `merge_reads`, a refusal first merges the transaction's read
-    /// intervals and tries again (rmp #156): [`Workspace::must_grow`] has no
-    /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
-    /// which keeps the read set exact.
+    /// `last_resort`, a refusal of the pool first merges the transaction's
+    /// read intervals and tries again (rmp #156), and one of the memory
+    /// limit first writes the transaction's write set out (rmp #455):
+    /// [`Workspace::must_grow`] has no spill to fall back on, while
+    /// [`Workspace::try_grow`] spills instead, which keeps the read set
+    /// exact and the write set in memory.
+    ///
+    /// Before them, a refusal takes back what the statement's rows in flight no
+    /// longer use ([`Cx::trim`]): a row read back from a spill is charged
+    /// there while it is decoded and here once it is kept, and both would
+    /// count at once. Only [`Workspace::must_grow`] takes it: the next rows
+    /// need it again and cannot spill, so an operator that can must leave it
+    /// to them.
     fn reserve(
         &mut self,
         cx: &mut Cx<'_>,
         need: u64,
-        merge_reads: bool,
+        last_resort: bool,
     ) -> Result<(), StorageError> {
+        if last_resort {
+            if cx.tx.check_memory(need).is_err() {
+                cx.trim();
+            }
+            cx.tx.make_room(need)?;
+        }
         cx.tx.check_memory(need)?;
-        let r = if merge_reads {
-            cx.tx.reserve_merging_reads(need)?
-        } else {
-            cx.tx.engine().core().pool.reserve(need)?
+        let r = match cx.tx.engine().core().pool.reserve(need) {
+            Err(StorageError::MemoryLimit { .. }) if last_resort => {
+                cx.trim();
+                cx.tx.reserve_merging_reads(need)?
+            }
+            r => r?,
         };
         let c = self
             .counted
@@ -787,6 +896,19 @@ impl Workspace {
         self.used = self.used.saturating_sub(bytes);
     }
 
+    /// Gives back what the reservation holds past the bytes granted: for an
+    /// operator that is about to need the memory elsewhere.
+    pub(crate) fn trim(&mut self) {
+        let Some(r) = &mut self.res else {
+            return;
+        };
+        let extra = r.bytes().saturating_sub(self.used);
+        r.shrink(extra);
+        if let Some(c) = &self.counted {
+            c.fetch_sub(extra, crate::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The workspace as the budget of a spill primitive, with the
     /// statement's status check as its tick.
     pub(crate) fn budget<'w, 'c, 'a>(
@@ -832,6 +954,10 @@ impl crate::storage::spill::Budget for WorkspaceBudget<'_, '_, '_> {
     fn tick(&mut self) -> Result<(), Error> {
         self.cx.st.tick()
     }
+
+    fn walked(&mut self, bytes: u64) -> Result<(), Error> {
+        self.cx.walked(bytes)
+    }
 }
 
 impl Cx<'_> {
@@ -840,18 +966,35 @@ impl Cx<'_> {
     ///
     /// PERF: an `EXISTS` or value query runs once per row of its operator;
     /// its argument row allocated each time (rmp #221).
-    fn push_arg(&mut self, row: &[Value]) {
+    ///
+    /// Returns its place, for [`Cx::pop_arg`].
+    fn push_arg(&mut self, row: &[Value]) -> usize {
         let mut a = self.st.spare_args.pop().unwrap_or_default();
         a.extend_from_slice(row);
-        self.st.args.push(a);
+        self.push_row(a)
     }
 
-    /// Pops the argument row [`Cx::push_arg`] pushed and keeps it, emptied.
-    fn pop_arg(&mut self) {
-        if let Some(mut a) = self.st.args.pop() {
+    /// Pops the argument row [`Cx::push_arg`] pushed at `at` and keeps it,
+    /// emptied.
+    fn pop_arg(&mut self, at: usize) {
+        if let Some(mut a) = self.pop_row(at) {
             a.clear();
             self.st.spare_args.push(a);
         }
+    }
+
+    /// Pushes `row` as the argument row and returns its place.
+    fn push_row(&mut self, row: Vec<Value>) -> usize {
+        self.st.args.push(row);
+        self.st.args.len() - 1
+    }
+
+    /// Pops the argument row at `at`, with every row above it: those of the
+    /// `Apply` operators below that were stopped before their end, by a
+    /// `LIMIT` or an `EXISTS` that had its answer (rmp #427).
+    fn pop_row(&mut self, at: usize) -> Option<Vec<Value>> {
+        self.st.args.truncate(at + 1);
+        self.st.args.pop()
     }
 }
 
@@ -875,7 +1018,11 @@ impl Env for Cx<'_> {
             ElementRecord::Missing => None,
         })?;
         match v {
-            Some(Ok(v)) => Ok(v),
+            Some(Ok(v)) => {
+                // A copy of the stored value.
+                self.build(charge::shallow_bytes(&v))?;
+                Ok(v)
+            }
             // Bytes checked when the record was read: never reached.
             Some(Err(())) => Err(StorageError::Corruption("malformed node record".into()).into()),
             None => self.referent(element).map(|()| Value::Null),
@@ -898,17 +1045,17 @@ impl Env for Cx<'_> {
         let mut op = self.st.subs[sub]
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
-        self.push_arg(row);
-        op.reset();
+        let at = self.push_arg(row);
+        op.0.reset();
         let r = loop {
-            match op.next_batch(self) {
+            match self.pull(&mut *op.0) {
                 Ok(Some(b)) if !b.is_empty() => break Ok(true),
                 Ok(Some(_)) => {}
                 Ok(None) => break Ok(false),
                 Err(e) => break Err(e),
             }
         };
-        self.pop_arg();
+        self.pop_arg(at);
         self.st.subs[sub] = Some(op);
         if let (Some(p), Ok(found)) = (&mut self.st.profile, &r) {
             p.evaluated(sub, *found);
@@ -934,11 +1081,11 @@ impl Env for Cx<'_> {
         let mut op = self.st.subs[sub]
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
-        self.push_arg(row);
-        op.reset();
+        let at = self.push_arg(row);
+        op.0.reset();
         let mut value: Option<Value> = None;
         let r = loop {
-            match op.next_batch(self) {
+            match self.pull(&mut *op.0) {
                 Ok(Some(b)) => {
                     if b.len() > 1 || (value.is_some() && !b.is_empty()) {
                         break Err(Error::new(
@@ -947,14 +1094,29 @@ impl Env for Cx<'_> {
                         ));
                     }
                     if let Some(r) = b.rows().next() {
-                        value = Some(r.get(column).cloned().unwrap_or(Value::Null));
+                        let v = r.get(column).cloned().unwrap_or(Value::Null);
+                        // The value outlives the batch that is charged for
+                        // it: the caller holds it from here on, or, kept for
+                        // later rows, the statement.
+                        if b.charges.has_values() {
+                            let bytes = value_bytes(&v) as u64;
+                            let r = if once {
+                                self.keep(bytes)
+                            } else {
+                                self.build(bytes)
+                            };
+                            if let Err(e) = r {
+                                break Err(e);
+                            }
+                        }
+                        value = Some(v);
                     }
                 }
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
-        self.pop_arg();
+        self.pop_arg(at);
         self.st.subs[sub] = Some(op);
         r?;
         if let Some(p) = &mut self.st.profile {
@@ -969,6 +1131,23 @@ impl Env for Cx<'_> {
 
     fn now(&self) -> jiff::Timestamp {
         self.st.now
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        self.build(bytes)
+    }
+
+    fn uncharge(&mut self, bytes: u64) {
+        let b = &mut self.st.ledger.built;
+        *b = b.saturating_sub(bytes);
+    }
+
+    fn walk(&mut self, bytes: u64) -> Result<(), Error> {
+        self.walked(bytes)
+    }
+
+    fn check_size(&self, bytes: u64) -> Result<(), Error> {
+        self.within_memory(bytes)
     }
 
     fn principal(&self) -> &str {
@@ -1048,6 +1227,7 @@ impl Cx<'_> {
                 break;
             }
         }
+        self.walked(ElementCache::record_bytes(&rec) as u64)?;
         let out = f(&rec);
         // Taken out of the state while it charges the workspace, which
         // needs the whole context.
@@ -1075,7 +1255,7 @@ pub(crate) struct Control {
 
 /// A running statement: owned and `Send` (module documentation).
 pub(crate) struct Cursor {
-    root: Box<dyn Operator>,
+    root: Tree,
     st: State,
     plan: std::sync::Arc<Plan>,
     graph_ids: Vec<u64>,
@@ -1087,6 +1267,9 @@ pub(crate) struct Cursor {
     /// The statement's identifier, the thread's statement mark while it
     /// runs (TS-08 Reuse accounting).
     statement: u64,
+    /// The record of the statement for a comparison with Neo4j (rmp #470).
+    #[cfg(test)]
+    recording: Option<Box<crate::test_support::record::Recording>>,
 }
 
 impl std::fmt::Debug for Cursor {
@@ -1100,9 +1283,7 @@ impl std::fmt::Debug for Cursor {
 
 /// Aborts `tx` because the statement failed with `e`, and returns `e`.
 fn fail(tx: &mut Transaction, e: Error) -> Error {
-    if tx.check_active().is_ok() {
-        tx.abort_with(StorageError::Aborted);
-    }
+    tx.fail_active();
     e
 }
 
@@ -1137,7 +1318,13 @@ impl Cursor {
         &self,
         tx: &mut Transaction,
     ) -> Result<Vec<crate::auth::Request>, Error> {
-        crate::auth::requests(&self.plan, &self.graph_ids, tx, &self.st.session.principal)
+        crate::auth::requests(
+            &self.plan,
+            &self.graph_ids,
+            &self.st.params,
+            tx,
+            &self.st.session.principal,
+        )
     }
 
     /// Whether the statement is catalog-modifying.
@@ -1195,21 +1382,35 @@ impl Cursor {
             tx,
             st: &mut self.st,
         };
-        match self.root.next_batch(&mut cx) {
+        match cx.pull(&mut *self.root.0) {
             Ok(Some(b)) => {
                 let mut out = Batch::new(self.columns.len());
+                out.inherit(&b);
                 for row in b.rows() {
                     let r: Vec<Value> = self.columns.iter().map(|(_, s)| row[*s].clone()).collect();
                     out.push_owned(r);
+                }
+                #[cfg(test)]
+                if let Some(r) = &mut self.recording {
+                    r.rows(out.rows());
                 }
                 Ok(Some(out))
             }
             Ok(None) => {
                 self.done = true;
+                #[cfg(test)]
+                if let Some(r) = self.recording.take() {
+                    let wrote = self.kind != StatementKind::Read;
+                    r.finish(tx, &self.columns(), self.st.counters, wrote);
+                }
                 Ok(None)
             }
             Err(e) => {
                 self.done = true;
+                #[cfg(test)]
+                if let Some(r) = self.recording.take() {
+                    r.failed(&e);
+                }
                 Err(fail(cx.tx, e))
             }
         }
@@ -1286,6 +1487,33 @@ pub(crate) struct Compiled {
     columns: Vec<(Box<str>, Slot)>,
     kind: StatementKind,
     control: Control,
+}
+
+/// Checks the parameters of a request where they enter the engine: the
+/// limits of a value ([`limits`]) and the shape of a path (rmp #411, #422).
+///
+/// # Errors
+///
+/// 22N11, "invalid argument", naming the parameter, never its value.
+fn check_params(params: &Params) -> Result<(), Error> {
+    for (name, v) in params {
+        limits::enter(v, limits::MAX_BYTES)
+            .map_err(|r| refused(&format!("the parameter ${name}"), r))?;
+    }
+    Ok(())
+}
+
+/// The error of a value `what` that passes a limit of [`limits`].
+pub(crate) fn refused(what: &str, r: Refused) -> Error {
+    let why = match r {
+        Refused::Depth => format!("nests more than {} levels deep", limits::MAX_DEPTH),
+        Refused::Bytes => format!("is larger than {} bytes", limits::MAX_BYTES),
+        Refused::Path => "holds a path that does not alternate nodes and edges from a node to a \
+                          node"
+            .to_owned(),
+        Refused::Field => "holds a record with two fields of one name".to_owned(),
+    };
+    Error::new(codes::C22N11, format!("invalid argument: {what} {why}"))
 }
 
 /// The values of parameters `names` from `params`.
@@ -1473,7 +1701,7 @@ fn compile(
 }
 
 /// The closed graph type of graph `id`, `None` for an open graph.
-fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<GraphType>, Error> {
+pub(crate) fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<GraphType>, Error> {
     let Some(o) = tx.object(id)? else {
         return Ok(None);
     };
@@ -1487,7 +1715,7 @@ fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<GraphType>, Err
         Some(t) if t.kind == Kind::GraphType => match t.definition {
             Definition::GraphType(bytes) => GraphType::decode(&bytes)
                 .map(Some)
-                .ok_or_else(|| super::expr::internal("a malformed graph type definition")),
+                .ok_or_else(|| StorageError::Corruption("malformed graph type".into()).into()),
             _ => Ok(None),
         },
         _ => Ok(None),
@@ -1503,6 +1731,7 @@ fn start(
 ) -> Result<Cursor, Error> {
     let statement = counters::statement_or_new();
     let _statement = counters::enter_statement(statement);
+    check_params(params)?;
     let p = prepare_cached(text, tx, session, params)?;
     // PERF: the implicit transaction of a read statement can never write,
     // so it is never validated and its read set is dropped (FR-TX-010,
@@ -1546,15 +1775,19 @@ fn start_prepared(
     }
     let mut profiler = profiling.then(profile::Profiler::default);
     let asserting = asserting_ops(tx);
-    let root = ops::build(&p.plan.root, &mut profiler, asserting);
+    let root = Tree(ops::build(&p.plan.root, &mut profiler, asserting));
     let subs = p
         .plan
         .subs
         .iter()
-        .map(|s| Some(ops::build(s, &mut profiler, asserting)))
+        .map(|s| Some(Tree(ops::build(s, &mut profiler, asserting))))
         .collect();
+    let cap = tx.engine().core().accountant.cap();
+    let memory = tx.memory_limit.map_or(cap, |l| l.min(cap));
     let st = State {
+        ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
         width: p.plan.width,
+        levels: p.plan.levels,
         params: p.params,
         graphs,
         graph_types,
@@ -1586,6 +1819,8 @@ fn start_prepared(
         control: p.control,
         done: false,
         statement: counters::statement_or_new(),
+        #[cfg(test)]
+        recording: None,
     })
 }
 
@@ -1603,7 +1838,34 @@ pub(crate) fn run(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Cursor, Error> {
-    start(text, tx, session, params, false).map_err(|e| fail(tx, e))
+    entry(text, tx, session, params, false)
+}
+
+/// [`start`] for a statement of the application: any failure aborts `tx`.
+/// In tests the statement is recorded (`test_support::record`).
+fn entry(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+    params: &Params,
+    profiling: bool,
+) -> Result<Cursor, Error> {
+    #[cfg(test)]
+    let recording = crate::test_support::record::Recording::begin(text, tx, session, params);
+    let r = start(text, tx, session, params, profiling).map_err(|e| fail(tx, e));
+    #[cfg(test)]
+    let r = match (r, recording) {
+        (Ok(mut c), recording) => {
+            c.recording = recording;
+            Ok(c)
+        }
+        (Err(e), Some(recording)) => {
+            recording.failed(&e);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    };
+    r
 }
 
 /// [`run`] with every operator measured (PROFILE).
@@ -1617,26 +1879,54 @@ pub(crate) fn profile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Cursor, Error> {
-    start(text, tx, session, params, true).map_err(|e| fail(tx, e))
+    entry(text, tx, session, params, true)
 }
 
-/// The plan of `text` with estimated rows, without executing it
-/// (EXPLAIN, FR-OBS-005). A failure aborts `tx`.
+/// Asks every request of `p` ([`crate::auth::requests`]) through the host
+/// of `session`; asks nothing without one.
 ///
 /// # Errors
 ///
-/// As [`run`], without the operators'.
+/// 42NFF for a refused request; storage errors of the catalog reads.
+fn authorise(p: &Prepared, tx: &mut Transaction, session: &SessionCtx) -> Result<(), Error> {
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let who = &session.principal;
+    let reqs = crate::auth::requests(&p.plan, &p.graph_ids, &p.params, tx, who)?;
+    h.authorise(who, &reqs, tx.engine().status())
+}
+
+/// The plan of `text` with estimated rows, without executing it
+/// (EXPLAIN, FR-OBS-005). It asks what running `text` asks (rmp #428): the
+/// requests of the same plan, before any part of the plan, whose estimates
+/// come from the graph's statistics, is returned. A failure aborts `tx`.
+///
+/// # Errors
+///
+/// As [`run`], without the operators'; 42NFF for a refused request.
 pub(crate) fn explain(
     text: &str,
     tx: &mut Transaction,
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Description, Error> {
-    match prepare(text, tx, session, params) {
-        Ok(p) => Ok(p.plan.describe()),
+    let p = match check_params(params).and_then(|()| prepare(text, tx, session, params)) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(tx, e)),
+    };
+    match authorise(&p, tx, session) {
+        Ok(()) => Ok(p.plan.describe()),
         Err(e) => Err(fail(tx, e)),
     }
 }
+
+/// The levels a nested statement counts besides those of its plan, for the
+/// stack its text, the routine that runs it and the expression that calls
+/// the routine take: with them, a routine that calls itself through GQL is
+/// refused at about 30 statements, as SQL Server refuses more than 32
+/// ("Nested stored procedures", `@@NESTLEVEL`).
+const NESTED_LEVELS: usize = 128;
 
 /// Runs `text`, a statement of a procedure's context, in the transaction
 /// `tx` of the calling statement whose state is `outer`, and returns its
@@ -1647,8 +1937,10 @@ pub(crate) fn explain(
 ///
 /// # Errors
 ///
-/// 42N02; 25G01 and 2D000 for a transaction command, 42000 for a session
-/// command; the statement's errors.
+/// 42001 when the plan, with those of the statements that called it, has
+/// more than [`plan::MAX_PLAN_DEPTH`] levels; 42N02; 25G01 and 2D000 for a
+/// transaction command, 42000 for a session command; the statement's
+/// errors.
 pub(crate) fn run_nested(
     text: &str,
     tx: &mut Transaction,
@@ -1657,7 +1949,19 @@ pub(crate) fn run_nested(
     read_only: bool,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let session = &outer.session;
+    check_params(params)?;
     let p = prepare(text, tx, session, params)?;
+    let levels = outer.levels + NESTED_LEVELS + p.plan.levels;
+    if levels > plan::MAX_PLAN_DEPTH {
+        return Err(Error::new(
+            codes::C42001,
+            format!(
+                "invalid syntax: statements that run inside each other are too complex (their \
+                 plans have more than {} levels together): call fewer routines inside routines",
+                plan::MAX_PLAN_DEPTH
+            ),
+        ));
+    }
     if p.control.start {
         return Err(Error::new(
             codes::C25G01,
@@ -1682,14 +1986,12 @@ pub(crate) fn run_nested(
             "writing in read access mode: a read-only procedure ran a statement that modifies data",
         ));
     }
-    if let Some(h) = &session.procs.host {
-        let reqs = crate::auth::requests(&p.plan, &p.graph_ids, tx, &session.principal)?;
-        h.authorise(&session.principal, &reqs)?;
-    }
+    authorise(&p, tx, session)?;
     let mut c = start_prepared(p, tx, session, false)?;
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());
     }
+    c.st.levels = levels;
     let mut out = Vec::new();
     while let Some(b) = c.next_batch(tx)? {
         out.extend(b.rows().map(<[Value]>::to_vec));

@@ -11,7 +11,7 @@
 //! (FR-LIM-003).
 //!
 //! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`]
-//!   (pass 1 before the buffer pool exists, pass 2 through it), then step
+//!   (pass 1 before anything is changed, pass 2 through the pool), then step
 //!   8: it creates the first WAL segment if the log was empty and runs a
 //!   checkpoint, whose `CONTROL` slot clears the clean-shutdown flag and
 //!   whose sequence number becomes this open's salt (TS-09). Only then do
@@ -33,7 +33,7 @@
 
 use crate::sync::atomic::AtomicU64;
 use crate::sync::thread::JoinHandle;
-use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,15 +57,18 @@ use super::wal::{
 use super::{Storage, StorageLock};
 use crate::catalog::{self, Catalog};
 use crate::obs::MetricsSink;
+use crate::tx::bulk_latch::{InstallGuard, LoadGuard};
 use crate::tx::commit::{IdCounters, Ids};
 use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
+use crate::tx::status::{Reason, Status};
 
-/// The on-disk format version this crate reads and writes (TS-28). Format
-/// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
-/// version 1: open refuses version 1 with [`Error::MigrationRequired`]
-/// before it writes anything.
-pub(crate) const FORMAT_VERSION: u32 = 2;
+/// The on-disk format version this crate reads and writes (TS-28). Version
+/// 4 names the database in the data file and in each WAL segment (rmp
+/// #489); `migrate` takes a version-3 database to it. Version 3 (rmp #451)
+/// writes a duration as its four components. Open refuses an older version
+/// with [`Error::MigrationRequired`] before it writes anything.
+pub(crate) const FORMAT_VERSION: u32 = 4;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";
@@ -241,7 +244,9 @@ pub(crate) struct Core {
     pub(crate) recovered: RecoveryStats,
     /// Spill files created in this open: the `<n>` of the next one's name
     /// `<kind>-<n>` (TS-05 Spill files).
-    pub(crate) spill_names: AtomicU64,
+    /// Shared with the operators' [`super::spill::SpillDir`]s, which may
+    /// outlive the open.
+    pub(crate) spill_names: Arc<AtomicU64>,
     /// The temporary locations of this open, fastest first (TS-05
     /// Locations; rmp #251).
     pub(crate) temp: Arc<Tiers>,
@@ -264,26 +269,13 @@ pub(crate) struct Core {
     /// the test framework's environment turns it off rarely.
     #[cfg(test)]
     pub(crate) asserting_ops: crate::sync::atomic::AtomicBool,
-    /// Held by a backup and by the bulk build of a fast initial load for
-    /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
-    /// fast load that finds it held waits ([`Core::backup_or_load`]); a
-    /// backup that finds it held fails ([`Core::try_backup_or_load`]).
-    /// Taken before [`Core::backup_or_install`] and the commit latch.
-    pub(crate) backup_or_load: Mutex<()>,
-    /// Tests only: how often a bulk build found [`Core::backup_or_load`]
-    /// held and waited for it.
+    /// Tests only: how often a fast load found the Load latch held and
+    /// waited for it ([`Engine::backup_or_load`]).
     #[cfg(test)]
     pub(crate) load_waits: AtomicU64,
-    /// Held exclusively by a backup for its whole run, and shared by each
-    /// step of a bulk build that writes pages the WAL does not cover and
-    /// commits their use: its install and each step of its release
-    /// ([`crate::storage::btree::bulk`]). A backup therefore waits only
-    /// for the steps in progress, and such a step waits for a running
-    /// backup. Taken after [`Core::backup_or_load`] and before the commit
-    /// latch.
-    pub(crate) backup_or_install: RwLock<()>,
-    /// Tests only: how often a step of a bulk build found
-    /// [`Core::backup_or_install`] held by a backup and waited for it.
+    /// Tests only: how often a step of a bulk build found the Install latch
+    /// held by a backup, and waited for it or left its work to the backup
+    /// ([`Engine::install_step`], [`Engine::release_step`]).
     #[cfg(test)]
     pub(crate) install_waits: AtomicU64,
     /// Tests only: skip TS-16 step 2, so that the apply meets an overrun.
@@ -315,7 +307,8 @@ pub(crate) struct Core {
     /// after a memory refusal (rmp #135).
     #[cfg(test)]
     pub(crate) large_retries: AtomicU64,
-    /// Tests only: internal batches of the last large commit's apply.
+    /// Tests only: internal batches of the last large commit's apply, or of
+    /// its re-apply at open.
     #[cfg(test)]
     pub(crate) large_batches: AtomicU64,
     /// Tests only: the last large commit's reserve: height bound, copy
@@ -354,67 +347,8 @@ impl Core {
             data: &self.data,
             trees: &self.trees,
             health: &self.health,
+            status: None,
         }
-    }
-
-    /// The backup-or-load latch ([`Core::backup_or_load`]), for a fast
-    /// initial load: waits while a backup holds it (TS-26 "a load requested
-    /// while a backup runs waits"). Counts a wait in tests. A panic under it
-    /// leaves nothing half done that the latch protects.
-    pub(crate) fn backup_or_load(&self) -> MutexGuard<'_, ()> {
-        match self.backup_or_load.try_lock() {
-            Ok(g) => g,
-            Err(crate::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(crate::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                self.load_waits
-                    .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-                self.backup_or_load
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
-        }
-    }
-
-    /// The backup-or-load latch ([`Core::backup_or_load`]), for a backup:
-    /// `None`, without waiting, while a bulk build holds it (FR-OPS-001 "a
-    /// backup requested during a fast initial load fails").
-    pub(crate) fn try_backup_or_load(&self) -> Option<MutexGuard<'_, ()>> {
-        match self.backup_or_load.try_lock() {
-            Ok(g) => Some(g),
-            Err(crate::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(crate::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// The backup-or-install latch ([`Core::backup_or_install`]), shared,
-    /// for one install or release step of a bulk build: waits while a
-    /// backup holds it. Counts a wait in tests.
-    pub(crate) fn install_step(&self) -> RwLockReadGuard<'_, ()> {
-        match self.backup_or_install.try_read() {
-            Ok(g) => g,
-            Err(crate::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(crate::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                self.install_waits
-                    .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-                self.backup_or_install
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
-        }
-    }
-
-    /// The backup-or-install latch ([`Core::backup_or_install`]),
-    /// exclusive, for a backup: waits for the install and release steps in
-    /// progress. Linux's `std` read-write lock lets no new reader in while
-    /// a writer waits (`is_read_lockable`,
-    /// `library/std/src/sys/sync/rwlock/futex.rs:47-54`, Rust 1.99.0), so
-    /// the wait is bounded by one step of each running build.
-    pub(crate) fn backup_installs(&self) -> RwLockWriteGuard<'_, ()> {
-        self.backup_or_install
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The `CONTROL` file, locked.
@@ -440,6 +374,17 @@ impl Core {
     }
 }
 
+impl Drop for Core {
+    /// Files of a stream held past `close` give their names back before
+    /// `LOCK` is released, which another open may then use
+    /// ([`Tiers::retire`]).
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.temp) > 1 {
+            self.temp.retire();
+        }
+    }
+}
+
 /// One open database: its core and its threads.
 pub(crate) struct Engine {
     core: Arc<Core>,
@@ -448,6 +393,9 @@ pub(crate) struct Engine {
     /// An index build thread works through a handle that does not
     /// ([`Engine::handle`]).
     owner: bool,
+    /// The status of the request this handle works for
+    /// ([`Engine::with_status`]).
+    status: Option<Arc<Status>>,
 }
 
 /// Takes `LOCK` (TS-27). A missing `LOCK` is [`Error::LockMissing`] and is
@@ -465,6 +413,48 @@ fn take_lock(storage: &dyn Storage, path: &Path) -> Result<Box<dyn StorageLock>>
 /// Whether the location holds `CONTROL`, that is a database (TS-05).
 fn has_control(storage: &dyn Storage, location: &Path) -> Result<bool> {
     Ok(storage.list(location)?.iter().any(|n| n == CONTROL))
+}
+
+/// Runs the body `f` of the background thread `name`. A panic of it does
+/// not end the thread unnoticed (TS-02 Background threads): it sets the
+/// unusable latch, so later operations fail instead of running without the
+/// thread, and is reported as a `tracing` event of target
+/// `lpg::background`.
+///
+/// Unwind safety: what the body shares with other threads is used by them
+/// only while the latch is clear.
+///
+/// # Errors
+///
+/// [`Error::Unusable`] if `f` panicked.
+pub(crate) fn guard_thread<T>(
+    health: &super::error::Health,
+    name: &'static str,
+    f: impl FnOnce() -> T,
+) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let e = health.fail(Error::Unusable);
+        report_panic(name, &*p, true);
+        e
+    })
+}
+
+/// Reports the panic `p`, caught on the background thread `thread`, as a
+/// `tracing` event of target `lpg::background`. `unusable`: whether it made
+/// the database unusable.
+pub(crate) fn report_panic(thread: &str, p: &(dyn std::any::Any + Send), unusable: bool) {
+    let message = p
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    tracing::error!(
+        target: "lpg::background",
+        thread = thread,
+        panic = message,
+        unusable = unusable,
+        "a background thread panicked"
+    );
 }
 
 impl Engine {
@@ -586,10 +576,12 @@ impl Engine {
         clear_tmp(s, location)?;
         let tiers = Tiers::build(temp, &storage, location)?;
         let health = Arc::new(Health::default());
+        let uuid = new_uuid();
         let data = Datafile::create(
             s,
             &location.join(data_name(1)),
             FORMAT_VERSION,
+            uuid,
             health.clone(),
             sink.clone(),
             &catalog::bootstrap_trees(&trees),
@@ -599,7 +591,7 @@ impl Engine {
         let control = Control {
             format_version: FORMAT_VERSION,
             page_size: PAGE_SIZE as u32,
-            uuid: new_uuid(),
+            uuid,
             generation: 1,
             clean_shutdown: true,
             redo_point: 0,
@@ -609,8 +601,9 @@ impl Engine {
             next_token_id: catalog::created_ids().next_token_id,
         };
         let control = ControlSlots::create(s, location, control, health.clone())?;
+        let rec = recovery::scan(s, location, 1, control.current())?;
         Engine::start(
-            location, storage, memory_cap, sink, health, control, data, lock, tuning, 0, tiers,
+            location, storage, memory_cap, sink, health, control, data, rec, lock, tuning, 0, tiers,
         )
     }
 
@@ -621,10 +614,12 @@ impl Engine {
     /// failing if it is absent and creating nothing, since recreating it
     /// would let a second handle open the database while the first still
     /// holds the lock on the deleted file; read both `CONTROL` slots and check
-    /// the format version; remove the data files and WAL segments of every
+    /// the format version; check that `data-<g>` and the WAL segments name
+    /// the database of `CONTROL`, and find the end of the WAL
+    /// ([`super::recovery`]); remove the data files and WAL segments of every
     /// other generation, a leftover temporary segment and a leftover
     /// `CONTROL.tmp`; create `tmp/` if missing and remove every spill file
-    /// in it ([`super::spill`]); recover from the WAL ([`super::recovery`]), which
+    /// in it ([`super::spill`]); recover from the WAL, which
     /// must reach the `stop` of a [`BACKUP_END`] left by a restore; read
     /// page 0 of `data-<g>` and check it holds the same version; run the
     /// open checkpoint (TS-13 step 8) and start the threads; then remove
@@ -638,8 +633,9 @@ impl Engine {
     /// (FR-DB-006, FR-DB-007); [`Error::LockMissing`] if `CONTROL` exists
     /// and `LOCK` does not, with no file created (TS-27);
     /// [`Error::Corruption`] if both `CONTROL` slots
-    /// are invalid, `data-<g>` is missing, page 0 fails its checksum, the
-    /// versions differ (FR-REC-003), a WAL segment is missing or the WAL is
+    /// are invalid, `data-<g>` is missing or of another database, page 0
+    /// fails its checksum, the versions differ (FR-REC-003), a WAL segment is
+    /// of another database, a WAL segment is missing or the WAL is
     /// corrupt (FR-REC-008), or the WAL ends before the `stop` of a
     /// [`BACKUP_END`] or that file is damaged (TS-26 restore step 6);
     /// [`Error::MigrationRequired`] for an older format and
@@ -731,6 +727,11 @@ impl Engine {
             _ => Error::Io(e),
         })?;
         let data = Datafile::attach(data_file, health.clone(), sink.clone())?;
+        // The files must be of one database before anything is replayed,
+        // written or removed (rmp #489).
+        data.check_database(&c.uuid)?;
+        // Step 4 and pass 1.
+        let rec = recovery::scan(s, location, c.generation, &c)?;
         let mut removed = false;
         let mut min_wal_end = 0;
         let mut backup_end = false;
@@ -770,6 +771,7 @@ impl Engine {
             health,
             control,
             data,
+            rec,
             lock,
             tuning,
             min_wal_end,
@@ -784,9 +786,9 @@ impl Engine {
         Ok(engine)
     }
 
-    /// TS-13 steps 4–6 and 8 on a location whose `LOCK` is held and whose
-    /// `CONTROL` was read, then the threads. Recovery must reach
-    /// `min_wal_end` (TS-26 restore step 6).
+    /// TS-13 steps 6–8 on a location whose `LOCK` is held, whose `CONTROL`
+    /// was read and whose WAL was scanned (`rec`), then the threads. The WAL
+    /// must reach `min_wal_end` (TS-26 restore step 6).
     #[expect(
         clippy::too_many_arguments,
         reason = "the parts create and open have prepared"
@@ -799,14 +801,13 @@ impl Engine {
         health: Arc<Health>,
         control: ControlSlots,
         data: Datafile,
+        rec: recovery::Scanned,
         lock: Box<dyn StorageLock>,
         tuning: Tuning,
         min_wal_end: u64,
         temp: Arc<Tiers>,
     ) -> Result<Engine> {
         let c = *control.current();
-        // Step 4 and pass 1.
-        let rec = recovery::scan(&*storage, location, c.generation, &c)?;
         if rec.wal_end < min_wal_end {
             // PostgreSQL: "WAL ends before end of online backup" (R-PG
             // `src/backend/access/transam/xlog.c:6598`).
@@ -871,6 +872,7 @@ impl Engine {
             location,
             storage.clone(),
             c.generation,
+            c.uuid,
             rec.segments,
             durable_lsn.clone(),
             rec.counters,
@@ -900,7 +902,7 @@ impl Engine {
             catalog: Catalog::default(),
             sink,
             recovered,
-            spill_names: AtomicU64::new(0),
+            spill_names: Arc::new(AtomicU64::new(0)),
             temp,
             plans: plans.clone(),
             #[cfg(test)]
@@ -909,10 +911,8 @@ impl Engine {
             free_off: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             asserting_ops: crate::sync::atomic::AtomicBool::new(true),
-            backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),
-            backup_or_install: RwLock::new(()),
             #[cfg(test)]
             install_waits: AtomicU64::new(0),
             #[cfg(test)]
@@ -961,10 +961,13 @@ impl Engine {
         // from its logical records, before the catalog is read (TS-16 Large
         // path, re-apply).
         if let Some(l) = large {
+            // Its groups need this open's salt: a crash before the open
+            // checkpoint must leave them part of the log (rmp #378).
+            checkpoint::claim_salt(&core)?;
             crate::tx::commit::reapply(&core, l)?;
         }
         // Step 7: the catalog and the statistics.
-        catalog::open(&core, replay)?;
+        catalog::open(&core, replay, c.commit_ts)?;
         // Step 8.
         if rec.empty_log {
             core.wal.create_first(rec.wal_end)?;
@@ -978,6 +981,7 @@ impl Engine {
             core,
             threads: Vec::with_capacity(4),
             owner: true,
+            status: None,
         };
         let core = engine.core.clone();
         engine.spawn("lpg-wal", move || {
@@ -1024,6 +1028,119 @@ impl Engine {
             core,
             threads: Vec::new(),
             owner: false,
+            status: None,
+        }
+    }
+
+    /// This handle for the work of the request whose status is `status`:
+    /// the transactions begun through it, their lock waits and commits, and
+    /// the bulk operations that use it, end once the status is stopped
+    /// ([`crate::tx::status`]).
+    pub(crate) fn with_status(mut self, status: Arc<Status>) -> Engine {
+        self.status = Some(status);
+        self
+    }
+
+    /// A handle as [`Engine::handle`] with this handle's status.
+    pub(crate) fn share(&self) -> Engine {
+        let mut e = Engine::handle(self.core.clone());
+        e.status.clone_from(&self.status);
+        e
+    }
+
+    /// The status of the request this handle works for, if any.
+    pub(crate) fn status(&self) -> Option<&Arc<Status>> {
+        self.status.as_ref()
+    }
+
+    /// Why this handle's request was stopped, if it was: what ends its
+    /// waits.
+    fn stop_reason(&self) -> Option<Reason> {
+        self.status.as_ref().and_then(|s| s.reason())
+    }
+
+    /// The Load latch ([`crate::tx::bulk_latch`]) for a fast initial load:
+    /// waits while a backup holds it (TS-26 "a load requested while a backup
+    /// runs waits"), until the handle's request is stopped. Counts a wait in
+    /// tests.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn backup_or_load(&self) -> Result<LoadGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_load() {
+            return Ok(g);
+        }
+        #[cfg(test)]
+        self.core
+            .load_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        latches.load(|| self.stop_reason())
+    }
+
+    /// The Install latch ([`crate::tx::bulk_latch`]) for one install step of
+    /// a bulk build: waits while a backup holds it, until the handle's
+    /// request is stopped. Counts a wait in tests.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn install_step(&self) -> Result<InstallGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_step() {
+            return Ok(g);
+        }
+        #[cfg(test)]
+        self.core
+            .install_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        latches.step(|| self.stop_reason())
+    }
+
+    /// The Install latch for one release step of the build of tree `owner`.
+    /// While a backup runs, a request, which may have been stopped, does not
+    /// wait: `None`, and the backup releases the build. A handle of no
+    /// request waits, as an index build's thread, which may use the tree
+    /// identifier again.
+    pub(crate) fn release_step(&self, owner: u64) -> Option<InstallGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_step() {
+            return Some(g);
+        }
+        #[cfg(test)]
+        self.core
+            .install_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        if self.status.is_some() {
+            latches.step_or_defer(owner)
+        } else {
+            latches.step(|| None).ok()
+        }
+    }
+
+    /// Fails once the status of this handle's request is stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn check_stopped(&self) -> Result<()> {
+        match self.stop_reason() {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
+    }
+
+    /// Starts a commit of this handle's request: from now on a stop has no
+    /// effect.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`] if a stop came first.
+    pub(crate) fn begin_commit(&self) -> Result<()> {
+        match &self.status {
+            Some(s) => s.begin_commit().map_err(Error::Stopped),
+            None => Ok(()),
         }
     }
 
@@ -1032,10 +1149,14 @@ impl Engine {
         self.core.clone()
     }
 
-    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+    fn spawn(&mut self, name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+        let core = self.core.clone();
         let handle = crate::sync::thread::Builder::new()
             .name(name.to_owned())
-            .spawn(f)?;
+            .spawn(move || {
+                // The error is latched and reported there.
+                let _ = guard_thread(&core.health, name, f);
+            })?;
         self.threads.push(handle);
         Ok(())
     }
@@ -1189,6 +1310,16 @@ impl Engine {
     /// The trees of the database.
     pub(crate) fn store(&self) -> Store<'_> {
         self.core.store()
+    }
+
+    /// [`Engine::store`] for long reads of this handle's request, which fail
+    /// with [`Error::Stopped`] at their next page once it is stopped. Not
+    /// for a commit or a rollback, which read pages after a stop.
+    pub(crate) fn request_store(&self) -> Store<'_> {
+        Store {
+            status: self.status.as_deref(),
+            ..self.core.store()
+        }
     }
 
     /// The `CONTROL` file.

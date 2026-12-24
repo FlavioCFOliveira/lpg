@@ -2802,8 +2802,7 @@ impl<I: IndexType> DiskProjection<I> {
     /// As [`DiskProjection::node_values`].
     pub(crate) fn vectors(&self, i: usize, mem: &mut Mem<'_>) -> Result<Vectors, Error> {
         let dv = &self.vectors[i];
-        let mut row64 = vec![0u64; dv.row.len() as usize];
-        mem.grow(row64.len() * 8)?;
+        let mut row64 = mem.vec(dv.row.len() as usize, 0u64)?;
         dv.row.read(0, &mut row64)?;
         let row: Vec<usize> = row64.into_iter().map(|x| x as usize).collect();
         let mut val = mem.vec(dv.val.len() as usize, 0.0)?;

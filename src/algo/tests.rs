@@ -775,6 +775,8 @@ fn worker_counts_follow_concurrency() {
         assert!(two > 1 && two <= 4, "{two} workers on 2 blocks");
         assert_eq!(workers(record(&[("concurrency", int(1))])).await, 1);
         let lone = record(&[("nodeLabels", txt("Lone"))]);
+        exec(&s, "INSERT (:Lone)").await;
+        exec(&s, "MATCH (n:Lone) DELETE n").await;
         assert_eq!(workers(lone.clone()).await, 1, "no node: one worker");
         exec(&s, "INSERT (:Lone)").await;
         assert_eq!(workers(lone).await, 1, "a 1-node projection: one worker");
@@ -1390,30 +1392,36 @@ fn a_read_failure_mid_run_fails_the_statement() {
         load_lab(&s, 4, 500, 1500).await;
         let iterations = || record(&[("maxIterations", int(20)), ("tolerance", Value::Float(0.0))]);
         let stream = || ("CALL gds.pageRank.stream($c)", param("c", iterations()));
-        let write = || {
+        let write = |property| {
             (
                 "CALL gds.pageRank.write($c)",
-                param("c", with(&iterations(), "writeProperty", txt("pr"))),
+                param("c", with(&iterations(), "writeProperty", txt(property))),
             )
         };
-        // A successful run, its reads counted; the next run fails at the
-        // read half-way through. The projection keeps the blocks it
-        // verified (rmp #218), so a run of this small graph reads each
-        // block about once: before, the 20 iterations read tens of
-        // thousands.
+        // Each statement's own successful run, its reads counted; the next
+        // run of the same statement fails at the read a quarter of the way
+        // through. The count of one statement says nothing about another's,
+        // and it varies with the workers' schedule, so the fault is armed
+        // early and its firing is asserted (rmp #424). The projection keeps
+        // the blocks it verified (rmp #218), so a run of this small graph
+        // reads each block about once.
+        crate::tx::tests::pause_gc(&db.engine_handle());
         let (gql, ps) = stream();
-        rows(&s, gql, ps.clone()).await.unwrap();
-        let before = fault.count(Kind::ReadAt);
-        assert_eq!(rows(&s, gql, ps).await.unwrap().len(), 500);
-        let per_run = fault.count(Kind::ReadAt) - before;
-        assert!(per_run > 2, "{per_run} reads per run");
-        for (gql, ps) in [stream(), write()] {
-            fault.fail_nth(
-                Kind::ReadAt,
-                fault.count(Kind::ReadAt) + per_run / 2,
-                Fault::Eio,
-            );
+        rows(&s, gql, ps).await.unwrap();
+        for (calibration, (gql, ps)) in [(stream(), stream()), (write("calibration"), write("pr"))]
+        {
+            let before = fault.count(Kind::ReadAt);
+            rows(&s, calibration.0, calibration.1).await.unwrap();
+            let per_run = fault.count(Kind::ReadAt) - before;
+            assert!(per_run > 4, "{gql}: {per_run} reads per run");
+            let armed = fault.count(Kind::ReadAt) + per_run / 4;
+            fault.fail_nth(Kind::ReadAt, armed, Fault::Eio);
             let got = rows(&s, gql, ps).await;
+            let read = fault.count(Kind::ReadAt);
+            assert!(
+                read >= armed,
+                "{gql}: the fault never fired: {read} of {armed} reads"
+            );
             assert!(got.is_err(), "{gql}: {} rows", got.map_or(0, |r| r.len()));
             assert!(
                 fault

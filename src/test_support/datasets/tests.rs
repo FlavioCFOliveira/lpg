@@ -38,24 +38,18 @@ use crate::types::lexical::{NoContents, annotated};
 const SPACE: &str = "G";
 
 /// The label the first node table gives by its file (Neo4j's
-/// `--nodes=Label=file`); the other labels are in the `:LABEL` field.
+/// `--nodes=Label=file`); the other labels are in the label field.
 const FILE_LABEL: &str = "A";
 
-/// A `:LABEL` field of `labels`: separated by `;`, each `;` and `\`
-/// escaped by `\` (TS-26).
-fn label_field<'a>(labels: impl Iterator<Item = &'a str>) -> String {
-    labels
-        .map(|l| l.replace('\\', "\\\\").replace(';', "\\;"))
-        .collect::<Vec<_>>()
-        .join(";")
-}
+/// The label column of a table whose labels may hold `;` (TS-26).
+const LABEL_COLUMN: &str = ":LABEL:lpg:LIST<STRING>";
 
 /// The converter of the generated sources: one JSON object per line, a
 /// node `{"uid": n, "labels": [...], "props": {name: annotated}}` or an
 /// edge `{"src": uid, "dst": uid, "type": t, "props": {...}}`. Nodes with
 /// label [`FILE_LABEL`] go to table `nodes-a`, which gives that label by
 /// its file, the others to `nodes`; both keyed by `uid` (an INT64 ID,
-/// stored as property `uid`), with their other labels in a `:LABEL` field
+/// stored as property `uid`), with their other labels in a [`LABEL_COLUMN`]
 /// and each property in an `lpg:annotated` column. Edges go to one table
 /// per type, without a key. Few tables keep the open handles of a test
 /// under the framework's limit (`HANDLE_LIMIT`).
@@ -67,14 +61,14 @@ struct GenConverter {
 impl Converter for GenConverter {
     fn id(&self) -> String {
         let cols = format!("{:?}{:?}", self.node_cols, self.edge_cols);
-        format!("generated-v1-{:X}", murmur3(cols.as_bytes()))
+        format!("generated-v2-{:X}", murmur3(cols.as_bytes()))
     }
 
     fn tables(&self) -> Vec<Table> {
         let annotated = |cols: &[String]| -> Vec<String> {
             cols.iter().map(|c| format!("{c}:lpg:annotated")).collect()
         };
-        let mut header = vec![format!("uid:ID({SPACE})"), ":LABEL".to_owned()];
+        let mut header = vec![format!("uid:ID({SPACE})"), LABEL_COLUMN.to_owned()];
         header.extend(annotated(&self.node_cols));
         let mut out = vec![
             Table {
@@ -136,7 +130,12 @@ impl Converter for GenConverter {
                     .filter_map(|l| l.as_str())
                     .collect();
                 let by_file = labels.contains(&FILE_LABEL);
-                let rest = label_field(labels.into_iter().filter(|l| *l != FILE_LABEL));
+                let rest: Vec<String> = labels
+                    .into_iter()
+                    .filter(|l| *l != FILE_LABEL)
+                    .map(str::to_owned)
+                    .collect();
+                let rest = crate::ops::bulk::export::labels_lexical(&rest);
                 let mut row = vec![uid.to_string(), rest];
                 row.extend(fields(props, &self.node_cols));
                 out.push(usize::from(!by_file), row);

@@ -92,7 +92,7 @@ pub(crate) mod stats;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::index::{SCHEMA, SchemaDef};
 use crate::storage::btree::node::put_varint;
@@ -156,7 +156,13 @@ pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 
 /// The longest token name, in bytes: a token key is the kind byte, the
 /// token kind and the name; token entries are unstamped (TS-17 Tokens),
 /// so the 1 024-byte limit applies. The value is that of format version 1.
-const MAX_TOKEN_NAME: usize = 1014;
+pub(crate) const MAX_TOKEN_NAME: usize = 1014;
+/// Names of one commit of [`Engine::create_tokens`], at most.
+pub(crate) const TOKEN_BATCH: usize = 1024;
+/// Bytes of the names of one commit of [`Engine::create_tokens`], at most:
+/// the commit's pages stay in the pool until it is durable, so a small cap
+/// must hold them.
+const TOKEN_BATCH_BYTES: usize = 64 << 10;
 /// The longest owner principal, in bytes: it lies in the name entry's
 /// value, which `create` writes into one leaf.
 pub(crate) const MAX_OWNER: usize = 1024;
@@ -244,9 +250,25 @@ pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
     k
 }
 
+/// Whether a statement or a new token may use `name`: it is not empty and
+/// holds no U+0000, as in Neo4j (42I11; rmp #445).
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0')
+}
+
+/// Refuses U+0000 in the name of a new catalog object: no statement can
+/// write such a name (rmp #445). `create_object` does not, so that a test
+/// can make the names that an older version accepted.
+fn no_nul(name: &str) -> Result<()> {
+    if name.contains('\0') {
+        return Err(Error::InvalidArgument("a catalog name holds U+0000"));
+    }
+    Ok(())
+}
+
 /// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
 /// counted twice, as the escape writes it.
-fn name_len(name: &str) -> usize {
+pub(crate) fn name_len(name: &str) -> usize {
     name.len() + name.bytes().filter(|&b| b == 0).count()
 }
 
@@ -325,6 +347,11 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
     loop {
         let b = *value.get(at)?;
         at += 1;
+        // The tenth byte holds the highest bit alone: any other bit would
+        // be lost (rmp #462).
+        if shift == 63 && b > 1 {
+            return None;
+        }
         n |= u64::from(b & 0x7F) << shift;
         if b < 0x80 {
             break;
@@ -581,6 +608,36 @@ impl Tokens {
         let id = create()?;
         self.insert(kind, name, id);
         Ok(id)
+    }
+
+    /// Creates the missing names of `names` together, under the latch as
+    /// [`Tokens::get_or_create`] does: `create` gets them, each once and in
+    /// the order given, makes their entries durable and returns their
+    /// identifiers, then the maps take them. It is not called when none is
+    /// missing.
+    ///
+    /// # Errors
+    ///
+    /// Errors of `create`, with the maps unchanged.
+    pub(crate) fn create_missing(
+        &self,
+        names: &[(TokenKind, String)],
+        create: impl FnOnce(&[&(TokenKind, String)]) -> Result<Vec<u64>>,
+    ) -> Result<()> {
+        let _latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = HashSet::new();
+        let missing: Vec<&(TokenKind, String)> = names
+            .iter()
+            .filter(|n| self.get(n.0, &n.1).is_none() && seen.insert(*n))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let ids = create(&missing)?;
+        for ((kind, name), id) in missing.into_iter().zip(ids) {
+            self.insert(*kind, name, id);
+        }
+        Ok(())
     }
 
     /// Every token, sorted by identifier.
@@ -903,9 +960,8 @@ fn definitions(store: &Store<'_>, tree: Tree) -> Result<Option<(Objects, SchemaD
     store.scan_prefix_stamped(tree, &[NAME], |k, v, st| {
         if st.deleted == 0 {
             match decode_object(k, v) {
-                Some(o) => {
-                    objects.insert(o.id, o);
-                }
+                // Two live names never have one identifier.
+                Some(o) => bad |= objects.insert(o.id, o).is_some(),
                 None => bad = true,
             }
         }
@@ -925,6 +981,206 @@ fn definitions(store: &Store<'_>, tree: Tree) -> Result<Option<(Objects, SchemaD
     Ok((!bad).then_some((objects, schema)))
 }
 
+/// Checks the live objects of the catalog tree `tree` against each other
+/// (rmp #490): each has one reverse entry, which holds its parent and name,
+/// and each reverse entry is that of an object; its identifier is below
+/// `next`, the identifier counter; its parent exists and may hold it
+/// ([`parent_allowed`]); and a graph's type is a graph type.
+///
+/// # Errors
+///
+/// Storage errors.
+fn check_objects(
+    store: &Store<'_>,
+    tree: Tree,
+    objects: &Objects,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut found = 0;
+    store.scan_prefix_stamped(tree, &[REVERSE], |k, v, st| {
+        if st.deleted != 0 {
+            return true;
+        }
+        let id = k[1..].try_into().ok().map(u64::from_be_bytes);
+        match (id.and_then(|id| objects.get(&id)), decode_reverse(v)) {
+            (Some(o), Some((parent, name))) => {
+                found += 1;
+                if (o.parent, &o.name) != (parent, &name) {
+                    push(format!(
+                        "catalog object {}: its name entry says {:?} in {}, its reverse entry {name:?} in {parent}",
+                        o.id, o.name, o.parent
+                    ));
+                }
+            }
+            (o, _) => {
+                found += usize::from(o.is_some());
+                push(format!("catalog: the reverse entry {id:?} names no object"));
+            }
+        }
+        true
+    })?;
+    if found != objects.len() {
+        push(format!(
+            "catalog: {} objects have {found} reverse entries",
+            objects.len()
+        ));
+    }
+    for o in objects.values() {
+        if o.id == ROOT || o.id >= next {
+            push(format!(
+                "catalog object {} is not below the next identifier {next}",
+                o.id
+            ));
+        }
+        let parent = objects.get(&o.parent).map(|p| p.kind);
+        if (o.parent != ROOT && parent.is_none()) || !parent_allowed(o.kind, parent) {
+            push(format!(
+                "catalog object {}: a {:?} cannot lie in {} ({parent:?})",
+                o.id, o.kind, o.parent
+            ));
+        }
+        if let Definition::Graph(g) = &o.definition
+            && g.graph_type != 0
+            && objects.get(&g.graph_type).map(|t| t.kind) != Some(Kind::GraphType)
+        {
+            push(format!(
+                "graph {}: its graph type {} is not one",
+                o.id, g.graph_type
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the index and constraint definitions against the objects, the
+/// tokens and each other (rmp #490): the identifier of each is below
+/// `next` and that of no object; its graph exists; its label or edge type
+/// and its property keys have names of their kind; and a constraint of
+/// uniqueness and the index it owns name each other and cover the same
+/// properties, while no other definition names one.
+fn check_definitions(
+    core: &Core,
+    objects: &Objects,
+    schema: &SchemaDefs,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) {
+    use crate::index::{Entity, SchemaKind};
+    for d in schema.values() {
+        let mut bad = |what: String| push(format!("definition {}: {what}", d.id));
+        if d.id == ROOT || d.id >= next || objects.contains_key(&d.id) {
+            bad(format!(
+                "its identifier is that of an object or not below {next}"
+            ));
+        }
+        if objects.get(&d.graph).map(|g| g.kind) != Some(Kind::Graph) {
+            bad(format!("its graph {} is not one", d.graph));
+        }
+        let token = match d.entity {
+            Entity::Node => TokenKind::Label,
+            Entity::Edge => TokenKind::EdgeType,
+        };
+        // A lookup index has no token and no property.
+        let own = (d.kind != SchemaKind::Lookup).then_some((d.token, token));
+        let props = d.props.iter().map(|&p| (p, TokenKind::PropertyKey));
+        for (t, kind) in own.into_iter().chain(props) {
+            let found = core.catalog.tokens.kind(t);
+            if found != Some(kind) {
+                bad(format!("{kind:?} {t} names {found:?}"));
+            }
+        }
+        let pair = schema.get(&d.link);
+        let agrees = match pair {
+            None => d.link == 0 && !d.kind.owns_index(),
+            Some(o) => {
+                o.link == d.id
+                    && d.kind.owns_index() != o.kind.owns_index()
+                    && (d.kind == SchemaKind::Range || o.kind == SchemaKind::Range)
+                    && (d.graph, d.entity, d.token, &d.props)
+                        == (o.graph, o.entity, o.token, &o.props)
+            }
+        };
+        if !agrees {
+            bad(format!(
+                "its link {} is not to its constraint or index",
+                d.link
+            ));
+        }
+    }
+}
+
+/// Checks the two entries of each token against each other (rmp #490) and
+/// its identifier against `next`, the identifier counter. The entries are
+/// compared in the tree, not with the token map, which a creation fills
+/// after its commit ([`Tokens`]).
+///
+/// # Errors
+///
+/// Storage errors.
+fn check_tokens(
+    store: &Store<'_>,
+    tree: Tree,
+    next: u64,
+    push: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut err = None;
+    let mut other = Vec::new();
+    for prefix in [TOKEN, TOKEN_ID] {
+        store.scan_prefix(tree, &[prefix], |k, v| {
+            // The kind and name, and the identifier, of either entry.
+            let (name, id) = if prefix == TOKEN {
+                (&k[1..], le(v))
+            } else {
+                (v, k[1..].try_into().ok().map(u64::from_be_bytes))
+            };
+            let entries = id
+                .zip(name.first().copied().and_then(TokenKind::from_byte))
+                .zip(name.get(1..).and_then(|n| std::str::from_utf8(n).ok()))
+                .map(|((id, kind), n)| (id, token_entries(kind, n, id)));
+            let Some((id, [by_name, by_id])) = entries else {
+                push(format!("catalog: malformed token entry {k:?}"));
+                return true;
+            };
+            if id >= next {
+                push(format!(
+                    "token {id} is not below the next identifier {next}"
+                ));
+            }
+            let (key, want) = if prefix == TOKEN { by_id } else { by_name };
+            match store.get(tree, &key, &mut other) {
+                Ok(true) if other == want => {}
+                Ok(_) => push(format!(
+                    "token {id}: its name entry and its identifier entry differ"
+                )),
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            }
+            true
+        })?;
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// Fills the cached objects and definitions from the catalog tree, as an
+/// open does, after a test wrote below the transaction layer. Entries that
+/// no open accepts leave the cache as it is.
+///
+/// # Errors
+///
+/// Storage errors.
+#[cfg(test)]
+pub(crate) fn reload(core: &Core) -> Result<()> {
+    let store = core.store();
+    if let Some((objects, schema)) = definitions(&store, catalog_tree(&store)?)? {
+        *core.catalog.objects() = objects;
+        *core.catalog.schema() = schema;
+    }
+    Ok(())
+}
+
 /// Objects by identifier.
 type Objects = BTreeMap<u64, Object>;
 /// Index and constraint definitions by identifier.
@@ -942,7 +1198,9 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 ///   directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
-///   ([`Engine::create_trees`]).
+///   ([`Engine::create_trees`]), and belongs to one definition only;
+/// - the entries agree with each other ([`check_objects`],
+///   [`check_definitions`], [`check_tokens`]).
 ///
 /// A definition whose tree is lost and a tree whose definition is lost are
 /// both reported: the first as Neo4j's consistency checker reports a
@@ -1000,6 +1258,10 @@ pub(crate) fn check(
             }
         }
     }
+    let ids = core.ids.current();
+    check_objects(store, tree, &objects, ids.next_catalog_id, push)?;
+    check_definitions(core, &objects, &schema, ids.next_catalog_id, push);
+    check_tokens(store, tree, ids.next_token_id, push)?;
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
@@ -1011,13 +1273,24 @@ pub(crate) fn check(
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
             for t in [g.nodes, g.edges, g.adj, g.degree] {
-                named.insert(t, format!("graph {}", o.id));
+                let owner = format!("graph {}", o.id);
+                if let Some(other) = named.insert(t, owner) {
+                    push(format!(
+                        "graph {}: its tree {t} is also that of {other}",
+                        o.id
+                    ));
+                }
             }
         }
     }
     for d in schema.values() {
         for t in [d.tree, d.side].into_iter().filter(|&t| t != 0) {
-            named.insert(t, format!("definition {}", d.id));
+            if let Some(other) = named.insert(t, format!("definition {}", d.id)) {
+                push(format!(
+                    "definition {}: its tree {t} is also that of {other}",
+                    d.id
+                ));
+            }
         }
     }
     let mut live = std::collections::BTreeSet::new();
@@ -1043,13 +1316,14 @@ pub(crate) fn check(
 /// TS-13 step 7 for the catalog, at open, before any transaction: loads
 /// the tokens and the catalog cache from the latest committed entries, and
 /// the statistics from the statistics tree, to which it adds `replay`, the
-/// `STATS_DELTA` records recovery collected (TS-17; no recount).
+/// `STATS_DELTA` records recovery collected (TS-17; no recount), having
+/// compared it with `checkpoint`, the commit timestamp of `CONTROL`.
 ///
 /// # Errors
 ///
 /// [`Error::Corruption`] for a malformed entry, a missing tree, or a
 /// statistics tree that contradicts `replay`; storage errors.
-pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
+pub(crate) fn open(core: &Core, replay: stats::Replay, checkpoint: u64) -> Result<()> {
     let store = core.store();
     let tree = catalog_tree(&store)?;
     let defs = definitions(&store, tree)?;
@@ -1080,7 +1354,9 @@ pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     *core.catalog.objects() = objects;
     *core.catalog.schema() = schema;
     let mut st = stats::load(core)?;
-    replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
+    replay
+        .apply(&mut st, checkpoint)
+        .map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
     // The loaded structures are charged once, all together; a refusal
     // fails the open (TS-08 Caches).
@@ -1238,9 +1514,21 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes;
-    /// errors of [`Engine::commit`].
+    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes, or
+    /// for a new one that is not [`valid_name`]; errors of
+    /// [`Engine::commit`].
     pub(crate) fn token(&self, kind: TokenKind, name: &str) -> Result<u64> {
+        if !valid_name(name) {
+            // A database written before rmp #445 may hold such a token.
+            return self.token_id(kind, name).ok_or(Error::InvalidArgument(
+                "a label, edge type or property name that is empty or holds U+0000",
+            ));
+        }
+        self.create_token(kind, name)
+    }
+
+    /// [`Engine::token`] without the check of the name.
+    pub(crate) fn create_token(&self, kind: TokenKind, name: &str) -> Result<u64> {
         if name.len() > MAX_TOKEN_NAME {
             return Err(Error::InvalidArgument(
                 "a token name longer than 1 014 bytes",
@@ -1274,6 +1562,70 @@ impl Engine {
         Ok(id)
     }
 
+    /// Creates the tokens of `names` that do not exist, in the order given,
+    /// at most [`TOKEN_BATCH`] names and [`TOKEN_BATCH_BYTES`] bytes of
+    /// names per inner commit instead of one commit per name (TS-17 Tokens;
+    /// rmp #400). A name that no new token can have is left out:
+    /// [`Engine::token`] refuses it.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`Engine::commit`]; the tokens of the commits before it
+    /// stay.
+    pub(crate) fn create_tokens(&self, names: &[(TokenKind, String)]) -> Result<()> {
+        let core = self.core();
+        let mut rest = names;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest
+                .iter()
+                .take(TOKEN_BATCH)
+                .take_while(|(_, name)| {
+                    bytes += name.len();
+                    bytes <= TOKEN_BATCH_BYTES
+                })
+                .count()
+                .max(1);
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let mut now = now.to_vec();
+            now.retain(|(_, name)| name.len() <= MAX_TOKEN_NAME && valid_name(name));
+            // The tokens' charge, reserved before they are created (TS-08
+            // Caches).
+            let mut grant = None;
+            let mut charge = 0;
+            core.catalog.tokens.create_missing(&now, |missing| {
+                charge = missing.iter().map(|(_, name)| token_bytes(name)).sum();
+                grant = Some(core.pool.reserve(charge)?);
+                let tree = catalog_tree(&self.store())?;
+                let mut ids = Vec::with_capacity(missing.len());
+                let mut entries = Vec::with_capacity(2 * missing.len());
+                for (kind, name) in missing {
+                    let id = core.ids.token()?;
+                    ids.push(id);
+                    entries.extend(token_entries(*kind, name, id));
+                }
+                let batch: Vec<Write<'_>> = entries
+                    .iter()
+                    .map(|(k, v)| Write {
+                        tree,
+                        key: k,
+                        value: Some(v),
+                        stamp: 0,
+                    })
+                    .collect();
+                self.commit(&batch, core.ids.current())?;
+                Ok(ids)
+            })?;
+            if grant.is_some() {
+                core.catalog
+                    .charge
+                    .settle(grant, i64::try_from(charge).unwrap_or(i64::MAX));
+            }
+        }
+        Ok(())
+    }
+
     /// The identifier of the token `(kind, name)`, if it exists.
     pub(crate) fn token_id(&self, kind: TokenKind, name: &str) -> Option<u64> {
         self.core().catalog.tokens.get(kind, name)
@@ -1288,7 +1640,7 @@ impl Engine {
 /// The parent kinds an object of `kind` may lie in (FR-CAT-001): the root
 /// or a directory for directories and schemas, a schema for graphs and
 /// graph types.
-fn parent_allowed(kind: Kind, parent: Option<Kind>) -> bool {
+pub(crate) fn parent_allowed(kind: Kind, parent: Option<Kind>) -> bool {
     match kind {
         Kind::Directory | Kind::Schema => matches!(parent, None | Some(Kind::Directory)),
         Kind::Graph | Kind::GraphType => parent == Some(Kind::Schema),
@@ -1438,6 +1790,13 @@ impl Transaction {
                 "a catalog name is empty or longer than 989 bytes",
             ));
         }
+        // Objects are addressed, and named to the authoriser, by their
+        // paths: with a `/` in a name, two objects could have one path.
+        if name.contains('/') {
+            return Err(Error::InvalidArgument(
+                "a catalog name holds a `/`, which separates the names of a path",
+            ));
+        }
         if owner.is_empty() || owner.len() > MAX_OWNER {
             return Err(Error::InvalidArgument(
                 "the owner principal is empty or longer than 1 024 bytes",
@@ -1490,11 +1849,12 @@ impl Transaction {
     ///
     /// [`Error::CatalogObjectExists`]; [`Error::NotFound`] for a missing
     /// parent; [`Error::InvalidArgument`] for a parent of the wrong kind,
-    /// an empty name or one over [`MAX_NAME`] bytes, or an owner as
+    /// an empty name, one with U+0000 or over [`MAX_NAME`] bytes, or an owner as
     /// [`bootstrap`] refuses; [`Error::Serialization`] when a concurrent
     /// transaction committed the name, or dropped the parent, after the
     /// snapshot; the errors of [`Transaction::put`].
     pub(crate) fn create_directory(&mut self, parent: u64, name: &str, owner: &str) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(parent, name, Kind::Directory, owner, |_| {
             Ok(Definition::None)
         })
@@ -1507,6 +1867,7 @@ impl Transaction {
     ///
     /// As [`Transaction::create_directory`].
     pub(crate) fn create_schema(&mut self, parent: u64, name: &str, owner: &str) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(parent, name, Kind::Schema, owner, |_| Ok(Definition::None))
     }
 
@@ -1524,6 +1885,7 @@ impl Transaction {
         owner: &str,
         definition: &[u8],
     ) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(schema, name, Kind::GraphType, owner, |_| {
             Ok(Definition::GraphType(definition.to_vec()))
         })
@@ -1548,34 +1910,82 @@ impl Transaction {
         owner: &str,
         graph_type: Option<u64>,
     ) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(schema, name, Kind::Graph, owner, |tx| {
             if let Some(gt) = graph_type {
-                match tx.object(gt)? {
-                    // The graph type stays until this transaction ends
-                    // (module documentation, Graph types in use).
-                    Some(o) if o.kind == Kind::GraphType => {
-                        let t = tx.catalog_tree()?;
-                        tx.lock_key(t, &name_key(o.parent, &o.name), Mode::S)?;
-                    }
-                    _ => return Err(Error::NotFound(Missing::GraphType)),
-                }
+                tx.lock_graph_type(gt)?;
             }
-            let nodes = tx.create_tree(Keys::Prefix)?.id();
-            let edges = tx.create_tree(Keys::Prefix)?.id();
-            let adj = tx.create_tree(Keys::Fields)?.id();
-            let degree = tx.create_tree(Keys::Prefix)?.id();
-            Ok(Definition::Graph(GraphDef {
-                nodes,
-                edges,
-                adj,
-                graph_type: graph_type.unwrap_or(0),
-                degree,
-            }))
+            tx.create_graph_trees(graph_type.unwrap_or(0))
         })
         .and_then(|id| {
             self.create_default_lookups(id)?;
             Ok(id)
         })
+    }
+
+    /// Takes the S lock on graph type `id`, which then stays until this
+    /// transaction ends (module documentation, Graph types in use).
+    fn lock_graph_type(&mut self, id: u64) -> Result<()> {
+        match self.object(id)? {
+            Some(o) if o.kind == Kind::GraphType => {
+                let t = self.catalog_tree()?;
+                self.lock_key(t, &name_key(o.parent, &o.name), Mode::S)
+            }
+            _ => Err(Error::NotFound(Missing::GraphType)),
+        }
+    }
+
+    /// The definition of a graph of graph type `graph_type` (0 for none)
+    /// with new, empty node, edge, adjacency and degree trees.
+    fn create_graph_trees(&mut self, graph_type: u64) -> Result<Definition> {
+        let nodes = self.create_tree(Keys::Prefix)?.id();
+        let edges = self.create_tree(Keys::Prefix)?.id();
+        let adj = self.create_tree(Keys::Fields)?.id();
+        let degree = self.create_tree(Keys::Prefix)?.id();
+        Ok(Definition::Graph(GraphDef {
+            nodes,
+            edges,
+            adj,
+            graph_type,
+            degree,
+        }))
+    }
+
+    /// Gives the empty graph `graph` the graph type `graph_type` and new
+    /// trees; its identifier, name, owner and definitions stay. A graph's
+    /// type otherwise never changes: this is the drop and creation of the
+    /// graph in one step, for a database import, whose target keeps the
+    /// identifier of the default graph that sessions take as their home
+    /// (TS-26 Database-scope import). The old trees are dropped, so that a
+    /// concurrent writer that read the graph without its type fails, as it
+    /// does when the graph is dropped ([`Transaction::drop_tree`]).
+    ///
+    /// The caller has checked that the graph is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a graph or graph type that the snapshot does
+    /// not see; the errors of [`Transaction::put`] and
+    /// [`Transaction::drop_tree`].
+    pub(crate) fn retype_empty_graph(&mut self, graph: u64, graph_type: u64) -> Result<()> {
+        self.check_active()?;
+        let Some(mut o) = self.object(graph)? else {
+            return Err(Error::NotFound(Missing::Graph));
+        };
+        let Definition::Graph(old) = o.definition else {
+            return Err(Error::NotFound(Missing::Graph));
+        };
+        let t = self.catalog_tree()?;
+        let key = name_key(o.parent, &o.name);
+        self.lock_key(t, &key, Mode::X)?;
+        self.lock_graph_type(graph_type)?;
+        for id in [old.nodes, old.edges, old.adj, old.degree] {
+            let tree = self.tree(id)?;
+            self.drop_tree(tree)?;
+        }
+        self.graphs.retain(|g: &Graph| g.id != graph);
+        o.definition = self.create_graph_trees(graph_type)?;
+        self.put(t, &key, &encode_object(&o))
     }
 
     /// Writes the node-label and edge-type lookup index definitions of

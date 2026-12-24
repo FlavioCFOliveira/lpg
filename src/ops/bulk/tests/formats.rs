@@ -130,14 +130,14 @@ fn fr_imp_006_a_date_to_json_lines() {
 }
 
 /// FR-IMP-006 acceptance case 3: a type Neo4j's header types lack (a
-/// `DURATION(DAY TO SECOND)`) exported to CSV has an `lpg:` column, and
+/// `DURATION`) exported to CSV has an `lpg:` column, and
 /// reads back with its type.
 #[test]
 fn fr_imp_006_a_non_neo4j_type_to_csv() {
-    let v = Value::DayToSecond(crate::types::DayToSecond::new(93_784, 500_000_000).unwrap());
+    let v = crate::types::duration::tests::dur(14, 1, 7_384, 500_000_000);
     let (text, back) = one_node(Format::Csv, &[("span", v.clone())]);
-    assert!(text.contains("span:lpg:DURATION(DAY TO SECOND)"), "{text}");
-    assert!(text.contains("P1DT2H3M4.5S"));
+    assert!(text.contains("span:lpg:DURATION"), "{text}");
+    assert!(text.contains("P1Y2M1DT2H3M4.5S"));
     assert_eq!(prop(&back, "span"), &v);
 }
 
@@ -295,7 +295,9 @@ fn write_samples_for_the_external_checks() {
             };
             match (&t, v) {
                 (TypeName::List(Some(inner)), Value::List(items)) => {
-                    neo(inner) && items.iter().all(scalar)
+                    // A `string[]` field cannot hold its delimiter.
+                    let plain = |v: &Value| !matches!(v, Value::String(s) if s.contains(';'));
+                    neo(inner) && items.iter().all(|v| scalar(v) && plain(v))
                 }
                 _ => neo(&t) && scalar(v),
             }
@@ -303,6 +305,8 @@ fn write_samples_for_the_external_checks() {
     };
     for (i, n) in ns.iter_mut().enumerate() {
         keep(&mut n.props);
+        // Neo4j has no escape for a label that holds `;`.
+        n.labels.retain(|l| !l.contains(';'));
         // Lists of the generator's list kind vary in element type between
         // nodes, a mixed column; a uniform `long[]` column instead.
         n.props.retain(|(k, _)| k != "p13");
@@ -595,5 +599,73 @@ fn the_neo4j_point_probe_imports_in_both_modes() {
             "{mode:?}"
         );
         assert_intact(&e, "neo4j probe");
+    }
+}
+
+/// rmp #460: the summary of the import of a graph-scope dump gives the
+/// definitions that it did not create, in the terms of the calls that
+/// create them. Other formats hold no definitions.
+#[test]
+fn the_summary_gives_the_definitions_of_a_graph_dump() {
+    use crate::api::{ConstraintKind, Entity, IndexKind, TypeSpec};
+    use crate::index::{Entity as Of, PropertyType, SchemaKind, TypeSet};
+    use crate::ops::bulk::SkippedDefinition as Skipped;
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let t = |kind, name: &str| e.token(kind, name).unwrap();
+    let (a, r) = (t(TokenKind::Label, "A"), t(TokenKind::EdgeType, "R"));
+    let (x, y) = (
+        t(TokenKind::PropertyKey, "x"),
+        t(TokenKind::PropertyKey, "y"),
+    );
+    let g = new_graph(&e, "g");
+    let ix = e.create_index(g, SchemaKind::Range, Of::Node, a, &[y, x]);
+    e.wait_index(ix.unwrap()).unwrap();
+    let types = TypeSet::of(PropertyType::String).or(TypeSet::list(PropertyType::String));
+    e.create_constraint(g, SchemaKind::Type(types), Of::Edge, r, &[x])
+        .unwrap();
+    e.create_constraint(g, SchemaKind::NodeKey, Of::Node, a, &[x])
+        .unwrap();
+    let index = |kind, entity, label: &str, properties: &[&str]| Skipped::Index {
+        kind,
+        entity,
+        label: label.to_owned(),
+        properties: properties.iter().map(|p| (*p).to_owned()).collect(),
+    };
+    let constraint = |kind, entity, label: &str| Skipped::Constraint {
+        kind,
+        entity,
+        label: label.to_owned(),
+        properties: vec!["x".to_owned()],
+    };
+    let want = [
+        index(IndexKind::Lookup, Entity::Node, "", &[]),
+        index(IndexKind::Lookup, Entity::Relationship, "", &[]),
+        index(IndexKind::Range, Entity::Node, "A", &["y", "x"]),
+        constraint(
+            ConstraintKind::PropertyType(vec![
+                TypeSpec::Of(PropertyType::String),
+                TypeSpec::ListOf(PropertyType::String),
+            ]),
+            Entity::Relationship,
+            "R",
+        ),
+        constraint(ConstraintKind::NodeKey, Entity::Node, "A"),
+    ];
+    for (i, format) in FORMATS.into_iter().enumerate() {
+        let names = export_graph(&e, g, format, &dir, &format!("g{i}"));
+        for (j, mode) in MODES.into_iter().enumerate() {
+            let name = format!("t{i}{j}");
+            new_graph(&e, &name);
+            let mut req = request(format, &format!("/public/{name}"), &dir, &names, &name);
+            req.mode = mode;
+            let got = import(&e, &req).unwrap().skipped_definitions;
+            if format == Format::Dump {
+                assert_eq!(got.len(), want.len(), "{got:?}");
+                assert!(want.iter().all(|w| got.contains(w)), "{got:?}");
+            } else {
+                assert!(got.is_empty(), "{format:?}: {got:?}");
+            }
+        }
     }
 }

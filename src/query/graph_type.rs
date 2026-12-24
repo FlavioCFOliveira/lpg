@@ -20,6 +20,8 @@
 //!   types, and its properties are declared as for nodes. A declared
 //!   property may be absent: without GV90 every property type is
 //!   nullable.
+//! * A change of a node's labels can leave its edges without a type, so
+//!   they are checked with it (rmp #432; `src/query/exec/write.rs`).
 //!
 //! The matching follows zu @ `a821319` (<https://github.com/tamnd/zu>,
 //! Apache-2.0, see `LICENSE-APACHE`), `crates/zu-zu1/src/catalog.rs`
@@ -28,6 +30,12 @@
 //! type describes fails with G2000). Adapted: one element type per label
 //! set; property values are checked by type. The type descriptors of
 //! frogql @ `b5dd0f0` (MIT) `src/typing/` were studied only.
+//!
+//! **Names and tokens.** A [`GraphType`] names its labels and properties by
+//! `N`: text, as the catalog holds it and a statement checks it, or tokens
+//! ([`GraphType::by_token`]), as a bulk import checks it
+//! (`src/ops/bulk/types.rs`; rmp #430). One implementation of the rules
+//! serves both.
 //!
 //! **Encoding** (the catalog's graph-type definition bytes, never
 //! changed after creation): a version byte 1; the node types (count,
@@ -40,6 +48,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::catalog::TokenKind;
+use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::types::Value;
 
 /// The type of a declared property.
@@ -56,6 +67,7 @@ pub(crate) enum PropType {
     ZonedDateTime = 9,
     YearToMonth = 10,
     DayToSecond = 11,
+    Duration = 12,
 }
 
 impl PropType {
@@ -73,6 +85,7 @@ impl PropType {
             9 => P::ZonedDateTime,
             10 => P::YearToMonth,
             11 => P::DayToSecond,
+            12 => P::Duration,
             _ => return None,
         })
     }
@@ -80,93 +93,167 @@ impl PropType {
     /// Whether a value of the property may be `v`.
     pub(crate) fn accepts(self, v: &Value) -> bool {
         use PropType as P;
-        matches!(
-            (self, v),
-            (_, Value::Null)
-                | (P::Bool, Value::Bool(_))
-                | (P::Int, Value::Int(_))
-                | (P::Float, Value::Float(_))
-                | (P::String, Value::String(_))
-                | (P::Date, Value::Date(_))
-                | (P::LocalTime, Value::LocalTime(_))
-                | (P::ZonedTime, Value::ZonedTime(_))
-                | (P::LocalDateTime, Value::LocalDateTime(_))
-                | (P::ZonedDateTime, Value::ZonedDateTime(_))
-                | (P::YearToMonth, Value::YearToMonth(_))
-                | (P::DayToSecond, Value::DayToSecond(_))
-        )
+        match (self, v) {
+            // The two GQL types are the durations of one half of the
+            // components (rmp #451).
+            (P::YearToMonth, Value::Duration(d)) => (d.days(), d.seconds(), d.nanos()) == (0, 0, 0),
+            (P::DayToSecond, Value::Duration(d)) => d.months() == 0,
+            _ => matches!(
+                (self, v),
+                (_, Value::Null)
+                    | (P::Bool, Value::Bool(_))
+                    | (P::Int, Value::Int(_))
+                    | (P::Float, Value::Float(_))
+                    | (P::String, Value::String(_))
+                    | (P::Date, Value::Date(_))
+                    | (P::LocalTime, Value::LocalTime(_))
+                    | (P::ZonedTime, Value::ZonedTime(_))
+                    | (P::LocalDateTime, Value::LocalDateTime(_))
+                    | (P::ZonedDateTime, Value::ZonedDateTime(_))
+                    | (P::Duration, Value::Duration(_))
+            ),
+        }
     }
 }
 
 /// A node type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NodeType {
+pub(crate) struct NodeType<N = String> {
     /// Its labels, sorted.
-    pub(crate) labels: BTreeSet<String>,
+    pub(crate) labels: BTreeSet<N>,
     /// Its properties, sorted by name.
-    pub(crate) props: Vec<(String, PropType)>,
+    pub(crate) props: Vec<(N, PropType)>,
 }
 
 /// An edge type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EdgeType {
+pub(crate) struct EdgeType<N = String> {
     /// Its label: the edge type.
-    pub(crate) label: String,
+    pub(crate) label: N,
     /// Its source node type (an index into [`GraphType::nodes`]).
     pub(crate) src: usize,
     /// Its target node type.
     pub(crate) dst: usize,
     /// Its properties, sorted by name.
-    pub(crate) props: Vec<(String, PropType)>,
+    pub(crate) props: Vec<(N, PropType)>,
 }
 
-/// A graph type.
+/// A graph type, whose names are of type `N` (module documentation).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct GraphType {
+pub(crate) struct GraphType<N = String> {
     /// The node types.
-    pub(crate) nodes: Vec<NodeType>,
+    pub(crate) nodes: Vec<NodeType<N>>,
     /// The edge types.
-    pub(crate) edges: Vec<EdgeType>,
+    pub(crate) edges: Vec<EdgeType<N>>,
 }
 
 /// Whether the properties `props` (name, value) are all declared by
-/// `declared` with an accepting type.
-fn props_match(declared: &[(String, PropType)], props: &[(String, Value)]) -> bool {
+/// `declared`, which is sorted by name, with an accepting type.
+fn props_match<N: Ord>(declared: &[(N, PropType)], props: &[(N, Value)]) -> bool {
     props.iter().all(|(n, v)| {
         declared
-            .iter()
-            .find(|(d, _)| d == n)
-            .is_some_and(|(_, t)| t.accepts(v))
+            .binary_search_by(|(d, _)| d.cmp(n))
+            .is_ok_and(|i| declared[i].1.accepts(v))
     })
 }
 
-impl GraphType {
-    /// The node type a node with `labels` and `props` matches.
-    pub(crate) fn node_type(
-        &self,
-        labels: &BTreeSet<String>,
-        props: &[(String, Value)],
-    ) -> Option<usize> {
+/// The error of an element that no element type describes.
+fn violation(what: &str) -> Error {
+    Error::new(codes::CG2000, format!("graph type violation: {what}"))
+}
+
+/// The error of a node with `labels` and properties named `props` that no
+/// node type describes.
+pub(crate) fn node_violation(labels: &BTreeSet<String>, props: &[&String]) -> Error {
+    violation(&format!(
+        "no node type describes a node with labels {labels:?} and properties {props:?}"
+    ))
+}
+
+/// The error of an edge of type `label` between nodes with labels `src` and
+/// `dst` that no edge type describes.
+pub(crate) fn edge_violation(label: &str, src: &BTreeSet<String>, dst: &BTreeSet<String>) -> Error {
+    violation(&format!(
+        "no edge type describes an edge of type '{label}' from {src:?} to {dst:?}"
+    ))
+}
+
+/// The error of an element, `what`, that no element type describes, for a
+/// principal that may not read it: it holds nothing of the element.
+pub(crate) fn unnamed_violation(what: &str) -> Error {
+    violation(&format!(
+        "no {what} type describes the {what}, whose labels and properties are named only to a \
+         principal that may READ the graph"
+    ))
+}
+
+impl<N: Ord> GraphType<N> {
+    /// The node type a node with `labels`, sorted and without repeats, and
+    /// `props` matches.
+    pub(crate) fn node_type<'a, L>(&self, labels: L, props: &[(N, Value)]) -> Option<usize>
+    where
+        N: 'a,
+        L: IntoIterator<Item = &'a N> + Copy,
+    {
         self.nodes
             .iter()
-            .position(|t| &t.labels == labels && props_match(&t.props, props))
+            .position(|t| t.labels.iter().eq(labels) && props_match(&t.props, props))
     }
 
     /// Whether an edge of type `label` with `props` between nodes with
     /// labels `src` and `dst` matches an edge type.
     pub(crate) fn edge_matches(
         &self,
-        label: &str,
-        props: &[(String, Value)],
-        src: &BTreeSet<String>,
-        dst: &BTreeSet<String>,
+        label: &N,
+        props: &[(N, Value)],
+        src: &BTreeSet<N>,
+        dst: &BTreeSet<N>,
     ) -> bool {
         self.edges.iter().any(|t| {
-            t.label == label
+            t.label == *label
                 && &self.nodes[t.src].labels == src
                 && &self.nodes[t.dst].labels == dst
                 && props_match(&t.props, props)
         })
+    }
+}
+
+impl GraphType {
+    /// The type with its names replaced by the tokens `token` gives, one of
+    /// its own for each name of a kind.
+    pub(crate) fn by_token(&self, token: impl Fn(TokenKind, &str) -> u64) -> GraphType<u64> {
+        let props = |ps: &[(String, PropType)]| {
+            let mut v: Vec<(u64, PropType)> = ps
+                .iter()
+                .map(|(n, t)| (token(TokenKind::PropertyKey, n), *t))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        GraphType {
+            nodes: self
+                .nodes
+                .iter()
+                .map(|t| NodeType {
+                    labels: t
+                        .labels
+                        .iter()
+                        .map(|l| token(TokenKind::Label, l))
+                        .collect(),
+                    props: props(&t.props),
+                })
+                .collect(),
+            edges: self
+                .edges
+                .iter()
+                .map(|t| EdgeType {
+                    label: token(TokenKind::EdgeType, &t.label),
+                    src: t.src,
+                    dst: t.dst,
+                    props: props(&t.props),
+                })
+                .collect(),
+        }
     }
 
     /// The encoding of the type (module documentation).
@@ -274,6 +361,11 @@ impl Reader<'_> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
+            // The tenth byte holds the highest bit alone: any other bit
+            // would be lost (rmp #462).
+            if shift == 63 && b > 1 {
+                return None;
+            }
             v |= u64::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
                 return Some(v);

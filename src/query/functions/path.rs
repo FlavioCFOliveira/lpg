@@ -186,9 +186,9 @@ pub(crate) fn value(args: &[Value], env: &mut dyn Env) -> Result<Value, Error> {
 ///
 /// # Errors
 ///
-/// 22G0Z when it does not.
+/// 22G0Z when it does not, or a path has no node.
 pub(crate) fn concat(p: &[u64], q: &[u64]) -> Result<Value, Error> {
-    if p.last() != q.first() {
+    if p.is_empty() || p.last() != q.first() {
         return Err(malformed(
             "the second path does not start at the node the first one ends with",
         ));

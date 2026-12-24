@@ -234,6 +234,19 @@ impl WriteSet {
         self.map.release(b)
     }
 
+    /// As [`WriteSet::release`], for a transaction that goes on writing
+    /// ([`SpillMap::release_spare`]).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SpillMap::release_spare`].
+    pub(crate) fn release_spare<B: Budget>(
+        &mut self,
+        b: &mut B,
+    ) -> std::result::Result<u64, B::Error> {
+        self.map.release_spare(b)
+    }
+
     /// Discards every write of tree `id`, a tree the transaction created
     /// and drops.
     pub(crate) fn void_tree(&mut self, id: u64) {

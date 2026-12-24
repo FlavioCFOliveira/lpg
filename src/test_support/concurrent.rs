@@ -847,6 +847,43 @@ struct Merged {
     seeds: Vec<(u64, String)>,
 }
 
+/// Whether Elle can tell anything from `h`: a committed transaction read a
+/// key that another one wrote, or saw a value that it did not write itself,
+/// which may be that of an aborted transaction. Without either, no two
+/// transactions depend on each other, and Elle has no verdict
+/// (`empty-transaction-graph`): a short run may draw only readers and
+/// writers that roll back (rmp #396).
+pub(super) fn tells(h: &History) -> bool {
+    let ok: Vec<Vec<Op>> = h
+        .events()
+        .into_iter()
+        .filter(|e| e.0 == Event::Ok)
+        .map(|e| e.2)
+        .collect();
+    let writes = |tx: &[Op], k: u64, v: Option<i64>| {
+        tx.iter().any(|op| match *op {
+            Op::Append { key, value } | Op::Write { key, value } => {
+                key == k && v.is_none_or(|v| v == value)
+            }
+            _ => false,
+        })
+    };
+    ok.iter().enumerate().any(|(i, tx)| {
+        let depends = |k: u64, seen: &[i64]| {
+            seen.iter().any(|v| !writes(tx, k, Some(*v)))
+                || ok
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && writes(other, k, None))
+        };
+        tx.iter().any(|op| match op {
+            Op::ReadList { key, result } => depends(*key, result.as_deref().unwrap_or_default()),
+            Op::Read { key, result } => depends(*key, result.flatten().as_slice()),
+            Op::Append { .. } | Op::Write { .. } => false,
+        })
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct ElleBatch {
     /// The merged history of each `(model, consistency)`.
@@ -855,17 +892,12 @@ pub(crate) struct ElleBatch {
 
 impl ElleBatch {
     /// Adds the histories of one run, `seed` its seed text, with `keys`
-    /// keys and `processes` processes. A history without a write tells
-    /// Elle nothing (it reports `empty-transaction-graph`, verdict
-    /// unknown) and is left out.
+    /// keys and `processes` processes. A history that tells Elle nothing
+    /// ([`tells`]) is left out.
     pub(crate) fn add(&mut self, r: &Recorded, keys: u64, processes: usize, seed: &str) {
         let c = consistency(r.isolation);
         for (model, h) in [("list-append", &r.list), ("rw-register", &r.reg)] {
-            let writes = h.events().iter().any(|(_, _, ops)| {
-                ops.iter()
-                    .any(|op| matches!(op, Op::Append { .. } | Op::Write { .. }))
-            });
-            if !writes {
+            if !tells(h) {
                 continue;
             }
             let b = self.batches.entry((model, c)).or_default();
@@ -971,6 +1003,29 @@ pub(crate) fn shuttle_config() -> shuttle::Config {
     let mut c = shuttle::Config::new();
     c.stack_size = 4 << 20;
     c
+}
+
+/// `shuttle::check_random` with [`shuttle_config`]'s stacks: every
+/// `shuttle` test outside the harness uses it, never `check_random`, whose
+/// default stack overflows in the engine (rmp #423). The schedules derive
+/// from the root seed of the run and the name of the test.
+///
+/// # Panics
+///
+/// If a schedule fails, after the seed is printed.
+#[cfg(all(shuttle, not(loom)))]
+pub(crate) fn check_random(f: impl Fn() + Send + Sync + 'static, iterations: usize) {
+    let config = super::random::Config::from_env().unwrap_or_else(|e| panic!("{e}"));
+    let test = std::thread::current().name().unwrap_or("").to_owned();
+    println!("NOTE: LPG_TEST_SEED={:X}", config.root);
+    shuttle::Runner::new(
+        shuttle::scheduler::RandomScheduler::new_from_seed(
+            super::random::test_seed(config.root, &test),
+            iterations,
+        ),
+        shuttle_config(),
+    )
+    .run(f);
 }
 
 /// Runs `w` under `iterations` random `shuttle` schedules seeded with the

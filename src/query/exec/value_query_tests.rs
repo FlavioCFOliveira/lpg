@@ -254,3 +254,39 @@ fn an_uncorrelated_value_query_runs_once_per_execution() {
     assert_eq!(s, vec![("Value(0)".to_string(), Some(3), Some(3))]);
     tx.abort();
 }
+
+/// rmp #486: the subqueries in the values of an `INSERT` and in the items
+/// of a `DELETE` read the graph before the statement writes: no row sees
+/// what another one wrote. The values are those of Neo4j 2026.09.0, whose
+/// plans have an `Eager` between the subquery and the write.
+#[test]
+fn a_write_does_not_feed_its_own_subqueries() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "FOR k IN [1, 2, 3] INSERT (:N {k: k, c: VALUE { MATCH (m:N) RETURN COUNT(*) AS q }}) \
+         -[:R {c: VALUE { MATCH ()-[r:R]->() RETURN COUNT(*) AS q }, \
+               x: EXISTS { MATCH (m:N) }}]->(:M)",
+    );
+    let no = Value::Bool(false);
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (n:N)-[r:R]->() RETURN n.k AS k, n.c AS c, r.c AS d, r.x AS x ORDER BY k"
+        ),
+        [1, 2, 3].map(|k| vec![int(k), int(0), int(0), no.clone()])
+    );
+    // Every row deletes the same edge.
+    rows(
+        &e,
+        "FOR k IN [1, 2, 3] DELETE VALUE { \
+         MATCH (n:N)-[r:R]->() LET u = n.k ORDER BY u LIMIT 1 RETURN r }",
+    );
+    assert_eq!(
+        rows(&e, "MATCH (n:N)-[:R]->() RETURN n.k AS k ORDER BY k"),
+        [2, 3].map(|k| vec![int(k)])
+    );
+    // An item that reads the edge it deletes, in two rows per edge.
+    rows(&e, "MATCH ()-[r:R]-() DELETE CASE WHEN r.c = 0 THEN r END");
+    assert_eq!(rows(&e, "MATCH ()-[r:R]->() RETURN r.c AS c"), [[]; 0]);
+}

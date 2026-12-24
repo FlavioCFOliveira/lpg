@@ -2,7 +2,7 @@
 //! NFR-PERF-005; rmp #58).
 //!
 //! 1. **Locks.** The backup-or-load latch is taken first and held for the
-//!    whole load ([`crate::storage::engine::Core::backup_or_load`]): a load
+//!    whole load ([`crate::storage::engine::Engine::backup_or_load`]): a load
 //!    requested during a backup waits for it, and a backup requested during
 //!    the load fails with 51N41. The load's transaction then takes the X
 //!    lock on the graph's catalog name (no index or constraint is created
@@ -19,7 +19,9 @@
 //!    Constraints are checked on the way: existence, type and node-key
 //!    existence per record, uniqueness on adjacent sorted owned-index keys,
 //!    as [`crate::index::build::UniqueSorted`] does (a port of PostgreSQL's
-//!    `enforceUnique`). Each violation is an invalid record (FR-IMP-004).
+//!    `enforceUnique`). A closed graph type is checked per record
+//!    ([`super::types`]); the sorted nodes carry their node types to the
+//!    edges. Each violation is an invalid record (FR-IMP-004).
 //! 3. **Trees** bottom-up, filled to 90 %, into pages the builds own
 //!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees,
 //!    and the degree tree, with the entries of every node whose degree
@@ -80,10 +82,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::files::RECORD_FREE;
 use super::model::{
-    Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SKIPPED_ENDPOINT,
-    Source, Tokens, UNKNOWN_ENDPOINT, resolve,
+    Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SHARED_ID,
+    SKIPPED_ENDPOINT, Source, Tokens, UNKNOWN_ENDPOINT, resolve,
 };
+use super::types::{End, TypeCheck};
 use crate::catalog::stats::StatKey;
 use crate::catalog::{CATALOG_TREE, Definition, TokenKind, name_key};
 use crate::error::Error;
@@ -197,8 +201,9 @@ fn put_meta(out: &mut Vec<u8>, m: &Meta) {
             out.push(0);
             put_varint(out, n);
         }
-        Pos::Ordinal(n) => {
+        Pos::Ordinal(g, n) => {
             out.push(1);
+            put_varint(out, g);
             put_varint(out, n);
         }
         Pos::Dump(b, r) => {
@@ -254,6 +259,11 @@ impl<'a> Fields<'a> {
 
     fn bytes(&mut self) -> &'a [u8] {
         let n = self.varint() as usize;
+        self.fixed(n)
+    }
+
+    /// The next `n` bytes.
+    fn fixed(&mut self, n: usize) -> &'a [u8] {
         let s = &self.b[self.at..self.at + n];
         self.at += n;
         s
@@ -268,7 +278,10 @@ impl<'a> Fields<'a> {
         let file = self.varint() as u32;
         let pos = match self.byte() {
             0 => Pos::Line(self.varint()),
-            1 => Pos::Ordinal(self.varint()),
+            1 => {
+                let g = self.varint();
+                Pos::Ordinal(g, self.varint())
+            }
             _ => {
                 let b = self.varint();
                 Pos::Dump(b, self.varint())
@@ -306,13 +319,16 @@ struct Load<'e, 'r, 's> {
     files: Vec<Arc<str>>,
     tokens: Tokens,
     constraints: Constraints,
+    types: TypeCheck,
     charge: Charge,
     /// Nodes and edges rejected after their identifiers were assigned (a
     /// uniqueness violation), charged to the cap.
     rejected: HashSet<u64>,
     memory: u64,
-    /// Under abort: the invalid record of the phase with the lowest input
-    /// ordinal, reported when the phase ends ([`Load::settle`]).
+    /// The record of the phase that stops the load, the one with the lowest
+    /// input ordinal, reported when the phase ends ([`Load::settle`]):
+    /// under abort an invalid record, and under either option a node
+    /// identifier of two graphs ([`Load::shared`]).
     first: Option<(u64, Invalid)>,
     /// Threads the load works on (module documentation).
     workers: usize,
@@ -354,6 +370,9 @@ impl<'e> Load<'e, '_, '_> {
     /// record a transactional import of the same input would stop at
     /// (FR-IMP-004; rmp #58 FINDING 452).
     fn invalid_at(&mut self, ord: u64, inv: Invalid) -> Result<(), Error> {
+        // A stop is checked at each record a sort takes and at each one
+        // rejected here.
+        self.engine.check_stopped()?;
         if !self.report.aborts() {
             return self.report.invalid(inv);
         }
@@ -368,18 +387,46 @@ impl<'e> Load<'e, '_, '_> {
             file: self.files[m.file as usize].clone(),
             pos: m.pos,
             id: m.id.clone(),
+            space: String::new(),
             error: Box::new(e),
         };
         self.invalid_at(m.ord, inv)
     }
 
-    /// Ends a phase: under abort, reports its first invalid record, which
-    /// stops the load.
+    /// Notes the node `m`, whose identifier a node of another graph of the
+    /// document has ([`SHARED_ID`]): it stops the load when the phase ends.
+    /// It goes before another reason of the same record, as in a
+    /// transactional import.
+    fn shared(&mut self, m: &Meta) {
+        if self.first.as_ref().is_none_or(|(o, _)| m.ord <= *o) {
+            let inv = Invalid {
+                file: self.files[m.file as usize].clone(),
+                pos: m.pos,
+                id: m.id.clone(),
+                space: String::new(),
+                error: Box::new(super::invalid_input(SHARED_ID)),
+            };
+            self.first = Some((m.ord, inv));
+        }
+    }
+
+    /// Ends a phase: reports the record that stops the load, if any
+    /// ([`Load::first`]).
     fn settle(&mut self) -> Result<(), Error> {
         match self.first.take() {
-            Some((_, inv)) => self.report.invalid(inv),
+            Some((_, inv)) => Err(self.report.refuse(inv)),
             None => Ok(()),
         }
+    }
+
+    /// The result `read` of reading a phase's records. Under abort, when the
+    /// input cannot be read further (22N05), an invalid record found before
+    /// that is what stops the load, as in a transactional import (rmp #459).
+    fn settle_read(&mut self, read: Result<(), Error>) -> Result<(), Error> {
+        if matches!(&read, Err(e) if e.code() == "22N05") {
+            self.settle()?;
+        }
+        read
     }
 
     /// Rejects element `id`; `false` if it was rejected already, so a
@@ -416,6 +463,7 @@ impl<'e> Load<'e, '_, '_> {
             let mut group: Option<Vec<u8>> = None;
             let mut first: Option<[u8; 8]> = None;
             while let Some((k, _)) = values.next_record()? {
+                self.engine.check_stopped()?;
                 let (prefix, ord) = k.split_at(k.len() - 8);
                 let ord: [u8; 8] = ord.try_into().expect("8 bytes");
                 if group.as_deref() == Some(prefix) {
@@ -521,7 +569,7 @@ pub(crate) fn load(
     let core = engine.core();
     // Step 1. Declared first, so that every build below is installed or
     // dropped while it is held.
-    let _latch = core.backup_or_load();
+    let _latch = engine.backup_or_load()?;
     let mut tx = engine.begin(Isolation::Serializable)?;
     let Some(object) = tx.object(graph)? else {
         return Err(Error::new(
@@ -563,6 +611,7 @@ pub(crate) fn load(
         files: Vec::new(),
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
+        types: TypeCheck::of(&mut tx, engine, graph)?,
         charge: Charge::new(engine),
         rejected: HashSet::new(),
         memory: sort_memory(engine),
@@ -575,11 +624,35 @@ pub(crate) fn load(
     // PERF: the key and value buffers are reused across records (rmp
     // #216: an allocation and a free per record on the loading thread).
     let (mut key, mut v) = (Vec::new(), Vec::new());
-    source.nodes(&mut |item| {
+    // An invalid record goes to the sort too, without its labels and
+    // properties: its identifier is taken (rmp #466).
+    let refused = |by_id: &mut Sorter, m: &Meta, space: &str| -> Result<(), Error> {
+        let Some(id) = &m.id else {
+            return Ok(());
+        };
+        let mut key = id_key(space, id);
+        key.extend_from_slice(&m.ord.to_be_bytes());
+        if key.len() <= MAX_KEY {
+            let mut v = Vec::new();
+            put_meta(&mut v, m);
+            by_id.push(&key, &v)?;
+        }
+        Ok(())
+    };
+    let read = source.nodes(&mut |item| {
         ordinal += 1;
         let n = match item {
             Ok(n) => n,
-            Err(inv) => return l.invalid_at(ordinal, inv),
+            Err(inv) => {
+                let m = Meta {
+                    ord: ordinal,
+                    file: l.file(&inv.file),
+                    pos: inv.pos,
+                    id: inv.id.clone(),
+                };
+                refused(&mut by_id, &m, &inv.space)?;
+                return l.invalid_at(ordinal, inv);
+            }
         };
         let m = Meta {
             ord: ordinal,
@@ -590,7 +663,10 @@ pub(crate) fn load(
         let r = match resolve(&mut l.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
             Err((e, true)) => return Err(e),
-            Err((e, false)) => return l.invalid(&m, e),
+            Err((e, false)) => {
+                refused(&mut by_id, &m, &n.space)?;
+                return l.invalid(&m, e);
+            }
         };
         key.clear();
         match &n.id {
@@ -607,11 +683,17 @@ pub(crate) fn load(
         v.clear();
         put_meta(&mut v, &m);
         if record::encode(&r.tokens, &r.props, &mut v).is_err() {
+            refused(&mut by_id, &m, &n.space)?;
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_id.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
-    })?;
+    });
+    l.settle_read(read)?;
     // Identifiers in sorted order; duplicates and per-record constraints.
     let mut nodes_by_id = l.sorter()?;
     let mut starts = l.sorter()?;
@@ -626,39 +708,53 @@ pub(crate) fn load(
     };
     {
         let mut sorted = l.records(by_id.finish()?);
-        let mut last: Option<Vec<u8>> = None;
+        // The last identifier, and the graph of its first record.
+        let mut last: Option<(Vec<u8>, Option<u64>)> = None;
+        let mut end = Vec::new();
         while let Some((k, v)) = sorted.next_record()? {
             let ident = &k[..k.len() - 8];
             let mut f = Fields::new(v);
             let m = f.meta();
             let rec = f.rest();
             let has_id = ident.first() == Some(&0);
-            if has_id && last.as_deref() == Some(ident) {
-                l.invalid(
-                    &m,
-                    Error::new(
-                        codes::C22N05,
-                        format!("input failed validation: {DUPLICATE_ID}"),
-                    ),
-                )?;
-                continue;
-            }
+            // A record that was read has at least its two counts; one
+            // without them is reported already.
+            let read = !rec.is_empty();
             if has_id {
-                last = Some(ident.to_vec());
+                if let Some((id, graph)) = &last
+                    && id.as_slice() == ident
+                {
+                    if *graph != m.pos.graph() {
+                        l.shared(&m);
+                    } else if read {
+                        l.invalid(&m, super::invalid_input(DUPLICATE_ID))?;
+                    }
+                    continue;
+                }
+                last = Some((ident.to_vec(), m.pos.graph()));
+            }
+            if !read {
+                starts.push(ident, &u64::MAX.to_be_bytes())?;
+                ends.push(ident, &u64::MAX.to_be_bytes())?;
+                continue;
             }
             let (labels, props) = record::decode(rec).expect("encoded above");
             let el = Element {
                 tokens: labels,
                 props,
             };
-            if let Err(e) = l.constraints.check(Entity::Node, &el) {
-                if has_id {
-                    starts.push(ident, &u64::MAX.to_be_bytes())?;
-                    ends.push(ident, &u64::MAX.to_be_bytes())?;
+            let checked = l.constraints.check(Entity::Node, &el);
+            let node_type = match checked.and_then(|()| l.types.node(&el)) {
+                Ok(t) => t,
+                Err(e) => {
+                    if has_id {
+                        starts.push(ident, &u64::MAX.to_be_bytes())?;
+                        ends.push(ident, &u64::MAX.to_be_bytes())?;
+                    }
+                    l.invalid(&m, e)?;
+                    continue;
                 }
-                l.invalid(&m, e)?;
-                continue;
-            }
+            };
             let id = core.ids.element()?;
             if let Some(u) = unique.as_mut() {
                 let keys = l.constraints.unique_keys(Entity::Node, id, &el);
@@ -668,8 +764,10 @@ pub(crate) fn load(
             }
             nodes_by_id.push(&id.to_be_bytes(), rec)?;
             if has_id {
-                starts.push(ident, &id.to_be_bytes())?;
-                ends.push(ident, &id.to_be_bytes())?;
+                end.clear();
+                l.types.put_end(End { id, node_type }, &mut end);
+                starts.push(ident, &end)?;
+                ends.push(ident, &end)?;
             }
         }
     }
@@ -681,7 +779,7 @@ pub(crate) fn load(
     let mut by_start = l.sorter()?;
     let mut ordinal = 0u64;
     let (mut key, mut end, mut v) = (Vec::new(), Vec::new(), Vec::new());
-    source.edges(&mut |item| {
+    let read = source.edges(&mut |item| {
         ordinal += 1;
         let e = match item {
             Ok(e) => e,
@@ -722,27 +820,33 @@ pub(crate) fn load(
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_start.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
-    })?;
+    });
+    l.settle_read(read)?;
     let mut by_end = l.sorter()?;
     {
         let mut edges = l.records(by_start.finish()?);
         let mut map = l.records(starts.finish()?);
-        let mut cur: Option<(Vec<u8>, u64)> = None;
+        let mut cur: Option<(Vec<u8>, End)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
             let start = lookup(&mut map, &mut cur, &ident)?;
             let mut f = Fields::new(v);
             let m = f.meta();
             let start = match resolved(&mut l, &m, start)? {
-                Some(id) => id,
+                Some(end) => end,
                 None => continue,
             };
             let end = f.bytes().to_vec();
             let rest = f.rest();
             let mut key = end;
             key.extend_from_slice(&m.ord.to_be_bytes());
-            let mut nv = start.to_be_bytes().to_vec();
+            let mut nv = Vec::new();
+            l.types.put_end(start, &mut nv);
             put_meta(&mut nv, &m);
             nv.extend_from_slice(rest);
             by_end.push(&key, &nv)?;
@@ -761,15 +865,15 @@ pub(crate) fn load(
     {
         let mut edges = l.records(by_end.finish()?);
         let mut map = l.records(ends.finish()?);
-        let mut cur: Option<(Vec<u8>, u64)> = None;
+        let mut cur: Option<(Vec<u8>, End)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
             let end = lookup(&mut map, &mut cur, &ident)?;
             let mut f = Fields::new(v);
-            let start = f.u64();
+            let start = End::read(f.fixed(l.types.end_len()));
             let m = f.meta();
             let end = match resolved(&mut l, &m, end)? {
-                Some(id) => id,
+                Some(end) => end,
                 None => continue,
             };
             let ty = f.u64();
@@ -779,7 +883,8 @@ pub(crate) fn load(
                 tokens: vec![ty],
                 props,
             };
-            if let Err(e) = l.constraints.check(Entity::Edge, &el) {
+            let checked = l.constraints.check(Entity::Edge, &el);
+            if let Err(e) = checked.and_then(|()| l.types.edge(&el, start, end)) {
                 l.invalid(&m, e)?;
                 continue;
             }
@@ -791,7 +896,7 @@ pub(crate) fn load(
                 }
             }
             let mut tv = Vec::with_capacity(24 + rec.len());
-            for x in [start, end, ty] {
+            for x in [start.id, end.id, ty] {
                 tv.extend_from_slice(&x.to_be_bytes());
             }
             tv.extend_from_slice(rec);
@@ -1046,9 +1151,9 @@ fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
 
 /// Resolves an endpoint looked up in the identifier map: the node, or an
 /// invalid record for an unknown or a skipped one.
-fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Option<u64>, Error> {
+fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<End>) -> Result<Option<End>, Error> {
     match found {
-        Some(u64::MAX) => {
+        Some(End { id: u64::MAX, .. }) => {
             l.invalid(
                 m,
                 Error::new(
@@ -1058,7 +1163,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
             )?;
             Ok(None)
         }
-        Some(id) if l.rejected.contains(&id) => {
+        Some(end) if l.rejected.contains(&end.id) => {
             l.invalid(
                 m,
                 Error::new(
@@ -1068,7 +1173,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
             )?;
             Ok(None)
         }
-        Some(id) => Ok(Some(id)),
+        Some(end) => Ok(Some(end)),
         None => {
             l.invalid(
                 m,
@@ -1084,14 +1189,14 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
 
 /// The node of input identifier key `ident` in the sorted identifier map
 /// `map`, merged in order: `cur` holds the map record read last. The map
-/// holds one record per identifier (the node, or `u64::MAX` for a node
-/// that failed a per-record check); the identifiers asked come in
+/// holds one record per identifier (the node, or `u64::MAX` for an invalid
+/// record); the identifiers asked come in
 /// ascending order.
 fn lookup(
     map: &mut Records,
-    cur: &mut Option<(Vec<u8>, u64)>,
+    cur: &mut Option<(Vec<u8>, End)>,
     ident: &[u8],
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<End>, Error> {
     loop {
         if let Some((k, v)) = cur
             && k.as_slice() >= ident
@@ -1100,13 +1205,10 @@ fn lookup(
         }
         match map.next_record()? {
             Some((k, v)) => {
-                *cur = Some((
-                    k.to_vec(),
-                    u64::from_be_bytes(v.try_into().expect("8 bytes")),
-                ));
+                *cur = Some((k.to_vec(), End::read(v)));
             }
             None => {
-                *cur = Some((vec![0xFF; MAX_KEY + 1], 0));
+                *cur = Some((vec![0xFF; MAX_KEY + 1], End::read(&[0; 8])));
             }
         }
     }

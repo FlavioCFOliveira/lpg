@@ -22,7 +22,7 @@ fn check(e: &Engine) {
 
 /// Every entry of the garbage tree (TS-14 Garbage tree), decoded as
 /// `(deleted_ts, tree, key)`.
-fn garbage_entries(e: &Engine) -> Vec<(u64, u64, Vec<u8>)> {
+pub(super) fn garbage_entries(e: &Engine) -> Vec<(u64, u64, Vec<u8>)> {
     let store = e.store();
     let g = store
         .trees
@@ -670,6 +670,63 @@ fn a_failed_pass_leaves_its_work_for_the_next_pass() {
     assert!(problems.is_empty(), "{problems:?}");
 }
 
+/// rmp #378: at a small memory cap a pass neither fails for want of frames
+/// nor takes every frame from a reader beside it. The entries of one chunk
+/// lie in 256 leaves, which with their undo copies are the whole cap, so
+/// one batch of the chunk could never succeed: each pass failed and, while
+/// it ran, refused the reads of others.
+#[test]
+fn a_pass_at_a_small_cap_removes_everything_and_leaves_frames_to_readers() {
+    const N: u32 = 2 * crate::tx::gc::CHUNK as u32;
+    let (_d, e) = db_with_cap(4 << 20);
+    pause_gc(&e);
+    let (t, read) = (tree(&e), tree(&e));
+    // Four entries to a leaf.
+    let value = [7u8; 1_900];
+    for t in [t, read] {
+        for first in (0..N).step_by(64) {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            for i in first..first + 64 {
+                tx.put(t, &i.to_be_bytes(), &value).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+    }
+    for first in (0..N).step_by(64) {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        for i in first..first + 64 {
+            tx.delete(t, &i.to_be_bytes()).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let scan = || {
+        let mut n = 0;
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        tx.scan_prefix(read, b"", |_, _| {
+            n += 1;
+            true
+        })
+        .map(|_| n)
+    };
+    let p = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_eq!(scan().unwrap(), N);
+            }
+        });
+        let p = pass(e.core());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().unwrap();
+        p.unwrap()
+    });
+    assert_eq!(p.removed, N as usize);
+    assert!(raw(&e, t).is_empty());
+    assert!(garbage_entries(&e).is_empty());
+    check(&e);
+    e.close().unwrap();
+}
+
 /// The storage of a crash test in `dir` (TS-30): a fault storage over the
 /// file system, whose crash drops every unsynced write. On persistent
 /// storage (`LPG_LAB_EXT4`, [`crate::test_support::test_dirs`]) its syncs
@@ -1174,4 +1231,29 @@ fn entries_of_a_tree_being_freed_go_with_its_leaves() {
     assert_eq!(free_pages(&e).len() as u64, free + pages + shrunk);
     check(&e);
     assert_free_list_distinct(&e);
+}
+
+/// The count of the versions the oldest snapshot keeps ends when the
+/// collector is asked to stop: `close` waits for the collector's thread
+/// (rmp #426).
+#[test]
+fn the_count_of_kept_versions_ends_when_the_collector_stops() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = tree(&e);
+    write_range(&e, t, 0..3_000, false);
+    let old = e.begin(Isolation::Snapshot).unwrap();
+    write_range(&e, t, 0..3_000, true);
+    let ends = || {
+        let mut counted = None;
+        crate::tx::gc::report_snapshots(e.core(), Duration::ZERO, &mut counted);
+        counted.is_some()
+    };
+    assert!(
+        ends(),
+        "precondition: a snapshot is behind, and the count ends"
+    );
+    e.core().mvcc.stop_gc();
+    assert!(!ends(), "the count went on to its end");
+    old.abort();
 }

@@ -13,10 +13,20 @@ pub(crate) struct Program {
     pub(crate) activity: OptSpanned<ProgramActivity>,
     /// Whether the program ends with `SESSION CLOSE`.
     pub(crate) session_close: bool,
-    /// Spans of the string literals and delimited identifiers with a
-    /// `\u` or `\U` escape that names no Unicode scalar value. Lexically
-    /// valid (`GQL.g4`); the binder rejects them.
-    pub(crate) invalid_escapes: Vec<Span>,
+    /// The literals and delimited identifiers that `GQL.g4` accepts and the
+    /// binder rejects.
+    pub(crate) invalid: Vec<(Invalid, Span)>,
+}
+
+/// Why the binder rejects a literal or a delimited identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invalid {
+    /// A `\u` or `\U` escape that names no Unicode scalar value.
+    Escape,
+    /// A name that is empty or holds U+0000 (rmp #445).
+    Name,
+    /// A decimal integer with a leading zero (rmp #449).
+    LeadingZero,
 }
 
 /// `programActivity`.

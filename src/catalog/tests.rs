@@ -532,6 +532,38 @@ mod catalog {
         check(&reopen(d.path()));
     }
 
+    /// rmp #462: a name entry whose owner length takes more than 64 bits is
+    /// corruption, not an entry of the length without the bits above.
+    #[test]
+    fn a_catalog_integer_of_more_than_64_bits_is_corruption() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        tx.create_directory(ROOT, "d", "alice").unwrap();
+        let key = name_key(ROOT, "d");
+        let tree = tx.catalog_tree().unwrap();
+        let good = tx.get(tree, &key).unwrap().unwrap();
+        // The kind, eight bytes of identifier, then the length of `alice`.
+        assert_eq!(good[9], 5);
+        for (last, ok) in [(0, true), (2, false), (3, false), (0x7F, false)] {
+            let mut b = good[..9].to_vec();
+            b.push(5 | 0x80);
+            b.extend([0x80; 8]);
+            b.push(last);
+            b.extend(&good[10..]);
+            tx.put(tree, &key, &b).unwrap();
+            match tx.lookup(ROOT, "d") {
+                Ok(o) => assert!(ok && o.unwrap().owner == "alice", "{last}"),
+                Err(err) => {
+                    assert!(
+                        !ok && matches!(err, Error::Corruption(_)),
+                        "{last}: {err:?}"
+                    );
+                }
+            }
+        }
+        tx.abort();
+    }
+
     /// TS-17 Dropping a graph: the dropped graph's three trees, and the
     /// trees of its two default lookup indexes (TS-18), stay while a
     /// snapshot older than the drop runs, which still reads its nodes;
@@ -619,8 +651,8 @@ mod catalog {
         assert!(!tokens.contains(&t));
     }
 
-    /// Names: an empty name or one longer than [`MAX_NAME`] bytes is
-    /// refused, the longest one is accepted, and directories nest as deep
+    /// Names: an empty name, one longer than [`MAX_NAME`] bytes or one with
+    /// a `/` (TS-17; rmp #380, #394) is refused, the longest one is accepted, and directories nest as deep
     /// as needed (BR-GQL-002 IL020: bounded by the key size only).
     #[test]
     fn names_are_bounded_by_the_key_size_and_directories_nest_deeply() {
@@ -628,9 +660,13 @@ mod catalog {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let long = "n".repeat(MAX_NAME);
         assert!(tx.create_schema(ROOT, &long, OWNER).is_ok());
-        for bad in ["", &"n".repeat(MAX_NAME + 1)] {
+        for bad in ["", &"n".repeat(MAX_NAME + 1), "a/b", "/"] {
             assert!(matches!(
                 tx.create_schema(ROOT, bad, OWNER),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                tx.create_directory(ROOT, bad, OWNER),
                 Err(Error::InvalidArgument(_))
             ));
         }
@@ -790,6 +826,33 @@ mod catalog {
         assert_intact(&e);
     }
 
+    /// Creates a schema as before rmp #445, which refused U+0000 in names.
+    fn old_schema(tx: &mut Transaction, name: &str) -> Result<u64> {
+        tx.create_object(ROOT, name, Kind::Schema, OWNER, |_| Ok(Definition::None))
+    }
+
+    /// rmp #445: no catalog object gets a name with U+0000; one that an old
+    /// database holds is still read and dropped, as the next test shows.
+    #[test]
+    fn a_catalog_name_with_a_zero_byte_is_refused() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for name in ["a\0b", "\0", ""] {
+            for r in [
+                tx.create_directory(ROOT, name, OWNER),
+                tx.create_schema(ROOT, name, OWNER),
+                tx.create_graph_type(DEFAULT_SCHEMA_ID, name, OWNER, b""),
+                tx.create_graph(DEFAULT_SCHEMA_ID, name, OWNER, None),
+            ] {
+                assert!(
+                    matches!(r, Err(Error::InvalidArgument(_))),
+                    "{name:?}: {r:?}"
+                );
+            }
+        }
+        tx.abort();
+    }
+
     /// rmp #75: name keys are prefix-free (escaped names, format version
     /// 2): names that are prefixes of each other, "ab" and "abc", and
     /// names holding 0x00 bytes list, resolve and drop correctly, in one
@@ -802,7 +865,7 @@ mod catalog {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let ids: Vec<u64> = names
             .iter()
-            .map(|n| tx.create_schema(ROOT, n, OWNER).unwrap())
+            .map(|n| old_schema(&mut tx, n).unwrap())
             .collect();
         let g = tx.create_graph(ids[1], "abc", OWNER, None).unwrap();
         tx.commit().unwrap();
@@ -851,10 +914,10 @@ mod catalog {
         let (_d, e) = db();
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let fits = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 10));
-        assert!(tx.create_schema(ROOT, &fits, OWNER).is_ok());
+        assert!(old_schema(&mut tx, &fits).is_ok());
         let over = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 9));
         assert!(matches!(
-            tx.create_schema(ROOT, &over, OWNER),
+            old_schema(&mut tx, &over),
             Err(Error::InvalidArgument(_))
         ));
         tx.commit().unwrap();
@@ -921,6 +984,42 @@ fn loom_two_creators_of_one_token_get_one_identifier() {
         assert_eq!(ids[0], ids[1]);
         assert_eq!(made.load(Ordering::SeqCst), 1);
         assert_eq!(tokens.get(TokenKind::Label, "L"), Some(ids[0]));
+    });
+}
+
+/// `loom` model of the token latch with a batch (rmp #400): a thread that
+/// creates two names together and one that creates one of them alone get
+/// the same identifier for it, and each name's entries are made once.
+#[cfg(loom)]
+#[test]
+fn loom_a_batch_and_a_single_creator_of_one_token_get_one_identifier() {
+    use super::{TokenKind, Tokens};
+    use crate::sync::Arc;
+    use crate::sync::atomic::{AtomicU64, Ordering};
+    loom::model(|| {
+        let tokens = Arc::new(Tokens::default());
+        let next = Arc::new(AtomicU64::new(7));
+        let (t, n) = (tokens.clone(), next.clone());
+        let batch = loom::thread::spawn(move || {
+            let names = ["A", "L", "A"].map(|s| (TokenKind::Label, s.to_owned()));
+            t.create_missing(&names, |missing| {
+                Ok(missing
+                    .iter()
+                    .map(|_| n.fetch_add(1, Ordering::SeqCst))
+                    .collect())
+            })
+            .unwrap();
+            t.get(TokenKind::Label, "L")
+        });
+        let alone = tokens
+            .get_or_create(TokenKind::Label, "L", || {
+                Ok(next.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        assert_eq!(batch.join().unwrap(), Some(alone));
+        assert_eq!(tokens.get(TokenKind::Label, "L"), Some(alone));
+        assert_ne!(tokens.get(TokenKind::Label, "A"), Some(alone));
+        assert_eq!(next.load(Ordering::SeqCst), 9);
     });
 }
 

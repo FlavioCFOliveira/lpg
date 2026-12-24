@@ -26,18 +26,23 @@
 //! other schema objects (R-TURSO @ `be5bab8` `cli/app.rs:1847-1874`, MIT,
 //! studied only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
-use super::invalid_input;
+use super::files::{ITEM, RecordMemory};
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
-use crate::catalog::{Kind, TokenKind};
+use super::{SkippedDefinition, invalid_input, type_specs};
+use crate::api::{ConstraintKind, IndexKind};
+use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::index::{SchemaDef, schema_key};
+use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
+use crate::query::graph_type::{GraphType, PropType};
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
+use crate::storage::memory::Reservation;
+use crate::storage::pool::Pool;
 use crate::sync::Arc;
 
 /// The magic number of a dump.
@@ -55,6 +60,47 @@ const TRAILER: u8 = 0xFF;
 
 /// The payload size at which a node or edge block is closed.
 const BLOCK_TARGET: usize = 64 << 10;
+
+/// Memory of a token of the catalog block besides its name: its entries in
+/// the token list, in the maps by identifier and by name, and in the list
+/// of the names to create.
+const TOKEN_MEMORY: u64 = 256;
+
+/// Memory of a catalog object besides its name and definition: its entry
+/// in the object list, in the maps of [`Dump::check_catalog`] and in those
+/// of the import.
+const OBJECT_MEMORY: u64 = 512;
+
+/// Memory of an index or constraint definition besides its property keys:
+/// its entries in the definition list and in the maps by identifier.
+const DEFINITION_MEMORY: u64 = 256;
+
+/// The least bytes a definition takes in its block: its identifiers, its
+/// length and the fields every definition has ([`SchemaDef::encode`]).
+const DEFINITION_BYTES: usize = 47;
+
+/// Memory of a graph type while it is checked ([`is_graph_type`]), for each
+/// byte of its definition: a property without a name takes 2 bytes there
+/// and an entry of a vector that doubles as it grows here.
+const GRAPH_TYPE_MEMORY: u64 = 96;
+
+/// Memory of an authorisation request besides its path.
+const REQUEST_MEMORY: u64 = 320;
+
+/// Copies of a record's bytes that exist at once besides its block, at
+/// most: its decoded strings, and the record encoded again in a buffer that
+/// doubles as it grows.
+const RECORD_COPIES: u64 = 4;
+
+/// Memory of a label or property of a record besides its name and value:
+/// its entries in the vectors and sets it passes through.
+const TOKEN_USE: u64 = 512;
+
+/// The longest record whose memory stays below
+/// [`super::files::RECORD_FREE`] whatever it holds: each byte can name a
+/// label with a name of 1 014 bytes, or be an item. A longer one is walked
+/// first ([`Dump::record_memory`]).
+const SMALL_RECORD: usize = 512;
 
 /// What a dump covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,15 +178,47 @@ impl DumpCatalog {
         b
     }
 
+    /// The memory a catalog block takes, read without building it: decoded,
+    /// with the maps built from it. `None` if it is malformed.
+    fn memory(b: &[u8]) -> Option<u64> {
+        let mut r = Cursor { b, at: 0 };
+        let mut m = 0;
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.byte()?;
+            // The name in the token list and among the names to create.
+            m += TOKEN_MEMORY + 2 * r.bytes()?.len() as u64;
+        }
+        // Graph types are checked one at a time.
+        let mut checked = 0;
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.varint()?;
+            r.byte()?;
+            m += OBJECT_MEMORY + r.bytes()?.len() as u64;
+            r.varint()?;
+            let definition = r.bytes()?.len() as u64;
+            m += definition;
+            checked = checked.max(GRAPH_TYPE_MEMORY * definition);
+        }
+        Some(m + checked)
+    }
+
+    /// Decodes a block that [`DumpCatalog::memory`] accepted, so that its
+    /// counts are those of its entries.
     fn decode(b: &[u8]) -> Option<DumpCatalog> {
         let mut r = Cursor { b, at: 0 };
         let mut c = DumpCatalog::default();
-        for _ in 0..r.varint()? {
+        let n = r.varint()?;
+        c.tokens.reserve_exact(usize::try_from(n).ok()?);
+        for _ in 0..n {
             let id = r.varint()?;
             let kind = token_kind_of(r.byte()?)?;
             c.tokens.push((id, kind, r.string()?));
         }
-        for _ in 0..r.varint()? {
+        let n = r.varint()?;
+        c.objects.reserve_exact(usize::try_from(n).ok()?);
+        for _ in 0..n {
             c.objects.push(DumpObject {
                 id: r.varint()?,
                 parent: r.varint()?,
@@ -169,14 +247,18 @@ impl<'a> Cursor<'a> {
 
     fn varint(&mut self) -> Option<u64> {
         let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
+        for shift in (0..63).step_by(7) {
             let b = self.byte()?;
             v |= u64::from(b & 0x7F) << shift;
             if b < 0x80 {
                 return Some(v);
             }
         }
-        None
+        // The tenth byte holds the highest bit alone: any other bit would be
+        // lost, and the identifier would be that of another element (rmp
+        // #459).
+        let b = self.byte()?;
+        (b <= 1).then(|| v | u64::from(b) << 63)
     }
 
     fn bytes(&mut self) -> Option<&'a [u8]> {
@@ -349,7 +431,19 @@ pub(crate) struct Block {
     /// Its ordinal in the dump, from 1.
     pub(crate) ordinal: u64,
     /// The payload's charge to the memory cap, released with the block.
-    _charge: Option<crate::storage::memory::Reservation>,
+    _charge: Option<Reservation>,
+}
+
+/// Node or edge blocks of one graph that follow each other in the file.
+/// An export writes one run of each kind for each graph.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    kind: u8,
+    graph: u64,
+    /// The offset and the ordinal of the first block.
+    at: u64,
+    ordinal: u64,
+    blocks: u64,
 }
 
 /// A dump being read: its scope, catalog and definitions, read and
@@ -360,14 +454,23 @@ pub(crate) struct Dump<'f> {
     pub(crate) scope: Scope,
     pub(crate) catalog: DumpCatalog,
     pub(crate) definitions: Vec<SchemaDef>,
-    /// The token names, by the dump's identifiers.
-    names: HashMap<u64, (TokenKind, String)>,
+    /// The ordinal of their block.
+    definitions_at: u64,
+    /// The places of the tokens in the catalog, by the dump's identifiers.
+    tokens: HashMap<u64, usize>,
+    /// Where the node and edge blocks are, sorted by kind, graph and offset:
+    /// a graph is read without the blocks of the others (rmp #391).
+    runs: Vec<Run>,
+    /// Fails once the work that reads the dump is stopped; asked before each
+    /// block.
+    check: &'f dyn Fn() -> Result<(), Error>,
     /// The file name, for the report.
     name: Arc<str>,
     /// The pool the payloads are charged to; `None` for the fuzz target.
-    pool: Option<&'f crate::storage::pool::Pool>,
-    /// The charge of the catalog and the token names kept.
-    _charge: Option<crate::storage::memory::Reservation>,
+    pool: Option<&'f Pool>,
+    /// The charge of the catalog, the definitions, the maps built from
+    /// them, and the runs.
+    _charge: Vec<Reservation>,
 }
 
 fn read_exact(file: &dyn StorageFile, buf: &mut [u8], at: u64) -> Result<(), Error> {
@@ -384,7 +487,7 @@ fn read_block(
     len: u64,
     at: &mut u64,
     ordinal: u64,
-    pool: Option<&crate::storage::pool::Pool>,
+    pool: Option<&Pool>,
 ) -> Result<Block, Error> {
     let mut head = [0u8; 5];
     if len.saturating_sub(*at) < 9 {
@@ -423,18 +526,23 @@ fn read_block(
 
 /// Reads and checks the whole dump in `file` (`name` for the report):
 /// header, every block's length and CRC-32C, the block order, the trailer
-/// and its counts, and that nothing follows it. Returns the dump with its
+/// and its counts, that nothing follows it, and that the catalog names each
+/// token once and fits the scope. Returns the dump with its
 /// catalog and definitions. Nothing is written before this succeeds, so a
-/// damaged dump adds nothing (rmp #57 acceptance).
+/// damaged dump adds nothing (rmp #57 acceptance). `check` runs before each
+/// block, here and when the dump's graphs are read, and ends the read when
+/// it fails.
 ///
 /// # Errors
 ///
 /// 22N05 for a damaged dump or one of another dump or crate format
-/// version; 50N00 for an I/O failure.
+/// version; 51N72 when the memory cap cannot hold a block, or what the
+/// catalog and the definitions are decoded into; 50N00 for an I/O failure.
 pub(crate) fn verify<'f>(
     file: &'f dyn StorageFile,
     name: &str,
-    pool: Option<&'f crate::storage::pool::Pool>,
+    pool: Option<&'f Pool>,
+    check: &'f dyn Fn() -> Result<(), Error>,
 ) -> Result<Dump<'f>, Error> {
     let len = file.len().map_err(super::files::io_error)?;
     if len < HEADER as u64 {
@@ -448,7 +556,10 @@ pub(crate) fn verify<'f>(
     }
     let version = u32::from_le_bytes(h[8..12].try_into().expect("4 bytes"));
     let format = u32::from_le_bytes(h[13..17].try_into().expect("4 bytes"));
-    if version != VERSION || format != FORMAT_VERSION {
+    // The records of format version 2 are readable: version 3 added a form
+    // of a duration and kept the two before it (rmp #451), and version 4
+    // changed no record (rmp #489).
+    if version != VERSION || !(2..=FORMAT_VERSION).contains(&format) {
         return Err(damaged("another dump or crate format version"));
     }
     let scope = match h[12] {
@@ -462,24 +573,42 @@ pub(crate) fn verify<'f>(
     let (mut nodes, mut edges) = (0u64, 0u64);
     let mut stage = 0u8; // the highest block kind read so far
     let mut catalog = None;
-    let mut catalog_charge = None;
-    let mut graphs: Vec<u64> = Vec::new();
+    // What stays while the dump is read, charged before it is decoded.
+    let mut charge: Vec<Reservation> = Vec::new();
+    let mut keep = |bytes: u64| -> Result<(), Error> {
+        if let Some(p) = pool {
+            charge.push(p.reserve(bytes)?);
+        }
+        Ok(())
+    };
+    let mut graphs: HashSet<u64> = HashSet::new();
     let mut definitions = None;
+    let mut definitions_at = 0;
+    let mut runs: Vec<Run> = Vec::new();
     loop {
+        check()?;
         ordinal += 1;
+        let start = at;
         let b = read_block(file, len, &mut at, ordinal, pool)?;
         match b.kind {
             CATALOG if stage == 0 => {
-                // The catalog and the name map built from it stay while
-                // the dump is read: charged at twice the payload.
-                catalog_charge = match pool {
-                    Some(p) => Some(p.reserve(2 * b.payload.len() as u64)?),
-                    None => None,
-                };
+                keep(DumpCatalog::memory(&b.payload).ok_or_else(|| damaged("catalog"))?)?;
                 let c: DumpCatalog =
                     DumpCatalog::decode(&b.payload).ok_or_else(|| damaged("catalog"))?;
+                // Of two tokens of one identifier or name, the elements would
+                // keep one (rmp #459).
+                let ids: HashSet<u64> = c.tokens.iter().map(|t| t.0).collect();
+                let names: HashSet<(TokenKind, &str)> =
+                    c.tokens.iter().map(|(_, k, n)| (*k, n.as_str())).collect();
+                if ids.len() != c.tokens.len() || names.len() != c.tokens.len() {
+                    return Err(damaged("a token defined twice"));
+                }
+                drop(names);
+                if scope == Scope::Graph && !c.objects.is_empty() {
+                    return Err(damaged("a catalog object in the dump of a graph"));
+                }
                 graphs = match scope {
-                    Scope::Graph => vec![0],
+                    Scope::Graph => HashSet::from([0]),
                     Scope::Database => c
                         .objects
                         .iter()
@@ -501,6 +630,25 @@ pub(crate) fn verify<'f>(
                     return Err(damaged("a block of a graph outside the dump's scope"));
                 }
                 let n = count_records(&mut c, b.kind).ok_or_else(|| damaged("block records"))?;
+                match runs.last_mut() {
+                    Some(r) if (r.kind, r.graph) == (b.kind, g) => r.blocks += 1,
+                    _ => {
+                        if runs.len() == runs.capacity() {
+                            // The charge of the shorter list stays, for the
+                            // copy into the longer one.
+                            let n = (2 * runs.len()).max(16);
+                            keep((n * size_of::<Run>()) as u64)?;
+                            runs.reserve_exact(n - runs.len());
+                        }
+                        runs.push(Run {
+                            kind: b.kind,
+                            graph: g,
+                            at: start,
+                            ordinal,
+                            blocks: 1,
+                        });
+                    }
+                }
                 if b.kind == NODES {
                     nodes += n;
                 } else {
@@ -508,6 +656,11 @@ pub(crate) fn verify<'f>(
                 }
             }
             DEFINITIONS if (CATALOG..=EDGES).contains(&stage) => {
+                // A property key takes 8 bytes there, at most 48 here: in
+                // its vector and in the set of the tokens to create.
+                let len = b.payload.len() as u64;
+                keep(DEFINITION_MEMORY * (len / DEFINITION_BYTES as u64) + 6 * len)?;
+                definitions_at = ordinal;
                 definitions =
                     Some(decode_definitions(&b.payload).ok_or_else(|| damaged("definitions"))?);
             }
@@ -530,11 +683,13 @@ pub(crate) fn verify<'f>(
         counts[usize::from(b.kind - 1)] += 1;
         stage = b.kind;
     }
+    runs.sort_unstable_by_key(|r| (r.kind, r.graph, r.at));
     let catalog = catalog.expect("checked by the order");
-    let names = catalog
+    let tokens = catalog
         .tokens
         .iter()
-        .map(|(id, k, n)| (*id, (*k, n.clone())))
+        .enumerate()
+        .map(|(i, t)| (t.0, i))
         .collect();
     Ok(Dump {
         file,
@@ -542,10 +697,13 @@ pub(crate) fn verify<'f>(
         scope,
         catalog,
         definitions: definitions.expect("checked by the order"),
-        names,
+        definitions_at,
+        tokens,
+        runs,
+        check,
         name: Arc::from(name),
         pool,
-        _charge: catalog_charge,
+        _charge: charge,
     })
 }
 
@@ -575,30 +733,302 @@ fn decode_definitions(b: &[u8]) -> Option<Vec<SchemaDef>> {
     c.done().then_some(out)
 }
 
+/// Why the definitions of a dump are refused.
+const UNFIT: &str = "an index or constraint that does not fit the catalog";
+
+/// Whether `b` is a graph type definition as the catalog holds it: it
+/// decodes, is written as [`GraphType::encode`] writes it, and keeps the
+/// rules of a graph type (`crate::query::graph_type`), which the binder
+/// applies to a type written in GQL.
+fn is_graph_type(b: &[u8]) -> bool {
+    let Some(g) = GraphType::decode(b) else {
+        return false;
+    };
+    let props_ok = |ps: &[(String, PropType)]| ps.is_sorted_by(|a, b| a.0 < b.0);
+    let mut labels = HashSet::new();
+    let mut types = HashSet::new();
+    g.encode() == b
+        && g.nodes
+            .iter()
+            .all(|n| !n.labels.is_empty() && labels.insert(&n.labels) && props_ok(&n.props))
+        && g.edges
+            .iter()
+            .all(|e| types.insert(&e.label) && props_ok(&e.props))
+}
+
+/// Whether the definitions `defs` fit the graphs of their dump, which
+/// `is_graph` tells, and its tokens, whose kinds `token` gives: each has an
+/// identifier of its own, lies on a graph of the dump and has the token and properties its kind takes, and
+/// a constraint and the index it owns name each other.
+fn definitions_fit(
+    is_graph: impl Fn(u64) -> bool,
+    token: impl Fn(u64) -> Option<TokenKind>,
+    defs: &[SchemaDef],
+) -> bool {
+    let by_id: HashMap<u64, &SchemaDef> = defs.iter().map(|d| (d.id, d)).collect();
+    let linked = |d: &SchemaDef| match by_id.get(&d.link) {
+        None => d.link == 0 && !d.kind.owns_index(),
+        Some(o) => {
+            let kinds_ok = if d.kind.is_index() {
+                d.kind == SchemaKind::Range && o.kind.owns_index()
+            } else {
+                d.kind.owns_index() && o.kind == SchemaKind::Range
+            };
+            kinds_ok
+                && o.link == d.id
+                && (d.graph, d.entity, d.token) == (o.graph, o.entity, o.token)
+                && d.props == o.props
+        }
+    };
+    by_id.len() == defs.len()
+        && defs.iter().all(|d| {
+            d.id != 0
+                && linked(d)
+                && is_graph(d.graph)
+                && crate::index::fits(d.kind, d.entity, d.token, &d.props, &token)
+        })
+}
+
+/// The definitions of a graph-scope dump ([`Dump::skipped_definitions`]).
+pub(crate) struct Skipped {
+    pub(crate) all: Vec<(Pos, SkippedDefinition)>,
+    _charge: Option<Reservation>,
+}
+
+/// An object of a checked catalog.
+pub(crate) struct Placed<'d> {
+    pub(crate) object: &'d DumpObject,
+    /// Its absolute path (TS-17 catalog paths).
+    pub(crate) path: String,
+    /// The objects above it.
+    depth: u64,
+}
+
+/// The objects of a checked catalog ([`Dump::check_catalog`]) with their
+/// paths, each after its parent and, for a graph, its graph type; the
+/// memory of the paths and of their copies in the authorisation requests
+/// stays charged.
+pub(crate) struct Placement<'d> {
+    pub(crate) objects: Vec<Placed<'d>>,
+    _charge: Option<Reservation>,
+}
+
+/// The depth of each object of `objects` and the bytes of its path, from
+/// its parent's; `None` if a chain of parents never reaches the root. The
+/// parents exist.
+fn places(objects: &HashMap<u64, &DumpObject>) -> Option<HashMap<u64, (u64, u64)>> {
+    let mut placed: HashMap<u64, (u64, u64)> = HashMap::with_capacity(objects.len());
+    let mut above = Vec::new();
+    for o in objects.values() {
+        // Up to the root or an object placed before, then down again.
+        let mut at = *o;
+        let (mut depth, mut len) = loop {
+            if let Some(p) = placed.get(&at.id) {
+                break *p;
+            }
+            above.push(at);
+            if above.len() > objects.len() {
+                return None;
+            }
+            if at.parent == ROOT {
+                break (0, 0);
+            }
+            at = objects[&at.parent];
+        };
+        while let Some(o) = above.pop() {
+            depth += 1;
+            len += 1 + o.name.len() as u64;
+            placed.insert(o.id, (depth, len));
+        }
+    }
+    Some(placed)
+}
+
 impl Dump<'_> {
-    /// Calls `f` with every node or edge block of `graph`, in order.
+    /// Checks the catalog and the definitions of a database-scope dump
+    /// before anything is created from them, or anything asked about them
+    /// (rmp #398): a CRC-32C says that a block is as it was written, not
+    /// that its content is a catalog. Returns its objects with their paths.
+    /// A chain of directories has paths whose length grows with the square
+    /// of its depth, so their memory is charged before they are built.
+    ///
+    /// # Errors
+    ///
+    /// 22N05; 51N72 when the memory cap cannot hold the paths.
+    pub(crate) fn check_catalog(&self) -> Result<Placement<'_>, Error> {
+        let c = &self.catalog;
+        let objects: HashMap<u64, &DumpObject> = c.objects.iter().map(|o| (o.id, o)).collect();
+        if objects.len() != c.objects.len() || objects.contains_key(&ROOT) {
+            return Err(damaged("an object identifier used twice"));
+        }
+        let kind = |id: u64| objects.get(&id).map(|o| o.kind);
+        let mut names: HashSet<(u64, &str)> = HashSet::with_capacity(objects.len());
+        for o in &c.objects {
+            if o.name.is_empty() || name_len(&o.name) > MAX_NAME {
+                return Err(damaged("an object name empty or too long"));
+            }
+            // As the catalog refuses them (TS-17; rmp #445).
+            if o.name.contains(['/', '\0']) {
+                return Err(damaged("an object name that holds a `/` or U+0000"));
+            }
+            let parent = kind(o.parent);
+            if (o.parent != ROOT && parent.is_none()) || !parent_allowed(o.kind, parent) {
+                return Err(damaged("an object in a parent that cannot hold it"));
+            }
+            if !names.insert((o.parent, &o.name)) {
+                return Err(damaged("two objects of one name in one parent"));
+            }
+            let fits = match o.kind {
+                Kind::GraphType => o.graph_type == 0 && is_graph_type(&o.definition),
+                Kind::Graph => {
+                    o.definition.is_empty()
+                        && (o.graph_type == 0 || kind(o.graph_type) == Some(Kind::GraphType))
+                }
+                Kind::Directory | Kind::Schema => o.graph_type == 0 && o.definition.is_empty(),
+            };
+            if !fits {
+                return Err(damaged("an object whose definition does not fit its kind"));
+            }
+        }
+        drop(names);
+        let token = |id: u64| self.tokens.get(&id).map(|i| c.tokens[*i].1);
+        let is_graph = |id: u64| kind(id) == Some(Kind::Graph);
+        if !definitions_fit(is_graph, token, &self.definitions) {
+            return Err(damaged(UNFIT));
+        }
+        let places = places(&objects).ok_or_else(|| damaged("a cycle of directories"))?;
+        let memory = objects.values().fold(0u64, |sum, o| {
+            // Its path here and in its requests: for a graph, its drop and
+            // creation, three data actions, and those of its indexes and
+            // constraints; for any other object, its creation.
+            let copies = if o.kind == Kind::Graph { 8 } else { 2 };
+            sum.saturating_add(copies * (REQUEST_MEMORY + places[&o.id].1))
+        });
+        let charge = self.pool.map(|p| p.reserve(memory)).transpose()?;
+        let mut placed: Vec<Placed<'_>> = c
+            .objects
+            .iter()
+            .map(|object| Placed {
+                object,
+                path: String::new(),
+                depth: places[&object.id].0,
+            })
+            .collect();
+        placed.sort_by_key(|p| (p.object.kind as u8, p.depth, p.object.id));
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(placed.len());
+        for i in 0..placed.len() {
+            let o = placed[i].object;
+            // Its parent, a directory or a schema, comes before it.
+            let above = at.get(&o.parent).map_or("", |p| &*placed[*p].path);
+            placed[i].path = [above, "/", &o.name].concat();
+            at.insert(o.id, i);
+        }
+        Ok(Placement {
+            objects: placed,
+            _charge: charge,
+        })
+    }
+
+    /// The definitions of a graph-scope dump, by name, each with its place:
+    /// the import creates none of them (rmp #460). A constraint stands for
+    /// the index it owns. The reservation is the memory of the names, which
+    /// each definition copies.
+    ///
+    /// # Errors
+    ///
+    /// 22N05 for a definition that does not fit the dump; 51N72 when the cap
+    /// cannot hold the names.
+    pub(crate) fn skipped_definitions(&self) -> Result<Skipped, Error> {
+        let token = |id: u64| self.tokens.get(&id).map(|i| &self.catalog.tokens[*i]);
+        if !definitions_fit(|g| g == 0, |id| token(id).map(|t| t.1), &self.definitions) {
+            return Err(damaged(UNFIT));
+        }
+        let name = |id: u64| token(id).map_or("", |t| &*t.2);
+        let own = |d: &&SchemaDef| d.kind.owns_index() || d.link == 0;
+        let memory = self
+            .definitions
+            .iter()
+            .filter(own)
+            .flat_map(|d| d.props.iter().chain([&d.token]))
+            .fold(0u64, |sum, id| {
+                sum + DEFINITION_MEMORY + name(*id).len() as u64
+            });
+        let charge = self.pool.map(|p| p.reserve(memory)).transpose()?;
+        let all = self.definitions.iter().zip(1..);
+        let all = all.filter(|(d, _)| own(d)).map(|(d, n)| {
+            let entity = match d.entity {
+                Entity::Node => crate::api::Entity::Node,
+                Entity::Edge => crate::api::Entity::Relationship,
+            };
+            // A lookup index has no token, and 0 is the identifier of one.
+            let label = match d.kind {
+                SchemaKind::Lookup => String::new(),
+                _ => name(d.token).to_owned(),
+            };
+            let properties: Vec<String> = d.props.iter().map(|p| name(*p).to_owned()).collect();
+            let kind = match d.kind {
+                SchemaKind::Lookup => Ok(IndexKind::Lookup),
+                SchemaKind::Range => Ok(IndexKind::Range),
+                SchemaKind::Point => Ok(IndexKind::Point),
+                SchemaKind::Unique => Err(ConstraintKind::Unique),
+                SchemaKind::Exists => Err(ConstraintKind::Exists),
+                SchemaKind::NodeKey => Err(ConstraintKind::NodeKey),
+                SchemaKind::Type(t) => Err(ConstraintKind::PropertyType(type_specs(t))),
+            };
+            let skipped = match kind {
+                Ok(kind) => SkippedDefinition::Index {
+                    kind,
+                    entity,
+                    label,
+                    properties,
+                },
+                Err(kind) => SkippedDefinition::Constraint {
+                    kind,
+                    entity,
+                    label,
+                    properties,
+                },
+            };
+            (Pos::Dump(self.definitions_at, n), skipped)
+        });
+        Ok(Skipped {
+            all: all.collect(),
+            _charge: charge,
+        })
+    }
+
+    /// Calls `f` with every node or edge block of `graph`, in order, and
+    /// reads no other block.
+    ///
+    /// # Errors
+    ///
+    /// That of the dump's check for a stop, asked before each block; 22N05
+    /// for a file that changed since [`verify`]; 51N72; 50N00; those of `f`.
     fn blocks(
         &self,
         kind: u8,
         graph: u64,
         f: &mut dyn FnMut(&Block) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut at = HEADER as u64;
-        let mut ordinal = 0;
-        while at < self.len {
-            ordinal += 1;
-            let b = read_block(self.file, self.len, &mut at, ordinal, self.pool)?;
-            if b.kind == TRAILER {
-                break;
-            }
-            if b.kind == kind {
+        let from = self
+            .runs
+            .partition_point(|r| (r.kind, r.graph) < (kind, graph));
+        let runs = self.runs[from..]
+            .iter()
+            .take_while(|r| (r.kind, r.graph) == (kind, graph));
+        for r in runs {
+            let mut at = r.at;
+            for i in 0..r.blocks {
+                (self.check)()?;
+                let b = read_block(self.file, self.len, &mut at, r.ordinal + i, self.pool)?;
                 let mut c = Cursor {
                     b: &b.payload,
                     at: 0,
                 };
-                if c.varint() == Some(graph) {
-                    f(&b)?;
+                if b.kind != kind || c.varint() != Some(graph) {
+                    return Err(damaged("a block changed since it was checked"));
                 }
+                f(&b)?;
             }
         }
         Ok(())
@@ -606,20 +1036,51 @@ impl Dump<'_> {
 
     /// The name of token `id` of `kind`; `None` if the catalog block has
     /// no such token.
-    fn token(&self, id: u64, kind: TokenKind) -> Option<&str> {
-        match self.names.get(&id) {
-            Some((k, n)) if *k == kind => Some(n),
+    pub(crate) fn token(&self, id: u64, kind: TokenKind) -> Option<&str> {
+        match self.tokens.get(&id).map(|i| &self.catalog.tokens[*i]) {
+            Some((_, k, n)) if *k == kind => Some(n),
             _ => None,
         }
     }
 
+    /// The memory that record `rec` takes besides its bytes in its block,
+    /// at most: an item of a list takes one byte or two there and a value
+    /// here. 0 for a record too short to pass the allowance; `None` for a
+    /// malformed one.
+    fn record_memory(&self, rec: &[u8]) -> Option<u64> {
+        if rec.len() <= SMALL_RECORD {
+            return Some(0);
+        }
+        let mut tokens = 0;
+        let items = crate::types::record::count_items(rec, |t| {
+            let name = self.tokens.get(&t).map(|i| &self.catalog.tokens[*i].2);
+            tokens += TOKEN_USE + name.map_or(0, |n| n.len() as u64);
+        })?;
+        Some(RECORD_COPIES * rec.len() as u64 + ITEM * items + tokens)
+    }
+
     /// Labels (or nothing for an edge) and properties of record `bytes`,
-    /// by name; `None` for a malformed record or an unknown token.
+    /// by name, their memory charged to `mem` before they are decoded;
+    /// `None` for a malformed record or an unknown token.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 when the memory cap cannot hold them.
     fn decode_record(
         &self,
         bytes: &[u8],
         labels_kind: TokenKind,
-    ) -> Option<super::model::Labelled> {
+        mem: &mut RecordMemory<'_>,
+    ) -> Result<Option<super::model::Labelled>, Error> {
+        let Some(need) = self.record_memory(bytes) else {
+            return Ok(None);
+        };
+        mem.need(need)?;
+        Ok(self.labelled(bytes, labels_kind))
+    }
+
+    /// [`Dump::decode_record`], charged.
+    fn labelled(&self, bytes: &[u8], labels_kind: TokenKind) -> Option<super::model::Labelled> {
         let (labels, props) = crate::types::record::decode(bytes)?;
         let labels = labels
             .iter()
@@ -658,6 +1119,7 @@ fn malformed(file: &Arc<str>, pos: Pos, id: Option<&str>) -> Invalid {
 impl Source for GraphSource<'_, '_> {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let d = self.dump;
+        let mut mem = RecordMemory::new(d.pool);
         d.blocks(NODES, self.graph, &mut |b| {
             let mut c = Cursor {
                 b: &b.payload,
@@ -675,7 +1137,7 @@ impl Source for GraphSource<'_, '_> {
                     return Err(damaged("a block changed since it was checked"));
                 };
                 let id = id.to_string();
-                let item = match d.decode_record(rec, TokenKind::Label) {
+                let item = match d.decode_record(rec, TokenKind::Label, &mut mem)? {
                     Some((labels, props)) => Ok(NodeIn {
                         file: d.name.clone(),
                         pos,
@@ -687,6 +1149,7 @@ impl Source for GraphSource<'_, '_> {
                     None => Err(malformed(&d.name, pos, Some(&id))),
                 };
                 give(f, item)?;
+                mem.end();
             }
             Ok(())
         })
@@ -694,6 +1157,7 @@ impl Source for GraphSource<'_, '_> {
 
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         let d = self.dump;
+        let mut mem = RecordMemory::new(d.pool);
         d.blocks(EDGES, self.graph, &mut |b| {
             let mut c = Cursor {
                 b: &b.payload,
@@ -710,7 +1174,7 @@ impl Source for GraphSource<'_, '_> {
                 };
                 let id = v[0].to_string();
                 let ty = d.token(v[3], TokenKind::EdgeType).map(str::to_owned);
-                let item = match (ty, d.decode_record(rec, TokenKind::EdgeType)) {
+                let item = match (ty, d.decode_record(rec, TokenKind::EdgeType, &mut mem)?) {
                     (Some(ty), Some((labels, props))) if labels.is_empty() => Ok(EdgeIn {
                         file: d.name.clone(),
                         pos,
@@ -723,6 +1187,7 @@ impl Source for GraphSource<'_, '_> {
                     _ => Err(malformed(&d.name, pos, Some(&id))),
                 };
                 give(f, item)?;
+                mem.end();
             }
             Ok(())
         })
@@ -735,7 +1200,7 @@ impl Source for GraphSource<'_, '_> {
 #[cfg(any(test, fuzzing))]
 pub(crate) fn read_all(data: &[u8]) -> Result<u64, Error> {
     let file = Memory(data.to_vec());
-    let d = verify(&file, "fuzz", None)?;
+    let d = verify(&file, "fuzz", None, &|| Ok(()))?;
     let mut graphs: Vec<u64> = d
         .catalog
         .objects

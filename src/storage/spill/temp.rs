@@ -38,7 +38,7 @@
 //!   `journald.conf(5)`; LGPL-2.1, studied, no code copied). A ramfs
 //!   reports no size and no free space, so it never has room. A tier
 //!   that reports `ENOSPC` or `EDQUOT` (a user quota, as on tmpfs mounted
-//!   `usrquota`) is full ([`is_full`]).
+//!   `usrquota`) is full ([`is_no_space`]).
 //! - **Memory cgroup.** tmpfs pages are charged to the memory cgroup of
 //!   the process that writes them ("A memory area is charged to the
 //!   cgroup which instantiated it"; `memory.stat` `shmem`: "cached
@@ -73,9 +73,12 @@ use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags};
 
 // `std` directly, not `crate::sync`: no model checker runs the tiers.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
 use super::TMP;
 use crate::storage::error::Result;
+#[cfg(doc)]
+use crate::storage::error::is_no_space;
 use crate::storage::{Storage, StorageFile};
 use crate::sync::Arc;
 
@@ -245,14 +248,6 @@ pub(crate) fn headroom(s: Space) -> u64 {
     s.free.saturating_sub(reserve(s.size))
 }
 
-/// Whether `e` reports a full location: `ENOSPC` or `EDQUOT` (a quota).
-pub(crate) fn is_full(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-    )
-}
-
 /// The space a RAM-backed tier of `size` bytes keeps free: 5 % of its
 /// size within [[`MIN_RESERVE`], [`MAX_RESERVE`]] (module documentation).
 pub(crate) fn reserve(size: u64) -> u64 {
@@ -315,6 +310,9 @@ struct Tier {
 pub(crate) struct Tiers {
     tiers: Vec<Tier>,
     probe: Arc<dyn Probe>,
+    /// Whether the open has ended ([`Tiers::retire`]). Held shared while a
+    /// name is created, opened or removed.
+    retired: RwLock<bool>,
 }
 
 impl std::fmt::Debug for Tiers {
@@ -339,6 +337,7 @@ impl Tiers {
                 budget: AtomicU64::new(0),
             }],
             probe: Arc::new(SysProbe),
+            retired: RwLock::new(false),
         })
     }
 
@@ -361,6 +360,7 @@ impl Tiers {
                 })
                 .collect(),
             probe,
+            retired: RwLock::new(false),
         })
     }
 
@@ -460,6 +460,7 @@ impl Tiers {
         Ok(Arc::new(Tiers {
             tiers,
             probe: plan.probe.clone(),
+            retired: RwLock::new(false),
         }))
     }
 
@@ -526,8 +527,45 @@ impl Tiers {
         self.tiers[i].budget.store(0, Ordering::Relaxed);
     }
 
+    fn retired(&self) -> RwLockReadGuard<'_, bool> {
+        self.retired.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The names in the locations, shared until the guard is dropped.
+    ///
+    /// # Errors
+    ///
+    /// `Other` once the open has ended.
+    fn names(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let r = self.retired();
+        if *r {
+            return Err(io::Error::other("the database is closed"));
+        }
+        Ok(r)
+    }
+
+    /// Ends the use of the locations by this open, while files of it still
+    /// exist: a stream held past `close` owns its spill files. Another open
+    /// of the database, in this process or another, gives the same names to
+    /// files of its own, so the files are removed now, before `LOCK` is
+    /// released, and their owners then create, open and remove nothing. The
+    /// space of a removed file is free once its owner drops its handle. A
+    /// removal that fails leaves a file the next open removes.
+    pub(crate) fn retire(&self) {
+        *self.retired.write().unwrap_or_else(PoisonError::into_inner) = true;
+        for t in &self.tiers {
+            for name in t.storage.list(&t.dir).unwrap_or_default() {
+                let _ = t.storage.remove(&t.dir.join(name));
+            }
+            if t.own {
+                let _ = std::fs::remove_dir(&t.dir);
+            }
+        }
+    }
+
     /// Creates the new file `path` in tier `i`.
     pub(crate) fn create(&self, i: usize, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        let _names = self.names()?;
         let t = &self.tiers[i];
         if !t.own {
             return t.storage.create(path);
@@ -540,11 +578,17 @@ impl Tiers {
 
     /// Opens the file `path` of tier `i` again.
     pub(crate) fn open(&self, i: usize, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        let _names = self.names()?;
         self.tiers[i].storage.open(path)
     }
 
-    /// Removes the file `path` of tier `i`.
+    /// Removes the file `path` of tier `i`; nothing once the open has
+    /// ended, which removed it.
     pub(crate) fn remove(&self, i: usize, path: &Path) -> io::Result<()> {
+        let retired = self.retired();
+        if *retired {
+            return Ok(());
+        }
         self.tiers[i].storage.remove(path)
     }
 }
@@ -552,7 +596,11 @@ impl Tiers {
 impl Drop for Tiers {
     /// Removes the private folders of this open, empty once every spill
     /// file is dropped; `rmdir` fails, harmlessly, on anything else.
+    /// [`Tiers::retire`] has done it if it ran.
     fn drop(&mut self) {
+        if *self.retired() {
+            return;
+        }
         for t in self.tiers.iter().filter(|t| t.own) {
             let _ = std::fs::remove_dir(&t.dir);
         }

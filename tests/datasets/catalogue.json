@@ -5,507 +5,507 @@
       "name": "contratos2012.zip",
       "dataset": "portal-base",
       "tier": "quick",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100825-c8aac646/contratos2012.zip",
-      "checksum": "sha1:0156f0248852b5fa69cad2cce89dbeed21f2e0b6",
-      "size": 15945221,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110033-f0bbcedd/contratos2012.zip",
+      "checksum": "sha1:0a4839e46cd5d53444cf0ed9af4b327f0de75b4f",
+      "size": 16006340,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2012.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-101005-137577d4/anuncios2012.json",
-      "checksum": "sha1:5159d845e1653c53605b4654f526e5fcb0d03414",
-      "size": 9096017,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110213-bfc317a6/anuncios2012.json",
+      "checksum": "sha1:02f71dcd0c917ac019d2b3a422018c4b4b494d15",
+      "size": 9096577,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2013.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-101003-6f6902b1/anuncios2013.json",
-      "checksum": "sha1:ff308bef784303b0f538ed531651c34a86d2beb0",
-      "size": 12100834,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110212-5492404c/anuncios2013.json",
+      "checksum": "sha1:dee4f41f35bbc5be0603dc0a8b7f81b342efb86f",
+      "size": 12101404,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2014.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-101002-b1107f30/anuncios2014.json",
-      "checksum": "sha1:ae828cb6051595ca547d6f8de313071b98dfff10",
-      "size": 13993346,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110210-f8854039/anuncios2014.json",
+      "checksum": "sha1:98e7bfe4c15febd0cd0c736a4111f2034b282844",
+      "size": 13992816,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2015.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100959-d0ebc63e/anuncios2015.json",
-      "checksum": "sha1:0c1cb6c25d459296ea11cbeeffb61c3eff1470d7",
-      "size": 13814549,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110207-07a231f1/anuncios2015.json",
+      "checksum": "sha1:14066a80187b6e48fc39ce41c8ff523b9757c36c",
+      "size": 13814543,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2016.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100957-e1c7d235/anuncios2016.json",
-      "checksum": "sha1:cbd801eabc8a18a1931a6f95a704b3edf33459d0",
-      "size": 16216470,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110205-13f254bd/anuncios2016.json",
+      "checksum": "sha1:23a0cffed3e9e21464f143883279fcfeac6fb04b",
+      "size": 16215318,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2017.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100954-527fd893/anuncios2017.json",
-      "checksum": "sha1:50ebfae401ea9d27aebd437b3eb7afe4ce36ab68",
-      "size": 19837037,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110202-05eb90a8/anuncios2017.json",
+      "checksum": "sha1:35b3929dbe9455834158abb2fbf966effc34d3fd",
+      "size": 19835500,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2018.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100951-d32b3c7b/anuncios2018.json",
-      "checksum": "sha1:eb996f09431cfe2f94e418e2f9ffc40a66e9d776",
-      "size": 24145928,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110159-c0728197/anuncios2018.json",
+      "checksum": "sha1:4dd14fbde299a61256297ab3ac265b22674d593d",
+      "size": 24143116,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2019.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100946-55f9e2a3/anuncios2019.json",
-      "checksum": "sha1:09c0bb9bbbd20962095a17189e0f872c50739986",
-      "size": 28969193,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110155-40cae5af/anuncios2019.json",
+      "checksum": "sha1:80f9a0463fd122c085a69e7afa02326e16fd04ed",
+      "size": 28965450,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2020.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100942-f55fb3e5/anuncios2020.json",
-      "checksum": "sha1:5986c958e37d33f0b6c8ed35ab1e7ad57d2be358",
-      "size": 31442517,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110150-be832e32/anuncios2020.json",
+      "checksum": "sha1:9cc6563d4cf3bceb1e41b930aa334925a7ec7b77",
+      "size": 31440114,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2021.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100936-6dd3988d/anuncios2021.json",
-      "checksum": "sha1:c9f6693b619a76a5fb3be1887a3c560c5f22cb93",
-      "size": 36113311,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110145-4bbd3042/anuncios2021.json",
+      "checksum": "sha1:9dc5cce9937577e2a43f06d6f38abc0ebdc53df6",
+      "size": 36106310,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2022.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100930-2e9511ac/anuncios2022.json",
-      "checksum": "sha1:af9cef9606969bc6bcda6dfbb5c23e0641a40faa",
-      "size": 68257477,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110139-26740bfa/anuncios2022.json",
+      "checksum": "sha1:976885e1ad7744c5ab2524e6ec54f9b132a472bb",
+      "size": 68248269,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2023.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100919-188c768f/anuncios2023.json",
-      "checksum": "sha1:cd381dec78df8000993f76938329fe777592f6c8",
-      "size": 95798029,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110127-a4ae1853/anuncios2023.json",
+      "checksum": "sha1:1f2a01ddc23ba3dd7f23fa3936e54c70fdebf18b",
+      "size": 95786185,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2024.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100902-9bad5c4a/anuncios2024.json",
-      "checksum": "sha1:c7d6495e9d931c5aa22332ed71e9130785e95f32",
-      "size": 70647502,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110111-e7d27589/anuncios2024.json",
+      "checksum": "sha1:07a01f530e6e2d874063d1f2cc33ab7ac140b87c",
+      "size": 70640372,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2025.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100850-1cb11e68/anuncios2025.json",
-      "checksum": "sha1:352183fff916c7c9b151e07186411ae601e9ee9d",
-      "size": 82453720,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110059-893cb6f1/anuncios2025.json",
+      "checksum": "sha1:cbd066a577bec59ac2dbe2eec6b8dea249e866bb",
+      "size": 82443140,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "anuncios2026.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261206-100836-4c4fb594/anuncios2026.json",
-      "checksum": "sha1:62b58f381dfa74dc496e226199a55d3e21941280",
-      "size": 67334668,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026/20261220-110045-8be68b6d/anuncios2026.json",
+      "checksum": "sha1:053070f3d15a3bb84e9ad2d8ea7cd5c42ab4b67c",
+      "size": 69622153,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-anuncios-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2013.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100822-7b4e335b/contratos2013.zip",
-      "checksum": "sha1:34562fab9db1085c9cd15aa0da65be4e67108d0e",
-      "size": 20196090,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110030-cc7913e0/contratos2013.zip",
+      "checksum": "sha1:b49d2cdd092954e7d579866e0b1691e2b2d6f21f",
+      "size": 20301704,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2014.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100819-632802e8/contratos2014.zip",
-      "checksum": "sha1:f8b5b318a89b36e23859ae2098e8539cd428745c",
-      "size": 24407092,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110027-78b8ed4d/contratos2014.zip",
+      "checksum": "sha1:7d187af9b6d3ef00b5b5965c7a0ac67ba417b98c",
+      "size": 24592604,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2015.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100815-6ea1aa91/contratos2015.zip",
-      "checksum": "sha1:223dce3e2b575c72b069475d7c4c043d0336c864",
-      "size": 27064445,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110023-e48a2ec0/contratos2015.zip",
+      "checksum": "sha1:f4ec746d4b28427f1372c362ac0fbb6f96b32f24",
+      "size": 27294369,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2016.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100810-efabc1c5/contratos2016.zip",
-      "checksum": "sha1:ca8c43e4dc1c399ce596e57aeedfbf3cb37eba40",
-      "size": 33929895,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110018-dcf7864d/contratos2016.zip",
+      "checksum": "sha1:ec20c23579edda169577c22632243067824eece2",
+      "size": 34150167,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2017.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100801-3285a02c/contratos2017.zip",
-      "checksum": "sha1:fc2cb40cc18f8bf0582d7d1c16f4c3183a8f9b0c",
-      "size": 37681816,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110012-3990b574/contratos2017.zip",
+      "checksum": "sha1:dd0253a85b87403406210ffa57b4cfba0d073ea1",
+      "size": 37880033,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2018.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100751-4e7b5529/contratos2018.zip",
-      "checksum": "sha1:c2ab37178e262232c035a8a6f2dd38b4ce3142fa",
-      "size": 36589244,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110006-7b0cca62/contratos2018.zip",
+      "checksum": "sha1:cc5f8b9e9a4dc5c4418ad9bf6e1f24b057aacd14",
+      "size": 36780099,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2019.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100742-638048e3/contratos2019.zip",
-      "checksum": "sha1:dd8d6133e4dfcd6f6c43615de373f5ebcc9c83bd",
-      "size": 36596586,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-110000-5193e251/contratos2019.zip",
+      "checksum": "sha1:65370e0706aeb8206580832ded90e12c1dfafdb7",
+      "size": 37057335,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2020.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100732-b95a6dd5/contratos2020.zip",
-      "checksum": "sha1:8eb9ff5cab36f0b7f91f77381eddf65447981bf8",
-      "size": 43712336,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105953-0a6f7d9f/contratos2020.zip",
+      "checksum": "sha1:44c553a44a52f7b889489cb3c6b27eb3d2fd481b",
+      "size": 44167237,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2021.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100723-a820ef77/contratos2021.zip",
-      "checksum": "sha1:a8dc7b2eb7dae9ac23db2048b45c9172f45a70e7",
-      "size": 50067280,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105946-599b3d7e/contratos2021.zip",
+      "checksum": "sha1:ec1a72242bf1ac9cc0d81fdc9d6d8aca22234ea7",
+      "size": 50995510,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2022.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100714-fbdae7c1/contratos2022.zip",
-      "checksum": "sha1:29484576572474d4d99bc0a77be83f65595194f0",
-      "size": 49340791,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105937-53061a58/contratos2022.zip",
+      "checksum": "sha1:cac4fb5f8be7dc81d620ebd692ca7ea9b49924e0",
+      "size": 50463025,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2023.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100706-48d42228/contratos2023.zip",
-      "checksum": "sha1:04a1dab89517a08eba7345f96658f51a08edafbd",
-      "size": 54986978,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105925-da6f9974/contratos2023.zip",
+      "checksum": "sha1:e652ec4bf8c11cdd746653a9e0da7b0f479907ca",
+      "size": 56385458,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2024.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100656-a66f563c/contratos2024.zip",
-      "checksum": "sha1:11f92b65de2f560813afe098547e4ddafa908398",
-      "size": 62849244,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105912-faddc3c9/contratos2024.zip",
+      "checksum": "sha1:f26d3a6b900a1e6b2785674e3884824facc2fd94",
+      "size": 63592465,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2025.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100646-28b909b7/contratos2025.zip",
-      "checksum": "sha1:0833f0502e451d65aa8362ba3fd5a7af6e195a2d",
-      "size": 77771009,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105858-79c835d9/contratos2025.zip",
+      "checksum": "sha1:e230a3d02a73803724701e737b2d9d4c5f488e9b",
+      "size": 77287957,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "contratos2026.zip",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261206-100633-954b5d3b/contratos2026.zip",
-      "checksum": "sha1:ba8a464f9cfd3500526c581e5f27a8bf4f967907",
-      "size": 74126687,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026/20261220-105841-c7ecaf29/contratos2026.zip",
+      "checksum": "sha1:2ab9ffd248d74b71d72310cec0597e72bc4ae543",
+      "size": 76490311,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-contratos-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "entidades.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-entidades/20261206-101023-69b6f846/entidades.json",
-      "checksum": "sha1:02069c66884613269269d4e4bf668a663cc05b48",
-      "size": 52080085,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-entidades/20261220-110231-c2d65026/entidades.json",
+      "checksum": "sha1:481399890f8a9a0995c546596a621e59cbd66cc5",
+      "size": 52289837,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-entidades",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2012.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101015-6788e33e/modcontrats2012.json",
-      "checksum": "sha1:ee683807c33bb3a0dc0af59dde819b78502ec95e",
-      "size": 231461,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110223-210807dc/modcontrats2012.json",
+      "checksum": "sha1:7a769ba28a31db6a835c42302aca27ffadd6ff87",
+      "size": 231985,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2013.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101015-d5edeff9/modcontrats2013.json",
-      "checksum": "sha1:e84ee9e436a42a919a5c71ba0a2a5fa348f4eb42",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110223-850f3789/modcontrats2013.json",
+      "checksum": "sha1:098997b76ad6d9cdb19d3b1e96368cb1f4a8b7ff",
       "size": 314160,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2014.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101015-248f3eda/modcontrats2014.json",
-      "checksum": "sha1:e77a9a3ce7991909ff1cfd82ba7a5621794df78d",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110223-0592cda4/modcontrats2014.json",
+      "checksum": "sha1:d360b20b16a98d48e6bff46565ddc15dd851fdf9",
       "size": 417805,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2015.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101014-e4e97284/modcontrats2015.json",
-      "checksum": "sha1:17ff368028a3ecd3ea021f820e545d7bac9704a9",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110222-cd798864/modcontrats2015.json",
+      "checksum": "sha1:2f08058185328738ceaa17a1a5c00dae0472e13e",
       "size": 469644,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2016.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101014-0677c1c7/modcontrats2016.json",
-      "checksum": "sha1:fe2e851a31ebc27e1d8cec826c4f5c2fbceaf677",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110222-bc3a5732/modcontrats2016.json",
+      "checksum": "sha1:8c5a47ee0829d4298f62e509db537f41011845d5",
       "size": 542506,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2017.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101014-b1b8f014/modcontrats2017.json",
-      "checksum": "sha1:e4675219e6e77aacf5b3f27e0075c3dfb6580530",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110222-b26302c5/modcontrats2017.json",
+      "checksum": "sha1:da9b90fc4c5c14c16877d4e91b63f5eeab57ce39",
       "size": 741877,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2018.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101013-870262ab/modcontrats2018.json",
-      "checksum": "sha1:a60fa63c473d77daf7c8e65bc724c571d9ec5107",
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110221-240965d0/modcontrats2018.json",
+      "checksum": "sha1:49e9a05784a400ecf8ba15979d8a9ec592d905fd",
       "size": 1137398,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2019.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101013-443dec81/modcontrats2019.json",
-      "checksum": "sha1:57de6d35b42a9daf0377caf75163cb9adb88c12e",
-      "size": 1558011,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110221-c4057dc7/modcontrats2019.json",
+      "checksum": "sha1:4d17fab4404a4cc2610882cf4f8689b711cca73d",
+      "size": 1558598,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2020.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101012-76ba96b4/modcontrats2020.json",
-      "checksum": "sha1:5fef575025e0e26b876695ae6ccc5098f57261ac",
-      "size": 3565650,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110221-bd2ed76f/modcontrats2020.json",
+      "checksum": "sha1:5794f7f62234bc8204ee6a791f8775189f1b5096",
+      "size": 3663645,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2021.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101012-fd00d8f4/modcontrats2021.json",
-      "checksum": "sha1:14dd8439ba600a1abfa12d29b7f7f6bac694b55f",
-      "size": 4230905,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110220-0efc54b8/modcontrats2021.json",
+      "checksum": "sha1:06bf35535c9ccf2354730a118abcf3f104bd8a03",
+      "size": 4236457,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2022.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101010-28b78866/modcontrats2022.json",
-      "checksum": "sha1:69ca9c5ddf7bc6bc218c24853fedb7b6986d941f",
-      "size": 4470118,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110218-66fdab2b/modcontrats2022.json",
+      "checksum": "sha1:981a2ef33bd4e920bcd89c4969656c2f3f96613e",
+      "size": 4477079,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2023.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101009-9a0d9542/modcontrats2023.json",
-      "checksum": "sha1:dec08859d185b0f1bd6ad8de64b17ce33b840898",
-      "size": 6068522,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110217-48313a3a/modcontrats2023.json",
+      "checksum": "sha1:961aa42b36af923a9d09f4b74d5b13a9e2888a75",
+      "size": 6184862,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2024.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101008-ce9b4d5d/modcontrats2024.json",
-      "checksum": "sha1:4d86237e3cc8d4d1219dad3bba903545902564e5",
-      "size": 6676237,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110216-cc83623d/modcontrats2024.json",
+      "checksum": "sha1:dbfaeec583610504c1fbfe1c01671475508fe85d",
+      "size": 6730015,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2025.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101007-e95e4712/modcontrats2025.json",
-      "checksum": "sha1:c186e3b3766f86079acc0676ce07fbb07105c5b8",
-      "size": 6503909,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110215-7c4df265/modcontrats2025.json",
+      "checksum": "sha1:71dc01457a604869081b27b0861232647e32475f",
+      "size": 6636291,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "modcontrats2026.json",
       "dataset": "portal-base",
       "tier": "full",
-      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261206-101006-b6707bd2/modcontrats2026.json",
-      "checksum": "sha1:43e74f7a4008c719ae564987cf2d002a474b0045",
-      "size": 2411228,
+      "url": "https://dados.gov.pt/s/resources/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026/20261220-110214-1efbd37d/modcontrats2026.json",
+      "checksum": "sha1:350617abfcfb9cc43a4ed641e27a5e5ddd685351",
+      "size": 2625855,
       "licence": "other-pd",
       "source": "https://dados.gov.pt/datasets/contratos-publicos-portal-base-impic-modificacoes-contratuais-de-2012-a-2026",
-      "verified": "2026-12-11: SHA-1 and size from the dados.gov.pt API"
+      "verified": "2026-12-23: SHA-1 and size from the dados.gov.pt API (files published 2026-12-20)"
     },
     {
       "name": "social_network-sf0.1-CsvComposite-LongDateFormatter.tar.zst",

@@ -103,13 +103,24 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             put_bytes(out, z.zoned().to_string().as_bytes());
             put_bytes(out, z.zone_name().unwrap_or("").as_bytes());
         }
-        Value::YearToMonth(m) => {
+        // A duration of months alone and one of seconds alone keep the
+        // digests they had before rmp #451.
+        Value::Duration(d)
+            if (d.days(), d.seconds(), d.nanos()) == (0, 0, 0) && d.months() != 0 =>
+        {
             out.push(11);
-            out.extend_from_slice(&m.to_le_bytes());
+            out.extend_from_slice(&d.months().to_le_bytes());
         }
-        Value::DayToSecond(d) => {
+        Value::Duration(d) if (d.months(), d.days()) == (0, 0) => {
             out.push(12);
             out.extend_from_slice(&d.seconds().to_le_bytes());
+            out.extend_from_slice(&d.nanos().to_le_bytes());
+        }
+        Value::Duration(d) => {
+            out.push(20);
+            for n in [d.months(), d.days(), d.seconds()] {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
             out.extend_from_slice(&d.nanos().to_le_bytes());
         }
         Value::String(s) => {

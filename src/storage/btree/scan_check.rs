@@ -63,13 +63,16 @@ impl<'a> ScanCheck<'a> {
         }
     }
 
-    /// Checks the next key the scan passes.
+    /// Checks the next key the scan passes, unless [`suspend`]ed.
     ///
     /// # Panics
     ///
     /// If `k` is outside the bounds, not above the previous key, or longer
     /// than any tree key.
     pub(crate) fn check(&mut self, k: &[u8]) {
+        if SUSPENDED.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return;
+        }
         assert!(
             self.bounds.contains(k),
             "scan check: {} passed the key {k:02x?} outside its bounds {:02x?}",
@@ -93,6 +96,26 @@ impl<'a> ScanCheck<'a> {
         );
         self.last[..k.len()].copy_from_slice(k);
         self.len = Some(k.len());
+    }
+}
+
+/// How many [`suspend`] guards live.
+static SUSPENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Suspends the checks of every scan of the process until it is dropped:
+/// for a test of files damaged under a valid checksum, whose scans break
+/// the contract as they do in a release build (rmp #469).
+pub(crate) struct Suspended(());
+
+/// Suspends the scan checks ([`Suspended`]).
+pub(crate) fn suspend() -> Suspended {
+    SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Suspended(())
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

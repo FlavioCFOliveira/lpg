@@ -4,7 +4,8 @@ use rand::rngs::ChaCha8Rng;
 use super::*;
 use crate::test_support::r#gen::values::{offset_zoned, point, random_value, zoned};
 use crate::test_support::lpg_test;
-use crate::types::{DayToSecond, Srid, ZonedTime};
+use crate::types::duration::tests::dur;
+use crate::types::{Srid, ZonedTime};
 use jiff::civil::{Date, DateTime, Time};
 
 /// Node 12 with label `A` and property `name`, edge 7 of type `R` from 12
@@ -179,16 +180,35 @@ fn ts21_zoned_datetime() {
 
 #[test]
 fn ts21_durations() {
+    row(&dur(-14, 0, 0, 0), "DURATION", "P-1Y-2M");
+    row(&dur(0, 0, 93_784, 500_000_000), "DURATION", "PT26H3M4.5S");
     row(
-        &Value::YearToMonth(-14),
-        "DURATION(YEAR TO MONTH)",
-        "-P1Y2M",
+        &dur(14, -1, 7_384, 500_000_000),
+        "DURATION",
+        "P1Y2M-1DT2H3M4.5S",
     );
-    row(
-        &Value::DayToSecond(DayToSecond::new(93_784, 500_000_000).unwrap()),
-        "DURATION(DAY TO SECOND)",
-        "P1DT2H3M4.5S",
-    );
+}
+
+/// rmp #451: the exports of format version 2 name the two halves of a
+/// duration. Their texts keep the values that version stored, a day being
+/// 86 400 seconds, and a text of the other half is refused.
+#[test]
+fn the_duration_types_of_an_old_export_are_read() {
+    let read = |t: &str, text: &str| parse(&TypeName::parse(t).unwrap(), text);
+    let (ym, ds) = ("DURATION(YEAR TO MONTH)", "DURATION(DAY TO SECOND)");
+    for (t, text, want) in [
+        (ym, "P1Y2M", Some(dur(14, 0, 0, 0))),
+        (ym, "-P1Y2M", Some(dur(-14, 0, 0, 0))),
+        (ym, "P0Y0M", Some(dur(0, 0, 0, 0))),
+        (ym, "P1M1D", None),
+        (ym, "PT1S", None),
+        (ds, "P1DT2H3M4.5S", Some(dur(0, 0, 93_784, 500_000_000))),
+        (ds, "-P1DT0H0M0.5S", Some(dur(0, 0, -86_401, 500_000_000))),
+        (ds, "P0DT0H0M0S", Some(dur(0, 0, 0, 0))),
+        (ds, "P1M", None),
+    ] {
+        assert_eq!(read(t, text), want, "{t} {text}");
+    }
 }
 
 #[test]
@@ -198,12 +218,15 @@ fn ts21_point() {
         "POINT",
         "{srid: 4979, x: 1.0, y: 2.0, z: 3.0}",
     );
-    row(
-        &point(Srid::Cartesian2D, &[f64::NAN, f64::NEG_INFINITY]),
-        "POINT",
-        "{srid: 7203, x: NaN, y: -Infinity}",
+    // A point stored before rmp #439 is written, and not read back.
+    let old = Point::stored(Srid::Cartesian2D, &[f64::NAN, f64::NEG_INFINITY]).unwrap();
+    assert_eq!(
+        lexical(&Value::Point(Box::new(old))),
+        "{srid: 7203, x: NaN, y: -Infinity}"
     );
     for bad in [
+        "{srid: 7203, x: NaN, y: -Infinity}",
+        "{srid: 4326, x: 0.0, y: 90.5}",
         "{srid: 4326, x: 1.0, y: 2.0, z: 3.0}",
         "{srid: 7203, x: 1.0, x: 2.0, y: 1.0}",
         "{srid: 1, x: 1.0, y: 2.0}",

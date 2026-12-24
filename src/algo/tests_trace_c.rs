@@ -89,6 +89,7 @@ async fn check_case(
     all: &serde_json::Value,
     graphs: &mut BTreeMap<String, TraceGraph>,
 ) -> Vec<String> {
+    super::oracle::case(&format!("trace_c {name}"));
     let mut failures = Vec::new();
     let gname = c["graph"].as_str().expect("graph").to_string();
     if !graphs.contains_key(&gname) {
@@ -244,7 +245,12 @@ fn blossom_steps_follow_networkx() {
         let n = b["n"].as_u64().unwrap() as usize;
         let edges = blossom_edges(b);
         let rec = Recording::start();
-        let mate = super::blossom::max_weight_matching(n, &edges, b["maxcard"].as_bool().unwrap());
+        let mate = super::blossom::max_weight_matching(
+            n,
+            &edges,
+            b["maxcard"].as_bool().unwrap(),
+            &|| true,
+        );
         let got = only(&rec.take(), BLOSSOM_KINDS);
         drop(rec);
         let want = strs(b, "want");
@@ -287,7 +293,8 @@ fn blossom_never_allocates_blossom_n() {
             }
         }
         let rec = Recording::start();
-        let _ = super::blossom::max_weight_matching(n, &edges, g.random_range(0..2u32) == 1);
+        let _ =
+            super::blossom::max_weight_matching(n, &edges, g.random_range(0..2u32) == 1, &|| true);
         for e in only(&rec.take(), &["blossom"]) {
             let id: usize = e.split(' ').nth(1).unwrap().parse().unwrap();
             assert!(id > n, "blossom {id} on {n} vertices: {edges:?}");
@@ -313,9 +320,15 @@ fn blossom_never_allocates_blossom_n() {
 fn count_spanning_trees_decides_exactly() {
     const P1: i64 = 2_305_843_009_213_693_951;
     const P2: i64 = 4_611_686_018_427_387_847;
-    assert_eq!(super::trees::exact_det(&[P1, -1, -1, P2 + 1], 2), None);
+    assert_eq!(
+        super::trees::exact_det(&[P1, -1, -1, P2 + 1], 2, &|| true),
+        None
+    );
     // det = P1 - 1 itself, with a bound below M: exact.
-    assert_eq!(super::trees::exact_det(&[P1 - 1, 0, 0, 1], 2), Some(P1 - 1));
+    assert_eq!(
+        super::trees::exact_det(&[P1 - 1, 0, 0, 1], 2, &|| true),
+        Some(P1 - 1)
+    );
     current(async {
         let all = reference();
         for name in [

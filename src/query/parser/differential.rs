@@ -109,8 +109,30 @@ fn lpg_labels(texts: &[String]) -> Vec<bool> {
     })
 }
 
+/// `text` with the qualifier `(DAY TO SECOND)` given to each `DURATION`
+/// that has neither a qualifier nor a string after it; `None` if there is
+/// none. The bare type is lpg's one exception to `GQL.g4` (TS-19, user
+/// decision of 2026-12-22, rmp #451).
+fn with_duration_qualifiers(text: &str) -> Option<String> {
+    const WORD: &str = "DURATION";
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (i, _) in text.to_ascii_uppercase().match_indices(WORD) {
+        let end = i + WORD.len();
+        let whole = !text[..i].ends_with(word) && !text[end..].starts_with(word);
+        if whole && !text[end..].trim_start().starts_with(['(', '\'', '"']) {
+            out.push_str(&text[from..end]);
+            out.push_str(" (DAY TO SECOND)");
+            from = end;
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
+}
+
 /// The texts on which lpg and `expected` differ, with the oracle's
-/// verdict.
+/// verdict, but for those that the oracle accepts with the qualifiers of
+/// [`with_duration_qualifiers`].
 fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool)> {
     let got = lpg_labels(texts);
     texts
@@ -119,7 +141,23 @@ fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool
         .zip(got)
         .filter(|((_, e), g)| **e != *g)
         .map(|((t, e), _)| (t.as_str(), *e))
+        .filter(|(t, oracle)| {
+            *oracle || !with_duration_qualifiers(t).is_some_and(|q| oracle_labels(&[q])[0])
+        })
         .collect()
+}
+
+#[test]
+fn a_bare_duration_type_is_given_its_qualifier() {
+    for (text, want) in [
+        ("a DURATION, b", Some("a DURATION (DAY TO SECOND), b")),
+        ("LIST<duration>", Some("LIST<duration (DAY TO SECOND)>")),
+        ("DURATION (YEAR TO MONTH)", None),
+        ("DURATION 'P1D'", None),
+        ("DURATION_BETWEEN(a, b)", None),
+    ] {
+        assert_eq!(with_duration_qualifiers(text).as_deref(), want, "{text}");
+    }
 }
 
 /// Reports `diffs` (at most 40 shown) and writes all of them to

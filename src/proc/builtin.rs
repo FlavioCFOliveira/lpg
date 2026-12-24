@@ -15,22 +15,32 @@
 //!   "Valores + CALL"): `point`, `point.distance`,
 //!   `point.nodesWithinDistance`, `point.edgesWithinDistance`. The two
 //!   searches use the ONLINE point index on the label or edge type and
-//!   property when one exists ([`Transaction::index_within`]), else scan
+//!   property when one exists ([`Transaction::within_chunk`]), else scan
 //!   the elements with the same filter, so both give the same rows
 //!   (FR-TYPE-005).
+//!
+//! Memory (rmp #415): what a built-in keeps for its rows grows with the
+//! database, so it is charged ([`ReadContext::reserve`]): the matches of a
+//! point search before they are held ([`Found`]), the rows of a listing one
+//! by one ([`keep`]). What the catalog returns at once, the children of one
+//! object or the definitions of one graph, is charged once it is read.
 //!
 //! No built-in creates a directory (FR-CAT-005) or takes a backup or
 //! restores one (FR-OPS-010).
 //!
 //! [TS-24]: ../../../docs/technical-spec/interfaces.md
 
+use std::collections::BTreeSet;
+
 use super::{Body, Parameter, ReadContext, Routine, Rows, Signature};
-use crate::auth::Action;
-use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, ROOT, TokenKind};
+use crate::auth::{Action, Object};
+use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State, decode_element};
-use crate::storage::graph::{Graph, element_key, element_of};
+use crate::query::exec::row_bytes;
+use crate::query::exec::write::inline_type_name;
+use crate::storage::graph::{Graph, element_of};
 use crate::tx::Transaction;
 use crate::tx::cursor::ScanMode;
 use crate::types::Value;
@@ -142,11 +152,42 @@ pub(crate) fn all() -> Vec<Routine> {
     ]
 }
 
+/// The execute action a built-in's call asks ([`super::RoutineRef::execute`]).
+/// None for the `show_*` procedures: in Neo4j they are the `SHOW` commands,
+/// not procedures, and the privileges on what they list govern them. None
+/// for `point` and `point.distance`: they are built-in functions there and
+/// read only their arguments.
+pub(crate) fn execute(b: Builtin) -> Option<Action> {
+    match b {
+        Builtin::NodesWithin | Builtin::EdgesWithin => Some(Action::ExecuteProcedure),
+        Builtin::ShowTransactions
+        | Builtin::ShowIndexes
+        | Builtin::ShowConstraints
+        | Builtin::ShowCatalog
+        | Builtin::Point
+        | Builtin::Distance => None,
+    }
+}
+
+/// Whether a built-in can return an element
+/// ([`super::RoutineRef::yields_elements`]). `show_transactions` can: its
+/// `metaData` holds the values an application gave as `tx_metadata`.
+pub(crate) fn yields_elements(b: Builtin) -> bool {
+    match b {
+        Builtin::NodesWithin | Builtin::EdgesWithin | Builtin::ShowTransactions => true,
+        Builtin::ShowIndexes
+        | Builtin::ShowConstraints
+        | Builtin::ShowCatalog
+        | Builtin::Point
+        | Builtin::Distance => false,
+    }
+}
+
 /// The actions a built-in's call performs (TS-23): `SHOW INDEX` and `SHOW
 /// CONSTRAINT` on every graph, `TRAVERSE` and `READ` of the working graph
-/// for the point searches. `show_transactions` asks per transaction of
-/// another principal when it runs (FR-OBS-003); `show_catalog` lists
-/// catalog objects, for which TS-23 names no action.
+/// for the point searches. `show_transactions` and `show_catalog` ask when
+/// they run, per transaction of another principal (FR-OBS-003) and per
+/// catalog object ([`catalog_rows`]), and leave out what is refused.
 pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
     match b {
         Builtin::ShowIndexes => vec![(Action::ShowIndex, true)],
@@ -154,7 +195,9 @@ pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
         Builtin::NodesWithin | Builtin::EdgesWithin => {
             vec![(Action::Traverse, false), (Action::Read, false)]
         }
-        _ => Vec::new(),
+        Builtin::ShowTransactions | Builtin::ShowCatalog | Builtin::Point | Builtin::Distance => {
+            Vec::new()
+        }
     }
 }
 
@@ -166,19 +209,42 @@ pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
 /// for one of the wrong type; storage errors.
 pub(crate) fn run(b: Builtin, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Rows, Error> {
     let rows = match b {
-        Builtin::ShowTransactions => match &cx.st.session.procs.host {
-            Some(h) => h.transactions(&cx.st.session.principal),
-            None => Vec::new(),
-        },
-        Builtin::ShowIndexes => schema_rows(cx.tx, true)?,
-        Builtin::ShowConstraints => schema_rows(cx.tx, false)?,
+        Builtin::ShowTransactions => transaction_rows(cx)?,
+        Builtin::ShowIndexes => schema_rows(cx, true)?,
+        Builtin::ShowConstraints => schema_rows(cx, false)?,
         Builtin::ShowCatalog => catalog_rows(cx)?,
         Builtin::Point => vec![vec![point(args)?]],
         Builtin::Distance => vec![vec![distance(&args[0], &args[1])?]],
-        Builtin::NodesWithin => within(cx, Entity::Node, args)?,
-        Builtin::EdgesWithin => within(cx, Entity::Edge, args)?,
+        Builtin::NodesWithin => return within(cx, Entity::Node, args),
+        Builtin::EdgesWithin => return within(cx, Entity::Edge, args),
     };
     Ok(Box::new(rows.into_iter().map(Ok)))
+}
+
+/// Adds `row` to the rows of a listing once it is charged, and counts it
+/// towards the status check.
+///
+/// # Errors
+///
+/// As [`ReadContext::reserve`] and [`ReadContext::check`].
+fn keep(cx: &mut ReadContext<'_>, out: &mut Vec<Vec<Value>>, row: Vec<Value>) -> Result<(), Error> {
+    cx.st.tick()?;
+    // `out` holds up to three times its rows' own bytes while it moves.
+    cx.reserve(row_bytes(&row) + 2 * size_of::<Vec<Value>>() as u64)?;
+    out.push(row);
+    Ok(())
+}
+
+/// The rows of `show_transactions`, one per active transaction or operation
+/// that the caller may see. The host returns them at once, and they are
+/// charged then.
+fn transaction_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
+    let rows = match &cx.st.session.procs.host {
+        Some(h) => h.transactions(&cx.st.session.principal, cx.tx.engine().status()),
+        None => Vec::new(),
+    };
+    cx.reserve(rows.iter().map(|r| row_bytes(r)).sum())?;
+    Ok(rows)
 }
 
 fn s(x: &str) -> Value {
@@ -197,19 +263,26 @@ fn token_name(tx: &Transaction, id: u64) -> String {
 }
 
 /// The rows of `show_indexes` (`indexes`) or `show_constraints`.
-fn schema_rows(tx: &mut Transaction, indexes: bool) -> Result<Vec<Vec<Value>>, Error> {
+fn schema_rows(cx: &mut ReadContext<'_>, indexes: bool) -> Result<Vec<Vec<Value>>, Error> {
     let mut out = Vec::new();
-    for g in tx.graph_ids()? {
-        let path = crate::auth::path_of(tx, g)?;
-        for d in tx.schema_defs(g)? {
+    let graphs = cx.tx.graph_ids()?;
+    cx.reserve(size_of_val(&graphs[..]) as u64)?;
+    for g in graphs {
+        cx.st.tick()?;
+        let path = crate::auth::path_of(cx.tx, g)?;
+        let defs = cx.tx.schema_defs(g)?;
+        let props: usize = defs.iter().map(|d| size_of_val(&d.props[..])).sum();
+        cx.reserve((size_of_val(&defs[..]) + props) as u64)?;
+        for d in defs {
             if d.kind.is_index() != indexes {
                 continue;
             }
-            out.push(if indexes {
-                index_row(tx, &d, &path)
+            let row = if indexes {
+                index_row(cx.tx, &d, &path)
             } else {
-                constraint_row(tx, &d, &path)
-            });
+                constraint_row(cx.tx, &d, &path)
+            };
+            keep(cx, &mut out, row)?;
         }
     }
     Ok(out)
@@ -292,15 +365,76 @@ fn constraint_row(tx: &Transaction, d: &SchemaDef, graph: &str) -> Vec<Value> {
     ]
 }
 
-/// The rows of `show_catalog`: every catalog object, by path.
+/// Whether the caller may see the catalog object at `path`, owned by
+/// `owner`, in the listing: the authoriser's answer to `TRAVERSE` on it.
+///
+/// # Errors
+///
+/// Those of the request other than a refusal, such as a stop.
+fn listed(cx: &ReadContext<'_>, path: &str, owner: &str) -> Result<bool, Error> {
+    let Some(h) = &cx.st.session.procs.host else {
+        return Ok(true);
+    };
+    let request = (
+        Action::Traverse,
+        Object::Catalog(path.to_string()),
+        owner.to_string(),
+    );
+    match h.authorise(
+        &cx.st.session.principal,
+        &[request],
+        cx.tx.engine().status(),
+    ) {
+        Ok(()) => Ok(true),
+        Err(e) if e.status() == codes::C42NFF => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The bytes that [`catalog_rows`] holds for child `o` of the object at
+/// `path` besides its row: the object, its name if it is left out, and its
+/// path if its children are to be read.
+fn object_bytes(o: &crate::catalog::Object, path: &str) -> u64 {
+    let definition = match &o.definition {
+        Definition::GraphType(d) => d.len(),
+        Definition::None | Definition::Graph(_) => 0,
+    };
+    let own = size_of_val(o) + o.name.len() + o.owner.len() + definition;
+    (own + path.len() + 2 * o.name.len() + 4 * size_of::<String>()) as u64
+}
+
+/// The rows of `show_catalog`: the catalog objects the caller may see
+/// ([`listed`]), by path (rmp #428), as Neo4j filters `SHOW DATABASES` by
+/// the `ACCESS` privilege (Operations Manual, "Listing databases", read
+/// 2026-12-22). Each object is asked about on its own: one in a schema
+/// that is refused is listed if it is allowed, as a statement on it runs.
+/// The type of a graph with an inline type is named after its graph, so it
+/// is left out with it.
 fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
     let (home_schema, home_graph) = (cx.st.session.home_schema, cx.st.session.home_graph);
     let mut out = Vec::new();
     let mut stack = vec![(ROOT, String::new())];
     while let Some((parent, path)) = stack.pop() {
-        for o in cx.tx.children(parent)? {
+        let children = cx.tx.children(parent)?;
+        cx.reserve(children.iter().map(|o| object_bytes(o, &path)).sum())?;
+        let mut hidden = BTreeSet::new();
+        for o in &children {
+            if !listed(cx, &format!("{path}/{}", o.name), &o.owner)? {
+                hidden.insert(o.name.clone());
+                if o.kind == Kind::Graph {
+                    hidden.insert(inline_type_name(&o.name));
+                }
+            }
+        }
+        for o in children {
             let p = format!("{path}/{}", o.name);
-            out.push(vec![
+            if matches!(o.kind, Kind::Directory | Kind::Schema) {
+                stack.push((o.id, p.clone()));
+            }
+            if hidden.contains(&o.name) {
+                continue;
+            }
+            let row = vec![
                 s(&p),
                 s(match o.kind {
                     Kind::Directory => "directory",
@@ -310,10 +444,8 @@ fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
                 }),
                 Value::Bool(o.id == DEFAULT_SCHEMA_ID || o.id == DEFAULT_GRAPH_ID),
                 Value::Bool(o.id == home_schema || o.id == home_graph),
-            ]);
-            if matches!(o.kind, Kind::Directory | Kind::Schema) {
-                stack.push((o.id, p));
-            }
+            ];
+            keep(cx, &mut out, row)?;
         }
     }
     out.sort_by(|a, b| match (&a[0], &b[0]) {
@@ -373,7 +505,7 @@ fn point(args: &[Value]) -> Result<Value, Error> {
     c.extend(z);
     Point::new(srid, &c)
         .map(|p| Value::Point(Box::new(p)))
-        .ok_or_else(|| invalid("coordinates that do not fit the SRID"))
+        .ok_or_else(|| invalid("a coordinate that is not finite, or a latitude outside -90 to 90"))
 }
 
 fn point_arg(v: &Value) -> Result<Option<&Point>, Error> {
@@ -406,17 +538,63 @@ fn string_arg(v: &Value) -> Result<Option<&str>, Error> {
     }
 }
 
-/// `point.nodesWithinDistance` and `point.edgesWithinDistance`.
-fn within(
-    cx: &mut ReadContext<'_>,
+/// The matches of a point search, 16 bytes each, in vectors that never
+/// grow, each charged before it is allocated: nothing is moved, so nothing
+/// is held twice.
+#[derive(Default)]
+struct Found(Vec<Vec<(u64, f64)>>);
+
+impl Found {
+    /// The matches of the first vector, 4 KiB; each next one holds twice as
+    /// many, up to [`Found::MOST`].
+    const FIRST: usize = 256;
+    /// The matches of the largest vectors, 128 KiB.
+    const MOST: usize = 8192;
+
+    /// A vector with room for a match: the last one, or a new one.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReadContext::reserve`].
+    fn room(&mut self, cx: &mut ReadContext<'_>) -> Result<&mut Vec<(u64, f64)>, Error> {
+        let next = match self.0.last() {
+            None => Some(Found::FIRST),
+            Some(l) if l.len() >= l.capacity() => Some((2 * l.capacity()).min(Found::MOST)),
+            Some(_) => None,
+        };
+        if let Some(n) = next {
+            // The outer vector holds 24 bytes per vector, three times that
+            // while it moves.
+            cx.reserve((n * size_of::<(u64, f64)>() + 3 * size_of::<Vec<(u64, f64)>>()) as u64)?;
+            self.0.push(Vec::with_capacity(n));
+        }
+        Ok(self.0.last_mut().expect("a vector was there or added"))
+    }
+}
+
+/// What a point search looks for.
+struct Search {
+    g: Graph,
     entity: Entity,
-    args: &[Value],
-) -> Result<Vec<Vec<Value>>, Error> {
+    token: u64,
+    prop: u64,
+    center: Point,
+    radius: f64,
+}
+
+/// The index keys a search reads between two status checks.
+const KEYS: usize = 256;
+
+/// `point.nodesWithinDistance` and `point.edgesWithinDistance`. The matches
+/// are kept, charged, until their rows are read: the rows cannot be found
+/// as they are read, since a routine has the transaction only while it is
+/// called.
+fn within(cx: &mut ReadContext<'_>, entity: Entity, args: &[Value]) -> Result<Rows, Error> {
+    let none = || -> Result<Rows, Error> { Ok(Box::new(std::iter::empty())) };
     let (token, prop) = (string_arg(&args[0])?, string_arg(&args[1])?);
     let (Some(center), Some(radius)) = (point_arg(&args[2])?, float(&args[3])?) else {
-        return Ok(Vec::new());
+        return none();
     };
-    let center = *center;
     let kind = match entity {
         Entity::Node => TokenKind::Label,
         Entity::Edge => TokenKind::EdgeType,
@@ -426,47 +604,56 @@ fn within(
         token.and_then(|t| engine.token_id(kind, t)),
         prop.and_then(|p| engine.token_id(TokenKind::PropertyKey, p)),
     ) else {
-        return Ok(Vec::new());
+        return none();
     };
-    let g = cx.st.graphs[cx.graph];
-    let wrap = |id: u64| match entity {
-        Entity::Node => Value::Node(id),
-        Entity::Edge => Value::Edge(id),
+    let search = Search {
+        g: cx.st.graphs[cx.graph],
+        entity,
+        token,
+        prop,
+        center: *center,
+        radius,
     };
-    let index = cx.tx.schema_defs(g.id)?.into_iter().find(|d| {
+    let index = cx.tx.schema_defs(search.g.id)?.into_iter().find(|d| {
         d.kind == SchemaKind::Point
             && d.state == State::Online
             && d.entity == entity
             && d.token == token
             && d.props == [prop]
     });
-    let mut out = Vec::new();
+    let mut found = Found::default();
     match index {
         Some(d) => {
             // The index filters by the exact distance of the record the
-            // snapshot sees; the record is read again for the distance.
-            let tree = tree_of(&g, entity);
-            for id in cx.tx.index_within(&g, d.id, &center, radius)? {
-                let Some(v) = cx.tx.get(tree, &element_key(id))? else {
-                    continue;
-                };
-                if let Some(p) = point_of(entity, &v, token, prop)?
-                    && let Some(dist) = spatial::distance(&center, &p)
-                {
-                    out.push(vec![wrap(id), Value::Float(dist)]);
+            // snapshot sees.
+            let mut scan = cx.tx.within_scan(&search.g, d.id, &search.center, radius)?;
+            loop {
+                cx.check()?;
+                let out = found.room(cx)?;
+                let limit = (out.capacity() - out.len()).min(KEYS);
+                if !cx.tx.within_chunk(&search.g, &mut scan, limit, out)? {
+                    break;
                 }
             }
         }
         None => {
-            within_scan(cx.tx, &g, entity, token, prop, |id, p| {
-                if let Some(dist) = spatial::distance(&center, p).filter(|d| *d <= radius) {
-                    out.push(vec![wrap(id), Value::Float(dist)]);
-                }
-            })?;
+            let mut from = Some(Vec::new());
+            while let Some(lo) = from {
+                let out = found.room(cx)?;
+                from = search_scan(cx, &search, &lo, out)?;
+            }
         }
     }
-    cx.st.scan_rows += out.len() as u64;
-    Ok(out)
+    cx.st.scan_rows += found.0.iter().map(|v| v.len() as u64).sum::<u64>();
+    Ok(Box::new(found.0.into_iter().flatten().map(
+        move |(id, distance)| {
+            let element = match entity {
+                Entity::Node => Value::Node(id),
+                Entity::Edge => Value::Edge(id),
+            };
+            Ok(vec![element, Value::Float(distance)])
+        },
+    )))
 }
 
 fn tree_of(g: &Graph, entity: Entity) -> crate::storage::btree::Tree {
@@ -490,26 +677,33 @@ fn point_of(entity: Entity, v: &[u8], token: u64, prop: u64) -> Result<Option<Po
     })
 }
 
-/// Calls `f` with each element of `entity` in `g` with token `token`
-/// whose property `prop` is a point, and that point: a bulk cursor over
-/// every element, which holds one leaf, filtered as it reads (TS-14
-/// Cursors). Nothing is collected: until rmp #88 every such element was
-/// gathered in a `Vec` first, uncharged heap that grew with the graph.
-fn within_scan(
-    tx: &mut Transaction,
-    g: &Graph,
-    entity: Entity,
-    token: u64,
-    prop: u64,
-    mut f: impl FnMut(u64, &Point),
-) -> Result<(), Error> {
-    let mut c = tx.cursor(tree_of(g, entity), b"", None, ScanMode::Bulk)?;
+/// Reads the elements of `s` from key `lo` on with a bulk cursor, which
+/// holds one leaf (TS-14 Cursors), and adds those that match to `out`, with
+/// their distances, until its capacity is used. Returns the key to go on
+/// from, `None` after the last element: the cursor borrows the transaction,
+/// which charges the next vector.
+fn search_scan(
+    cx: &mut ReadContext<'_>,
+    s: &Search,
+    lo: &[u8],
+    out: &mut Vec<(u64, f64)>,
+) -> Result<Option<Vec<u8>>, Error> {
+    let mut c = cx
+        .tx
+        .cursor(tree_of(&s.g, s.entity), lo, None, ScanMode::Bulk)?;
     while let Some((k, v)) = c.next()? {
+        cx.st.tick()?;
+        cx.st.walked(v.len() as u64)?;
         let id =
             element_of(k).ok_or_else(|| crate::query::expr::internal("a malformed element key"))?;
-        if let Some(p) = point_of(entity, v, token, prop)? {
-            f(id, &p);
+        if let Some(p) = point_of(s.entity, v, s.token, s.prop)?
+            && let Some(d) = spatial::distance(&s.center, &p).filter(|d| *d <= s.radius)
+        {
+            out.push((id, d));
+            if out.len() >= out.capacity() {
+                return Ok(Some([k, &[0]].concat()));
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }

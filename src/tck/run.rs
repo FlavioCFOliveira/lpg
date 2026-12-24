@@ -4,7 +4,7 @@
 //! [`OWNER`], which every request may act as (an authoriser that allows
 //! everything: authorisation is not what the scenarios test).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,13 +12,15 @@ use super::scan::{Scenario, Step};
 use super::value::{self, Element, Expected};
 use crate::api::{Counters, Summary};
 use crate::auth::{Action, Authoriser, BoxFuture, Object};
+use crate::catalog::Kind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
+use crate::storage::graph::{decode_edge, element_of};
 use crate::sync::Arc;
 use crate::test_support::{OWNER, no_flush};
 use crate::tx::Isolation;
-use crate::types::Value;
+use crate::types::{Value, lexical, record};
 use crate::{Database, Options, Parameters, Session};
 
 /// Statements profiled to completion, and the highest number of operators
@@ -80,24 +82,127 @@ pub(super) fn detail_codes(detail: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// The side-effect keys of the TCK and the counter each adds to. Catalog
-/// objects (graphs, schemas, directories, graph types) all count in
-/// `catalog_updates`; a removed property counts as a property set, as in
-/// Neo4j's `SummaryCounters`.
-fn add_effect(c: &mut Counters, key: &str, n: u64) -> Result<(), String> {
-    match key {
-        "+nodes" => c.nodes_created += n,
-        "-nodes" => c.nodes_deleted += n,
-        "+relationships" => c.edges_created += n,
-        "-relationships" => c.edges_deleted += n,
-        "+properties" | "-properties" => c.properties_set += n,
-        "+labels" => c.labels_added += n,
-        "-labels" => c.labels_removed += n,
-        "+graphs" | "-graphs" | "+schemas" | "-schemas" | "+directories" | "-directories"
-        | "+graphtypes" | "-graphtypes" => c.catalog_updates += n,
-        _ => return Err(format!("unknown side effect {key}")),
+/// The side-effect keys of the TCK.
+const EFFECTS: [&str; 16] = [
+    "+nodes",
+    "-nodes",
+    "+relationships",
+    "-relationships",
+    "+properties",
+    "-properties",
+    "+labels",
+    "-labels",
+    "+graphs",
+    "-graphs",
+    "+schemas",
+    "-schemas",
+    "+directories",
+    "-directories",
+    "+graphtypes",
+    "-graphtypes",
+];
+
+/// The quantities of a statement's side effects that are not zero.
+type Effects = BTreeMap<&'static str, usize>;
+
+/// What the openCypher TCK observes of a database: each metric is a set of
+/// records, and a side effect is a record that a statement adds or removes
+/// (`tck/README.adoc` "Observability of side effects" @ `677cbaf`). A
+/// property is an element, a key and a value, so a changed value is one
+/// removal and one addition; a label is a label of some node. The catalog
+/// objects of opengql/tck are read in the same way.
+///
+/// It does not depend on the statement's own counters, which had hidden a
+/// removed property (rmp #471).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Observed([BTreeSet<String>; 8]);
+
+impl Observed {
+    /// The latest committed state of every graph of `db`.
+    fn of(db: &Database) -> Result<Observed, String> {
+        let read = || -> Result<Observed, Error> {
+            let e = db.engine_handle();
+            let mut tx = e.begin(Isolation::Snapshot)?;
+            let mut o = Observed::default();
+            for g in tx.graph_ids()? {
+                let graph = tx.graph(g)?;
+                let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+                tx.scan_prefix(graph.nodes, b"", |k, v| {
+                    nodes.push((element_of(k), record::decode(v)));
+                    true
+                })?;
+                tx.scan_prefix(graph.edges, b"", |k, v| {
+                    edges.push((element_of(k), decode_edge(v)));
+                    true
+                })?;
+                let [node_ids, edge_ids, properties, labelled, ..] = &mut o.0;
+                let mut property = |el: &str, k: u64, v: &Value| {
+                    properties.insert(format!(
+                        "{el} {k} {}",
+                        lexical::annotated(v, &lexical::NoContents)
+                    ));
+                };
+                for (id, r) in nodes {
+                    let id = format!("{g} node {:?}", id.expect("an element key"));
+                    let (labels, props) = r.expect("a node record");
+                    props.iter().for_each(|(k, v)| property(&id, *k, v));
+                    node_ids.insert(id);
+                    labelled.extend(labels.iter().map(u64::to_string));
+                }
+                for (id, r) in edges {
+                    let id = format!("{g} edge {:?}", id.expect("an element key"));
+                    let props = r.expect("an edge record").props;
+                    props.iter().for_each(|(k, v)| property(&id, *k, v));
+                    edge_ids.insert(id);
+                }
+            }
+            for (id, object) in e.core().catalog.objects().iter() {
+                // The type of `CREATE GRAPH g {…}` belongs to its graph (TS-17).
+                if object.name.starts_with("$graph type of ") {
+                    continue;
+                }
+                let i = match object.kind {
+                    Kind::Graph => 4,
+                    Kind::Schema => 5,
+                    Kind::Directory => 6,
+                    Kind::GraphType => 7,
+                };
+                o.0[i].insert(id.to_string());
+            }
+            Ok(o)
+        };
+        read().map_err(|e| format!("the state of the database: {e}"))
     }
-    Ok(())
+
+    /// The side effects that turn `self` into `after`.
+    fn effects(&self, after: &Observed) -> Effects {
+        let mut out = Effects::new();
+        for (i, (a, b)) in self.0.iter().zip(&after.0).enumerate() {
+            for (key, n) in [
+                (EFFECTS[2 * i], b.difference(a).count()),
+                (EFFECTS[2 * i + 1], a.difference(b).count()),
+            ] {
+                if n > 0 {
+                    out.insert(key, n);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether the summary `c` reports the effects `e`, as far as the two count
+/// the same: nodes, edges and catalog objects, and whether a property or a
+/// label changed at all.
+fn summary_agrees(c: Counters, e: &Effects) -> bool {
+    let of = |k: &str| e.get(k).copied().unwrap_or(0) as u64;
+    let catalog: u64 = EFFECTS[8..].iter().map(|k| of(k)).sum();
+    c.nodes_created == of("+nodes")
+        && c.nodes_deleted == of("-nodes")
+        && c.edges_created == of("+relationships")
+        && c.edges_deleted == of("-relationships")
+        && c.catalog_updates == catalog
+        && (!e.is_empty() || c == Counters::default())
 }
 
 /// A procedure of the step `there exists a procedure …`: its table, with
@@ -215,6 +320,8 @@ struct World<'a> {
     session: Option<Session>,
     params: Parameters,
     outcome: Option<Outcome>,
+    /// The side effects of the statement of `outcome`.
+    effects: Effects,
     procedures: Vec<(Signature, TableProcedure)>,
 }
 
@@ -277,6 +384,27 @@ impl World<'_> {
             rows,
             summary: st.summary().cloned().map(Box::new),
         })
+    }
+
+    /// Runs the statement under test, whose result and side effects the
+    /// next steps check. A statement that fails has no side effect (the
+    /// TCK's rule for negative tests).
+    async fn test(&mut self, gql: &str) -> Result<(), String> {
+        self.session().await?;
+        let state = |w: &Self| Observed::of(w.db.as_ref().expect("opened above"));
+        let before = state(self)?;
+        let outcome = self.execute(gql).await?;
+        self.effects = before.effects(&state(self)?);
+        match &outcome {
+            Outcome::Failed(e) if !self.effects.is_empty() => Err(format!(
+                "failed with {e}, but changed the database: {:?}",
+                self.effects
+            )),
+            _ => {
+                self.outcome = Some(outcome);
+                Ok(())
+            }
+        }
     }
 
     /// The labels and properties of the node or edge `v`, read from the
@@ -379,13 +507,49 @@ impl World<'_> {
         }
     }
 
-    fn check_effects(&self, expected: Counters) -> Result<(), String> {
+    fn check_effects(&self, expected: &Effects) -> Result<(), String> {
         let (_, _, summary) = self.rows()?;
+        if self.effects != *expected {
+            return Err(format!(
+                "side effects {:?}, expected {expected:?}",
+                self.effects
+            ));
+        }
         let got = summary.ok_or("no summary")?.counters;
-        if got == expected {
+        if summary_agrees(got, expected) {
             Ok(())
         } else {
-            Err(format!("side effects {got:?}, expected {expected:?}"))
+            Err(format!("the summary {got:?}, side effects {expected:?}"))
+        }
+    }
+
+    /// lpg's own step `the summary should be:`: every counter of the
+    /// summary that is not zero, by its name.
+    fn check_summary(&self, table: &[Vec<String>]) -> Result<(), String> {
+        let (_, _, summary) = self.rows()?;
+        let got = summary.ok_or("no summary")?.counters;
+        let mut want = Counters::default();
+        for r in table {
+            let [k, n] = r.as_slice() else {
+                return Err(format!("a summary row {r:?}"));
+            };
+            let field = match k.as_str() {
+                "nodes_created" => &mut want.nodes_created,
+                "nodes_deleted" => &mut want.nodes_deleted,
+                "edges_created" => &mut want.edges_created,
+                "edges_deleted" => &mut want.edges_deleted,
+                "properties_set" => &mut want.properties_set,
+                "labels_added" => &mut want.labels_added,
+                "labels_removed" => &mut want.labels_removed,
+                "catalog_updates" => &mut want.catalog_updates,
+                _ => return Err(format!("unknown counter {k}")),
+            };
+            *field = n.parse().map_err(|_| "a count")?;
+        }
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!("the summary {got:?}, expected {want:?}"))
         }
     }
 
@@ -404,7 +568,7 @@ impl World<'_> {
             }
             "executing query:" | "executing the program:" | "executing control query:" => {
                 let gql = doc()?.to_string();
-                self.outcome = Some(self.execute(&gql).await?);
+                self.test(&gql).await?;
             }
             "parameters are:" => {
                 for r in &step.table {
@@ -423,20 +587,59 @@ impl World<'_> {
                     return Err(format!("rows {rows:?}, expected none"));
                 }
             }
-            "no side effects" => self.check_effects(Counters::default())?,
+            "no side effects" => self.check_effects(&Effects::new())?,
             "the side effects should be:" => {
-                let mut c = Counters::default();
+                let mut want = Effects::new();
                 for r in &step.table {
                     let [k, n] = r.as_slice() else {
                         return Err(format!("a side-effect row {r:?}"));
                     };
-                    add_effect(&mut c, k, n.parse().map_err(|_| "a count")?)?;
+                    let key = EFFECTS
+                        .iter()
+                        .find(|e| *e == k)
+                        .ok_or_else(|| format!("unknown side effect {k}"))?;
+                    let n: usize = n.parse().map_err(|_| "a count")?;
+                    if n > 0 {
+                        want.insert(key, n);
+                    }
                 }
-                self.check_effects(c)?;
+                self.check_effects(&want)?;
             }
+            "the summary should be:" => self.check_summary(&step.table)?,
             _ => return self.other_step(step).await,
         }
         Ok(())
+    }
+
+    /// Runs the statement of `step` in a scenario that must do `want`
+    /// instead of what it expects: whether it did.
+    async fn instead(&mut self, step: &Step, want: Instead) -> Result<bool, String> {
+        let gql = step.doc.clone().unwrap_or_default();
+        if is_setup(&step.text) {
+            return match (self.execute(&gql).await?, want) {
+                (Outcome::Failed(e), Instead::SetupFails(code)) if e.code() == code => Ok(true),
+                (Outcome::Failed(e), _) => Err(format!("setup failed: {e}")),
+                (Outcome::Rows { .. }, _) => Ok(false),
+            };
+        }
+        self.test(&gql).await?;
+        match (self.outcome.as_ref().expect("just run"), want) {
+            (Outcome::Failed(e), Instead::Gate(code)) if is_gate(e, code) => Ok(true),
+            (Outcome::Failed(e), Instead::Fails(code)) if e.code() == code => Ok(true),
+            (Outcome::Failed(e), Instead::FailsCaused(code, cause))
+                if is_caused(e, code, cause) =>
+            {
+                Ok(true)
+            }
+            (Outcome::Failed(e), _) => Err(format!("failed with {e}")),
+            (Outcome::Rows { columns, .. }, Instead::Returns(cell)) => {
+                let table = [columns.clone(), vec![cell.to_string()]];
+                self.compare_table(&table, true)?;
+                self.check_effects(&Effects::new())?;
+                Ok(true)
+            }
+            (Outcome::Rows { .. }, _) => Ok(false),
+        }
     }
 
     async fn other_step(&mut self, step: &Step) -> Result<(), String> {
@@ -561,16 +764,37 @@ pub(super) enum Instead {
     /// A statement fails with the first GQLSTATUS and a cause with the
     /// second.
     FailsCaused(&'static str, &'static str),
-    /// Every statement succeeds.
-    Succeeds,
+    /// The set-up fails with this GQLSTATUS.
+    SetupFails(&'static str),
+    /// The statement under test gives one row with this one value, in the
+    /// notation of the TCK's tables.
+    Returns(&'static str),
+}
+
+/// Whether the step `text` runs a statement.
+fn is_statement(text: &str) -> bool {
+    is_setup(text) || matches!(text, "executing query:" | "executing the program:")
+}
+
+/// Whether the step `text` runs a statement of the set-up.
+fn is_setup(text: &str) -> bool {
+    matches!(text, "having executed:" | "having executed the program:")
+}
+
+/// Whether the step `text` states what a scenario expects.
+fn is_expectation(text: &str) -> bool {
+    text.starts_with("the result")
+        || text.starts_with("result should")
+        || text.contains("side effect")
+        || text.contains("should be raised")
 }
 
 /// Runs `scenario` with its database in `dir`; `data` is its artefact's
 /// `data/` directory. `Err` names the failing step.
 ///
 /// With `instead`, the scenario's expectations are not checked: its
-/// statements run in order, and it passes when they do what `instead`
-/// says.
+/// statements run in order, and it passes when the statement under test
+/// (or the set-up, if `instead` names it) does what `instead` says.
 pub(super) fn run(
     scenario: &Scenario,
     dir: &Path,
@@ -589,58 +813,28 @@ pub(super) fn run(
             session: None,
             params: Parameters::new(),
             outcome: None,
+            effects: Effects::new(),
             procedures: Vec::new(),
         };
         let mut result = match instead {
-            Some(Instead::Succeeds) | None => Ok(()),
-            Some(i) => Err(format!("no statement failed as {i:?}")),
+            None => Ok(()),
+            Some(i) => Err(format!("no statement did {i:?}")),
         };
         for (i, step) in scenario.steps.iter().enumerate() {
             let text = step.text.as_str();
-            if let Some(want) = instead {
-                if matches!(
-                    text,
-                    "having executed:"
-                        | "having executed the program:"
-                        | "executing query:"
-                        | "executing the program:"
-                ) {
-                    let gql = step.doc.clone().unwrap_or_default();
-                    match (w.execute(&gql).await, want) {
-                        (Ok(Outcome::Failed(e)), Instead::Gate(code)) if is_gate(&e, code) => {
-                            result = Ok(());
-                            break;
-                        }
-                        (Ok(Outcome::Failed(e)), Instead::Fails(code)) if e.code() == code => {
-                            result = Ok(());
-                            break;
-                        }
-                        (Ok(Outcome::Failed(e)), Instead::FailsCaused(code, cause))
-                            if is_caused(&e, code, cause) =>
-                        {
-                            result = Ok(());
-                            break;
-                        }
-                        (Ok(Outcome::Failed(e)), _) => {
-                            result = Err(format!("step {} failed with {e}", i + 1));
-                            break;
-                        }
-                        (Ok(Outcome::Rows { .. }), _) => continue,
-                        (Err(e), _) => {
-                            result = Err(e);
-                            break;
-                        }
+            let r = match instead {
+                Some(want) if is_statement(text) => match w.instead(step, want).await {
+                    Ok(false) => continue,
+                    Ok(true) => {
+                        result = Ok(());
+                        break;
                     }
-                }
-                let is_expectation = text.starts_with("the result")
-                    || text.starts_with("result should")
-                    || text.contains("side effect")
-                    || text.contains("should be raised");
-                if is_expectation {
-                    continue;
-                }
-            }
-            if let Err(e) = w.step(step).await {
+                    Err(e) => Err(e),
+                },
+                Some(_) if is_expectation(text) => continue,
+                _ => w.step(step).await,
+            };
+            if let Err(e) = r {
                 result = Err(format!("step {} {:?}: {e}", i + 1, step.text));
                 break;
             }

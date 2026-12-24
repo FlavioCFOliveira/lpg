@@ -66,7 +66,9 @@ fn model_scan(m: &Model, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 fn assert_check_ok(s: &Store<'_>) -> crate::storage::check::Report {
-    let r = s.check().unwrap();
+    let mut r = s.check().unwrap();
+    // These tests stamp entries themselves, with no commit of that time.
+    r.problems.retain(|p| !p.contains("after the last commit"));
     assert!(
         r.is_ok(),
         "integrity check: {:#?}",
@@ -707,6 +709,34 @@ fn a_failure_after_the_first_change_makes_the_database_unusable() {
         assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
         assert!(matches!(e.check(), Err(Error::Unusable)));
     }
+}
+
+/// rmp #460: an integer of ten bytes whose last one holds more than the
+/// highest bit is corruption, not the integer without the bits above 64.
+#[test]
+fn a_stamp_of_more_than_64_bits_is_corruption() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    s.apply(&[Write {
+        tree,
+        key: b"a",
+        value: Some(b"1"),
+        stamp: u64::MAX,
+    }])
+    .unwrap();
+    let mut out = Vec::new();
+    assert!(s.get(tree, b"a", &mut out).unwrap());
+    {
+        let pin = e.pool().fetch(tree.root()).unwrap();
+        let mut g = pin.write().unwrap();
+        let stamp = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1];
+        let at = g.windows(10).position(|w| w == stamp).unwrap();
+        g[at + 9] = 3;
+    }
+    let r = s.get(tree, b"a", &mut out);
+    assert!(matches!(r, Err(Error::Corruption(_))), "{r:?}");
 }
 
 /// B-link recovery, deterministically: a reader that reaches a page
@@ -1383,7 +1413,9 @@ fn version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one() {
     }
     assert_check_ok(&s);
     s.apply(&[write(b"k1", None, 0)]).unwrap();
-    let r = s.check().unwrap();
+    let mut r = s.check().unwrap();
+    // The entries carry stamps of their own, above the last commit.
+    r.problems.retain(|p| !p.contains("after the last commit"));
     assert_eq!(r.problems.len(), 2, "{:#?}", r.problems);
     assert!(
         r.problems
@@ -1556,4 +1588,192 @@ fn a_bulk_read_takes_a_ring_only_above_a_quarter_of_the_pool() {
         "the small tree through the pool"
     );
     assert!(s.bulk_ring(large).unwrap(), "the large tree through a ring");
+}
+
+/// How [`damage_chain`] damages the overflow chain of a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChainDamage {
+    /// The first page links to itself.
+    SelfCycle,
+    /// The second page links back to the first.
+    TwoPageCycle,
+    /// The chain is whole.
+    None,
+}
+
+/// The value of [`damaged_chain`]: an overflow chain of five pages.
+const CHAIN_VALUE: usize = 4 * node::OVERFLOW_CAP + 100;
+
+/// A database whose tree holds `big`, a value on an overflow chain damaged
+/// as `how`, whose leaf stores the length `len`.
+fn damaged_chain(dir: &std::path::Path, how: ChainDamage, len: u64) -> (Engine, Tree) {
+    let e = engine(dir, 32 << 20);
+    crate::tx::tests::pause_gc(&e);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    put(&s, tree, b"big", &vec![7u8; CHAIN_VALUE]);
+    let first = {
+        let pin = e.pool().fetch(tree.root()).unwrap();
+        let mut g = pin.write().unwrap();
+        let mut es = node::Entries::default();
+        node::leaf_decode(&g, 0, &mut es).unwrap();
+        let node::Value::Overflow { first, .. } = es.value(0) else {
+            panic!("precondition: the value has an overflow chain");
+        };
+        let mut damaged = node::Entries::default();
+        damaged.push(b"big", node::Value::Overflow { len, first });
+        let at = node::Place {
+            tree: tree.id(),
+            level: 0,
+            high_key: None,
+            right: node::NONE,
+        };
+        let n = damaged.len();
+        let mut enc = node::Encoder::default();
+        assert!(node::write_leaf(&mut g, at, &damaged, 0..n, &mut enc));
+        first
+    };
+    let relink = |p: u64, to: u64| {
+        let pin = e.pool().fetch(p).unwrap();
+        let mut g = pin.write().unwrap();
+        let data = node::overflow(&g).unwrap().1.to_vec();
+        node::write_overflow(&mut g, tree.id(), to, &data);
+    };
+    match how {
+        ChainDamage::SelfCycle => relink(first, first),
+        ChainDamage::TwoPageCycle => {
+            let second = {
+                let pin = e.pool().fetch(first).unwrap();
+                let g = pin.read().unwrap();
+                node::overflow(&g).unwrap().0
+            };
+            relink(second, first);
+        }
+        ChainDamage::None => {}
+    }
+    (e, tree)
+}
+
+/// rmp #397: an overflow chain that comes back to one of its pages, and a
+/// stored length the chain does not have, up to one no memory could hold,
+/// are corruption for every path that walks a chain: a read, the free of a
+/// deleted and of a replaced value, the free of a dropped tree and the
+/// replacement of a tree's pages by a bulk build. Each ends within
+/// 16 MiB of heap; before the fix a cycle made the read grow its buffer,
+/// and the frees go round, without end.
+#[test]
+fn a_damaged_overflow_chain_is_corruption_in_bounded_memory() {
+    const PATHS: [&str; 5] = ["read", "delete", "replace", "drop", "rebuild"];
+    let whole = CHAIN_VALUE as u64;
+    let cases = [
+        (ChainDamage::SelfCycle, whole),
+        (ChainDamage::SelfCycle, 1 << 40),
+        (ChainDamage::TwoPageCycle, whole),
+        (ChainDamage::TwoPageCycle, 1 << 40),
+        (ChainDamage::None, 1 << 40),
+        // Shorter by a page than its chain.
+        (ChainDamage::None, whole - node::OVERFLOW_CAP as u64),
+    ];
+    let all = cases.iter().flat_map(|&c| PATHS.map(|p| (c, p)));
+    // A length wrong within its last page needs the same pages: a free
+    // takes the right ones, and only a read meets the difference.
+    let within = [((ChainDamage::None, whole + 1), "read")];
+    for ((how, len), path) in all.chain(within) {
+        let what = format!("{how:?}, stored length {len}, {path}");
+        let dir = crate::test_support::graph_dir();
+        let (e, tree) = damaged_chain(dir.path(), how, len);
+        let s = e.store();
+        if path == "drop" {
+            let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+            tx.drop_tree(tree).unwrap();
+            tx.commit().unwrap();
+        }
+        let write = |value| {
+            s.apply(&[Write {
+                tree,
+                key: b"big",
+                value,
+                stamp: 0,
+            }])
+            .map(drop)
+        };
+        let mut r = Ok(());
+        let heap = allocation_counter::measure(|| {
+            r = match path {
+                "read" => s.get(tree, b"big", &mut Vec::new()).map(drop),
+                "delete" => write(None),
+                "replace" => write(Some(b"small")),
+                "drop" => crate::tx::gc::pass(e.core()).map(drop),
+                _ => {
+                    let mut empty = Nothing;
+                    e.bulk_build_pages_as(&mut empty, tree.id())
+                        .and_then(|b| b.install_replacing(tree, || true))
+                        .map(drop)
+                }
+            };
+        });
+        assert!(
+            matches!(&r, Err(Error::Corruption(m)) if m.contains("overflow")),
+            "{what}: {r:?}"
+        );
+        assert!(e.check().is_err(), "{what}: the database is still usable");
+        assert!(
+            heap.bytes_max < 16 << 20,
+            "{what}: {} bytes of heap",
+            heap.bytes_max
+        );
+    }
+}
+
+/// rmp #492: a right-most leaf with a right link, here to itself, and a leaf
+/// with a high key and no right link are corruption for each way of reading
+/// a range. Before the fix a scan gave the entries of the first without end,
+/// and ended at the second without the entries after it.
+#[test]
+fn a_leaf_whose_links_disagree_is_corruption() {
+    for last in [true, false] {
+        for scan in [true, false] {
+            let what = format!("right-most {last}, scan {scan}");
+            let dir = crate::test_support::graph_dir();
+            let e = engine(dir.path(), 32 << 20);
+            crate::tx::tests::pause_gc(&e);
+            let s = e.store();
+            let tree = s.create_tree().unwrap();
+            let key = |i: u32| i.to_be_bytes();
+            let value = [7; 100];
+            let keys: Vec<_> = (0..1_000).map(key).collect();
+            for k in &keys {
+                put(&s, tree, k, &value);
+            }
+            let at = key(if last { 999 } else { 0 });
+            let page = s.at_leaf(tree, &at, |_, page| Ok(page)).unwrap();
+            {
+                let pin = e.pool().fetch(page).unwrap();
+                let mut g = pin.write().unwrap();
+                assert!(node::links_agree(&g));
+                node::set_right(&mut g, if last { page } else { node::NONE });
+            }
+            let mut n = 0;
+            let r = if scan {
+                s.scan_prefix(tree, b"", |_, _| {
+                    n += 1;
+                    n <= keys.len()
+                })
+            } else {
+                s.scan_leaf_visible(tree, b"", &at, None, u64::MAX - 1, |_| true)
+                    .map(drop)
+            };
+            assert!(matches!(r, Err(Error::Corruption(_))), "{what}: {n} {r:?}");
+            assert!(e.check().is_err(), "{what}: the database is still usable");
+        }
+    }
+}
+
+/// A source without entries.
+struct Nothing;
+
+impl super::bulk::SortedEntries for Nothing {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        Ok(None)
+    }
 }

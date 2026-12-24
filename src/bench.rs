@@ -21,12 +21,11 @@ pub mod value;
 pub mod wal;
 
 /// Constructors of the property values whose fields are private to the
-/// crate (TS-21): a zoned time, an offset-only zoned date-time and a
-/// `DURATION(DAY TO SECOND)`, for the benchmark's property writes
-/// (`UpdateProps`, rmp #207). Every other property value type has public
+/// crate (TS-21): a zoned time and an offset-only zoned date-time, for the
+/// benchmark's property writes (`UpdateProps`, rmp #207). Every other property value type has public
 /// constructors.
 pub mod values {
-    use crate::types::{DayToSecond, Value, ZonedDateTime, ZonedTime};
+    use crate::types::{Value, ZonedDateTime, ZonedTime};
 
     /// A zoned time of local time `time` at `offset_seconds` from UTC;
     /// `None` for an offset outside `jiff`'s range.
@@ -45,13 +44,6 @@ pub mod values {
     pub fn zoned_datetime(ts: jiff::Timestamp, offset: jiff::tz::Offset) -> Value {
         Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, offset)))
     }
-
-    /// The duration of `seconds` and `nanos` nanoseconds, normalised;
-    /// `None` if the seconds overflow `i64`.
-    #[must_use]
-    pub fn day_to_second(seconds: i64, nanos: i64) -> Option<Value> {
-        DayToSecond::new(seconds, nanos).map(Value::DayToSecond)
-    }
 }
 
 /// The two steps of an algorithm run as separate calls (TS-25 Phases; rmp
@@ -69,12 +61,13 @@ pub mod values {
 /// checked: the procedure that hosts the steps was authorised by its own
 /// `CALL`.
 pub mod algo {
-    use crate::algo::mem::Mem;
+    use crate::algo::mem::{Mem, Share};
     use crate::algo::{AlgoMode, Projected};
     use crate::error::Error;
     use crate::gqlstatus::codes;
     use crate::proc::{Body, ReadContext, Rows, WriteContext};
     use crate::query::exec::Held;
+    use crate::types::Value;
 
     pub use crate::algo::Phase;
 
@@ -86,14 +79,20 @@ pub mod algo {
         /// `None` once a compute step failed: the run's reservation was
         /// released with the error, so the projection was dropped too.
         run: Option<Projected>,
+        /// The routine's arguments, to build the projection again.
+        args: Vec<Value>,
         /// The run's reservation: dropped after the projection.
         held: Held,
         /// The bytes of `held` that the projection step left.
         level: u64,
+        /// The run's use of the free part of the cap: off once it was
+        /// projected again on disk.
+        share: Share,
     }
 
     impl Projection {
-        /// The figures of the projection step.
+        /// The figures of the projection step, or, once a compute step
+        /// projected again on disk ([`compute`]), of that second projection.
         #[must_use]
         pub fn phase(&self) -> Option<Phase> {
             self.run.as_ref().map(|p| p.phase)
@@ -132,13 +131,13 @@ pub mod algo {
         let Body::Algo(e, mode) = r.body else {
             return Err(no_such());
         };
-        if let Some(k) = parameters
+        if parameters
             .keys()
-            .find(|k| !r.sig.params.iter().any(|p| p.name == **k))
+            .any(|k| !r.sig.params.iter().any(|p| p.name == *k))
         {
             return Err(Error::new(
                 codes::C22N11,
-                format!("invalid argument: the procedure {procedure} has no parameter {k}"),
+                format!("invalid argument: unknown parameter of the procedure {procedure}"),
             ));
         }
         let mut args = Vec::with_capacity(r.sig.params.len());
@@ -158,19 +157,29 @@ pub mod algo {
         }
         let g = cx.st.graphs[cx.graph];
         let mut mem = Mem::new(cx.tx, cx.st);
-        let run = crate::algo::project(e, mode, &mut mem, &g, &args)?;
+        let run = mem.or_on_disk(|mem| crate::algo::project(e, mode, mem, &g, &args))?;
         let level = mem.used();
+        let share = mem.share();
         let held = mem.keep(usize::try_from(level).unwrap_or(usize::MAX));
         Ok(Projection {
             run: Some(run),
+            args,
             held,
             level,
+            share,
         })
     }
 
     /// The second step of a stream-mode run on `projection`: the entry's
     /// computation, measured as the compute phase, and the rows a `CALL`
     /// returns. The projection is kept for the next compute step.
+    ///
+    /// A computation that fails with 51N72 or 51N73 after the run took memory
+    /// from the free part of the cap is run again on a new projection on
+    /// disk, as a `CALL` does (TS-25 Retry on disk; rmp #254). The new
+    /// projection replaces `projection`: it is a projection phase of its own,
+    /// whose figures [`Projection::phase`] returns from then on, and the
+    /// figures returned here are the second computation's alone.
     ///
     /// # Errors
     ///
@@ -206,37 +215,35 @@ pub mod algo {
 
     /// The compute step and the rows (module documentation).
     fn run(cx: &mut ReadContext<'_>, projection: &mut Projection) -> Result<(Rows, Phase), Error> {
-        let Some(p) = projection.run.as_ref() else {
+        let g = cx.st.graphs[cx.graph];
+        let held = std::mem::take(&mut projection.held);
+        let mut mem = Mem::resume(cx.tx, cx.st, held, projection.share.clone());
+        // Back in `projection` only once the step succeeds: an error drops
+        // it, then the run's reservation that covers it, declared before it.
+        let Some(mut p) = projection.run.take() else {
             return Err(crate::api::internal(
                 "a compute step on a projection whose last compute step failed",
             ));
         };
-        let held = std::mem::take(&mut projection.held);
-        let mut mem = Mem::with_held(cx.tx, cx.st, held);
-        let r = crate::algo::compute(p, &mut mem);
+        let (out, phase) = match crate::algo::compute(&p, &mut mem) {
+            Err(e) if mem.retries(&e) => {
+                let (entry, mode) = (p.entry, p.mode);
+                // The projection goes before the reservation that covers it.
+                drop(p);
+                mem.no_free();
+                p = crate::algo::project(entry, mode, &mut mem, &g, &projection.args)?;
+                projection.level = mem.used();
+                projection.share = mem.share();
+                crate::algo::compute(&p, &mut mem)?
+            }
+            r => r?,
+        };
         let used = mem.used();
         let held = mem.keep(usize::try_from(used).unwrap_or(usize::MAX));
-        let (out, phase) = match r {
-            Ok(x) => x,
-            Err(e) => {
-                // The projection goes before the reservation that covers it.
-                projection.run = None;
-                drop(held);
-                return Err(e);
-            }
-        };
-        match crate::algo::bench_rows(p, cx, held, projection.level, out, phase) {
-            Ok((rows, kept)) => {
-                projection.held = kept;
-                Ok((rows, phase))
-            }
-            Err(e) => {
-                // The run's reservation went with the error: the projection
-                // it covered goes too.
-                projection.run = None;
-                Err(e)
-            }
-        }
+        let (rows, kept) = crate::algo::bench_rows(&p, cx, held, projection.level, out, phase)?;
+        projection.held = kept;
+        projection.run = Some(p);
+        Ok((rows, phase))
     }
 }
 

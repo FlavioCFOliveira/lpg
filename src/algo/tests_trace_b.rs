@@ -69,6 +69,7 @@ async fn check_case(
     all: &serde_json::Value,
     graphs: &mut BTreeMap<String, TraceGraph>,
 ) -> Vec<String> {
+    super::oracle::case(&format!("trace_b {name}"));
     let mut failures = Vec::new();
     let gname = c["graph"].as_str().expect("graph").to_string();
     if !graphs.contains_key(&gname) {

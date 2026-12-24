@@ -85,16 +85,16 @@
 
 use std::collections::HashSet;
 
-use super::ops::{Queue, corrupt, too_large};
-use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, value_bytes};
+use super::charge::Charge;
+use super::ops::{Queue, corrupt};
+use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::Selector;
-use crate::query::expr::{Expr, Slot, eval, internal, invalid_type, type_name};
+use crate::query::expr::{Env, Expr, Slot, eval, internal, invalid_type, type_name};
 use crate::query::plan::RepeatOp;
 use crate::storage::spill::{Budget, OP_KIND, RowSpool, SpillMap};
 use crate::types::Value;
-use crate::types::record::{decode_row, encode_row};
 
 /// One iteration from a node: the node it reaches, its elements after the
 /// start node in traversal order (edges and nodes alternating, ending with
@@ -112,16 +112,29 @@ impl Hop {
         self.seq.iter().step_by(2).copied()
     }
 
+    /// The bytes it holds besides its place in a vector.
+    fn heap(&self) -> u64 {
+        let values: usize = self.groups.iter().map(value_bytes).sum();
+        (8 * self.seq.capacity() + 24 * (self.groups.capacity() - self.groups.len()) + values)
+            as u64
+    }
+
     /// The bytes it holds, for the workspace.
     fn bytes(&self) -> u64 {
         (64 + 8 * self.seq.len() + self.groups.iter().map(value_bytes).sum::<usize>()) as u64
     }
 
-    /// Appends its values to a spilled record: its elements as a path
-    /// value (the codec checks no alternation), then its group values.
-    fn put(&self, row: &mut Vec<Value>) {
-        row.push(Value::Path(self.seq.clone().into()));
-        row.extend(self.groups.iter().cloned());
+    /// The bytes [`PathsBack`] holds for it, with its places in two
+    /// vectors, which take up to twice their length.
+    fn step_bytes(&self) -> u64 {
+        2 * (size_of::<(u64, Hop)>() + size_of::<(u64, u64)>()) as u64 + self.heap()
+    }
+
+    /// Moves its values to the end of a spilled record: its elements as a
+    /// path value (the codec checks no alternation), then its group values.
+    fn put(self, row: &mut Vec<Value>) {
+        row.push(Value::Path(self.seq.into()));
+        row.extend(self.groups);
     }
 
     /// The iteration [`Hop::put`] wrote at the start of `vals`, with
@@ -153,6 +166,14 @@ struct Found {
     walk: Vec<u64>,
     groups: Vec<Vec<Value>>,
     hops: usize,
+}
+
+impl Found {
+    /// The bytes of its elements and of the slots of its group values.
+    fn bytes(&self) -> u64 {
+        let slots: usize = self.groups.iter().map(Vec::len).sum();
+        (8 * self.walk.len() + size_of::<Value>() * slots) as u64
+    }
 }
 
 /// A frame of the depth-first search: the iterations from a node and the
@@ -216,6 +237,10 @@ impl<B: Budget> Budget for Counted<'_, B> {
     fn tick(&mut self) -> Result<(), B::Error> {
         self.inner.tick()
     }
+
+    fn walked(&mut self, bytes: u64) -> Result<(), B::Error> {
+        self.inner.walked(bytes)
+    }
 }
 
 /// `ws` lent to a spill primitive whose grant `granted` counts.
@@ -274,16 +299,20 @@ impl Sink {
         }
     }
 
-    /// Pushes `row` in the row codec.
+    /// Pushes `row` in the row codec, its record charged while it is held.
     fn push_row(
         &mut self,
         row: &[Value],
         ws: &mut Workspace,
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
+        let mark = cx.mark();
         let mut rec = Vec::new();
-        encode_row(row, &mut rec).map_err(too_large)?;
-        self.push(&rec, ws, cx)
+        cx.encode(row, &mut rec)?;
+        self.push(&rec, ws, cx)?;
+        drop(rec);
+        cx.forget(mark);
+        Ok(())
     }
 
     /// Moves every record of `self` to the end of `dst`.
@@ -294,6 +323,7 @@ impl Sink {
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
         while let Some(rec) = self.next(ws, cx)? {
+            cx.st.tick()?;
             dst.push(rec, ws, cx)?;
         }
         self.close(ws);
@@ -371,17 +401,13 @@ impl Side {
     }
 
     /// Records that `h` from `u` reaches `h.to`.
-    fn arrive(
-        &mut self,
-        u: u64,
-        h: &Hop,
-        ws: &mut Workspace,
-        cx: &mut Cx<'_>,
-    ) -> Result<(), Error> {
+    fn arrive(&mut self, u: u64, h: Hop, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let to = h.to;
         let mut row = vec![Value::Node(u)];
         h.put(&mut row);
+        let mark = cx.mark();
         let mut rec = Vec::new();
-        encode_row(&row, &mut rec).map_err(too_large)?;
+        cx.encode(&row, &mut rec)?;
         self.arrivals += 1;
         let Side {
             map,
@@ -390,10 +416,13 @@ impl Side {
             ..
         } = self;
         map.insert(
-            &node_key(h.to, *arrivals),
+            &node_key(to, *arrivals),
             &rec,
             &mut counted(ws, cx, granted),
-        )
+        )?;
+        drop(rec);
+        cx.forget(mark);
+        Ok(())
     }
 
     /// Drops the side, its files included, and gives its grants back.
@@ -431,19 +460,26 @@ impl PathsBack {
         }
     }
 
-    /// The next path, or `None` after the last.
-    fn next(&mut self, side: &Side) -> Result<Option<Found>, Error> {
+    /// The next path, or `None` after the last. The iterations it holds are
+    /// charged as built, and so is the path returned, by [`Found::bytes`]:
+    /// the caller ends the charge of the path once it dropped it, and that
+    /// of the iterations left with the search.
+    fn next(&mut self, cx: &mut Cx<'_>, side: &Side) -> Result<Option<Found>, Error> {
         if self.done {
             return Ok(None);
         }
         let (mut k, mut val) = (Vec::new(), Vec::new());
         while let Some(&mut (node, ref mut last)) = self.stack.last_mut() {
             if node == self.root {
+                let hops = self.chain.len();
+                let len = 1 + self.chain.iter().map(|(_, h)| h.seq.len()).sum::<usize>();
+                cx.build((8 * len + size_of::<Value>() * hops * self.groups) as u64)?;
                 let mut f = Found {
-                    walk: vec![self.root],
-                    groups: vec![Vec::new(); self.groups],
-                    hops: self.chain.len(),
+                    walk: Vec::with_capacity(len),
+                    groups: (0..self.groups).map(|_| Vec::with_capacity(hops)).collect(),
+                    hops,
                 };
+                f.walk.push(self.root);
                 for (_, h) in self.chain.iter().rev() {
                     f.walk.extend_from_slice(&h.seq);
                     for (i, g) in h.groups.iter().enumerate() {
@@ -453,8 +489,7 @@ impl PathsBack {
                 if !self.all {
                     self.done = true;
                 }
-                self.stack.pop();
-                self.chain.pop();
+                self.back(cx);
                 return Ok(Some(f));
             }
             let found = (self.all || *last == 0)
@@ -464,21 +499,32 @@ impl PathsBack {
                 && k.len() == 16
                 && k[..8] == node.to_be_bytes();
             if !found {
-                self.stack.pop();
-                self.chain.pop();
+                self.back(cx);
                 continue;
             }
             *last = u64::from_be_bytes(k[8..].try_into().map_err(|_| corrupt())?);
-            let row = decode_row(&val).ok_or_else(corrupt)?;
+            let mark = cx.mark();
+            let row = cx.decode_row(&val)?;
             let Some(&Value::Node(pred)) = row.first() else {
                 return Err(corrupt());
             };
             let h = Hop::take(&row[1..], self.groups)?;
+            drop(row);
+            cx.forget(mark);
+            cx.build(h.step_bytes())?;
             self.chain.push((pred, h));
             self.stack.push((pred, 0));
         }
         self.done = true;
         Ok(None)
+    }
+
+    /// Leaves the last node, and with it the iteration that reached it.
+    fn back(&mut self, cx: &mut Cx<'_>) {
+        self.stack.pop();
+        if let Some((_, h)) = self.chain.pop() {
+            cx.uncharge(h.step_bytes());
+        }
     }
 }
 
@@ -549,46 +595,83 @@ impl Repeat {
     }
 
     /// The iterations from `node`: one run of the body's plan, `rev`
-    /// from its exit node.
+    /// from its exit node, with their charge.
     fn hops(
         &mut self,
         cx: &mut Cx<'_>,
         base: &[Value],
         node: u64,
         rev: bool,
-    ) -> Result<Vec<Hop>, Error> {
+    ) -> Result<(Vec<Hop>, Option<Charge>), Error> {
+        let mark = cx.mark();
         let spec = &self.spec;
         let mut arg = base.to_vec();
         arg[if rev { spec.exit } else { spec.entry }] = Value::Node(node);
         let body = if rev { &mut self.bwd } else { &mut self.fwd };
-        cx.st.args.push(arg);
+        let at = cx.push_row(arg);
         body.reset();
         let mut out = Vec::new();
         let r = loop {
-            match body.next_batch(cx) {
+            match cx.pull(&mut **body) {
                 Ok(Some(b)) => {
+                    let from = out.len();
+                    if from + b.len() > out.capacity() {
+                        // Both vectors are held while it grows.
+                        let (old, new) = (out.capacity(), (2 * from).max(from + b.len()));
+                        if let Err(e) = cx.build((size_of::<Hop>() * new) as u64) {
+                            break Err(e);
+                        }
+                        out.reserve_exact(new - from);
+                        cx.uncharge((size_of::<Hop>() * old) as u64);
+                    }
                     for row in b.rows() {
                         match hop_of(spec, row, rev) {
                             Ok(h) => out.push(h),
                             Err(e) => {
-                                cx.st.args.pop();
+                                cx.pop_row(at);
                                 return Err(e);
                             }
                         }
+                    }
+                    // A node of high degree gives more iterations than the
+                    // cap may hold: they are charged as they come (rmp
+                    // #427), not when their frame is.
+                    let bytes = out[from..].iter().map(Hop::heap).sum();
+                    if let Err(e) = cx.build(bytes) {
+                        break Err(e);
                     }
                 }
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
-        cx.st.args.pop();
-        r.map(|()| out)
+        cx.pop_row(at);
+        r?;
+        Ok((out, cx.claim(mark)))
     }
 
     /// Queues the row of path `f` from input row `base`.
-    fn emit(&mut self, base: &[Value], f: &Found) {
-        let r = row_of(&self.spec, base, f);
-        self.out.push(r);
+    fn emit(&mut self, cx: &mut Cx<'_>, base: &[Value], f: &Found) -> Result<(), Error> {
+        let spec = &self.spec;
+        self.out
+            .push_built(cx, f.bytes(), || Ok(row_of(spec, base, f)))
+    }
+
+    /// Pushes the row of path `f` from input row `base` to `dst`.
+    fn spool(
+        &mut self,
+        cx: &mut Cx<'_>,
+        base: &[Value],
+        f: &Found,
+        dst: &mut Sink,
+    ) -> Result<(), Error> {
+        let mark = cx.mark();
+        // The row is made from a copy of the path.
+        cx.build(2 * f.bytes())?;
+        let row = row_of(&self.spec, base, f);
+        dst.push_row(&row, &mut self.ws, cx)?;
+        cx.forget(mark);
+        Ok(())
     }
 
     /// The path of no iteration at `node`.
@@ -604,6 +687,7 @@ impl Repeat {
     // Enumeration.
 
     /// Starts the enumeration of input row `base` from `source`.
+    #[inline(never)]
     fn start_walks(
         &mut self,
         cx: &mut Cx<'_>,
@@ -613,7 +697,7 @@ impl Repeat {
     ) -> Result<(), Error> {
         if self.spec.min == 0 && target.is_none_or(|t| t == source) {
             let z = self.zero(source);
-            self.emit(&base, &z);
+            self.emit(cx, &base, &z)?;
         }
         let mut w = Walks {
             target,
@@ -638,13 +722,21 @@ impl Repeat {
         Ok(())
     }
 
-    /// Pushes the frame of `hops`. When the workspace refuses its bytes,
-    /// the frames in memory spill first ([`Repeat::spill_frames`]); the new
-    /// frame is the minimum the search needs.
-    fn push_frame(&mut self, cx: &mut Cx<'_>, w: &mut Walks, hops: Vec<Hop>) -> Result<(), Error> {
+    /// Pushes the frame of `hops`, whose charge the workspace takes over.
+    /// When it refuses its bytes, the frames in memory spill first
+    /// ([`Repeat::spill_frames`]); the new frame is the minimum the search
+    /// needs.
+    fn push_frame(
+        &mut self,
+        cx: &mut Cx<'_>,
+        w: &mut Walks,
+        (hops, charge): (Vec<Hop>, Option<Charge>),
+    ) -> Result<(), Error> {
         let bytes = hops.iter().map(Hop::bytes).sum();
         if !self.ws.try_grow(cx, bytes)? {
             self.spill_frames(cx, w)?;
+            // Not both at once: a frame that fits would be refused.
+            drop(charge);
             if !self.ws.try_grow(cx, bytes)? {
                 self.ws.must_grow(cx, bytes)?;
             }
@@ -662,16 +754,22 @@ impl Repeat {
     /// written again replaces the older frame (newest value wins).
     fn spill_frames(&mut self, cx: &mut Cx<'_>, w: &mut Walks) -> Result<(), Error> {
         let frames = std::mem::take(&mut w.stack);
+        let mark = cx.mark();
         for f in frames {
-            let mut row = Vec::new();
-            for h in &f.hops[f.next..] {
+            // The row takes the iterations over, still charged as the frame,
+            // and needs its slots besides.
+            let slots = (f.hops.len() - f.next) * (1 + self.spec.groups.len());
+            cx.build((size_of::<Value>() * slots) as u64)?;
+            let mut row = Vec::with_capacity(slots);
+            for h in f.hops.into_iter().skip(f.next) {
                 h.put(&mut row);
             }
+            // Both are held until the record is written.
             let mut rec = Vec::new();
-            encode_row(&row, &mut rec).map_err(too_large)?;
+            cx.encode(&row, &mut rec)?;
             drop(row);
             self.ws.give_back(f.bytes);
-            drop(f);
+            cx.uncharge((size_of::<Value>() * slots) as u64);
             let map = w
                 .frames
                 .get_or_insert_with(|| SpillMap::new(cx.tx.engine().spill_dir(OP_KIND)));
@@ -681,6 +779,8 @@ impl Repeat {
                 &mut counted(&mut self.ws, cx, &mut w.granted),
             )?;
             w.spilled += 1;
+            drop(rec);
+            cx.forget(mark);
         }
         // Write the frames out and give their bytes back: the workspace
         // keeps its reservation (`give_back`), so a map left in memory
@@ -697,6 +797,9 @@ impl Repeat {
 
     /// Reads the deepest spilled frame back as the top frame.
     fn load_frame(&mut self, cx: &mut Cx<'_>, w: &mut Walks) -> Result<(), Error> {
+        // The frames that ended left their room in the workspace, which the
+        // charges below cannot use.
+        self.ws.trim();
         w.spilled -= 1;
         let key = w.spilled.to_be_bytes();
         let map = w
@@ -709,16 +812,39 @@ impl Repeat {
         }
         // A later spill at this depth writes it again before it is read.
         map.remove_mem(&key);
-        let row = decode_row(&val).ok_or_else(corrupt)?;
+        let mark = cx.mark();
+        let encoded = val.len() as u64;
+        cx.build(encoded)?;
+        let row = cx.decode_row(&val)?;
+        drop(val);
+        cx.uncharge(encoded);
+        // A frame is one long row, which goes to no batch.
+        cx.build((size_of::<Value>() * row.len()) as u64)?;
         let per = 1 + self.spec.groups.len();
         if row.len() % per != 0 {
             return Err(corrupt());
         }
-        let hops = row
-            .chunks(per)
-            .map(|c| Hop::take(c, per - 1))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.push_frame(cx, w, hops)
+        // The iterations copy the row.
+        let n = row.len() / per;
+        let ids: usize = row
+            .iter()
+            .step_by(per)
+            .map(|v| match v {
+                Value::Path(p) => p.len(),
+                _ => 0,
+            })
+            .sum();
+        let own = size_of::<Hop>() * n + 8 * ids + size_of::<Value>() * (row.len() - n);
+        cx.build(own as u64)?;
+        let mut hops = Vec::with_capacity(n);
+        for c in row.chunks(per) {
+            hops.push(Hop::take(c, per - 1)?);
+        }
+        drop(row);
+        cx.forget(mark);
+        cx.build(own as u64)?;
+        let charge = cx.claim(mark);
+        self.push_frame(cx, w, (hops, charge))
     }
 
     /// Gives back what the enumeration `w` holds.
@@ -731,6 +857,7 @@ impl Repeat {
     }
 
     /// Continues the enumeration until the queue is full or it ends.
+    #[inline(never)]
     fn step_walks(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let Some(mut w) = self.walks.take() else {
             return Ok(());
@@ -756,7 +883,7 @@ impl Repeat {
 
     fn run_walks(&mut self, cx: &mut Cx<'_>, w: &mut Walks) -> Result<(), Error> {
         let rev = self.reverse();
-        while !self.out.full() {
+        while !self.out.full(cx) {
             let Some(top) = w.stack.last_mut() else {
                 if w.spilled == 0 {
                     return Ok(());
@@ -789,8 +916,7 @@ impl Repeat {
             w.applied.push(h);
             let depth = w.applied.len() as u64;
             if depth >= self.spec.min && w.target.is_none_or(|t| t == end) {
-                let f = w.found.clone();
-                self.emit(&w.base, &f);
+                self.emit(cx, &w.base, &w.found)?;
             }
             if self.spec.max.is_none_or(|m| depth < m) {
                 let hops = self.hops(cx, &w.base, end, rev)?;
@@ -817,10 +943,13 @@ impl Repeat {
         out: &mut Sink,
     ) -> Result<(), Error> {
         let mut paths = PathsBack::new(side, v, all, self.spec.groups.len());
-        while let Some(f) = paths.next(side)? {
-            let row = row_of(&self.spec, base, &f);
-            out.push_row(&row, &mut self.ws, cx)?;
+        let mark = cx.mark();
+        while let Some(f) = paths.next(cx, side)? {
+            cx.st.tick()?;
+            self.spool(cx, base, &f, out)?;
+            cx.uncharge(f.bytes());
         }
+        cx.forget(mark);
         Ok(())
     }
 
@@ -850,7 +979,8 @@ impl Repeat {
             {
                 self.emit_back(cx, base, side, u, all, out)?;
             }
-            for h in self.hops(cx, base, u, rev)? {
+            let (hops, _charge) = self.hops(cx, base, u, rev)?;
+            for h in hops {
                 cx.st.tick()?;
                 if h.edges().any(|e| exclude.contains(&e)) {
                     continue;
@@ -869,7 +999,7 @@ impl Repeat {
                         spool.push_node(h.to, &mut self.ws, cx)?;
                     }
                 }
-                side.arrive(u, &h, &mut self.ws, cx)?;
+                side.arrive(u, h, &mut self.ws, cx)?;
             }
         }
         cur.close(&mut self.ws);
@@ -958,11 +1088,17 @@ impl Repeat {
                 continue;
             }
             let mut len = None;
+            let mark = cx.mark();
             'meet: while let Some(m) = meet.next_node(&mut self.ws, cx)? {
                 let mut fs = PathsBack::new(fwd, m, all, groups);
-                while let Some(f) = fs.next(fwd)? {
+                while let Some(f) = fs.next(cx, fwd)? {
                     let mut bs = PathsBack::new(bwd, m, all, groups);
-                    while let Some(b) = bs.next(bwd)? {
+                    while let Some(b) = bs.next(cx, bwd)? {
+                        cx.st.tick()?;
+                        // The whole path, in vectors that grow to up to
+                        // twice their bytes.
+                        let whole = 2 * (prefix.map_or(0, Found::bytes) + f.bytes() + b.bytes());
+                        cx.build(whole)?;
                         // `b` runs from the target to `m`: reversed, it
                         // continues `f` from `m` to the target.
                         let mut p = match prefix {
@@ -983,14 +1119,16 @@ impl Repeat {
                         }
                         p.hops += b.hops;
                         len = Some(f.hops + b.hops);
-                        let row = row_of(&self.spec, base, &p);
-                        dst.push_row(&row, &mut self.ws, cx)?;
+                        self.spool(cx, base, &p, dst)?;
+                        cx.uncharge(whole + b.bytes());
                         if !all {
                             break 'meet;
                         }
                     }
+                    cx.uncharge(f.bytes());
                 }
             }
+            cx.forget(mark);
             meet.close(&mut self.ws);
             return Ok(len);
         }
@@ -1007,7 +1145,7 @@ impl Repeat {
         all: bool,
         dst: &mut Sink,
     ) -> Result<(), Error> {
-        let first = self.hops(cx, base, source, self.reverse())?;
+        let (first, _charge) = self.hops(cx, base, source, self.reverse())?;
         let mut best: Option<usize> = None;
         // The rows of the shortest length met so far.
         let mut keep = Sink::new(cx);
@@ -1022,8 +1160,7 @@ impl Repeat {
             };
             let mut cand = Sink::new(cx);
             let len = if h.to == source {
-                let row = row_of(&self.spec, base, &prefix);
-                cand.push_row(&row, &mut self.ws, cx)?;
+                self.spool(cx, base, &prefix, &mut cand)?;
                 Some(1)
             } else {
                 let max = self.spec.max.map(|m| m.saturating_sub(1));
@@ -1077,8 +1214,8 @@ impl Repeat {
         out: &mut Sink,
     ) -> Result<(), Error> {
         if self.spec.min == 0 {
-            let row = row_of(&self.spec, base, &self.zero(source));
-            out.push_row(&row, &mut self.ws, cx)
+            let z = self.zero(source);
+            self.spool(cx, base, &z, out)
         } else {
             self.closed(cx, base, source, all, out)
         }
@@ -1087,6 +1224,7 @@ impl Repeat {
     /// Finds the shortest paths of input row `base` (module
     /// documentation), to `target` or to every node, into a spool that
     /// [`Repeat::drain_found`] returns a batch at a time.
+    #[inline(never)]
     fn shortest(
         &mut self,
         cx: &mut Cx<'_>,
@@ -1145,15 +1283,15 @@ impl Repeat {
     }
 
     /// Queues the rows a search found until the queue is full or they end.
+    #[inline(never)]
     fn drain_found(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let Some(mut s) = self.found.take() else {
             return Ok(());
         };
-        while !self.out.full() {
+        while !self.out.full(cx) {
             match s.next(&mut self.ws, cx)? {
                 Some(rec) => {
-                    let row = decode_row(rec).ok_or_else(corrupt)?;
-                    self.out.push(row);
+                    self.out.push_decoded(cx, rec)?;
                 }
                 None => {
                     s.close(&mut self.ws);
@@ -1206,7 +1344,7 @@ fn hop_of(spec: &RepeatOp, row: &[Value], rev: bool) -> Result<Hop, Error> {
 
 impl Operator for Repeat {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        while !self.out.full() {
+        while !self.out.full(cx) {
             if self.walks.is_some() {
                 self.step_walks(cx)?;
                 continue;
@@ -1220,8 +1358,13 @@ impl Operator for Repeat {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
-                match self.child.next_batch(cx)? {
+                if self.out.heavy(cx) {
+                    break;
+                }
+                self.out.settle(cx)?;
+                match cx.pull(&mut *self.child)? {
                     Some(b) => {
+                        self.out.read(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -1254,7 +1397,7 @@ impl Operator for Repeat {
                 None => self.start_walks(cx, base, source, target)?,
             }
         }
-        Ok(self.out.take(cx.st.width))
+        Ok(self.out.take(cx, self.input.as_ref()))
     }
 
     fn reset(&mut self) {
@@ -1266,6 +1409,14 @@ impl Operator for Repeat {
         self.out.clear();
         self.ws.release();
         self.done = false;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.extend([
+            take(&mut self.child),
+            take(&mut self.fwd),
+            take(&mut self.bwd),
+        ]);
     }
 
     fn held(&self) -> u64 {
@@ -1283,9 +1434,9 @@ fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
     let row = cx.st.argument();
     match eval(e, &row, cx)? {
         Value::Int(n) if n >= 1 => Ok(n.unsigned_abs()),
-        Value::Int(n) => Err(Error::new(
+        Value::Int(_) => Err(Error::new(
             codes::C22G0F,
-            format!("data exception: invalid number of paths or groups: {n}"),
+            "data exception: invalid number of paths or groups: it must be at least 1",
         )),
         other => Err(invalid_type(&format!(
             "a number of paths or groups of {}",
@@ -1349,10 +1500,11 @@ impl Operator for Select {
             }
         };
         loop {
-            let Some(b) = self.child.next_batch(cx)? else {
+            let Some(b) = cx.pull(&mut *self.child)? else {
                 return Ok(None);
             };
             let mut out = Batch::new(b.width());
+            out.inherit(&b);
             for row in b.rows() {
                 let key = (row[self.ends.0].clone(), row[self.ends.1].clone());
                 let len = match &row[self.path] {
@@ -1397,5 +1549,9 @@ impl Operator for Select {
         self.lengths = 0;
         self.last = -1;
         self.shortest = -1;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 }

@@ -42,12 +42,12 @@ pub use error::{Error, Position};
 pub use index::PropertyType;
 pub use ops::bulk::{
     ExportScope, ExportSummary, Format, IdType, ImportMode, ImportRequest, ImportSummary,
-    ImportTarget, InputFile, OnInvalid,
+    ImportTarget, InputFile, OnInvalid, SkippedDefinition,
 };
 pub use query::exec::profile::ProfileStats;
 pub use query::plan::Description as PlanDescription;
 pub use tx::Isolation;
-pub use types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
+pub use types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 #[cfg(test)]
 mod suites;

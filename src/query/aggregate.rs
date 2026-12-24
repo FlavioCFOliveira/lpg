@@ -7,8 +7,13 @@
 //! * `COUNT` is `INT64` (ID059). `SUM` of `INT64` values is `INT64` and
 //!   widens to `FLOAT64` when the total leaves the `INT64` range (ID095,
 //!   Neo4j `overflowSafeAdd`); with a `FLOAT64` input it is `FLOAT64`
-//!   (ID097); `SUM` of durations of one kind is that kind. `AVG` and the
-//!   standard deviations of numbers are `FLOAT64` (ID096, ID098).
+//!   (ID097). `AVG` and the standard deviations of numbers are `FLOAT64`
+//!   (ID096, ID098).
+//! * `SUM` of durations adds their components, in range at every step.
+//!   `AVG` of durations keeps the running mean of each component and
+//!   carries the fractions to the smaller units at the end
+//!   ([`IsoDuration::from_mean`]), as Neo4j does (rmp #451). Durations and
+//!   numbers do not mix, and a standard deviation takes numbers alone.
 //! * `MIN` and `MAX` take the total order ([`total_cmp`]) over the
 //!   non-null values.
 //! * `DISTINCT` keeps the values whose order keys ([`key::encode`]) differ:
@@ -38,9 +43,10 @@
 use std::collections::BTreeSet;
 
 use super::expr::{as_f64, finite, invalid_type, type_name};
+use super::functions::{duration, interval_overflow};
 use crate::error::Error;
-use crate::types::record::{TooLarge, decode_value, encode_value};
-use crate::types::{DayToSecond, Value, key, total_cmp};
+use crate::types::record::{Built, TooLarge, decode_value, encode_value, value_built};
+use crate::types::{IsoDuration, Value, key, total_cmp};
 
 /// An aggregate function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,14 +91,15 @@ impl AggKind {
     }
 }
 
-/// The running total of `SUM`.
+/// The running total of `SUM`, or the running mean of `AVG` of durations.
 #[derive(Debug, Clone, Copy)]
 enum Total {
     Empty,
     Int(i64),
     Float(f64),
-    Months(i64),
-    Nanos(i128),
+    Duration(IsoDuration),
+    /// Of `AVG`: the means of [`IsoDuration::as_floats`].
+    Mean([f64; 4]),
 }
 
 /// The running state of one aggregate over one group.
@@ -102,7 +109,7 @@ pub(crate) struct Accumulator {
     distinct: Option<BTreeSet<Vec<u8>>>,
     count: i64,
     total: Total,
-    /// The sum of the inputs of `AVG`, and Welford's running mean and sum
+    /// The sum of the numbers of `AVG`, and Welford's running mean and sum
     /// of squared deviations of the standard deviations.
     float_sum: f64,
     mean: f64,
@@ -165,6 +172,24 @@ impl Accumulator {
         } else {
             0
         }
+    }
+
+    /// The bytes by which `v` changes the best value of `MIN` or `MAX`, 0
+    /// for any other function: what the sorted mode of the aggregation
+    /// charges. Negative when a smaller value replaces it, or a group whose
+    /// best value changes size at each row would add up every growth.
+    pub(crate) fn best_change(&self, v: &Value) -> i64 {
+        if !matches!(self.kind, AggKind::Min | AggKind::Max) || v.is_null() || !self.replaces(v) {
+            return 0;
+        }
+        let size = |x: &Value| super::exec::value_bytes(x) as i64;
+        size(v) - self.best.as_ref().map_or(0, size)
+    }
+
+    /// The bytes of the vector of `COLLECT_LIST`'s elements, 0 for any other
+    /// function: what [`Accumulator::finish`] copies.
+    pub(crate) fn collected_bytes(&self) -> u64 {
+        (std::mem::size_of::<Value>() * self.items.len()) as u64
     }
 
     /// Whether `v` replaces the best value of `MIN` or `MAX`.
@@ -252,13 +277,17 @@ impl Accumulator {
                 out.push(2);
                 out.extend_from_slice(&f.to_bits().to_le_bytes());
             }
-            Total::Months(m) => {
+            Total::Duration(d) => {
                 out.push(3);
-                out.extend_from_slice(&m.to_le_bytes());
+                for n in [d.months(), d.days(), d.seconds(), d.nanos().into()] {
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
             }
-            Total::Nanos(n) => {
+            Total::Mean(mean) => {
                 out.push(4);
-                out.extend_from_slice(&n.to_le_bytes());
+                for f in mean {
+                    out.extend_from_slice(&f.to_bits().to_le_bytes());
+                }
             }
         }
         for f in [self.float_sum, self.mean, self.m2] {
@@ -300,8 +329,19 @@ impl Accumulator {
             0 => Total::Empty,
             1 => Total::Int(i64::from_le_bytes(word(take(8)?)?)),
             2 => Total::Float(f64::from_bits(u64::from_le_bytes(word(take(8)?)?))),
-            3 => Total::Months(i64::from_le_bytes(word(take(8)?)?)),
-            4 => Total::Nanos(i128::from_le_bytes(take(16)?.try_into().ok()?)),
+            tag @ (3 | 4) => {
+                let mut words = [[0; 8]; 4];
+                for w in &mut words {
+                    *w = word(take(8)?)?;
+                }
+                if tag == 4 {
+                    Total::Mean(words.map(f64::from_le_bytes))
+                } else {
+                    let [months, days, seconds, nanos] = words.map(i64::from_le_bytes);
+                    let nanos = u32::try_from(nanos).ok()?;
+                    Total::Duration(IsoDuration::stored(months, days, seconds, nanos)?)
+                }
+            }
             _ => return None,
         };
         let mut floats = [0.0f64; 3];
@@ -337,6 +377,32 @@ impl Accumulator {
         Some((acc, at))
     }
 
+    /// What [`Accumulator::decode_state`] builds from the start of `b`,
+    /// without building it. `None` only for bytes it refuses.
+    pub(crate) fn state_built(b: &[u8]) -> Option<Built> {
+        let kind = *AggKind::ALL.get(usize::from(*b.first()?))?;
+        // The function, the flag and the count, then the total and its tag.
+        let total = match *b.get(10)? {
+            0 => 0,
+            3 | 4 => 32,
+            _ => 8,
+        };
+        // The three floats.
+        let mut at = 11 + total + 24;
+        let has_best = *b.get(at)? != 0;
+        at += 1;
+        let mut all = Built::default();
+        for present in [has_best, kind == AggKind::CollectList] {
+            if present {
+                let (s, n) = value_built(b.get(at..)?)?;
+                at += n;
+                all.bytes += s.bytes;
+                all.copied += s.copied;
+            }
+        }
+        Some(all)
+    }
+
     /// Applies one non-null input value that the `DISTINCT` set, if any,
     /// accepted.
     fn apply(&mut self, v: &Value) -> Result<(), Error> {
@@ -349,9 +415,11 @@ impl Accumulator {
                 }
             }
             AggKind::Sum => self.total = self.add(v)?,
+            AggKind::Avg if matches!(v, Value::Duration(_)) => self.total = self.mean_with(v)?,
             AggKind::CollectList => self.items.push(v.clone()),
             AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => {
-                if !matches!(v, Value::Int(_) | Value::Float(_)) {
+                let durations = matches!(self.total, Total::Mean(_));
+                if durations || !matches!(v, Value::Int(_) | Value::Float(_)) {
                     return Err(self.wrong(v));
                 }
                 let x = as_f64(v);
@@ -369,9 +437,25 @@ impl Accumulator {
         invalid_type(&format!("{:?} of {}", self.kind, type_name(v)))
     }
 
+    /// The mean of `AVG` after the duration `v`, which `count` includes.
+    /// The order of the inputs is part of the result: each step is rounded.
+    fn mean_with(&self, v: &Value) -> Result<Total, Error> {
+        let Value::Duration(d) = v else {
+            return Err(self.wrong(v));
+        };
+        let mut mean = match self.total {
+            Total::Mean(m) => m,
+            _ if self.count == 1 => [0.0; 4],
+            _ => return Err(self.wrong(v)),
+        };
+        for (m, x) in mean.iter_mut().zip(d.as_floats()) {
+            *m += (x - *m) / self.count as f64;
+        }
+        Ok(Total::Mean(mean))
+    }
+
     /// The `SUM` total after `v`.
     fn add(&self, v: &Value) -> Result<Total, Error> {
-        let overflow = || Error::new(crate::gqlstatus::codes::C22015, "interval field overflow");
         Ok(match (self.total, v) {
             (Total::Empty, Value::Int(i)) => Total::Int(*i),
             (Total::Int(s), Value::Int(i)) => match s.checked_add(*i) {
@@ -391,16 +475,9 @@ impl Accumulator {
                 finite(s + f)?;
                 Total::Float(s + f)
             }
-            (Total::Empty, Value::YearToMonth(m)) => Total::Months(*m),
-            (Total::Months(s), Value::YearToMonth(m)) => {
-                Total::Months(s.checked_add(*m).ok_or_else(overflow)?)
-            }
-            (Total::Empty | Total::Nanos(_), Value::DayToSecond(d)) => {
-                let n = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
-                match self.total {
-                    Total::Nanos(s) => Total::Nanos(s + n),
-                    _ => Total::Nanos(n),
-                }
+            (Total::Empty, Value::Duration(d)) => Total::Duration(**d),
+            (Total::Duration(s), Value::Duration(d)) => {
+                Total::Duration(s.checked_add(**d).ok_or_else(interval_overflow)?)
             }
             _ => return Err(self.wrong(v)),
         })
@@ -422,21 +499,13 @@ impl Accumulator {
                 Total::Empty => Value::Null,
                 Total::Int(s) => Value::Int(s),
                 Total::Float(f) => finite(f)?,
-                Total::Months(m) => Value::YearToMonth(m),
-                Total::Nanos(n) => {
-                    let s = i64::try_from(n.div_euclid(1_000_000_000)).ok();
-                    match s.and_then(|s| DayToSecond::new(s, n.rem_euclid(1_000_000_000) as i64)) {
-                        Some(d) => Value::DayToSecond(d),
-                        None => {
-                            return Err(Error::new(
-                                crate::gqlstatus::codes::C22015,
-                                "interval field overflow",
-                            ));
-                        }
-                    }
-                }
+                Total::Duration(d) => d.into(),
+                Total::Mean(_) => return Err(super::expr::internal("a sum that holds a mean")),
             },
-            AggKind::Avg => finite(self.float_sum / self.count as f64)?,
+            AggKind::Avg => match self.total {
+                Total::Mean(mean) => duration(IsoDuration::from_mean(mean))?,
+                _ => finite(self.float_sum / self.count as f64)?,
+            },
             AggKind::StddevSamp => {
                 if self.count < 2 {
                     Value::Null

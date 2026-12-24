@@ -842,7 +842,7 @@ fn a_flipped_byte_in_a_spool_or_a_map_fails_the_read_and_the_database_stays_usab
 }
 
 /// rmp #86: the spill primitives can be owned by a statement's operator,
-/// which moves into `spawn_blocking` (TS-20 Memory, Ownership).
+/// which moves to a request thread (TS-20 Memory, Ownership).
 #[test]
 fn the_spill_primitives_are_send_and_static() {
     fn owned<T: Send + 'static>() {}

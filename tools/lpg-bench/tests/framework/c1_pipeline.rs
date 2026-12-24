@@ -56,6 +56,33 @@ fn random_script(seed: u64, n: usize) -> String {
     s
 }
 
+/// A run that encloses many others does not make every sample visit them
+/// (rmp #488: a sequence of 149 s around 732 268 runs, 3.3 million
+/// samples). 20 000 samples take well under a second; one visit of each
+/// earlier run per sample, 8 * 10^9 in all, takes far more than the limit.
+#[test]
+fn samples_skip_the_runs_that_ended() {
+    let runs = 800_000u64;
+    let mut w: Vec<Window> = (0..runs)
+        .map(|i| win(i, "Op", 1000 * i, 1000 * i + 999))
+        .collect();
+    w.push(win(runs, "Seq", 0, 1000 * runs));
+    let mut s = CpuStream::new(&w);
+    let samples = 20_000u64;
+    let t = std::time::Instant::now();
+    for i in 0..samples {
+        let us = i * (runs / samples);
+        s.line(&format!("b 1/2 0.{us:06}: 1 cycles:"));
+        s.line("\t    55d0c00010 lpg::f+0x1 (/x/lpg-bench)");
+        s.line("");
+    }
+    let a = s.finish();
+    let took = t.elapsed();
+    assert_eq!(a.tallies["Seq"].samples, samples);
+    assert_eq!(a.tallies["Op"].samples, samples);
+    assert!(took.as_secs() < 10, "{took:?}");
+}
+
 /// The streamed attribution equals the file-based one
 /// ([`hot::parse_perf_script`] then [`hot::attribute_cpu`]) on random
 /// scripts and windows: overlapping windows, overlapping runs of one name

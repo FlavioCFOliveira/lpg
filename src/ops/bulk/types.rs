@@ -1,0 +1,202 @@
+//! The closed graph type of an import's target graph (TS-17 "Closed graph
+//! types"; TS-26 Invalid records; rmp #430): each record is checked by the
+//! rules a statement's elements are checked by ([`GraphType::node_type`],
+//! [`GraphType::edge_matches`]), so an import stores exactly the elements
+//! that `INSERT` accepts.
+//!
+//! The type is read once, in the import's transaction, and its names become
+//! tokens once, so that a record is compared by its tokens. A graph of an
+//! open type costs a test of an `Option` per record.
+//!
+//! **Final state.** A statement is checked at its end, because it can change
+//! an element it wrote. An import only creates elements, each from one
+//! record, so a record is the final state of its element and is checked when
+//! it is read. The type of the graph cannot change meanwhile: it is
+//! immutable, and the drop or the retyping of the graph
+//! ([`Transaction::retype_empty_graph`]) conflicts with the import.
+//!
+//! **Endpoints.** The edges of an input connect nodes of the same input
+//! (FR-IMP-005), so the node type of each endpoint is known when its node
+//! is checked. The identifier maps keep it beside the node's identifier
+//! ([`End`]), and no node is read again.
+
+use std::collections::BTreeSet;
+
+use super::model::Charge;
+use crate::catalog::TokenKind;
+use crate::error::Error;
+use crate::index::Element;
+use crate::query::exec::graph_type_of;
+use crate::query::graph_type::{GraphType, edge_violation, node_violation};
+use crate::storage::engine::Engine;
+use crate::tx::Transaction;
+
+/// Memory of an element type by tokens besides its labels and properties:
+/// its entry and the node of its label set.
+const TYPE_MEMORY: u64 = 256;
+
+/// Memory of a label of a node type past those of [`TYPE_MEMORY`], at most.
+const LABEL_MEMORY: u64 = 48;
+
+/// Memory of a declared property: its token and its type.
+const PROP_MEMORY: u64 = 16;
+
+/// The token of a name too long to be one: no element has it.
+const NO_TOKEN: u64 = u64::MAX;
+
+/// A node of the input as an endpoint of its edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct End {
+    /// Its element identifier.
+    pub(super) id: u64,
+    /// The node type it matched; 0 in a graph of an open type.
+    pub(super) node_type: u32,
+}
+
+impl End {
+    /// Reads the bytes [`TypeCheck::put_end`] wrote.
+    pub(super) fn read(b: &[u8]) -> End {
+        let (id, rest) = b.split_at(8);
+        End {
+            id: u64::from_be_bytes(id.try_into().expect("8 bytes")),
+            node_type: rest.try_into().map_or(0, u32::from_be_bytes),
+        }
+    }
+}
+
+/// The check of an import's records against the type of its graph (module
+/// documentation).
+pub(super) struct TypeCheck {
+    engine: Engine,
+    /// The type by tokens; `None` for an open graph.
+    closed: Option<GraphType<u64>>,
+    /// The memory of `closed`.
+    _charge: Charge,
+}
+
+impl TypeCheck {
+    /// The check for graph `graph` as transaction `tx` sees it. The names of
+    /// a closed type that are not tokens yet become tokens, as those of the
+    /// records do.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 when the cap cannot hold the type; storage and commit errors.
+    pub(super) fn of(
+        tx: &mut Transaction,
+        engine: &Engine,
+        graph: u64,
+    ) -> Result<TypeCheck, Error> {
+        // Without the request's status: a token's commit is not the
+        // import's (`Tokens`).
+        let engine = Engine::handle(engine.core_arc());
+        let mut charge = Charge::new(&engine);
+        let closed = match graph_type_of(tx, graph)? {
+            Some(t) => {
+                charge.add(memory(&t))?;
+                engine.create_tokens(&new_names(&engine, &t))?;
+                Some(t.by_token(|kind, name| engine.token_id(kind, name).unwrap_or(NO_TOKEN)))
+            }
+            None => None,
+        };
+        Ok(TypeCheck {
+            engine,
+            closed,
+            _charge: charge,
+        })
+    }
+
+    /// Checks the node `el`; its node type, for [`End::node_type`].
+    ///
+    /// # Errors
+    ///
+    /// G2000 if no node type describes it.
+    pub(super) fn node(&self, el: &Element) -> Result<u32, Error> {
+        let Some(t) = &self.closed else {
+            return Ok(0);
+        };
+        match t.node_type(&el.tokens, &el.props) {
+            // An encoded node type takes 3 bytes or more, and a definition
+            // is far shorter than 12 GiB.
+            Some(i) => Ok(i as u32),
+            None => {
+                let props: Vec<String> = el.props.iter().map(|(k, _)| self.name(*k)).collect();
+                Err(node_violation(
+                    &self.names(&el.tokens),
+                    &props.iter().collect::<Vec<_>>(),
+                ))
+            }
+        }
+    }
+
+    /// Checks the edge `el` from `src` to `dst`.
+    ///
+    /// # Errors
+    ///
+    /// G2000 if no edge type describes it.
+    pub(super) fn edge(&self, el: &Element, src: End, dst: End) -> Result<(), Error> {
+        let Some(t) = &self.closed else {
+            return Ok(());
+        };
+        let labels = |e: End| &t.nodes[e.node_type as usize].labels;
+        let ty = el.tokens[0];
+        if t.edge_matches(&ty, &el.props, labels(src), labels(dst)) {
+            return Ok(());
+        }
+        Err(edge_violation(
+            &self.name(ty),
+            &self.names(labels(src)),
+            &self.names(labels(dst)),
+        ))
+    }
+
+    /// Appends `e` to `out`: its identifier in 8 bytes, then, for a closed
+    /// type only, its node type in 4.
+    pub(super) fn put_end(&self, e: End, out: &mut Vec<u8>) {
+        out.extend_from_slice(&e.id.to_be_bytes());
+        if self.closed.is_some() {
+            out.extend_from_slice(&e.node_type.to_be_bytes());
+        }
+    }
+
+    /// The bytes [`TypeCheck::put_end`] appends.
+    pub(super) fn end_len(&self) -> usize {
+        if self.closed.is_some() { 12 } else { 8 }
+    }
+
+    fn name(&self, token: u64) -> String {
+        self.engine
+            .token_name(token)
+            .map(|(_, n)| n)
+            .unwrap_or_default()
+    }
+
+    fn names<'a>(&self, tokens: impl IntoIterator<Item = &'a u64>) -> BTreeSet<String> {
+        tokens.into_iter().map(|t| self.name(*t)).collect()
+    }
+}
+
+/// The memory of `t` by tokens, an estimate.
+fn memory(t: &GraphType) -> u64 {
+    let nodes = t.nodes.iter().map(|n| (n.labels.len(), n.props.len()));
+    let edges = t.edges.iter().map(|e| (0, e.props.len()));
+    nodes
+        .chain(edges)
+        .map(|(l, p)| TYPE_MEMORY + LABEL_MEMORY * l as u64 + PROP_MEMORY * p as u64)
+        .sum()
+}
+
+/// The names of `t` that are not tokens, each once.
+fn new_names(engine: &Engine, t: &GraphType) -> Vec<(TokenKind, String)> {
+    let labels = t.nodes.iter().flat_map(|n| &n.labels);
+    let types = t.edges.iter().map(|e| &e.label);
+    let props = t.nodes.iter().map(|n| &n.props);
+    let props = props.chain(t.edges.iter().map(|e| &e.props)).flatten();
+    let names: BTreeSet<(TokenKind, &String)> = labels
+        .map(|n| (TokenKind::Label, n))
+        .chain(types.map(|n| (TokenKind::EdgeType, n)))
+        .chain(props.map(|(n, _)| (TokenKind::PropertyKey, n)))
+        .filter(|(kind, name)| engine.token_id(*kind, name).is_none())
+        .collect();
+    names.into_iter().map(|(k, n)| (k, n.clone())).collect()
+}

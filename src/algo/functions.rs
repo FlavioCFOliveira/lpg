@@ -25,37 +25,55 @@
 //! * Link prediction on the stored graph, in the caller's snapshot:
 //!   `relationshipQuery` names one edge type (all types when absent);
 //!   `direction` is `OUTGOING` (`OUT`, `O`, `>`), `INCOMING` (`IN`, `I`,
-//!   `<`) or `BOTH` (`B`, `<>`), any case; another value means `OUTGOING`,
-//!   as GDS's parser falls back to it. Neighbours are the distinct other
+//!   `<`) or `BOTH` (`B`, `<>`), any case; another value fails with 22N11
+//!   (GDS's parser falls back to `OUTGOING`), and so does a node that the
+//!   working graph does not hold (rmp #480). Neighbours are the distinct other
 //!   endpoints, the node itself excluded; a degree counts edges, a
 //!   self-loop once under `BOTH`. Common neighbours of a node and itself
 //!   are none.
 //! * `sameCommunity`: 1 when both nodes have the property and its values
 //!   are equal by type and value, else 0.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::auth::Action;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::proc::{Body, Function, Parameter, ReadContext, Routine, Signature};
+use crate::proc::{Body, Parameter, ReadContext, Routine, Signature};
 use crate::storage::graph::{IN, OUT};
 use crate::types::Value;
 
-/// A function of the family.
-struct Gds(fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>);
+/// What a function of the family computes from its arguments.
+type Run = fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>;
 
-impl Function for Gds {
-    fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
-        (self.0)(cx, args)
-    }
+/// A function of the family.
+#[derive(Clone, Copy)]
+pub(crate) struct Gds {
+    run: Run,
+    /// Whether it reads the working graph, or its arguments only.
+    reads: bool,
 }
 
-/// Whether `name` is one of the functions (the Rust API calls them as it
-/// calls an algorithm procedure, TS-25 Rust API).
-pub(crate) fn is_function(name: &str) -> bool {
-    name.starts_with("gds.similarity.") || name.starts_with("gds.linkprediction.")
+impl Gds {
+    /// The function's value for `args`.
+    ///
+    /// # Errors
+    ///
+    /// The function's errors.
+    pub(crate) fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
+        (self.run)(cx, args)
+    }
+
+    /// The actions a call performs (TS-23; rmp #381): `TRAVERSE` and
+    /// `READ` of the working graph if the function reads it.
+    pub(crate) fn requests(self) -> Vec<(Action, bool)> {
+        if self.reads {
+            vec![(Action::Traverse, false), (Action::Read, false)]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// The routines of the functions (module documentation).
@@ -68,66 +86,44 @@ pub(crate) fn routines() -> Vec<Routine> {
             Parameter::with_default("config", Value::Record(Vec::new().into())),
         ]
     };
-    let f =
-        |name: &str,
-         params: Vec<Parameter>,
-         column: &str,
-         body: fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>| Routine {
-            sig: Signature::new(name, params, &[column]),
-            body: Body::Function(Arc::new(Gds(body))),
-        };
+    let f = |name: &str, params: Vec<Parameter>, column: &str, reads: bool, run: Run| Routine {
+        sig: Signature::new(name, params, &[column]),
+        body: Body::Gds(Gds { run, reads }),
+    };
+    // The similarity functions read their arguments, the link-prediction
+    // functions the graph.
+    let similarity = |name: &str, column: &str, run: Run| f(name, two(), column, false, run);
+    let link_prediction = |name: &str, run: Run| f(name, nodes(), "score", true, run);
     vec![
-        f("gds.similarity.cosine", two(), "similarity", |_, a| {
-            vectors(a, cosine)
+        similarity("gds.similarity.cosine", "similarity", |cx, a| {
+            vectors(cx, a, cosine)
         }),
-        f("gds.similarity.pearson", two(), "similarity", |_, a| {
-            vectors(a, pearson)
+        similarity("gds.similarity.pearson", "similarity", |cx, a| {
+            vectors(cx, a, pearson)
         }),
-        f(
-            "gds.similarity.euclideanDistance",
-            two(),
-            "distance",
-            |_, a| vectors(a, euclidean_distance),
-        ),
-        f("gds.similarity.euclidean", two(), "similarity", |_, a| {
-            vectors(a, |x, y| 1.0 / (1.0 + euclidean_distance(x, y)))
+        similarity("gds.similarity.euclideanDistance", "distance", |cx, a| {
+            vectors(cx, a, euclidean_distance)
         }),
-        f("gds.similarity.jaccard", two(), "similarity", |_, a| {
-            jaccard(a)
+        similarity("gds.similarity.euclidean", "similarity", |cx, a| {
+            vectors(cx, a, |x, y| 1.0 / (1.0 + euclidean_distance(x, y)))
         }),
-        f("gds.similarity.overlap", two(), "similarity", |_, a| {
-            overlap(a)
+        similarity("gds.similarity.jaccard", "similarity", jaccard),
+        similarity("gds.similarity.overlap", "similarity", overlap),
+        link_prediction("gds.linkprediction.adamicAdar", |cx, a| {
+            link(cx, a, Measure::AdamicAdar)
         }),
-        f(
-            "gds.linkprediction.adamicAdar",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::AdamicAdar),
-        ),
-        f(
-            "gds.linkprediction.commonNeighbors",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Common),
-        ),
-        f(
-            "gds.linkprediction.preferentialAttachment",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Preferential),
-        ),
-        f(
-            "gds.linkprediction.resourceAllocation",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Resource),
-        ),
-        f(
-            "gds.linkprediction.totalNeighbors",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Total),
-        ),
+        link_prediction("gds.linkprediction.commonNeighbors", |cx, a| {
+            link(cx, a, Measure::Common)
+        }),
+        link_prediction("gds.linkprediction.preferentialAttachment", |cx, a| {
+            link(cx, a, Measure::Preferential)
+        }),
+        link_prediction("gds.linkprediction.resourceAllocation", |cx, a| {
+            link(cx, a, Measure::Resource)
+        }),
+        link_prediction("gds.linkprediction.totalNeighbors", |cx, a| {
+            link(cx, a, Measure::Total)
+        }),
         f(
             "gds.linkprediction.sameCommunity",
             vec![
@@ -136,6 +132,7 @@ pub(crate) fn routines() -> Vec<Routine> {
                 Parameter::with_default("communityProperty", Value::string("community")),
             ],
             "score",
+            true,
             same_community,
         ),
     ]
@@ -167,16 +164,30 @@ fn element(v: &Value) -> Result<f64, Error> {
     }
 }
 
+/// What `f` gives for each element of a list argument, `None` left out: a
+/// vector allocated once at the list's length, reserved first (rmp #416).
+fn elements<T>(
+    cx: &mut ReadContext<'_>,
+    v: &Value,
+    f: impl Fn(&Value) -> Result<Option<T>, Error>,
+) -> Result<Vec<T>, Error> {
+    let l = list(v)?;
+    cx.reserve((l.len() * size_of::<T>()) as u64)?;
+    let mut out = Vec::with_capacity(l.len());
+    for x in l {
+        out.extend(f(x)?);
+    }
+    Ok(out)
+}
+
 /// `f` of two vectors of equal, non-zero length.
-fn vectors(args: &[Value], f: fn(&[f64], &[f64]) -> f64) -> Result<Value, Error> {
-    let a = list(&args[0])?
-        .iter()
-        .map(element)
-        .collect::<Result<Vec<_>, _>>()?;
-    let b = list(&args[1])?
-        .iter()
-        .map(element)
-        .collect::<Result<Vec<_>, _>>()?;
+fn vectors(
+    cx: &mut ReadContext<'_>,
+    args: &[Value],
+    f: fn(&[f64], &[f64]) -> f64,
+) -> Result<Value, Error> {
+    let a = elements(cx, &args[0], |x| element(x).map(Some))?;
+    let b = elements(cx, &args[1], |x| element(x).map(Some))?;
     if a.len() != b.len() || a.is_empty() {
         return Err(invalid("vectors must be non-empty and of the same size"));
     }
@@ -271,19 +282,14 @@ impl Num {
 }
 
 /// `jaccard` (module documentation).
-fn jaccard(args: &[Value]) -> Result<Value, Error> {
+fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     if args[0].is_null() || args[1].is_null() {
         return Ok(Value::Float(0.0));
     }
-    let sorted = |v: &Value| -> Result<Vec<Num>, Error> {
-        let mut out: Vec<Num> = list(v)?
-            .iter()
-            .map(Num::of)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        out.sort_by(|a, b| a.cmp(*b));
+    let mut sorted = |v: &Value| -> Result<Vec<Num>, Error> {
+        let mut out = elements(cx, v, Num::of)?;
+        // In place; which of two equal numbers comes first changes nothing.
+        out.sort_unstable_by(|a, b| a.cmp(*b));
         Ok(out)
     };
     let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
@@ -325,16 +331,18 @@ fn key(v: &Value) -> Option<(u8, u64)> {
 }
 
 /// `overlap` (module documentation).
-fn overlap(args: &[Value]) -> Result<Value, Error> {
-    let a: Vec<&Value> = list(&args[0])?.iter().filter(|v| !v.is_null()).collect();
-    let b: Vec<&Value> = list(&args[1])?.iter().filter(|v| !v.is_null()).collect();
-    for v in a.iter().chain(&b) {
-        Num::of(v)?;
-    }
-    let sa: BTreeSet<(u8, u64)> = a.iter().filter_map(|v| key(v)).collect();
-    let sb: BTreeSet<(u8, u64)> = b.iter().filter_map(|v| key(v)).collect();
-    let inter = sa.intersection(&sb).count();
-    let den = a.len().min(b.len());
+fn overlap(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
+    // The distinct values of a list, sorted, and its length without nulls.
+    let mut distinct = |v: &Value| -> Result<(Vec<(u8, u64)>, usize), Error> {
+        let mut out = elements(cx, v, |x| Ok(Num::of(x)?.and_then(|_| key(x))))?;
+        let len = out.len();
+        out.sort_unstable();
+        out.dedup();
+        Ok((out, len))
+    };
+    let ((a, a_len), (b, b_len)) = (distinct(&args[0])?, distinct(&args[1])?);
+    let inter = a.iter().filter(|x| b.binary_search(x).is_ok()).count();
+    let den = a_len.min(b_len);
     Ok(Value::Float(if den == 0 {
         0.0
     } else {
@@ -367,6 +375,22 @@ fn node_arg(v: &Value, name: &str) -> Result<u64, Error> {
         Value::Null => Err(invalid("nodes must not be null")),
         _ => Err(wrong(&format!("the argument {name} must be a node"))),
     }
+}
+
+/// The labels and the properties of a node, by token.
+type NodeParts = (Vec<u64>, Vec<(u64, Value)>);
+
+/// The labels and properties of node `id` of the working graph.
+///
+/// # Errors
+///
+/// 22N11 when the graph does not hold it: a deleted node, or one of
+/// another graph (rmp #480).
+fn node_of(cx: &mut ReadContext<'_>, id: u64) -> Result<NodeParts, Error> {
+    let g = cx.st.graphs[cx.graph];
+    cx.tx
+        .node(&g, id)?
+        .ok_or_else(|| invalid("a node is not in the working graph"))
 }
 
 /// Adjacency entries read per chunk by a [`Stream`].
@@ -409,6 +433,8 @@ impl Stream {
             if self.done {
                 return Ok(None);
             }
+            // Every loop of the family reads its entries here (rmp #417).
+            cx.st.tick()?;
             self.buf.clear();
             self.at = 0;
             let g = cx.st.graphs[cx.graph];
@@ -563,7 +589,8 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
                 dir = match d.to_lowercase().as_str() {
                     "incoming" | "in" | "i" | "<" => Direction::In,
                     "both" | "b" | "<>" => Direction::Both,
-                    _ => Direction::Out,
+                    "outgoing" | "out" | "o" | ">" => Direction::Out,
+                    _ => return Err(invalid("direction must be OUTGOING, INCOMING or BOTH")),
                 };
             }
             ("relationshipQuery" | "direction", Value::Null) => {}
@@ -572,8 +599,15 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
                     "the configuration key {k} must be a string"
                 )));
             }
-            _ => return Err(invalid(&format!("unexpected configuration key: {k}"))),
+            _ => {
+                return Err(invalid(
+                    "unexpected configuration key; the keys are relationshipQuery and direction",
+                ));
+            }
         }
+    }
+    for id in [a, b] {
+        node_of(cx, id)?;
     }
     let score = match m {
         Measure::Preferential => (degree(cx, a, dir, ty)? * degree(cx, b, dir, ty)?) as f64,
@@ -634,15 +668,13 @@ fn same_community(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Err
     let Value::String(name) = &args[2] else {
         return Err(wrong("the argument communityProperty must be a string"));
     };
-    let Some(prop) = cx.tx.engine().token_id(TokenKind::PropertyKey, name) else {
-        return Ok(Value::Float(0.0));
-    };
-    let g = cx.st.graphs[cx.graph];
+    let prop = cx.tx.engine().token_id(TokenKind::PropertyKey, name);
     let mut value = |id: u64| -> Result<Option<Value>, Error> {
-        Ok(cx
-            .tx
-            .node(&g, id)?
-            .and_then(|(_, ps)| ps.into_iter().find(|(k, _)| *k == prop).map(|(_, v)| v)))
+        let props = node_of(cx, id)?.1;
+        Ok(props
+            .into_iter()
+            .find(|(k, _)| Some(*k) == prop)
+            .map(|(_, v)| v))
     };
     let (va, vb) = (value(a)?, value(b)?);
     let same = match (va, vb) {

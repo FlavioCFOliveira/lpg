@@ -28,11 +28,22 @@
 //!
 //! **Format steps.** Each supported migration is one [`Step`]: the format it
 //! reads, the page check of that format, and the page conversion. This crate
-//! writes format version 2 and has no step: there is no migration from
-//! format version 1 (TS-28, FR-OPS-004; user decision of 2026-12-10), so a
-//! version-1 database fails with [`Error::MigrationPath`] naming no crate
-//! version, and nothing changes. Tests define the test-only format 0 and
-//! its step to the current format ([`Formats`]).
+//! writes format version 4 and migrates version 3. Version 4 changes one
+//! thing: page 0 of the data file and the trailer of each WAL segment hold
+//! the database UUID of `CONTROL` (rmp #489; user decision of 2026-12-23).
+//! The step converts no page: step 4 writes the UUID into the header page
+//! as it writes the version, and the new generation has no WAL segment yet.
+//! A version-3 data file does not name its database, so one that was
+//! exchanged before the migration is not detected here.
+//!
+//! No step reads version 2 (FR-OPS-012: only the preceding version) or
+//! version 1 (TS-28, FR-OPS-004; user decision of 2026-12-10). No released
+//! crate version migrates them, so both fail with [`Error::MigrationPath`]
+//! naming none, and nothing changes. A version-3 database may still hold
+//! durations in the two forms of version 2 (rmp #451); every value stays as
+//! it was stored.
+//! Tests define the test-only format 0 and its step to the current format
+//! ([`Formats`]).
 
 use std::io;
 use std::path::Path;
@@ -67,8 +78,8 @@ pub(crate) struct Step {
     /// page number `page_no`.
     pub(crate) verify: fn(page: &[u8], page_no: u64) -> bool,
     /// Converts a verified page image to format `from + 1` in place,
-    /// keeping its page LSN; the format version field of page 0 is set by
-    /// the caller.
+    /// keeping its page LSN; the format version and the database UUID in
+    /// page 0 are set by the caller.
     pub(crate) convert: fn(page: &mut [u8], page_no: u64),
 }
 
@@ -92,11 +103,16 @@ impl Formats {
     }
 }
 
-/// The formats of this crate: version 2, written by this crate version,
-/// with no step from version 1.
+/// The formats of this crate: version 4, written by this crate version,
+/// with a step from version 3. No crate version is named for an older one:
+/// no released version writes it.
 pub(crate) const FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
-    steps: &[],
+    steps: &[Step {
+        from: 3,
+        verify: crate::storage::page::verify,
+        convert: |_, _| {},
+    }],
     crate_versions: &[(FORMAT_VERSION, env!("CARGO_PKG_VERSION"))],
 };
 
@@ -193,7 +209,9 @@ pub(crate) fn migrate_with(
     // Step 2.
     if !c.clean_shutdown {
         return Err(Error::NotCleanlyClosed {
-            crate_version: formats.crate_version(found).unwrap_or("that wrote it"),
+            crate_version: formats
+                .crate_version(found)
+                .unwrap_or("of the version that wrote it"),
         });
     }
     // Step 3. Files left by an interrupted migration, or of any other
@@ -230,7 +248,7 @@ pub(crate) fn migrate_with(
     // Step 4.
     let next = g + 1;
     let new_data = location.join(data_name(next));
-    let pages = write_converted(s, &*old, old_len, &new_data, &step, formats.current)?;
+    let pages = write_converted(s, &*old, old_len, &new_data, &step, formats.current, c.uuid)?;
     s.sync_dir(location)?;
     // Step 5.
     control.write(Control {
@@ -257,8 +275,9 @@ pub(crate) fn migrate_with(
     }))
 }
 
-/// Step 4: writes `path` from `old`, converting every page below the page
-/// count with `step`, and syncs it. Returns the pages converted.
+/// Step 4: writes `path`, the data file of the database `uuid`, from `old`,
+/// converting every page below the page count with `step`, and syncs it.
+/// Returns the pages converted.
 fn write_converted(
     s: &dyn Storage,
     old: &dyn StorageFile,
@@ -266,6 +285,7 @@ fn write_converted(
     path: &Path,
     step: &Step,
     current: u32,
+    uuid: [u8; 16],
 ) -> Result<u64> {
     let mut page0 = vec![0u8; PAGE_SIZE];
     if old.read_at(&mut page0, 0)? < PAGE_SIZE || !(step.verify)(&page0, 0) {
@@ -279,7 +299,7 @@ fn write_converted(
         )));
     }
     let new = s.create(path)?;
-    new.reserve(0, old_len)?;
+    crate::storage::reserve(&*new, 0, old_len)?;
     let mut buf = vec![0u8; COPY_BUFFER];
     let per = (COPY_BUFFER / PAGE_SIZE) as u64;
     let mut p = 0;
@@ -309,6 +329,7 @@ fn write_converted(
                 // `encode` keeps the page LSN and seals the page.
                 let mut h = Header::decode(page)?;
                 h.format_version = current;
+                h.uuid = uuid;
                 h.encode(page);
             } else {
                 crate::storage::page::seal(page, page_no);

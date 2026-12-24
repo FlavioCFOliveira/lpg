@@ -22,14 +22,16 @@
 //! errors are lpg's GQLSTATUS conditions.
 
 use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::AmbiguousOffset;
 use jiff::tz::{Offset, TimeZone};
-use jiff::{SignedDuration, Span, Timestamp, Unit};
+use jiff::{SignedDuration, Span, Timestamp, Zoned};
 
 use super::ast::NormalForm;
-use super::expr::{ArithOp, invalid_type, negate_d2s, type_name};
+use super::exec::charge::shallow_bytes;
+use super::expr::{ArithOp, Env, Expr, admit, as_f64, invalid_type, type_name};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::types::{DayToSecond, Value, ZonedDateTime, ZonedTime, nanos_of_day, temporal};
+use crate::types::{IsoDuration, Value, ZonedDateTime, ZonedTime, limits, nanos_of_day, temporal};
 
 /// A function of the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub(crate) enum Func {
     Duration,
     DurationBetween,
     DurationBetweenMonths,
+    DurationBetweenSeconds,
     /// `[e, …]`, `LIST [e, …]`, `ARRAY [e, …]` (GV50): its arguments
     /// as a list, NULL elements kept.
     List,
@@ -91,55 +94,59 @@ pub(crate) struct FnRow {
     /// Its number of arguments; 0 also for the list constructor, which
     /// takes any number and keeps NULL arguments as elements.
     pub(crate) arity: usize,
-    /// Whether equal arguments always give equal results.
+    /// Whether equal arguments always give equal results; read it through
+    /// [`deterministic`].
     pub(crate) deterministic: bool,
+    /// What its result may take.
+    pub(crate) builds: Builds,
     /// The kernel: arguments and the statement clock to the result.
     pub(crate) kernel: fn(Func, &[Value], Timestamp) -> Result<Value, Error>,
 }
 
 macro_rules! rows {
-    ($( $f:expr, $name:literal, $arity:literal, $det:literal, $k:ident; )*) => {
+    ($( $f:expr, $name:literal, $arity:literal, $det:literal, $b:ident, $k:ident; )*) => {
         /// The function table.
         pub(crate) static TABLE: &[FnRow] = &[
-            $( FnRow { func: $f, name: $name, arity: $arity, deterministic: $det, kernel: $k }, )*
+            $( FnRow { func: $f, name: $name, arity: $arity, deterministic: $det, builds: Builds::$b, kernel: $k }, )*
         ];
     };
 }
 
 rows! {
-    Func::CharLength, "CHAR_LENGTH", 1, true, string_kernel;
-    Func::Upper, "UPPER", 1, true, string_kernel;
-    Func::Lower, "LOWER", 1, true, string_kernel;
-    Func::Left, "LEFT", 2, true, cut_kernel;
-    Func::Right, "RIGHT", 2, true, cut_kernel;
-    Func::Trim, "TRIM", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfkd), "NORMALIZE(NFKD)", 1, true, string_kernel;
-    Func::Abs, "ABS", 1, true, abs_kernel;
-    Func::CurrentDate, "CURRENT_DATE", 0, false, now_kernel;
-    Func::CurrentTime, "CURRENT_TIME", 0, false, now_kernel;
-    Func::CurrentTimestamp, "CURRENT_TIMESTAMP", 0, false, now_kernel;
-    Func::CurrentLocalTime, "LOCAL_TIME", 0, false, now_kernel;
-    Func::CurrentLocalTimestamp, "LOCAL_TIMESTAMP", 0, false, now_kernel;
-    Func::Date, "DATE", 1, true, temporal_kernel;
-    Func::ZonedTime, "ZONED_TIME", 1, true, temporal_kernel;
-    Func::LocalTime, "LOCAL_TIME", 1, true, temporal_kernel;
-    Func::ZonedDatetime, "ZONED_DATETIME", 1, true, temporal_kernel;
-    Func::LocalDatetime, "LOCAL_DATETIME", 1, true, temporal_kernel;
-    Func::Duration, "DURATION", 1, true, temporal_kernel;
-    Func::DurationBetween, "DURATION_BETWEEN", 2, true, between_kernel;
-    Func::DurationBetweenMonths, "DURATION_BETWEEN(YEAR TO MONTH)", 2, true, between_kernel;
-    Func::List, "LIST", 0, true, list_kernel;
-    Func::TrimList, "TRIM", 2, true, list_kernel;
-    Func::Cardinality, "CARDINALITY", 1, true, list_kernel;
-    Func::Size, "SIZE", 1, true, list_kernel;
-    Func::PathLength, "PATH_LENGTH", 1, true, path_kernel;
-    Func::Elements, "ELEMENTS", 1, true, path_kernel;
-    Func::PathValue, "PATH", 0, false, path_kernel;
-    Func::PathJoin, "$PATH_JOIN", 0, true, path_kernel;
-    Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, path_kernel;
+    Func::CharLength, "CHAR_LENGTH", 1, true, Fixed, string_kernel;
+    Func::Upper, "UPPER", 1, true, Text, string_kernel;
+    Func::Lower, "LOWER", 1, true, Text, string_kernel;
+    Func::Left, "LEFT", 2, true, Part, cut_kernel;
+    Func::Right, "RIGHT", 2, true, Part, cut_kernel;
+    Func::Trim, "TRIM", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfkd), "NORMALIZE(NFKD)", 1, true, Text, string_kernel;
+    Func::Abs, "ABS", 1, true, Fixed, abs_kernel;
+    Func::CurrentDate, "CURRENT_DATE", 0, false, Fixed, now_kernel;
+    Func::CurrentTime, "CURRENT_TIME", 0, false, Fixed, now_kernel;
+    Func::CurrentTimestamp, "CURRENT_TIMESTAMP", 0, false, Fixed, now_kernel;
+    Func::CurrentLocalTime, "LOCAL_TIME", 0, false, Fixed, now_kernel;
+    Func::CurrentLocalTimestamp, "LOCAL_TIMESTAMP", 0, false, Fixed, now_kernel;
+    Func::Date, "DATE", 1, true, Fixed, temporal_kernel;
+    Func::ZonedTime, "ZONED_TIME", 1, true, Fixed, temporal_kernel;
+    Func::LocalTime, "LOCAL_TIME", 1, true, Fixed, temporal_kernel;
+    Func::ZonedDatetime, "ZONED_DATETIME", 1, true, Fixed, temporal_kernel;
+    Func::LocalDatetime, "LOCAL_DATETIME", 1, true, Fixed, temporal_kernel;
+    Func::Duration, "DURATION", 1, true, Fixed, temporal_kernel;
+    Func::DurationBetween, "DURATION_BETWEEN", 2, true, Fixed, between_kernel;
+    Func::DurationBetweenMonths, "DURATION_BETWEEN(YEAR TO MONTH)", 2, true, Fixed, between_kernel;
+    Func::DurationBetweenSeconds, "DURATION_BETWEEN(DAY TO SECOND)", 2, true, Fixed, between_kernel;
+    Func::List, "LIST", 0, true, Arguments, list_kernel;
+    Func::TrimList, "TRIM", 2, true, Part, list_kernel;
+    Func::Cardinality, "CARDINALITY", 1, true, Fixed, list_kernel;
+    Func::Size, "SIZE", 1, true, Fixed, list_kernel;
+    Func::PathLength, "PATH_LENGTH", 1, true, Fixed, path_kernel;
+    Func::Elements, "ELEMENTS", 1, true, Elements, path_kernel;
+    Func::PathValue, "PATH", 0, false, Arguments, path_kernel;
+    Func::PathJoin, "$PATH_JOIN", 0, true, All, path_kernel;
+    Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, All, path_kernel;
 }
 
 pub(crate) mod path;
@@ -153,6 +160,14 @@ pub(crate) fn row(f: Func) -> &'static FnRow {
         .expect("every function has a row")
 }
 
+/// Whether equal arguments always give equal results of `f` on `args`: the
+/// flag of its row, except that a `ZONED_TIME` whose argument may be a
+/// record may read a zone's offset at the statement clock (rmp #444).
+pub(crate) fn deterministic(f: Func, args: &[Expr]) -> bool {
+    row(f).deterministic
+        && (f != Func::ZonedTime || matches!(args, [Expr::Lit(Value::String(_) | Value::Null)]))
+}
+
 /// Calls `f` on `args` at the statement clock `now`.
 ///
 /// # Errors
@@ -164,6 +179,83 @@ pub(crate) fn call(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
         return Ok(Value::Null);
     }
     (r.kernel)(f, args, now)
+}
+
+/// What the result of a function may take beyond the 24 bytes of a value
+/// (rmp #415).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Builds {
+    /// Nothing, or a few bytes: a number, a boolean, a temporal value.
+    Fixed,
+    /// A text made of the text of the first argument.
+    Text,
+    /// A part of the list or the text that is the first argument.
+    Part,
+    /// A list of its arguments.
+    Arguments,
+    /// The elements of a path.
+    Elements,
+    /// The elements of all its arguments.
+    All,
+}
+
+/// The bytes `f` allocates over `args` at most, its result included: a
+/// kernel builds its result in a vector and then copies it to the shared
+/// slice the value keeps.
+fn room(f: Func, args: &[Value]) -> u64 {
+    let slots = |n: usize| 16 + size_of::<Value>() as u64 * n as u64;
+    match (row(f).builds, args.first()) {
+        (Builds::Fixed, _) => 0,
+        (Builds::Text, Some(Value::String(s))) => text_room(f, s),
+        (Builds::Text | Builds::Part, first) => 3 * first.map_or(0, shallow_bytes),
+        (Builds::Arguments, _) => 2 * slots(args.len()),
+        (Builds::Elements, Some(Value::Path(p))) => 2 * slots(p.len()),
+        (Builds::Elements, _) => 0,
+        (Builds::All, _) => 3 * args.iter().map(|a| 8 + shallow_bytes(a)).sum::<u64>(),
+    }
+}
+
+/// [`room`] of the functions of one text. Upper and lower case may lengthen
+/// it, so the characters of a text that is not ASCII are counted first.
+fn text_room(f: Func, s: &str) -> u64 {
+    fn cased<I: Iterator<Item = char>>(s: &str, to: fn(char) -> I) -> usize {
+        if s.is_ascii() {
+            return s.len();
+        }
+        s.chars().flat_map(to).map(char::len_utf8).sum()
+    }
+    let built = match f {
+        Func::Upper => cased(s, char::to_uppercase),
+        Func::Lower => cased(s, char::to_lowercase),
+        Func::Normalize(form) => return 2 * super::unicode::normalize_bytes(s, form),
+        _ => s.len(),
+    };
+    // The text doubles as it grows.
+    3 * built as u64
+}
+
+/// [`call`] in `env`: the memory it needs is charged before the kernel
+/// runs, what its result does not keep is given back after, and a list keeps
+/// to the limits of a value.
+///
+/// # Errors
+///
+/// As [`call`]; those of `env` for the memory; 22N11 for a list that nests
+/// too deeply.
+pub(crate) fn call_in(f: Func, args: &[Value], env: &mut dyn Env) -> Result<Value, Error> {
+    let asked = room(f, args);
+    // What it reads, for a function that walks a large argument and builds
+    // nothing of its size.
+    env.walk(args.iter().map(shallow_bytes).sum())?;
+    env.charge(asked)?;
+    let v = call(f, args, env.now())?;
+    if asked > 0 {
+        env.uncharge(asked.saturating_sub(shallow_bytes(&v)));
+    }
+    if f == Func::List {
+        return admit(v, env);
+    }
+    Ok(v)
 }
 
 fn string_of(f: Func, v: &Value) -> Result<&str, Error> {
@@ -270,7 +362,7 @@ fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
                     Error::new(
                         codes::C22G0C,
                         format!(
-                            "list element error: TRIM of {n} elements from a list of {}",
+                            "list element error: TRIM of a list removes 0 to {} elements",
                             list.len()
                         ),
                     )
@@ -281,28 +373,25 @@ fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
     })
 }
 
-/// `ABS` of a duration (GV41). `ABS` of a number is feature GF01, which is
-/// not supported.
+/// `ABS` of a duration (GV41): the duration, every component negated when
+/// its average length is below zero. `ABS` of a number is feature GF01,
+/// which is not supported.
 fn abs_kernel(_: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
     match &args[0] {
-        Value::YearToMonth(m) => m
-            .checked_abs()
-            .map(Value::YearToMonth)
-            .ok_or_else(interval_overflow),
-        Value::DayToSecond(d) => {
-            if d.seconds < 0 {
-                negate_d2s(*d).map(Value::DayToSecond)
-            } else {
-                Ok(Value::DayToSecond(*d))
-            }
-        }
+        Value::Duration(d) => duration(d.checked_abs()),
         Value::Int(_) | Value::Float(_) => Err(super::features::unsupported("GF01")),
         other => Err(invalid_type(&format!("ABS of {}", type_name(other)))),
     }
 }
 
-fn interval_overflow() -> Error {
+/// The 22015 "interval field overflow" error.
+pub(crate) fn interval_overflow() -> Error {
     Error::new(codes::C22015, "interval field overflow")
+}
+
+/// The duration `d`, or 22015 if it is out of range.
+pub(crate) fn duration(d: Option<IsoDuration>) -> Result<Value, Error> {
+    d.map(Value::from).ok_or_else(interval_overflow)
 }
 
 fn datetime_overflow() -> Error {
@@ -353,18 +442,24 @@ fn like(f: Func) -> Value {
 /// `DATE`, `ZONED_TIME`, `LOCAL_TIME`, `ZONED_DATETIME`, `LOCAL_DATETIME`,
 /// `DURATION` of a string (the lexical forms of TS-21) or of a record of
 /// fields.
-fn temporal_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Error> {
     match &args[0] {
         Value::String(s) => {
             if f == Func::Duration {
-                return parse_duration(s).ok_or_else(|| {
-                    Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
+                return IsoDuration::parse(s).map(Value::from).ok_or_else(|| {
+                    Error::new(
+                        codes::C22G0H,
+                        "invalid duration format: the text is not a duration",
+                    )
                 });
             }
             temporal::parse(&like(f), s).ok_or_else(|| {
                 Error::new(
                     codes::C22007,
-                    format!("invalid date, time, or datetime format: '{s}'"),
+                    format!(
+                        "invalid date, time, or datetime format: the text is not one of {}",
+                        row(f).name
+                    ),
                 )
             })
         }
@@ -373,10 +468,18 @@ fn temporal_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error
                 .iter()
                 .map(|(n, v)| (n.to_ascii_lowercase(), v.clone()))
                 .collect();
+            // A repeated field would leave one of its values unused (rmp
+            // #437).
+            if limits::repeats(fields.iter().map(|(n, _)| n.as_str())) {
+                return Err(invalid_field(
+                    "a field is given twice (field names do not depend on case)",
+                    f == Func::Duration,
+                ));
+            }
             if f == Func::Duration {
                 duration_record(&fields)
             } else {
-                temporal_record(f, &fields)
+                temporal_record(f, &fields, now)
             }
         }
         other => Err(invalid_type(&format!(
@@ -387,49 +490,22 @@ fn temporal_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error
     }
 }
 
-/// A duration from its ISO 8601 text (`P1Y2M`, `PT36H`, `-P3DT4H5M6.5S`),
-/// parsed by `jiff` (TS-21): years and months give a `DURATION(YEAR TO
-/// MONTH)`, weeks, days and time a `DURATION(DAY TO SECOND)`; a text with
-/// both kinds, or none, is `None`.
-pub(crate) fn parse_duration(s: &str) -> Option<Value> {
-    if let Some(v) = temporal::parse(&Value::YearToMonth(0), s).or_else(|| {
-        temporal::parse(
-            &Value::DayToSecond(DayToSecond {
-                seconds: 0,
-                nanos: 0,
-            }),
-            s,
-        )
-    }) {
-        return Some(v);
-    }
-    let span: Span = s.parse().ok()?;
-    let months = i64::from(span.get_years()) * 12 + i64::from(span.get_months());
-    let nanos = i128::from(span.get_weeks()) * 7 * 86_400_000_000_000
-        + i128::from(span.get_days()) * 86_400_000_000_000
-        + i128::from(span.get_hours()) * 3_600_000_000_000
-        + i128::from(span.get_minutes()) * 60_000_000_000
-        + i128::from(span.get_seconds()) * 1_000_000_000
-        + i128::from(span.get_milliseconds()) * 1_000_000
-        + i128::from(span.get_microseconds()) * 1_000
-        + i128::from(span.get_nanoseconds());
-    match (months != 0, nanos != 0) {
-        (true, true) => None,
-        (true, false) => Some(Value::YearToMonth(months)),
-        (false, _) => d2s_of_nanos(nanos).ok().map(Value::DayToSecond),
-    }
-}
+/// Why a field that a temporal function does not know is refused.
+const UNKNOWN_FIELD: &str = "the record has a field the function does not take";
 
-fn invalid_field(name: &str, duration: bool) -> Error {
+/// The error of a record field the function does not take: `what` says why.
+/// It never holds the field's name, which can come from a parameter
+/// (FR-OBS-002; rmp #401).
+fn invalid_field(what: &str, duration: bool) -> Error {
     if duration {
         Error::new(
             codes::C22G07,
-            format!("invalid duration function field name: '{name}'"),
+            format!("invalid duration function field name: {what}"),
         )
     } else {
         Error::new(
             codes::C22G05,
-            format!("invalid date, time, or datetime function field name: '{name}'"),
+            format!("invalid date, time, or datetime function field name: {what}"),
         )
     }
 }
@@ -457,7 +533,8 @@ fn narrow<T: TryFrom<i64>>(v: i64, name: &str) -> Result<T, Error> {
     T::try_from(v).map_err(|_| invalid_value(&format!("the field '{name}' is out of range")))
 }
 
-/// The zone of a `timezone` field: an IANA name or an offset `±hh:mm`.
+/// The zone of a `timezone` field: an IANA name or an offset
+/// ([`temporal::parse_offset`]).
 fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Error> {
     match fields.iter().find(|(n, _)| n == "timezone") {
         None => Ok(None),
@@ -465,22 +542,11 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
             if let Some(tz) = temporal::zone(s) {
                 return Ok(Some((tz, true)));
             }
-            let parsed = temporal::parse(
-                &Value::ZonedTime(ZonedTime {
-                    time: Time::midnight(),
-                    offset: 0,
-                }),
-                &format!("00:00{s}"),
-            );
-            match parsed {
-                Some(Value::ZonedTime(z)) => Ok(Some((
-                    TimeZone::fixed(
-                        Offset::from_seconds(z.offset)
-                            .map_err(|_| invalid_value("an offset out of range"))?,
-                    ),
-                    false,
-                ))),
-                _ => Err(invalid_value(&format!("the time zone '{s}'"))),
+            match temporal::parse_offset(s) {
+                Some(o) => Ok(Some((TimeZone::fixed(o), false))),
+                None => Err(invalid_value(
+                    "the field 'timezone' is neither a zone name nor an offset",
+                )),
             }
         }
         Some((_, v)) => Err(invalid_value(&format!(
@@ -493,7 +559,13 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
 /// A temporal instant from record fields (Neo4j's component names: year,
 /// month, day, hour, minute, second, nanosecond, timezone), or from an
 /// instant since the Unix epoch ([`epoch_record`]).
-fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
+///
+/// A component may be omitted only when every smaller one is omitted too:
+/// it then takes its lowest value. 22G06 for a gap, as Neo4j refuses it,
+/// because the record does not say what the missing part is (rmp #442). A
+/// named zone gives a time, which has no date, the offset the zone has at
+/// `now`, the statement clock, as in Neo4j (rmp #444).
+fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Result<Value, Error> {
     if fields
         .iter()
         .any(|(n, _)| n == "epochmillis" || n == "epochseconds")
@@ -508,7 +580,34 @@ fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> 
             || (time_part && matches!(n.as_str(), "hour" | "minute" | "second" | "nanosecond"))
             || (zoned && n == "timezone");
         if !ok {
-            return Err(invalid_field(n, false));
+            return Err(invalid_field(UNKNOWN_FIELD, false));
+        }
+    }
+    let components = [
+        "year",
+        "month",
+        "day",
+        "hour",
+        "minute",
+        "second",
+        "nanosecond",
+    ];
+    let components = match (date_part, time_part) {
+        (true, true) => &components[..],
+        (true, false) => &components[..3],
+        _ => &components[3..],
+    };
+    let mut missing = None;
+    for c in components {
+        let given = fields.iter().any(|(n, _)| n == c);
+        match missing {
+            Some(m) if given => {
+                return Err(invalid_value(&format!(
+                    "the field '{c}' is given without the field '{m}'"
+                )));
+            }
+            None if !given => missing = Some(c),
+            _ => {}
         }
     }
     let date = if date_part {
@@ -540,7 +639,7 @@ fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> 
         Func::ZonedTime => {
             let offset = match zone {
                 None => 0,
-                Some((tz, _)) => tz.to_offset(Timestamp::UNIX_EPOCH).seconds(),
+                Some((tz, _)) => tz.to_offset(now).seconds(),
             };
             Value::ZonedTime(ZonedTime { time, offset })
         }
@@ -594,7 +693,7 @@ fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
             || (n == "nanosecond" && has("epochseconds"))
             || (zoned && n == "timezone");
         if !ok {
-            return Err(invalid_field(n, false));
+            return Err(invalid_field(UNKNOWN_FIELD, false));
         }
     }
     let ts = if has("epochmillis") {
@@ -637,10 +736,28 @@ fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
 ///   the offset of an offset-only value), `offset` (`±hh:mm`, with
 ///   `:ss` when not 0), `offsetSeconds`;
 /// * instant (`ZONED DATETIME`): `epochSeconds`, `epochMillis`.
+/// * duration (`DURATION`, rmp #451): `years`, `quarters`, `months`;
+///   `weeks`, `days`; `hours`, `minutes`, `seconds`, `milliseconds`,
+///   `microseconds`, `nanoseconds`, each the whole of its group (months,
+///   days, seconds) in that unit; `quartersOfYear`, `monthsOfYear`,
+///   `monthsOfQuarter`, `daysOfWeek`, `minutesOfHour`, `secondsOfMinute`,
+///   `millisecondsOfSecond`, `microsecondsOfSecond`,
+///   `nanosecondsOfSecond`, the rest within the larger unit.
 ///
-/// `None` when `v` is not a temporal instant; 22G05 for a name the
-/// value's type has no component of.
+/// `None` when `v` is not a temporal value; 22G05 for a name the value's
+/// type has no component of, 22G07 if it is a duration; 22015 for a
+/// component of a duration outside `INT64`.
 pub(crate) fn component(v: &Value, name: &str) -> Option<Result<Value, Error>> {
+    if let Value::Duration(d) = v {
+        return Some(match d.component(&name.to_ascii_lowercase()) {
+            Some(Some(i)) => Ok(Value::Int(i)),
+            Some(None) => Err(interval_overflow()),
+            None => Err(invalid_field(
+                &format!("a DURATION has no component '{name}'"),
+                true,
+            )),
+        });
+    }
     let (date, time, offset, zdt) = match v {
         Value::Date(d) => (Some(*d), None, None, None),
         Value::LocalTime(t) => (None, Some(*t), None, None),
@@ -727,92 +844,105 @@ pub(crate) fn component(v: &Value, name: &str) -> Option<Result<Value, Error>> {
     )))
 }
 
-/// A duration from record fields: years and months give a `DURATION(YEAR
-/// TO MONTH)`; days, hours, minutes, seconds, milliseconds, microseconds
-/// and nanoseconds a `DURATION(DAY TO SECOND)`; both kinds together raise
-/// 22G07.
+/// A duration from record fields (rmp #451): `years`, `months`, `weeks`,
+/// `days`, `hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`
+/// and `nanoseconds`, each an integer or a float. A NULL field is as an
+/// absent one. Integers are summed exactly; with a float among them the
+/// fractions go to the smaller units ([`IsoDuration::from_floats`]).
+///
+/// # Errors
+///
+/// 22G07 for another field and for no field that is not NULL; 22G06 for a
+/// value that is not a number; 22015 for a duration out of range.
 fn duration_record(fields: &[(String, Value)]) -> Result<Value, Error> {
-    const YM: [&str; 2] = ["years", "months"];
-    const DS: [(&str, i128); 7] = [
-        ("days", 86_400_000_000_000),
-        ("hours", 3_600_000_000_000),
-        ("minutes", 60_000_000_000),
-        ("seconds", 1_000_000_000),
-        ("milliseconds", 1_000_000),
-        ("microseconds", 1_000),
-        ("nanoseconds", 1),
+    // Each field's component (months, days, seconds, nanoseconds) and its
+    // size in it.
+    const FIELDS: [(&str, usize, i64); 10] = [
+        ("years", 0, 12),
+        ("months", 0, 1),
+        ("weeks", 1, 7),
+        ("days", 1, 1),
+        ("hours", 2, 3_600),
+        ("minutes", 2, 60),
+        ("seconds", 2, 1),
+        ("milliseconds", 3, 1_000_000),
+        ("microseconds", 3, 1_000),
+        ("nanoseconds", 3, 1),
     ];
-    let mut has_ym = false;
-    let mut has_ds = false;
-    for (n, _) in fields {
-        if YM.contains(&n.as_str()) {
-            has_ym = true;
-        } else if DS.iter().any(|(d, _)| d == n) {
-            has_ds = true;
-        } else {
-            return Err(invalid_field(n, true));
+    let known = |n: &str| FIELDS.iter().any(|(f, ..)| *f == n);
+    if !fields.iter().all(|(n, _)| known(n)) {
+        return Err(invalid_field(UNKNOWN_FIELD, true));
+    }
+    if fields.iter().all(|(_, v)| v.is_null()) {
+        return Err(invalid_field("no field has a value", true));
+    }
+    let mut whole = Some([0i64; 4]);
+    let mut parts = [0f64; 4];
+    let mut float = false;
+    // In the order of the table: the sum of floats depends on it.
+    for (name, at, size) in FIELDS {
+        let Some((_, v)) = fields.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        match v {
+            Value::Null => continue,
+            Value::Int(i) => {
+                whole = whole.and_then(|mut w| {
+                    w[at] = w[at].checked_add(i.checked_mul(size)?)?;
+                    Some(w)
+                });
+            }
+            Value::Float(_) => float = true,
+            _ => {
+                return Err(invalid_value(&format!(
+                    "the field '{name}' is {}",
+                    type_name(v)
+                )));
+            }
         }
+        parts[at] += as_f64(v) * size as f64;
     }
-    if has_ym && has_ds {
-        return Err(invalid_field(
-            "years or months with a day-to-second field",
-            true,
-        ));
-    }
-    if has_ym {
-        let months = i128::from(int_field(fields, "years", 0)?) * 12
-            + i128::from(int_field(fields, "months", 0)?);
-        return i64::try_from(months)
-            .map(Value::YearToMonth)
-            .map_err(|_| interval_overflow());
-    }
-    let mut nanos: i128 = 0;
-    for (n, scale) in DS {
-        nanos += i128::from(int_field(fields, n, 0)?) * scale;
-    }
-    d2s_of_nanos(nanos).map(Value::DayToSecond)
+    duration(if float {
+        IsoDuration::from_floats(parts)
+    } else {
+        whole.and_then(|[m, d, s, n]| IsoDuration::new(m, d, s, n))
+    })
 }
 
-fn d2s_of_nanos(n: i128) -> Result<DayToSecond, Error> {
-    let s = i64::try_from(n.div_euclid(1_000_000_000)).map_err(|_| interval_overflow())?;
-    DayToSecond::new(s, n.rem_euclid(1_000_000_000) as i64).ok_or_else(interval_overflow)
-}
-
-fn d2s_nanos(d: DayToSecond) -> i128 {
-    i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos)
-}
-
-fn signed(d: DayToSecond) -> SignedDuration {
-    // `DayToSecond::new` keeps the nanoseconds in 0..1e9; jiff wants the
-    // sign of both parts equal, which `new` normalises.
-    SignedDuration::new(d.seconds, d.nanos as i32)
-}
-
-fn d2s_of(sd: SignedDuration) -> Result<DayToSecond, Error> {
-    DayToSecond::new(sd.as_secs(), i64::from(sd.subsec_nanos())).ok_or_else(interval_overflow)
-}
-
-/// The instant-like position of a temporal value for `DURATION_BETWEEN`:
-/// zoned values as instants, local values as civil date-times.
+/// The position of a temporal instant for `DURATION_BETWEEN`: a date is
+/// its midnight.
 enum Point {
-    Instant(Timestamp),
+    Zoned(Zoned),
     Civil(DateTime),
-    Clock(i64),
+    /// The nanoseconds of the day of a local time.
+    LocalClock(i64),
+    /// The nanoseconds of the day in UTC of a zoned time.
+    ZonedClock(i64),
 }
 
 fn point_of(v: &Value) -> Option<Point> {
     Some(match v {
-        Value::ZonedDateTime(z) => Point::Instant(z.zoned.timestamp()),
+        Value::ZonedDateTime(z) => Point::Zoned(z.zoned.clone()),
         Value::LocalDateTime(d) => Point::Civil(*d),
         Value::Date(d) => Point::Civil(d.to_datetime(Time::midnight())),
-        Value::LocalTime(t) => Point::Clock(nanos_of_day(*t)),
-        Value::ZonedTime(z) => Point::Clock(z.nanos_of_day_utc()),
+        Value::LocalTime(t) => Point::LocalClock(nanos_of_day(*t)),
+        Value::ZonedTime(z) => Point::ZonedClock(z.nanos_of_day_utc()),
         _ => return None,
     })
 }
 
-/// `DURATION_BETWEEN(a, b)`: the duration from `a` to `b`, `DAY TO
-/// SECOND` or, with the qualifier, `YEAR TO MONTH` (whole months).
+/// `DURATION_BETWEEN(a, b)`: the duration from `a` to `b` (rmp #451).
+///
+/// - Without a qualifier: the whole months, then the whole days, then the
+///   rest in seconds and nanoseconds.
+/// - `YEAR TO MONTH`: the whole months alone.
+/// - `DAY TO SECOND`: the elapsed seconds and nanoseconds alone; a day of
+///   a zone that changes its offset is not 86 400 of them.
+///
+/// The months and days between two zoned date-times are counted on the
+/// clocks of the zone of `a`. Two times have only seconds. A local value
+/// and a zoned one, or a time and a date, in either order, raise 22G14:
+/// one of them lacks what the other states (rmp #446).
 fn between_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
     let (a, b) = (&args[0], &args[1]);
     let incompatible = || {
@@ -832,38 +962,94 @@ fn between_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error>
             type_name(b)
         )));
     };
-    if f == Func::DurationBetweenMonths {
-        let (ca, cb) = match (pa, pb) {
-            (Point::Civil(x), Point::Civil(y)) => (x, y),
-            (Point::Instant(x), Point::Instant(y)) => (
-                x.to_zoned(TimeZone::UTC).datetime(),
-                y.to_zoned(TimeZone::UTC).datetime(),
-            ),
-            _ => return Err(incompatible()),
-        };
-        let span = ca
-            .until((Unit::Month, cb))
-            .map_err(|_| interval_overflow())?;
-        return Ok(Value::YearToMonth(i64::from(span.get_months())));
-    }
-    let sd = match (pa, pb) {
-        (Point::Instant(x), Point::Instant(y)) => y.duration_since(x),
-        (Point::Civil(x), Point::Civil(y)) => y.duration_since(x),
-        (Point::Clock(x), Point::Clock(y)) => SignedDuration::from_nanos(y - x),
+    let (mut months, mut days) = (0, 0);
+    let rest = match (pa, pb) {
+        (Point::Zoned(mut x), Point::Zoned(y)) => {
+            let y = y.with_time_zone(x.time_zone().clone());
+            if f != Func::DurationBetweenSeconds {
+                months = months_between(x.datetime(), y.datetime())?;
+            }
+            if f == Func::DurationBetween {
+                x = zoned_step(&x, months, 0)?;
+                days = days_between(x.datetime(), y.datetime())?;
+                x = zoned_step(&x, 0, days)?;
+            }
+            y.duration_since(&x)
+        }
+        (Point::Civil(mut x), Point::Civil(y)) => {
+            if f != Func::DurationBetweenSeconds {
+                months = months_between(x, y)?;
+            }
+            if f == Func::DurationBetween {
+                x = civil_step(x, months, 0)?;
+                days = days_between(x, y)?;
+                x = civil_step(x, 0, days)?;
+            }
+            y.duration_since(x)
+        }
+        (Point::LocalClock(x), Point::LocalClock(y))
+        | (Point::ZonedClock(x), Point::ZonedClock(y))
+            if f != Func::DurationBetweenMonths =>
+        {
+            SignedDuration::from_nanos(y - x)
+        }
         _ => return Err(incompatible()),
     };
-    d2s_of(sd).map(Value::DayToSecond)
+    duration(if f == Func::DurationBetweenMonths {
+        IsoDuration::new(months, 0, 0, 0)
+    } else {
+        IsoDuration::new(months, days, rest.as_secs(), rest.subsec_nanos().into())
+    })
 }
 
-/// Temporal arithmetic: an instant `±` a duration, a duration `±` a
-/// duration of the same kind, a duration `*` an integer and `/` a nonzero
-/// integer. A time of day wraps at 24 hours and ignores months. Other
-/// operand types raise 22G03.
+/// The date of `y`, one day nearer to the date of `x` when the time of day
+/// of `y` does not reach that of `x`: the last day that a whole unit from
+/// `x` may end on. This is the rule of `java.time`, whose BSD-licensed
+/// source was studied (ThreeTen-Backport @ `01754f0`,
+/// `LocalDateTime.until`); so is the comparison of the days in
+/// [`months_between`] (`LocalDate.monthsUntil`).
+fn reached_date(x: DateTime, y: DateTime) -> Result<Date, Error> {
+    let nearer = if y.date() > x.date() && y.time() < x.time() {
+        y.date().yesterday()
+    } else if y.date() < x.date() && y.time() > x.time() {
+        y.date().tomorrow()
+    } else {
+        Ok(y.date())
+    };
+    nearer.map_err(|_| datetime_overflow())
+}
+
+/// The whole months from `x` to `y`, negative if `y` is before `x`.
+fn months_between(x: DateTime, y: DateTime) -> Result<i64, Error> {
+    let (start, end) = (x.date(), reached_date(x, y)?);
+    let index = |d: Date| i64::from(d.year()) * 12 + i64::from(d.month());
+    let months = index(end) - index(start);
+    Ok(if months > 0 && end.day() < start.day() {
+        months - 1
+    } else if months < 0 && end.day() > start.day() {
+        months + 1
+    } else {
+        months
+    })
+}
+
+/// The whole days from `x` to `y`, negative if `y` is before `x`.
+fn days_between(x: DateTime, y: DateTime) -> Result<i64, Error> {
+    Ok(reached_date(x, y)?.duration_since(x.date()).as_hours() / 24)
+}
+
+/// Temporal arithmetic: an instant `±` a duration and a duration `+` an
+/// instant ([`shift`]); a duration `±` a duration, by component; a
+/// duration `*` a number and a number `*` a duration; a duration `/` a
+/// number. A product by an integer is exact; a product by a float and a
+/// quotient carry the fraction of each component to the smaller units
+/// ([`IsoDuration::from_floats`]). Other operand types raise 22G03.
 ///
 /// # Errors
 ///
 /// As above; 22008 for an instant outside the supported range; 22015 for
-/// a duration overflow; 22012 for a zero divisor.
+/// a duration overflow, an infinite or NaN factor and a NaN divisor
+/// included; 22012 for a zero divisor.
 pub(crate) fn temporal_arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value, Error> {
     use Value as V;
     let bad = || {
@@ -880,48 +1066,25 @@ pub(crate) fn temporal_arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value,
         ))
     };
     match (op, a, b) {
-        (ArithOp::Add | ArithOp::Sub, V::YearToMonth(x), V::YearToMonth(y)) => {
-            let r = if op == ArithOp::Add {
-                x.checked_add(*y)
-            } else {
-                x.checked_sub(*y)
-            };
-            r.map(V::YearToMonth).ok_or_else(interval_overflow)
+        (ArithOp::Add, V::Duration(x), V::Duration(y)) => duration(x.checked_add(**y)),
+        (ArithOp::Sub, V::Duration(x), V::Duration(y)) => duration(x.checked_sub(**y)),
+        (ArithOp::Mul, V::Duration(d), V::Int(k)) | (ArithOp::Mul, V::Int(k), V::Duration(d)) => {
+            duration(d.checked_mul(*k))
         }
-        (ArithOp::Add | ArithOp::Sub, V::DayToSecond(x), V::DayToSecond(y)) => {
-            let (x, y) = (d2s_nanos(*x), d2s_nanos(*y));
-            d2s_of_nanos(if op == ArithOp::Add { x + y } else { x - y }).map(V::DayToSecond)
+        (ArithOp::Mul, V::Duration(d), V::Float(k))
+        | (ArithOp::Mul, V::Float(k), V::Duration(d)) => {
+            duration(IsoDuration::from_floats(d.as_floats().map(|x| x * k)))
         }
-        (ArithOp::Mul, V::YearToMonth(m), V::Int(k))
-        | (ArithOp::Mul, V::Int(k), V::YearToMonth(m)) => m
-            .checked_mul(*k)
-            .map(V::YearToMonth)
-            .ok_or_else(interval_overflow),
-        (ArithOp::Mul, V::DayToSecond(d), V::Int(k))
-        | (ArithOp::Mul, V::Int(k), V::DayToSecond(d)) => {
-            d2s_of_nanos(d2s_nanos(*d) * i128::from(*k)).map(V::DayToSecond)
-        }
-        (ArithOp::Div, V::YearToMonth(m), V::Int(k)) => {
-            if *k == 0 {
+        (ArithOp::Div, V::Duration(d), V::Int(_) | V::Float(_)) => {
+            let k = as_f64(b);
+            if k == 0.0 {
                 return Err(super::expr::division_by_zero());
             }
-            m.checked_div(*k)
-                .map(V::YearToMonth)
-                .ok_or_else(interval_overflow)
+            duration(IsoDuration::from_floats(d.as_floats().map(|x| x / k)))
         }
-        (ArithOp::Div, V::DayToSecond(d), V::Int(k)) => {
-            if *k == 0 {
-                return Err(super::expr::division_by_zero());
-            }
-            d2s_of_nanos(d2s_nanos(*d) / i128::from(*k)).map(V::DayToSecond)
-        }
-        (ArithOp::Add, V::YearToMonth(_) | V::DayToSecond(_), _) if is_instant(b) => {
-            shift(b, a, false)
-        }
-        (ArithOp::Add | ArithOp::Sub, _, V::YearToMonth(_) | V::DayToSecond(_))
-            if is_instant(a) =>
-        {
-            shift(a, b, op == ArithOp::Sub)
+        (ArithOp::Add, V::Duration(d), _) if is_instant(b) => shift(b, d, false),
+        (ArithOp::Add | ArithOp::Sub, _, V::Duration(d)) if is_instant(a) => {
+            shift(a, d, op == ArithOp::Sub)
         }
         _ => Err(bad()),
     }
@@ -938,78 +1101,91 @@ fn is_instant(v: &Value) -> bool {
     )
 }
 
-/// `instant ± duration`.
-fn shift(instant: &Value, duration: &Value, minus: bool) -> Result<Value, Error> {
-    let (months, d2s) = match *duration {
-        Value::YearToMonth(m) => (
-            m,
-            DayToSecond {
-                seconds: 0,
-                nanos: 0,
-            },
-        ),
-        Value::DayToSecond(d) => (0, d),
-        _ => return Err(super::expr::internal("a shift by a non-duration")),
-    };
-    let (months, d2s) = if minus {
-        (
-            months.checked_neg().ok_or_else(interval_overflow)?,
-            negate_d2s(d2s)?,
-        )
-    } else {
-        (months, d2s)
-    };
-    // A date has no time-of-day units and a time no year or month units:
-    // a shift by them raises 22G14, incompatible temporal instant unit
-    // groups (gql-compat `condition/22014/incompatible-temporal-units`,
-    // ISO subclauses 20.26, 20.28).
-    let sub_day = d2s.seconds % 86_400 != 0 || d2s.nanos != 0;
-    let incompatible = match instant {
-        Value::Date(_) => sub_day,
-        Value::LocalTime(_) | Value::ZonedTime(_) => months != 0,
-        _ => false,
-    };
-    if incompatible {
-        return Err(Error::new(
-            codes::C22G14,
-            format!(
-                "incompatible temporal instant unit groups: {} and {}",
-                type_name(instant),
-                type_name(duration)
-            ),
-        ));
-    }
-    let months: i32 = i32::try_from(months).map_err(|_| datetime_overflow())?;
-    let span = Span::new()
+/// `dt` moved by `months`, then by `days`; a day past the end of the month
+/// that the months lead to is its last one.
+fn civil_step(dt: DateTime, months: i64, days: i64) -> Result<DateTime, Error> {
+    Span::new()
         .try_months(months)
+        .and_then(|m| dt.checked_add(m))
+        .and_then(|x| Span::new().try_days(days).and_then(|d| x.checked_add(d)))
+        .map_err(|_| datetime_overflow())
+}
+
+/// `z` moved by `months`, then by `days`, on the clocks of its zone. Each
+/// step that is not zero ends at a time its zone has: a time that the zone
+/// skips moves forward by what is skipped, and a time that it repeats
+/// keeps the offset before the step if that is one of the two, else takes
+/// the earlier. These are the rules of `java.time`, whose BSD-licensed
+/// source was studied (ThreeTen-Backport @ `01754f0`,
+/// `ZonedDateTime.ofLocal`).
+fn zoned_step(z: &Zoned, months: i64, days: i64) -> Result<Zoned, Error> {
+    let mut z = z.clone();
+    for (months, days) in [(months, 0), (0, days)] {
+        if (months, days) == (0, 0) {
+            continue;
+        }
+        let dt = civil_step(z.datetime(), months, days)?;
+        let there = z.time_zone().to_ambiguous_zoned(dt);
+        z = match there.offset() {
+            AmbiguousOffset::Fold { after, .. } if after == z.offset() => there.later(),
+            _ => there.compatible(),
+        }
         .map_err(|_| datetime_overflow())?;
-    let sd = signed(d2s);
-    let civil = |dt: DateTime| -> Result<DateTime, Error> {
-        dt.checked_add(span)
-            .and_then(|d| d.checked_add(sd))
-            .map_err(|_| datetime_overflow())
+    }
+    Ok(z)
+}
+
+/// `instant ± duration` (rmp #451): the months, the days, then the seconds
+/// and nanoseconds, each from the result before it.
+///
+/// - A date has no time of day: it takes the whole days of the seconds,
+///   86 400 s each, and ignores what is left.
+/// - A time has no date: it ignores the months and the days, and wraps at
+///   24 hours.
+/// - The months and days of a zoned date-time move its clock
+///   ([`zoned_step`]); its seconds are elapsed ones.
+fn shift(instant: &Value, d: &IsoDuration, minus: bool) -> Result<Value, Error> {
+    let signed = |n: i64| {
+        if minus {
+            n.checked_neg().ok_or_else(interval_overflow)
+        } else {
+            Ok(n)
+        }
     };
+    let (months, days) = (signed(d.months())?, signed(d.days())?);
+    let mut time = SignedDuration::new(d.seconds(), d.nanos() as i32);
+    if minus {
+        time = time.checked_neg().ok_or_else(interval_overflow)?;
+    }
     Ok(match instant {
-        Value::Date(d) => Value::Date(civil(d.to_datetime(Time::midnight()))?.date()),
-        Value::LocalDateTime(d) => Value::LocalDateTime(civil(*d)?),
-        Value::LocalTime(t) => Value::LocalTime(t.wrapping_add(sd)),
+        Value::Date(date) => {
+            let moved = civil_step(date.to_datetime(Time::midnight()), months, days)?;
+            // Truncated before the sign of the operation applies.
+            let whole = signed(d.seconds() / 86_400)?;
+            Value::Date(civil_step(moved, 0, whole)?.date())
+        }
+        Value::LocalDateTime(dt) => Value::LocalDateTime(
+            civil_step(*dt, months, days)?
+                .checked_add(time)
+                .map_err(|_| datetime_overflow())?,
+        ),
+        Value::LocalTime(t) => Value::LocalTime(t.wrapping_add(time)),
         Value::ZonedTime(z) => Value::ZonedTime(ZonedTime {
-            time: z.time.wrapping_add(sd),
+            time: z.time.wrapping_add(time),
             offset: z.offset,
         }),
         Value::ZonedDateTime(z) => {
-            let shifted = z
-                .zoned
-                .checked_add(span)
-                .and_then(|x| x.checked_add(sd))
-                .map_err(|_| datetime_overflow())?;
             let mut out = (**z).clone();
-            out.zoned = shifted;
+            out.zoned = zoned_step(&z.zoned, months, days)?
+                .checked_add(time)
+                .map_err(|_| datetime_overflow())?;
             Value::ZonedDateTime(Box::new(out))
         }
         _ => return Err(super::expr::internal("a shift of a non-instant")),
     })
 }
 
+#[cfg(test)]
+mod charge_tests;
 #[cfg(test)]
 mod tests;

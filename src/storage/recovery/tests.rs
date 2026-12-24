@@ -11,7 +11,7 @@ use crate::storage::wal::record::Encoded;
 use crate::storage::wal::tests::DurableScan;
 use crate::storage::wal::{
     self, Counters, FRAME_BYTES, FRAME_HEADER, FRAME_SIZE, KIND_COMMIT, KIND_RECORDS, PAYLOAD,
-    SEGMENT_SPAN, segment_name,
+    SEGMENT_SIZE, SEGMENT_SPAN, segment_name,
 };
 use crate::storage::{FsStorage, Storage};
 use crate::test_support::{lpg_test, test_dirs};
@@ -477,7 +477,6 @@ fn counters_are_the_maximum_of_control_and_the_commit_frames() {
     for slot in [0, 1] {
         patch_slot(&d.join(CONTROL), slot, |c| {
             c.next_catalog_id = 70;
-            c.commit_ts = 1;
         });
     }
     let e = Engine::open(d, fs(), CAP, sink()).unwrap();
@@ -1004,5 +1003,59 @@ fn recovery_heap_stays_within_the_pool_and_one_record_for_a_million_record_group
         let last = (0..PER_BATCH).rev().find(|j| j % keys.len() == i).unwrap();
         assert!(e.store().get(tree, k, &mut out).unwrap());
         assert_eq!(out, values[last]);
+    }
+}
+
+/// rmp #389: a WAL segment has its whole length from the moment it has its
+/// name, so a shorter one is damage. Each segment in turn, the one created
+/// ahead of use included, cut to 0 bytes, one frame, half and one byte
+/// less than its length fails the open with 51N40 and changes no other
+/// file; with its length back, the database opens with every commit. A cut
+/// at a frame boundary was taken for the end of the log, and the commits
+/// after it were lost without a word.
+#[test]
+fn a_truncated_segment_fails_the_open() {
+    for dir in test_dirs() {
+        let d = dir.path();
+        let e = Engine::create(d, fs(), CAP, crate::test_support::OWNER, sink()).unwrap();
+        let tree = e.create_trees(1).unwrap()[0];
+        let mut model = Model::new();
+        fill_wal_to(
+            &e,
+            tree,
+            &mut model,
+            SEGMENT_SPAN + SEGMENT_SPAN * 3 / 4 + FRAME_BYTES,
+        );
+        commit_kv(&e, tree, &mut model, b"one-more", b"1");
+        e.wal().precreate();
+        assert_eq!(e.wal().segment_lsns(), [0, SEGMENT_SPAN, 2 * SEGMENT_SPAN]);
+        drop(e);
+        let mut wrong = Vec::new();
+        for (lsn, bytes) in wal::tests::durable_segments(d, 1) {
+            let name = segment_name(1, lsn);
+            let f = FsStorage.open(&d.join(&name)).unwrap();
+            for cut in [0, FRAME_BYTES, SEGMENT_SIZE / 2, SEGMENT_SIZE - 1] {
+                f.set_len(cut).unwrap();
+                match Engine::open(d, fs(), CAP, sink()) {
+                    Ok(_) => wrong.push(format!("{name} cut to {cut} bytes: the open succeeded")),
+                    Err(e) => {
+                        assert_eq!(
+                            e.open_gqlstatus().code(),
+                            "51N40",
+                            "{name}, {cut} bytes: {e}"
+                        );
+                        if !e.to_string().contains(&name) {
+                            wrong.push(format!("{name} cut to {cut} bytes: {e}"));
+                        }
+                    }
+                }
+                assert_eq!(f.len().unwrap(), cut, "the open changed {name}");
+                f.write_at(&bytes, 0).unwrap();
+            }
+            f.sync_data().unwrap();
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let e = Engine::open(d, fs(), CAP, sink()).unwrap();
+        assert_state(&e, tree, &model);
     }
 }

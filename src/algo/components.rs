@@ -20,9 +20,11 @@
 //!   studied only), whose result depends on thread timing only through
 //!   the identifiers. lpg keeps the rounds (MIT and BSD methods, written
 //!   here) because a round reads a fixed array. GDS's rules are kept:
-//!   with `relationshipWeightProperty` only edges heavier than `threshold`
-//!   join nodes, an edge without the property counts as heavier
-//!   (`Wcc.java` `defaultWeight` = `threshold + 1`); with `seedProperty`
+//!   with a `threshold` above 0 only edges heavier than it join nodes, so
+//!   an edge without the property, whose weight is NaN, joins none
+//!   (measured on GDS 2026.09.0, rmp #473), and
+//!   `relationshipWeightProperty` must be given; with a `threshold` of 0,
+//!   the default, every edge joins its nodes, whatever its weight; with `seedProperty`
 //!   a component's identifier is the smallest non-negative seed of its
 //!   nodes, and a component without one takes the next identifier above
 //!   the largest seed (`HugeAtomicDisjointSetStruct.java` `setIdOf`,
@@ -93,8 +95,10 @@ use super::derived::Derived;
 use super::kernels::{self, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
+use super::sched::{Pace, Sched};
 use super::{Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
@@ -125,7 +129,7 @@ pub(crate) const WCC: Entry = Entry {
         Key::new(
             "threshold",
             Ty::Float {
-                min: f64::NEG_INFINITY,
+                min: 0.0,
                 max: f64::INFINITY,
                 max_open: false,
             },
@@ -318,7 +322,9 @@ fn consecutive(r: &mut Run<'_, '_>, ids: &mut [usize]) -> Result<(), Error> {
         *key = ids[f];
     }
     let keys = by_first;
+    let mut pace = Pace::new(r.sched);
     for x in ids.iter_mut() {
+        pace.step(1)?;
         *x = number[keys.partition_point(|&d| d < *x)];
     }
     Ok(())
@@ -382,13 +388,8 @@ pub(crate) fn wcc_labels<I: Ix>(
         *l = v;
     }
     let mut next = r.mem.vec(n, 0usize)?;
-    let keep = |slot: usize| match threshold {
-        None => true,
-        Some(t) => {
-            let w = p.edge_prop(0, slot);
-            w.is_nan() || w > t
-        }
-    };
+    // A missing weight is NaN, which is above no threshold.
+    let keep = |slot: usize| threshold.is_none_or(|t| p.edge_prop(0, slot) > t);
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -432,8 +433,14 @@ pub(crate) fn wcc_labels<I: Ix>(
 }
 
 fn wcc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
-    let weighted = r.cfg.has("relationshipWeightProperty");
-    let threshold = weighted.then(|| r.cfg.float("threshold"));
+    let threshold = Some(r.cfg.float("threshold")).filter(|t| *t > 0.0);
+    if threshold.is_some() && !r.cfg.has("relationshipWeightProperty") {
+        // As GDS: it would have no effect (rmp #480).
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: threshold needs relationshipWeightProperty",
+        ));
+    }
     let (labels, rounds) = wcc_labels(p, r, threshold)?;
     #[cfg(test)]
     if let Some(k) = &r.sched.probe {
@@ -449,13 +456,19 @@ fn wcc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             let x = p.node_prop(0, v);
             (x.is_finite() && x >= 0.0).then_some(x as i64)
         };
-        let max = (0..n).filter_map(seed).max().unwrap_or(-1);
+        let mut pace = Pace::new(r.sched);
+        let mut max = -1;
+        for v in 0..n {
+            pace.step(1)?;
+            max = max.max(seed(v).unwrap_or(-1));
+        }
         // By root (a label is a node index): `NOT_ROOT`, `UNSEEDED` for a
         // root none of whose nodes has a seed, or the smallest seed.
         const NOT_ROOT: i64 = -2;
         const UNSEEDED: i64 = -1;
         let mut by_root = r.mem.vec(n, NOT_ROOT)?;
         for (v, l) in ids.iter().enumerate() {
+            pace.step(1)?;
             let e = &mut by_root[*l];
             if *e == NOT_ROOT {
                 *e = UNSEEDED;
@@ -491,7 +504,9 @@ fn connected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     r.mem
         .grow(3 * n * size_of::<usize>() + n * size_of::<u8>())?;
     let mut uf = UnionFind::<usize>::new(n);
+    let mut pace = Pace::new(r.sched);
     for v in 0..n {
+        pace.step(1 + p.out_degree(v))?;
         for (w, _) in p.out(v) {
             let _merged = uf.union(v, w.index());
             trace!("union", "{v} {} {_merged}", w.index());
@@ -531,19 +546,19 @@ fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<V
         root: bool,
     }
     let n = p.node_count();
-    // At most, in words per node: `rindex` 1, the stack 1, the frames 3
-    // (their capacity kept while the components grow), and the components:
-    // 3 per vector header with a doubling's old and new buffers live (4.5)
-    // and 1 per member.
+    // In words per node: `rindex` 1, the stack 1, the frames 3, and the
+    // components: 3 per vector header and 1 per member; the rest is the
+    // caller's (`condensation`'s numbers and rows).
     r.mem.grow(12 * n * size_of::<usize>())?;
     // 0: not visited; 1.. the visit index; from `usize::MAX` down: done,
     // the number of the node's component.
     let mut rindex = vec![0usize; n];
     let mut index = 1usize;
     let mut component = usize::MAX;
-    let mut stack: Vec<usize> = Vec::new();
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut comps: Vec<Vec<usize>> = Vec::new();
+    let mut stack: Vec<usize> = Vec::with_capacity(n);
+    let mut frames: Vec<Frame> = Vec::with_capacity(n);
+    let mut comps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut pace = Pace::new(r.sched);
     for start in 0..n {
         if rindex[start] != 0 {
             continue;
@@ -560,6 +575,7 @@ fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<V
             // The next edge to a node not yet visited, if any; the others
             // lower `rindex[v]` as petgraph's loop does after a return.
             let mut next = None;
+            let before = f.read;
             for (w, _) in p.out_from(v, f.read) {
                 let w = w.index();
                 f.read += 1;
@@ -572,8 +588,8 @@ fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<V
                     f.root = false;
                 }
             }
+            pace.step(1 + f.read - before)?;
             if let Some(w) = next {
-                r.mem.st.tick()?;
                 rindex[w] = index;
                 index += 1;
                 frames.push(Frame {
@@ -658,6 +674,7 @@ fn condensation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     for v in 0..n {
         r.mem.st.tick()?;
         for (w, _) in p.out(v) {
+            r.mem.st.tick()?;
             let (a, b) = (of[v], of[w.index()]);
             if a != b {
                 succ.push(r.mem, a, b, seq, 0)?;
@@ -668,18 +685,20 @@ fn condensation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     p.check()?;
     let succ = Derived::new(succ.finish(r.mem)?, p.sticky_arc());
     let mut rows = OutRows::new();
+    // A row takes no reservation of its own. Its two lists hold at most `n`
+    // values together, as a component of `c` nodes leaves at most `n - c`
+    // others. A value takes 48 bytes while its list is made (a vector, then
+    // the `Arc`), or 24 with up to 27 of the row's encoding, whose buffer
+    // doubles: 51 bytes per node. `scc_labels` reserved 96 and has kept 32,
+    // and `of` takes 8.
     for (i, c) in comps.iter().enumerate() {
-        let s: Vec<usize> = succ.of(i).iter().collect();
-        trace!("succ", "{i} {s:?}");
+        let mut s: Vec<Value> = Vec::with_capacity(succ.of(i).len());
+        s.extend(succ.of(i).iter().map(|x| Value::Int(x as i64)));
+        trace!("succ", "{i} {:?}", succ.of(i).iter().collect::<Vec<_>>());
         let row = vec![
             Value::Int(i as i64),
             Value::List(c.iter().map(|v| id_value(p, *v)).collect::<Vec<_>>().into()),
-            Value::List(
-                s.iter()
-                    .map(|x| Value::Int(*x as i64))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
+            Value::List(s.into()),
         ];
         r.emit(&mut rows, row)?;
     }
@@ -693,17 +712,24 @@ fn run_biconnected(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => biconnected(p, r))
 }
 
-/// The edge sets of the biconnected components of the simple graph `s`,
-/// in the order the search completes them (module documentation).
-pub(crate) fn biconnected_edges(s: &kernels::Simple) -> Vec<Vec<(usize, usize)>> {
+/// The rows of the biconnected components of `p`: the edges of each, the
+/// components in the order the search completes them (module
+/// documentation). A component leaves the edge stack for the output at
+/// once; its edges are the stack's from its first tree edge on.
+fn biconnected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     const NONE: usize = usize::MAX;
-    let n = s.len();
+    let s = kernels::simple(p, r.mem)?;
+    let n = p.node_count();
+    r.mem.grow(3 * n * size_of::<usize>())?;
+    let mut pace = Pace::new(r.sched);
+    let mut rows = OutRows::new();
+    let mut count = 0;
     let mut disc = vec![NONE; n];
     let mut low = vec![0usize; n];
     let mut parent = vec![NONE; n];
     let mut time = 0;
     let mut edges: Vec<(usize, usize)> = Vec::new();
-    let mut out = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
     for root in 0..n {
         if disc[root] != NONE {
             continue;
@@ -711,8 +737,9 @@ pub(crate) fn biconnected_edges(s: &kernels::Simple) -> Vec<Vec<(usize, usize)>>
         disc[root] = time;
         low[root] = time;
         time += 1;
-        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        r.mem.push(&mut stack, (root, 0))?;
         while let Some(&mut (v, ref mut next)) = stack.last_mut() {
+            pace.step(1)?;
             if let Some(w) = s.of(v).get(*next) {
                 *next += 1;
                 if w == parent[v] {
@@ -724,53 +751,35 @@ pub(crate) fn biconnected_edges(s: &kernels::Simple) -> Vec<Vec<(usize, usize)>>
                     low[w] = time;
                     time += 1;
                     trace!("tree", "{v} {w}");
-                    edges.push((v, w));
-                    stack.push((w, 0));
+                    r.mem.push(&mut edges, (v, w))?;
+                    r.mem.push(&mut stack, (w, 0))?;
                 } else if disc[w] < disc[v] {
                     low[v] = low[v].min(disc[w]);
                     trace!("back", "{v} {w}");
-                    edges.push((v, w));
+                    r.mem.push(&mut edges, (v, w))?;
                 }
             } else {
                 stack.pop();
-                let p = parent[v];
-                if p != NONE {
-                    low[p] = low[p].min(low[v]);
-                    if low[v] >= disc[p] {
-                        let mut comp = Vec::new();
-                        while let Some(e) = edges.pop() {
-                            comp.push(e);
-                            if e == (p, v) {
-                                break;
-                            }
+                let u = parent[v];
+                if u != NONE {
+                    low[u] = low[u].min(low[v]);
+                    if low[v] >= disc[u] {
+                        let from = edges.iter().rposition(|e| *e == (u, v)).unwrap_or(0);
+                        trace!("comp", "{:?}", &edges[from..]);
+                        for (a, b) in edges.drain(from..) {
+                            r.emit(
+                                &mut rows,
+                                vec![
+                                    Value::Int(count),
+                                    Value::Node(p.id(a)),
+                                    Value::Node(p.id(b)),
+                                ],
+                            )?;
                         }
-                        comp.reverse();
-                        trace!("comp", "{comp:?}");
-                        out.push(comp);
+                        count += 1;
                     }
                 }
             }
-        }
-    }
-    out
-}
-
-fn biconnected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
-    let s = kernels::simple(p, r.mem)?;
-    let n = p.node_count();
-    r.mem.grow(4 * n * size_of::<usize>() + s.entries() * 16)?;
-    let comps = biconnected_edges(&s);
-    let mut rows = OutRows::new();
-    for (i, comp) in comps.iter().enumerate() {
-        for (a, b) in comp {
-            r.emit(
-                &mut rows,
-                vec![
-                    Value::Int(i as i64),
-                    Value::Node(p.id(*a)),
-                    Value::Node(p.id(*b)),
-                ],
-            )?;
         }
     }
     Ok(Output::Rows {
@@ -794,12 +803,17 @@ pub(crate) struct LowLink {
 /// the tree edge; every other edge to a visited node is a back edge.
 ///
 /// The sorted target lists are a derived CSR on disk (design Q5 §5.4);
-/// the five arrays are node state.
+/// the five arrays and the search's stack are node state.
 ///
 /// # Errors
 ///
-/// As [`super::derived::sorted_edges`]; the projection's read errors.
-pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Result<LowLink, Error> {
+/// As [`super::derived::sorted_edges`]; the projection's read errors; the
+/// status check's error.
+fn low_link<I: Ix>(
+    p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
+    sched: &Sched,
+) -> Result<LowLink, Error> {
     const NONE: usize = usize::MAX;
     let n = p.node_count();
     let adj = super::derived::sorted_edges(p, mem)?;
@@ -812,6 +826,9 @@ pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Resul
         root: vec![NONE; n],
     };
     let mut time = 0;
+    let mut pace = Pace::new(sched);
+    // (node, next neighbour position, parent edge skipped)
+    let mut stack: Vec<(usize, usize, bool)> = Vec::new();
     for start in 0..n {
         if ll.tin[start] != NONE {
             continue;
@@ -820,9 +837,9 @@ pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Resul
         ll.low[start] = time;
         ll.root[start] = start;
         time += 1;
-        // (node, next neighbour position, parent edge skipped)
-        let mut stack: Vec<(usize, usize, bool)> = vec![(start, 0, false)];
+        mem.push(&mut stack, (start, 0, false))?;
         while let Some(&mut (v, ref mut next, ref mut skipped)) = stack.last_mut() {
+            pace.step(1)?;
             if let Some(w) = adj.of(v).get(*next) {
                 *next += 1;
                 if w == ll.parent[v] && !*skipped {
@@ -837,7 +854,7 @@ pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Resul
                     ll.root[w] = start;
                     time += 1;
                     trace!("tree", "{v} {w}");
-                    stack.push((w, 0, false));
+                    mem.push(&mut stack, (w, 0, false))?;
                 } else {
                     ll.low[v] = ll.low[v].min(ll.tin[w]);
                     trace!("back", "{v} {w}");
@@ -857,35 +874,52 @@ pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Resul
     Ok(ll)
 }
 
+/// The pieces a node's removal leaves: how many, and the sum, the largest
+/// and the smallest of their sizes.
+#[derive(Clone, Default)]
+struct Pieces {
+    count: usize,
+    sum: usize,
+    max: usize,
+    min: usize,
+}
+
+impl Pieces {
+    fn add(&mut self, size: usize) {
+        self.min = if self.count == 0 {
+            size
+        } else {
+            self.min.min(size)
+        };
+        self.max = self.max.max(size);
+        self.count += 1;
+        self.sum += size;
+    }
+}
+
 fn run_articulation_points(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => articulation_points(p, r))
 }
 
 fn articulation_points<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem.grow(n * size_of::<usize>())?;
-    let ll = low_link(p, r.mem)?;
+    let ll = low_link(p, r.mem, r.sched)?;
     // The pieces each node's removal leaves.
-    let mut pieces: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut pieces = r.mem.vec(n, Pieces::default())?;
     for c in 0..n {
         let v = ll.parent[c];
         if v == usize::MAX {
             continue;
         }
         if ll.root[v] == v || ll.low[c] >= ll.tin[v] {
-            pieces[v].push(ll.size[c]);
+            pieces[v].add(ll.size[c]);
         }
     }
     let mut rows = OutRows::new();
     let mut count = 0i64;
     for (v, piece) in pieces.iter_mut().enumerate() {
         let is_root = ll.root[v] == v;
-        let mut sizes = std::mem::take(piece);
-        let ap = if is_root {
-            sizes.len() > 1
-        } else {
-            !sizes.is_empty()
-        };
+        let ap = piece.count > usize::from(is_root);
         if !ap {
             if r.mode == super::AlgoMode::Write {
                 r.emit(&mut rows, vec![id_value(p, v), Value::Int(0)])?;
@@ -894,9 +928,9 @@ fn articulation_points<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Res
         }
         count += 1;
         if !is_root {
-            let rest = ll.size[ll.root[v]] - 1 - sizes.iter().sum::<usize>();
+            let rest = ll.size[ll.root[v]] - 1 - piece.sum;
             if rest > 0 {
-                sizes.push(rest);
+                piece.add(rest);
             }
         }
         let value = if r.mode == super::AlgoMode::Write {
@@ -905,9 +939,9 @@ fn articulation_points<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Res
             let f = |k: &str, x: usize| (Arc::<str>::from(k), Value::Int(x as i64));
             Value::Record(
                 vec![
-                    f("count", sizes.len()),
-                    f("max", sizes.iter().copied().max().unwrap_or(0)),
-                    f("min", sizes.iter().copied().min().unwrap_or(0)),
+                    f("count", piece.count),
+                    f("max", piece.max),
+                    f("min", piece.min),
                 ]
                 .into(),
             )
@@ -926,8 +960,7 @@ fn run_bridges(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn bridges<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem.grow(n * size_of::<usize>())?;
-    let ll = low_link(p, r.mem)?;
+    let ll = low_link(p, r.mem, r.sched)?;
     let mut rows = OutRows::new();
     for c in 0..n {
         let v = ll.parent[c];
@@ -969,22 +1002,24 @@ pub(crate) fn core_values<I: Ix>(
         }
     })?;
     let mut core = r.mem.vec(n, NONE)?;
-    r.mem.grow(2 * n * size_of::<usize>())?;
+    // `degree` and `core`; the nodes a round removes, by block and in one
+    // list.
+    r.mem.grow(4 * n * size_of::<usize>())?;
+    // The bytes reserved for the edges a round removes.
+    let mut lists = 0;
     let mut remaining = n;
     let mut k = 0usize;
     let mut rounds = 0;
     while remaining > 0 {
         let (deg, cr) = (&degree, &core);
-        let removed: Vec<usize> = r
-            .sched
-            .map(|_, range| {
-                range
-                    .filter(|v| cr[*v] == NONE && deg[*v] <= k)
-                    .collect::<Vec<usize>>()
-            })?
-            .into_iter()
-            .flatten()
-            .collect();
+        let parts = r.sched.map(|_, range| {
+            let goes = |v: &usize| cr[*v] == NONE && deg[*v] <= k;
+            let mut out = Vec::with_capacity(range.clone().filter(goes).count());
+            out.extend(range.filter(goes));
+            out
+        })?;
+        let mut removed: Vec<usize> = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        removed.extend(parts.into_iter().flatten());
         if removed.is_empty() {
             k = r
                 .sched
@@ -1022,6 +1057,13 @@ pub(crate) fn core_values<I: Ix>(
             }
             out
         })?;
+        // One entry per edge from the round's nodes to a node that stays:
+        // known once the round has run.
+        let bytes: usize = lowered.iter().map(Vec::capacity).sum::<usize>() * size_of::<usize>();
+        if bytes > lists {
+            r.mem.grow(bytes - lists)?;
+            lists = bytes;
+        }
         for w in lowered.into_iter().flatten() {
             degree[w] -= 1;
         }

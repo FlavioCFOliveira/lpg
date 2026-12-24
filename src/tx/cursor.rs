@@ -314,7 +314,9 @@ impl TxCursor<'_> {
         let Some(scan) = self.scan.as_mut() else {
             return Ok(());
         };
-        let store = tx.engine.store();
+        // A stopped request's cursor ends at its next page, also among
+        // entries its snapshot does not see.
+        let store = tx.engine.request_store();
         let rule = &mut self.rule;
         let before = rule.passed();
         let r = scan.next(&store, &mut |k, st| rule.pick(k, st));
@@ -419,7 +421,9 @@ impl TxCursor<'_> {
         }
         let more = bytes - self.held;
         let tx = &mut *self.tx;
-        if let Err(e) = tx.check_memory(more) {
+        // A refusal first writes the write set out; the cursor reads its own
+        // writes by key, so it stays where it is.
+        if let Err(e) = tx.make_room(more) {
             return Err(tx.fail(e));
         }
         // A refusal first merges read intervals, which only widens them

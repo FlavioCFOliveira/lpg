@@ -38,11 +38,12 @@
 
 use std::fmt::{self, Write as _};
 
-use super::{Point, Value, temporal};
+use super::{IsoDuration, Point, Value, temporal};
 use crate::sync::Arc;
 
-/// The deepest nesting of lists and records the reader accepts: deeper
-/// texts are refused, so a hostile input cannot exhaust the stack.
+/// The deepest nesting of lists and records the reader accepts, in a
+/// lexical form and in a type name: deeper texts are refused, so a hostile
+/// input cannot exhaust the stack.
 pub(crate) const MAX_DEPTH: usize = 64;
 
 /// A type name of TS-21 (IV008 names), as written after `lpg:`, in
@@ -60,6 +61,12 @@ pub(crate) enum TypeName {
     ZonedTime,
     LocalDateTime,
     ZonedDateTime,
+    Duration,
+    /// `DURATION(YEAR TO MONTH)` and `DURATION(DAY TO SECOND)`, the names
+    /// that exports of format version 2 hold: read, never written. A day of
+    /// the second is 86 400 s, as in the values it was written from, so an
+    /// import gives the values that a migration of the database keeps (rmp
+    /// #451).
     YearToMonth,
     DayToSecond,
     Point,
@@ -88,8 +95,7 @@ impl TypeName {
             Value::ZonedTime(_) => TypeName::ZonedTime,
             Value::LocalDateTime(_) => TypeName::LocalDateTime,
             Value::ZonedDateTime(_) => TypeName::ZonedDateTime,
-            Value::YearToMonth(_) => TypeName::YearToMonth,
-            Value::DayToSecond(_) => TypeName::DayToSecond,
+            Value::Duration(_) => TypeName::Duration,
             Value::Point(_) => TypeName::Point,
             Value::List(items) => {
                 let mut it = items.iter().map(TypeName::of);
@@ -109,8 +115,14 @@ impl TypeName {
     }
 
     /// The type name written `text`, read case-sensitively (TS-21); `None`
-    /// for any other text.
+    /// for any other text, and for one of more than [`MAX_DEPTH`] nested
+    /// lists, whose values the reader refuses too (rmp #385).
     pub(crate) fn parse(text: &str) -> Option<TypeName> {
+        TypeName::parse_at(text, 0)
+    }
+
+    /// [`TypeName::parse`] inside `depth` lists.
+    fn parse_at(text: &str, depth: usize) -> Option<TypeName> {
         Some(match text {
             "NULL" => TypeName::Null,
             "BOOLEAN" => TypeName::Boolean,
@@ -123,6 +135,7 @@ impl TypeName {
             "ZONED TIME" => TypeName::ZonedTime,
             "LOCAL DATETIME" => TypeName::LocalDateTime,
             "ZONED DATETIME" => TypeName::ZonedDateTime,
+            "DURATION" => TypeName::Duration,
             "DURATION(YEAR TO MONTH)" => TypeName::YearToMonth,
             "DURATION(DAY TO SECOND)" => TypeName::DayToSecond,
             "POINT" => TypeName::Point,
@@ -130,10 +143,11 @@ impl TypeName {
             "NODE" => TypeName::Node,
             "RELATIONSHIP" => TypeName::Relationship,
             "PATH" => TypeName::Path,
+            _ if depth >= MAX_DEPTH => return None,
             "LIST<ANY>" => TypeName::List(None),
             _ => {
                 let inner = text.strip_prefix("LIST<")?.strip_suffix('>')?;
-                match TypeName::parse(inner)? {
+                match TypeName::parse_at(inner, depth + 1)? {
                     TypeName::Null => return None,
                     t => TypeName::List(Some(Box::new(t))),
                 }
@@ -172,6 +186,7 @@ impl fmt::Display for TypeName {
             TypeName::ZonedTime => "ZONED TIME",
             TypeName::LocalDateTime => "LOCAL DATETIME",
             TypeName::ZonedDateTime => "ZONED DATETIME",
+            TypeName::Duration => "DURATION",
             TypeName::YearToMonth => "DURATION(YEAR TO MONTH)",
             TypeName::DayToSecond => "DURATION(DAY TO SECOND)",
             TypeName::Point => "POINT",
@@ -303,8 +318,7 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
         | Value::LocalDateTime(_)
         | Value::ZonedTime(_)
         | Value::ZonedDateTime(_)
-        | Value::YearToMonth(_)
-        | Value::DayToSecond(_) => {
+        | Value::Duration(_) => {
             out.push_str(&temporal::format(v).expect("a temporal value"));
         }
         Value::Point(p) => out.push_str(&p.lexical()),
@@ -472,14 +486,22 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
             )));
             temporal::parse(&like, text)?
         }
-        TypeName::YearToMonth => temporal::parse(&Value::YearToMonth(0), text)?,
-        TypeName::DayToSecond => temporal::parse(
-            &Value::DayToSecond(super::DayToSecond {
-                seconds: 0,
-                nanos: 0,
-            }),
-            text,
-        )?,
+        TypeName::Duration => IsoDuration::parse(text)?.into(),
+        TypeName::YearToMonth => {
+            let d = IsoDuration::parse(text)?;
+            if (d.days(), d.seconds(), d.nanos()) != (0, 0, 0) {
+                return None;
+            }
+            d.into()
+        }
+        TypeName::DayToSecond => {
+            let d = IsoDuration::parse(text)?;
+            if d.months() != 0 {
+                return None;
+            }
+            let seconds = d.days().checked_mul(86_400)?.checked_add(d.seconds())?;
+            IsoDuration::new(0, 0, seconds, i64::from(d.nanos()))?.into()
+        }
         TypeName::Point => Value::Point(Box::new(Point::parse(text)?)),
         TypeName::String
         | TypeName::Bytes
@@ -735,10 +757,6 @@ impl Parser<'_> {
                 }
                 n.to_owned()
             };
-            if fields.iter().any(|(k, _)| **k == *name) {
-                // A record's fields have distinct names (GV45).
-                return None;
-            }
             self.spaces();
             if !self.eat(":") {
                 return None;
@@ -748,6 +766,13 @@ impl Parser<'_> {
             fields.push((Arc::from(name), v));
             self.spaces();
             if self.eat("}") {
+                // A record's fields have distinct names (GV45). Sorted, not
+                // compared in pairs: a record may have many fields.
+                let mut names: Vec<&str> = fields.iter().map(|(k, _)| &**k).collect();
+                names.sort_unstable();
+                if names.windows(2).any(|w| w[0] == w[1]) {
+                    return None;
+                }
                 return Some(Value::Record(fields.into()));
             }
             if !self.eat(",") {
@@ -829,8 +854,7 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         | Value::LocalDateTime(_)
         | Value::ZonedTime(_)
         | Value::ZonedDateTime(_)
-        | Value::YearToMonth(_)
-        | Value::DayToSecond(_)
+        | Value::Duration(_)
         | Value::Point(_) => true,
         Value::List(items) => items
             .iter()

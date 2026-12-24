@@ -10,7 +10,10 @@
 //! * **Costs.** `relationshipWeightProperty` names the edge property each
 //!   edge costs; without it every edge costs 1.0, as GDS's unweighted
 //!   graphs. Entries that need non-negative costs (014, 015, 018, 023,
-//!   027, 028, 029, 030) fail with 22N11 on a negative or NaN cost; a
+//!   027, 028, 029, 030) fail with 22N11 on a negative or NaN cost, the
+//!   others on a cost of NaN or `-Infinity`. An edge of cost `Infinity`
+//!   leads nowhere, where GDS's Dijkstra gives a row of that cost, except in
+//!   032, whose rows show it, as GDS's (rmp #483). A
 //!   negative cycle fails 021, 024 and 025 with 22N11. A path's edge
 //!   between two nodes is the cheapest one ([`kernels::best_slot`]).
 //! * **Rows.** Path entries return PathRows ([`kernels::path_row`]); a
@@ -18,10 +21,10 @@
 //!   NetworkX's results hold it. Rows are in source, then target, index
 //!   order, except where noted.
 //! * **Calls.** 009-style single-worker entries call petgraph 0.8.3 where
-//!   it has the function: `astar` (018), `find_negative_cycle` (020),
-//!   `spfa` (021), `floyd_warshall` (025); 030 ports its
-//!   `k_shortest_path` ([`k_shortest_costs`], rmp #175) so that the heap's
-//!   growth is reserved.
+//!   it has the function: `spfa` (021). 018, 020, 025 and 030 port its
+//!   functions ([`petgraph_astar`], [`petgraph_negative_cycle`],
+//!   [`floyd`], [`k_shortest_costs`]), so that they check the statement's status
+//!   (rmp #417) or reserve the growth of their heap (rmp #175, #416).
 //! * **Parallel entries** (TS-25 Parallelism): 019 runs synchronous
 //!   Bellman-Ford rounds, each node pulling over its incoming edges what
 //!   the previous round settled, so a round's result is the same at any
@@ -52,6 +55,19 @@
 //!   the stop rule `d(u) + d(v) ≥ best`. Modified: each side keeps a
 //!   predecessor per node and the best meeting edge, so the path is
 //!   returned with its cost.
+//! * [`petgraph_astar`]: petgraph 0.8.3 `src/algo/astar.rs` (`astar`; MIT,
+//!   as above): the same heap, pushes and pops. Modified: dense arrays
+//!   instead of hash maps, the growth of the heap reserved first, and a
+//!   status check per pop.
+//! * [`petgraph_negative_cycle`]: petgraph 0.8.3
+//!   `src/algo/bellman_ford.rs` (`find_negative_cycle`,
+//!   `bellman_ford_initialize_relax`; MIT, as above). Modified: a status
+//!   check per node of a pass.
+//! * [`floyd`]: petgraph 0.8.3 `src/algo/floyd_warshall.rs`
+//!   (`_floyd_warshall_path`) and `src/algo/mod.rs` (`overflowing_add` of
+//!   `f64`; MIT, as above). Modified: one flat matrix, read in order into
+//!   the rows instead of copied into a hash map, and a status check per
+//!   row of a pass.
 //! * [`yens`]: pathfinding @ `cd4600b36ec0` `src/directed/yen.rs` (`yen`,
 //!   `prefix_costs`; Apache-2.0/MIT, used under MIT; copyright and
 //!   licence below): the candidate heap ordered by cost then length, the
@@ -59,11 +75,14 @@
 //!   nodes, the equal-cost pops. Modified: paths are sequences of edges,
 //!   so parallel edges give distinct paths, as GDS's Yen's keeps them
 //!   (GDS `paths/yens/Yens.java`, studied); the spur paths of a round are
-//!   computed by blocks and merged in spur order.
+//!   computed in parallel, by waves of a bounded number, and merged in spur
+//!   order; every route kept is reserved first, since their number is the
+//!   caller's `k` (rmp #416).
 //! * [`seidel`]: graphalgs @ `1f8a412ef4af` `src/shortest_path/seidel.rs`
 //!   (`seidel`, `apd`; MIT, "Copyright (c) 2021 PrototypeRailGun",
 //!   licence below): the APD recursion on 0/1 adjacency matrices.
-//!   Modified: nalgebra 0.35 instead of 0.33, no `unsafe` uninitialised
+//!   Modified: each level of the recursion reserves the matrix it keeps
+//!   (rmp #416), nalgebra 0.35 instead of 0.33, no `unsafe` uninitialised
 //!   matrices, and one run per connected component, since APD only ends
 //!   on a connected graph.
 //! * [`all_simple`]: MAGE @ `c72636014a8b`
@@ -107,10 +126,11 @@ use nalgebra::DMatrix;
 use petgraph::visit::EdgeRef;
 
 use super::config::{Def, Key, PATH_WRITE as PATH_WRITE_KEYS, Ty};
-use super::kernels::{self, MinScored, NONE, Tree, id_value, node_index, path_row};
+use super::kernels::{self, MinScored, NONE, SearchHeap, Tree, id_value, node_index, path_row};
+use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::BlockRows;
-use super::traversal::{key_node, key_nodes};
+use super::traversal::{HighWater, key_node, key_nodes, path_value_bytes, reserve_names};
 use super::{
     Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, OutRows, Output, PATH_ROWS, PATH_WRITE, Run,
     WriteKind,
@@ -422,7 +442,7 @@ fn weighted(r: &Run<'_, '_>) -> bool {
 
 /// Fails with 22N11 when an edge of the orientation costs a negative
 /// amount or NaN.
-fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+pub(super) fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
     if weighted && p.edge_values(0).any(|w| w.is_nan() || w < 0.0) {
         return Err(invalid(
             "the relationship weights must be numbers of at least 0",
@@ -431,10 +451,16 @@ fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Erro
     Ok(())
 }
 
-/// Fails with 22N11 when an edge costs NaN.
-fn numeric<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
-    if weighted && p.edge_values(0).any(|w| w.is_nan()) {
-        return Err(invalid("a relationship weight is not a number"));
+/// Fails with 22N11 when an edge costs NaN or `-Infinity`: a path over
+/// either has no cost that another path can be compared with.
+pub(super) fn numeric<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+    if weighted
+        && p.edge_values(0)
+            .any(|w| w.is_nan() || w == f64::NEG_INFINITY)
+    {
+        return Err(invalid(
+            "a relationship weight is not a number or is -Infinity",
+        ));
     }
     Ok(())
 }
@@ -450,24 +476,100 @@ fn rows_output(rows: OutRows) -> Output {
     }
 }
 
-/// Emits the path row of `tree` to `target`, if reached.
-fn emit_tree_path<I: Ix>(
-    p: &DiskProjection<I>,
-    r: &mut Run<'_, '_>,
-    rows: &mut OutRows,
-    tree: &Tree,
-    target: usize,
-) -> Result<(), Error> {
-    if let Some((nodes, slots)) = tree.walk(target) {
-        let costs = tree.costs(&nodes);
-        let row = path_row(p, rows.len(), &nodes, &slots, &costs);
-        r.emit(rows, row)?;
+/// The bytes a path row holds per node of its path at most (rmp #416). The
+/// path's nodes and edges, two vectors that double as they grow, 32 bytes;
+/// its costs, 16; the row's values, 24 in each of two lists and 16 in the
+/// path, and one of the lists again as a vector, 32 at most; the row's
+/// encoding, 18 bytes in the lists and up to 20 in the path, in a buffer
+/// that doubles too and stays for the next row. So 76 + 128 bytes while the
+/// values are built, and 48 + 64 + 114 while they are encoded.
+const PATH_ROW: usize = 232;
+
+/// The path rows of an entry. What a row holds is reserved before it is
+/// built, for the longest path so far, not for `n` nodes: most paths are far
+/// shorter.
+#[derive(Default)]
+struct PathRows {
+    rows: OutRows,
+    held: HighWater,
+}
+
+impl PathRows {
+    /// Reserves the row of a path of `nodes` nodes, the lists it is made
+    /// from included.
+    fn fit(&mut self, r: &mut Run<'_, '_>, nodes: usize) -> Result<(), Error> {
+        let bytes = nodes.saturating_mul(PATH_ROW).saturating_add(1024);
+        self.held.fit(r.mem, bytes)
     }
-    Ok(())
+
+    /// Emits the path row of `nodes` joined by `slots`, and the column
+    /// `last` after it, if any.
+    fn push<I: Ix>(
+        &mut self,
+        p: &DiskProjection<I>,
+        r: &mut Run<'_, '_>,
+        (nodes, slots, costs): (&[usize], &[usize], &[f64]),
+        last: Option<Value>,
+    ) -> Result<(), Error> {
+        self.fit(r, nodes.len())?;
+        let mut row = path_row(p, self.rows.len(), nodes, slots, costs);
+        row.extend(last);
+        r.emit(&mut self.rows, row)
+    }
+
+    /// As [`PathRows::push`], for the path of `tree` to `target`, if
+    /// reached.
+    fn tree<I: Ix>(
+        &mut self,
+        p: &DiskProjection<I>,
+        r: &mut Run<'_, '_>,
+        tree: &Tree,
+        target: usize,
+        last: Option<Value>,
+    ) -> Result<(), Error> {
+        self.fit(r, path_len(tree, target))?;
+        if let Some((nodes, slots)) = tree.walk(target) {
+            let costs = tree.costs(&nodes);
+            self.push(p, r, (&nodes, &slots, &costs), last)?;
+        }
+        Ok(())
+    }
+
+    fn output(self) -> Output {
+        rows_output(self.rows)
+    }
+}
+
+/// The nodes that [`Tree::walk`] lists for `target`, or passes before it
+/// finds a cycle.
+fn path_len(tree: &Tree, target: usize) -> usize {
+    let (mut len, mut v) = (1, target);
+    while tree.pred[v] != NONE && len <= tree.pred.len() {
+        v = tree.pred[v];
+        len += 1;
+    }
+    len
+}
+
+/// The costs along the edges `slots`, from 0.
+fn costs_along<I: Ix>(p: &DiskProjection<I>, w: bool, slots: &[usize]) -> Vec<f64> {
+    let mut costs = Vec::with_capacity(slots.len() + 1);
+    let mut total = 0.0;
+    costs.push(total);
+    for slot in slots {
+        total += kernels::cost(p, w, *slot);
+        costs.push(total);
+    }
+    costs
 }
 
 fn run_unweighted(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => unweighted(p, r))
+}
+
+/// The bytes [`bfs_tree`] holds for `n` nodes: the tree and its queue.
+fn bfs_bytes(n: usize) -> usize {
+    n * (size_of::<f64>() + 3 * size_of::<usize>())
 }
 
 /// A breadth-first tree from `source` over outgoing (`forward`) or
@@ -475,8 +577,12 @@ fn run_unweighted(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn bfs_tree<I: Ix>(p: &DiskProjection<I>, source: usize, forward: bool) -> Tree {
     let mut t = Tree::new(p.node_count());
     t.dist[source] = 0.0;
-    let mut queue = std::collections::VecDeque::from([source]);
-    while let Some(v) = queue.pop_front() {
+    // Each node enters once.
+    let mut queue = Vec::with_capacity(p.node_count());
+    queue.push(source);
+    let mut at = 0;
+    while let Some(&v) = queue.get(at) {
+        at += 1;
         let adj = if forward { p.out(v) } else { p.inc(v) };
         for (w, slot) in adj {
             let w = w.index();
@@ -485,7 +591,7 @@ fn bfs_tree<I: Ix>(p: &DiskProjection<I>, source: usize, forward: bool) -> Tree 
                 t.dist[w] = t.dist[v] + 1.0;
                 t.pred[w] = v;
                 t.slot[w] = slot;
-                queue.push_back(w);
+                queue.push(w);
             }
         }
     }
@@ -502,17 +608,17 @@ fn unweighted<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
         Value::Null => None,
         v => Some(node_index(p, v, "targetNode")?),
     };
-    r.mem.grow(kernels::dijkstra_bytes(n, 0))?;
-    let mut rows = OutRows::new();
+    r.mem.grow(bfs_bytes(n))?;
+    let mut rows = PathRows::default();
     match (source, target) {
         (Some(s), Some(t)) => {
             let tree = bfs_tree(p, s, true);
-            emit_tree_path(p, r, &mut rows, &tree, t)?;
+            rows.tree(p, r, &tree, t, None)?;
         }
         (Some(s), None) => {
             let tree = bfs_tree(p, s, true);
             for t in 0..n {
-                emit_tree_path(p, r, &mut rows, &tree, t)?;
+                rows.tree(p, r, &tree, t, None)?;
             }
         }
         (None, Some(t)) => {
@@ -520,12 +626,12 @@ fn unweighted<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
             // backwards.
             let tree = bfs_tree(p, t, false);
             for s in 0..n {
+                rows.fit(r, path_len(&tree, s))?;
                 if let Some((mut nodes, mut slots)) = tree.walk(s) {
                     nodes.reverse();
                     slots.reverse();
                     let costs: Vec<f64> = (0..nodes.len()).map(|i| i as f64).collect();
-                    let row = path_row(p, rows.len(), &nodes, &slots, &costs);
-                    r.emit(&mut rows, row)?;
+                    rows.push(p, r, (&nodes, &slots, &costs), None)?;
                 }
             }
         }
@@ -534,12 +640,12 @@ fn unweighted<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
                 r.mem.check_now()?;
                 let tree = bfs_tree(p, s, true);
                 for t in 0..n {
-                    emit_tree_path(p, r, &mut rows, &tree, t)?;
+                    rows.tree(p, r, &tree, t, None)?;
                 }
             }
         }
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 fn run_dijkstra(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -559,16 +665,15 @@ fn dijkstra_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<O
             "the configuration needs the key targetNode or targetNodes",
         ));
     }
-    let mut seen = BTreeSet::new();
-    targets.retain(|t| seen.insert(*t));
-    r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
+    let mut seen = r.mem.vec(p.node_count(), false)?;
+    targets.retain(|t| !std::mem::replace(&mut seen[*t], true));
+    r.mem.grow(kernels::dijkstra_bytes(p.node_count()))?;
     let tree = kernels::dijkstra(p, s, w, None);
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for t in targets {
-        emit_tree_path(p, r, &mut rows, &tree, t)?;
+        rows.tree(p, r, &tree, t, None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 fn run_dijkstra_all(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -579,14 +684,13 @@ fn dijkstra_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
-    r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
+    r.mem.grow(kernels::dijkstra_bytes(p.node_count()))?;
     let tree = kernels::dijkstra(p, s, w, None);
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for t in 0..p.node_count() {
-        emit_tree_path(p, r, &mut rows, &tree, t)?;
+        rows.tree(p, r, &tree, t, None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 fn run_bidirectional(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -598,40 +702,44 @@ fn bidirectional_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Res
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
-    r.mem
-        .grow(2 * kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
-    let mut rows = OutRows::new();
-    if let Some((nodes, slots, _)) = bidirectional(p, w, s, t) {
-        let mut costs = vec![0.0];
-        for slot in &slots {
-            let c = costs[costs.len() - 1] + kernels::cost(p, w, *slot);
-            costs.push(c);
-        }
-        let row = path_row(p, 0, &nodes, &slots, &costs);
-        r.emit(&mut rows, row)?;
+    let mut rows = PathRows::default();
+    if let Some((nodes, slots, _)) = bidirectional(p, r.mem, w, s, t)? {
+        rows.fit(r, nodes.len())?;
+        let costs = costs_along(p, w, &slots);
+        rows.push(p, r, (&nodes, &slots, &costs), None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
+/// The nodes of a path, its edges and its cost.
+type CostedPath = (Vec<usize>, Vec<usize>, f64);
+
 /// Bidirectional Dijkstra from `s` to `t` (module documentation): the
-/// path's nodes, edges and cost.
+/// path's nodes, edges and cost. The heaps grow with the edges, each growth
+/// reserved first.
+///
+/// # Errors
+///
+/// As [`Mem::grow`].
 fn bidirectional<I: Ix>(
     p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
     w: bool,
     s: usize,
     t: usize,
-) -> Option<(Vec<usize>, Vec<usize>, f64)> {
+) -> Result<Option<CostedPath>, Error> {
     if s == t {
-        return Some((vec![s], Vec::new(), 0.0));
+        return Ok(Some((vec![s], Vec::new(), 0.0)));
     }
     let n = p.node_count();
+    mem.grow(2 * kernels::tree_bytes(n))?;
     let (mut fwd, mut bwd) = (Tree::new(n), Tree::new(n));
     let (mut fvis, mut bvis) = (vec![false; n], vec![false; n]);
     fwd.dist[s] = 0.0;
     bwd.dist[t] = 0.0;
     let (mut fh, mut bh) = (BinaryHeap::new(), BinaryHeap::new());
-    fh.push(MinScored(0.0, s));
-    bh.push(MinScored(0.0, t));
+    mem.push_heap(&mut fh, MinScored(0.0, s))?;
+    mem.push_heap(&mut bh, MinScored(0.0, t))?;
     // The best meeting: cost, forward node, backward node, joining edge.
     let mut best: Option<(f64, usize, usize, usize)> = None;
     while let (Some(MinScored(_, u)), Some(MinScored(_, v))) = (fh.pop(), bh.pop()) {
@@ -645,7 +753,7 @@ fn bidirectional<I: Ix>(
                 fwd.dist[x] = du + c;
                 fwd.pred[x] = u;
                 fwd.slot[x] = slot;
-                fh.push(MinScored(du + c, x));
+                mem.push_heap(&mut fh, MinScored(du + c, x))?;
             }
             if bvis[x] {
                 let total = du + c + bwd.dist[x];
@@ -661,7 +769,7 @@ fn bidirectional<I: Ix>(
                 bwd.dist[x] = dv + c;
                 bwd.pred[x] = v;
                 bwd.slot[x] = slot;
-                bh.push(MinScored(dv + c, x));
+                mem.push_heap(&mut bh, MinScored(dv + c, x))?;
             }
             if fvis[x] {
                 let total = dv + c + fwd.dist[x];
@@ -675,29 +783,38 @@ fn bidirectional<I: Ix>(
             && du + dv >= b.0
         {
             trace!("stop", "{:?} >= {:?}", du + dv, b.0);
-            let (cost, a, z, slot) = b;
-            let (mut nodes, mut slots) = fwd.walk(a)?;
-            slots.push(slot);
-            let (mut back_nodes, mut back_slots) = bwd.walk(z)?;
-            back_nodes.reverse();
-            back_slots.reverse();
-            nodes.extend(back_nodes);
-            slots.extend(back_slots);
-            return Some((nodes, slots, cost));
+            return meeting_path(mem, &fwd, &bwd, b).map(Some);
         }
     }
     // A heap ran out before the stop rule held: the best meeting found
     // is the shortest path (petgraph returns no path here).
     trace!("fallback", "{best:?}");
-    let (cost, a, z, slot) = best?;
-    let (mut nodes, mut slots) = fwd.walk(a)?;
+    best.map(|b| meeting_path(mem, &fwd, &bwd, b)).transpose()
+}
+
+/// The path of the meeting `(cost, a, z, edge)` of [`bidirectional`]: from
+/// the root of `fwd` to `a`, over `edge` to `z`, and to the root of `bwd`.
+///
+/// # Errors
+///
+/// As [`Mem::grow`].
+fn meeting_path(
+    mem: &mut Mem<'_>,
+    fwd: &Tree,
+    bwd: &Tree,
+    (cost, a, z, slot): (f64, usize, usize, usize),
+) -> Result<CostedPath, Error> {
+    // The two halves, vectors that double as they grow, and the whole path,
+    // for which the first half may be moved.
+    mem.grow((path_len(fwd, a) + path_len(bwd, z)).saturating_mul(96))?;
+    let (mut nodes, mut slots) = fwd.walk(a).expect("a met node is reached");
+    let (mut back_nodes, mut back_slots) = bwd.walk(z).expect("a met node is reached");
     slots.push(slot);
-    let (mut back_nodes, mut back_slots) = bwd.walk(z)?;
     back_nodes.reverse();
     back_slots.reverse();
     nodes.extend(back_nodes);
     slots.extend(back_slots);
-    Some((nodes, slots, cost))
+    Ok((nodes, slots, cost))
 }
 
 fn run_astar(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -716,6 +833,68 @@ pub(crate) fn haversine_nm(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     6371.0 * KM_TO_NM * 2.0 * a.sqrt().asin()
 }
 
+/// The scores of a node in [`petgraph_astar`]: the estimated cost of a path
+/// through it, the estimate from it to the target, the cost to it.
+type Scores = (f64, f64, f64);
+
+/// petgraph's `astar` (module documentation, Origins): the cost of the path
+/// found from `s` to `t` and its nodes.
+///
+/// # Errors
+///
+/// As [`Mem::grow`]; 25N14 once the statement is stopped.
+fn petgraph_astar<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    w: bool,
+    s: usize,
+    t: usize,
+    estimate: impl Fn(usize) -> f64,
+) -> Result<Option<(f64, Vec<usize>)>, Error> {
+    let n = p.node_count();
+    let mut scores = r.mem.vec(n, None::<Scores>)?;
+    let mut pred = r.mem.vec(n, NONE)?;
+    let mut visit_next = BinaryHeap::new();
+    let h = estimate(s);
+    let start = (0.0 + h, h, 0.0);
+    scores[s] = Some(start);
+    r.mem.push_heap(&mut visit_next, KMin(start, I::new(s)))?;
+    while let Some(KMin(score, node)) = visit_next.pop() {
+        r.mem.st.tick()?;
+        let v = node.index();
+        if v == t {
+            let mut path = Vec::new();
+            r.mem.push(&mut path, v)?;
+            let mut u = v;
+            while pred[u] != NONE {
+                u = pred[u];
+                r.mem.push(&mut path, u)?;
+            }
+            path.reverse();
+            return Ok(Some((scores[v].unwrap_or(score).0, path)));
+        }
+        let g = score.2;
+        // Expanded already at a lower cost.
+        if scores[v].is_some_and(|old| old.2 < g) {
+            continue;
+        }
+        scores[v] = Some(score);
+        for (x, _, c) in p.out_w(v, w) {
+            let next_g = g + c;
+            let x_at = x.index();
+            if scores[x_at].is_some_and(|old| next_g >= old.2) {
+                continue;
+            }
+            let next_h = estimate(x_at);
+            let next = (next_g + next_h, next_h, next_g);
+            scores[x_at] = Some(next);
+            pred[x_at] = v;
+            r.mem.push_heap(&mut visit_next, KMin(next, x))?;
+        }
+    }
+    Ok(None)
+}
+
 fn astar<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
@@ -727,30 +906,17 @@ fn astar<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
             "every node needs a numeric latitude and longitude property",
         ));
     }
-    r.mem
-        .grow(4 * kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
-    let found = petgraph::algo::astar(
-        p,
-        I::new(s),
-        |v| v.index() == t,
-        |e| kernels::cost(p, w, e.id()),
-        |v| haversine_nm(lat[v.index()], lon[v.index()], lat[t], lon[t]),
-    );
-    let mut rows = OutRows::new();
-    trace!(
-        "petgraph",
-        "{:?}",
-        found
-            .as_ref()
-            .map(|(c, path)| (*c, path.iter().map(|v| v.index()).collect::<Vec<_>>()))
-    );
-    if let Some((_, path)) = found {
-        let nodes: Vec<usize> = path.iter().map(|v| v.index()).collect();
+    let found = petgraph_astar(p, r, w, s, t, |v| {
+        haversine_nm(lat[v], lon[v], lat[t], lon[t])
+    })?;
+    let mut rows = PathRows::default();
+    trace!("petgraph", "{found:?}");
+    if let Some((_, nodes)) = found {
+        rows.fit(r, nodes.len())?;
         let (slots, costs) = kernels::path_edges(p, w, &nodes);
-        let row = path_row(p, 0, &nodes, &slots, &costs);
-        r.emit(&mut rows, row)?;
+        rows.push(p, r, (&nodes, &slots, &costs), None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 /// Synchronous Bellman-Ford rounds (module documentation) from the nodes
@@ -764,7 +930,9 @@ fn bellman_ford_rounds<I: Ix>(
     sources: &[usize],
 ) -> Result<(Tree, Vec<usize>), Error> {
     let n = p.node_count();
-    r.mem.grow(2 * n * 32)?;
+    // Two rounds; then one round, the tree and the nodes still changing, a
+    // list that doubles as it grows.
+    r.mem.grow(n * 80)?;
     let mut cur: Vec<(f64, usize, usize, bool)> = vec![(f64::INFINITY, NONE, NONE, false); n];
     if sources.is_empty() {
         cur.fill((0.0, NONE, NONE, true));
@@ -815,10 +983,12 @@ fn bellman_ford_rounds<I: Ix>(
             break;
         }
         if round == n {
-            changing = (0..n).filter(|v| cur[*v].3).collect();
+            changing.reserve_exact(n);
+            changing.extend((0..n).filter(|v| cur[*v].3));
             trace!("stop", "changing {changing:?}");
         }
     }
+    drop(next);
     let mut t = Tree::new(n);
     for (v, c) in cur.iter().enumerate() {
         t.dist[v] = c.0;
@@ -852,18 +1022,29 @@ pub(crate) mod rounds {
     }
 }
 
+/// A cycle: its nodes, the first again at the end, and its edges.
+type Cycle = (Vec<usize>, Vec<usize>);
+
 /// The negative cycles the predecessors of `changing` lead to, each once,
 /// starting at its smallest node: nodes (closed) and edges.
-fn negative_cycles<I: Ix>(
+///
+/// # Errors
+///
+/// As [`Mem::grow`]; 25N14 once the statement is stopped.
+pub(super) fn negative_cycles<I: Ix>(
     p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
     w: bool,
     t: &Tree,
     changing: &[usize],
-) -> Vec<(Vec<usize>, Vec<usize>)> {
+) -> Result<Vec<Cycle>, Error> {
     let n = p.node_count();
     let mut found: BTreeSet<Vec<usize>> = BTreeSet::new();
     let mut out = Vec::new();
+    let mut back = Vec::new();
     for &start in changing {
+        // Up to `n` steps per start (rmp #417).
+        r.mem.check_now()?;
         let mut v = start;
         for _ in 0..n {
             if t.pred[v] == NONE {
@@ -875,10 +1056,11 @@ fn negative_cycles<I: Ix>(
             continue;
         }
         // Collect the cycle through v backwards.
-        let mut back = vec![v];
+        back.clear();
+        r.mem.push(&mut back, v)?;
         let mut u = t.pred[v];
         while u != v && back.len() <= n {
-            back.push(u);
+            r.mem.push(&mut back, u)?;
             u = t.pred[u];
         }
         if u != v {
@@ -888,18 +1070,23 @@ fn negative_cycles<I: Ix>(
         // Rotate so the smallest node comes first.
         let at = (0..back.len()).min_by_key(|i| back[*i]).expect("a node");
         back.rotate_left(at);
-        if !found.insert(back.clone()) {
+        if found.contains(&back) {
             continue;
         }
-        let mut nodes = back.clone();
+        // The cycle in `found`, and its nodes and edges in `out`.
+        r.mem
+            .grow((3 * back.len() + 1) * size_of::<usize>() + VISITED_ENTRY)?;
+        found.insert(back.clone());
+        let mut nodes = Vec::with_capacity(back.len() + 1);
+        nodes.extend_from_slice(&back);
         nodes.push(back[0]);
         let slots: Vec<usize> = nodes[1..].iter().map(|x| t.slot[*x]).collect();
         let weight: f64 = slots.iter().map(|s| kernels::cost(p, w, *s)).sum();
         if weight < 0.0 {
-            out.push((nodes, slots));
+            r.mem.push(&mut out, (nodes, slots))?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn run_bellman_ford(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -911,36 +1098,26 @@ fn bellman_ford<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let (tree, changing) = bellman_ford_rounds(p, r, w, &[s])?;
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     let cycles = if changing.is_empty() {
         Vec::new()
     } else {
-        negative_cycles(p, w, &tree, &changing)
+        negative_cycles(p, r, w, &tree, &changing)?
     };
     let contains = !changing.is_empty();
     if contains {
         for (nodes, slots) in cycles {
-            let mut costs = vec![0.0];
-            for slot in &slots {
-                let c = costs[costs.len() - 1] + kernels::cost(p, w, *slot);
-                costs.push(c);
-            }
-            let mut row = path_row(p, rows.len(), &nodes, &slots, &costs);
-            row.push(Value::Bool(true));
-            r.emit(&mut rows, row)?;
+            rows.fit(r, nodes.len())?;
+            let costs = costs_along(p, w, &slots);
+            rows.push(p, r, (&nodes, &slots, &costs), Some(Value::Bool(true)))?;
         }
     } else {
         for t in 0..p.node_count() {
-            if let Some((nodes, slots)) = tree.walk(t) {
-                let costs = tree.costs(&nodes);
-                let mut row = path_row(p, rows.len(), &nodes, &slots, &costs);
-                row.push(Value::Bool(false));
-                r.emit(&mut rows, row)?;
-            }
+            rows.tree(p, r, &tree, t, Some(Value::Bool(false)))?;
         }
     }
     Ok(Output::Rows {
-        rows,
+        rows: rows.rows,
         extra: vec![("containsNegativeCycle", Value::Bool(contains))],
     })
 }
@@ -949,35 +1126,146 @@ fn run_negative_cycle(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => find_negative_cycle(p, r))
 }
 
+/// petgraph's `find_negative_cycle` (module documentation, Origins): the
+/// nodes of a negative cycle reachable from `source`, if any.
+///
+/// # Errors
+///
+/// 25N14 once the statement is stopped.
+fn petgraph_negative_cycle<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    w: bool,
+    source: usize,
+) -> Result<Option<Vec<usize>>, Error> {
+    let n = p.node_count();
+    let mut pred = vec![NONE; n];
+    let mut dist = vec![f64::INFINITY; n];
+    dist[source] = 0.0;
+    for _ in 1..n {
+        let mut updated = false;
+        for i in 0..n {
+            r.mem.st.tick()?;
+            for (j, _, c) in p.out_w(i, w) {
+                let j = j.index();
+                if dist[i] + c < dist[j] {
+                    dist[j] = dist[i] + c;
+                    pred[j] = i;
+                    updated = true;
+                }
+            }
+        }
+        if !updated {
+            break;
+        }
+    }
+    for i in 0..n {
+        r.mem.st.tick()?;
+        for (start, _, c) in p.out_w(i, w) {
+            let start = start.index();
+            let improves = dist[i] + c < dist[start];
+            if !improves {
+                continue;
+            }
+            // Back along the predecessors, to `start` or to a node met
+            // twice.
+            let mut path = Vec::new();
+            let mut visited = vec![false; n];
+            let mut node = start;
+            loop {
+                // Without a predecessor: a cycle of one node.
+                let ancestor = if pred[node] == NONE { node } else { pred[node] };
+                if ancestor == start {
+                    path.push(ancestor);
+                    break;
+                }
+                if visited[ancestor] {
+                    let at = path
+                        .iter()
+                        .position(|x| *x == ancestor)
+                        .expect("a visited node is on the path");
+                    path.drain(..at);
+                    break;
+                }
+                path.push(ancestor);
+                visited[ancestor] = true;
+                node = ancestor;
+            }
+            path.reverse();
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 fn find_negative_cycle<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     r.mem.grow(4 * p.node_count() * 16)?;
-    let mut rows = OutRows::new();
-    let found = petgraph::algo::find_negative_cycle(p, I::new(s));
-    trace!(
-        "petgraph",
-        "{:?}",
-        found
-            .as_ref()
-            .map(|c| c.iter().map(|v| v.index()).collect::<Vec<_>>())
-    );
-    if let Some(cycle) = found {
-        let mut nodes: Vec<usize> = cycle.iter().map(|v| v.index()).collect();
+    let mut rows = PathRows::default();
+    let found = petgraph_negative_cycle(p, r, w, s)?;
+    trace!("petgraph", "{found:?}");
+    if let Some(mut nodes) = found {
+        rows.fit(r, nodes.len() + 1)?;
         if let Some(first) = nodes.first().copied() {
             nodes.push(first);
         }
         let (slots, _) = kernels::path_edges(p, w, &nodes);
         let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
         let path = kernels::path_value(p, &nodes, &slots);
-        r.emit(&mut rows, vec![Value::List(ids.into()), path])?;
+        r.emit(&mut rows.rows, vec![Value::List(ids.into()), path])?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 fn run_spfa(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => spfa(p, r))
+}
+
+/// A cost for petgraph's functions that mark a missing path with the
+/// largest cost: here `Infinity`, since `f64::MAX`, the mark petgraph takes
+/// for an `f64`, is a cost like another (rmp #483).
+#[derive(Debug, Clone, Copy, Default, PartialEq, PartialOrd)]
+struct Cost(f64);
+
+impl std::ops::Add for Cost {
+    type Output = Cost;
+
+    fn add(self, other: Cost) -> Cost {
+        Cost(self.0 + other.0)
+    }
+}
+
+impl std::ops::Sub for Cost {
+    type Output = Cost;
+
+    fn sub(self, other: Cost) -> Cost {
+        Cost(self.0 - other.0)
+    }
+}
+
+impl petgraph::algo::BoundedMeasure for Cost {
+    fn min() -> Cost {
+        Cost(f64::NEG_INFINITY)
+    }
+
+    fn max() -> Cost {
+        Cost(f64::INFINITY)
+    }
+
+    fn overflowing_add(self, other: Cost) -> (Cost, bool) {
+        let sum = self + other;
+        (sum, sum.0.is_infinite())
+    }
+
+    fn from_f32(x: f32) -> Cost {
+        Cost(f64::from(x))
+    }
+
+    fn from_f64(x: f64) -> Cost {
+        Cost(x)
+    }
 }
 
 fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -985,13 +1273,19 @@ fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let n = p.node_count();
-    r.mem.grow(4 * n * 16)?;
-    let paths = petgraph::algo::spfa(p, I::new(s), |e| kernels::cost(p, w, e.id()))
+    // petgraph's distances, predecessors, queue, flags and visits, and the
+    // tree.
+    r.mem.grow(n * 72)?;
+    let paths = petgraph::algo::spfa(p, I::new(s), |e| Cost(kernels::cost(p, w, e.id())))
         .map_err(|_| negative_cycle())?;
     trace!(
         "petgraph",
         "{:?} {:?}",
-        paths.distances,
+        paths
+            .distances
+            .iter()
+            .map(|d| d.0.min(f64::MAX))
+            .collect::<Vec<_>>(),
         paths
             .predecessors
             .iter()
@@ -1003,20 +1297,71 @@ fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
         if let Some(u) = paths.predecessors[v] {
             t.pred[v] = u.index();
             t.slot[v] = kernels::best_slot(p, w, u.index(), v).map_or(NONE, |b| b.0);
-            t.dist[v] = paths.distances[v];
+            t.dist[v] = paths.distances[v].0;
         }
     }
     t.dist[s] = 0.0;
     t.pred[s] = NONE;
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for v in 0..n {
-        emit_tree_path(p, r, &mut rows, &t, v)?;
+        rows.tree(p, r, &t, v, None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 fn run_delta(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => delta(p, r))
+}
+
+/// The buckets of [`delta`]: nodes by the number of their distance's bucket.
+/// A node is listed again each time its distance decreases, so the lists are
+/// not bounded by the nodes: what they hold is reserved as they grow.
+#[derive(Default)]
+struct Buckets {
+    lists: BTreeMap<u64, Vec<usize>>,
+    /// The entries of all lists.
+    entries: usize,
+    held: HighWater,
+}
+
+impl Buckets {
+    /// Bytes of an entry, in a list that doubles as it grows, the old buffer
+    /// held during the move, and of a list and its place in the map, whose
+    /// nodes are at least 5/11 full.
+    const ENTRY: usize = 24;
+    const LIST: usize = 112;
+
+    /// The first bucket's number.
+    fn first(&self) -> Option<u64> {
+        self.lists.first_key_value().map(|(i, _)| *i)
+    }
+
+    /// Takes the nodes of bucket `i`, which stay counted until
+    /// [`Buckets::dropped`].
+    fn remove(&mut self, i: u64) -> Option<Vec<usize>> {
+        self.lists.remove(&i)
+    }
+
+    /// Counts `len` entries less, those of a list the caller took and no
+    /// longer holds.
+    fn dropped(&mut self, len: usize) {
+        self.entries -= len;
+    }
+
+    /// Lists `v` in bucket `i`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`].
+    fn push(&mut self, mem: &mut Mem<'_>, i: u64, v: usize) -> Result<(), Error> {
+        self.entries += 1;
+        // The new list, and the one the caller holds.
+        let lists = self.lists.len() + 2;
+        self.held
+            .fit(mem, self.entries * Self::ENTRY + lists * Self::LIST)?;
+        self.lists.entry(i).or_default().push(v);
+        Ok(())
+    }
 }
 
 /// Delta-stepping from `s` (module documentation).
@@ -1032,11 +1377,16 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     // under `UNDIRECTED`).
     let entries: usize = (0..n).map(|v| p.out_degree(v)).sum();
     r.mem
-        .grow(n * 64 + entries * size_of::<(usize, f64, usize, usize)>())?;
+        .grow(n * 24 + entries * size_of::<(usize, f64, usize, usize)>())?;
     let mut t = Tree::new(n);
     t.dist[s] = 0.0;
+    // The cast saturates, and past 2^53 consecutive buckets share a value:
+    // the order of the buckets still follows the distances, but one bucket
+    // may hold distances further apart than `delta` (rmp #412).
     let bucket = |d: f64| (d / delta).floor() as u64;
-    let mut buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::from([(0, vec![s])]);
+    let mut buckets = Buckets::default();
+    buckets.push(r.mem, 0, s)?;
+    let mut settled: Vec<usize> = Vec::new();
     // A relaxation request: target, new distance, predecessor, edge.
     type Request = (usize, f64, usize, usize);
     let requests = |frontier: &[usize], dist: &[f64], light: bool| {
@@ -1055,18 +1405,24 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
             out
         })
     };
-    while let Some((&i, _)) = buckets.iter().next() {
+    while let Some(i) = buckets.first() {
         r.mem.check_now()?;
-        let mut settled: Vec<usize> = Vec::new();
-        while let Some(mut frontier) = buckets.remove(&i) {
+        settled.clear();
+        while let Some(mut frontier) = buckets.remove(i) {
+            let listed = frontier.len();
             frontier.sort_unstable();
             frontier.dedup();
             frontier.retain(|v| bucket(t.dist[*v]) == i);
             if frontier.is_empty() {
+                buckets.dropped(listed);
                 break;
             }
+            // A bucket whose number is saturated may take many phases.
+            r.mem.check_now()?;
             trace!("light", "{i} {frontier:?}");
-            settled.extend_from_slice(&frontier);
+            for v in &frontier {
+                r.mem.push(&mut settled, *v)?;
+            }
             let reqs = requests(&frontier, &t.dist, true)?;
             for (x, d, v, slot) in reqs.into_iter().flatten() {
                 if d < t.dist[x] {
@@ -1074,9 +1430,10 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
                     t.dist[x] = d;
                     t.pred[x] = v;
                     t.slot[x] = slot;
-                    buckets.entry(bucket(d)).or_default().push(x);
+                    buckets.push(r.mem, bucket(d), x)?;
                 }
             }
+            buckets.dropped(listed);
         }
         settled.sort_unstable();
         settled.dedup();
@@ -1088,18 +1445,22 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
                 t.dist[x] = d;
                 t.pred[x] = v;
                 t.slot[x] = slot;
-                buckets.entry(bucket(d)).or_default().push(x);
+                buckets.push(r.mem, bucket(d), x)?;
             }
         }
-        // Drop entries of buckets below the next one: none remain, since
-        // every request lands at its own distance's bucket, at least i.
-        buckets.retain(|k, _| *k > i);
+        // Every request lands in the bucket of its own distance, at least
+        // `i`. A heavy edge leaves bucket `i` when buckets are `delta`
+        // wide; where the bucket number is saturated or rounded it may land
+        // in `i` again, and the next round takes `i` once more (Meyer and
+        // Sanders, "Delta-stepping: a parallelizable shortest path
+        // algorithm", 2003, process the smallest non-empty bucket). Each
+        // such round follows a distance that decreased, so the run ends.
     }
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for v in 0..n {
-        emit_tree_path(p, r, &mut rows, &t, v)?;
+        rows.tree(p, r, &t, v, None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
 /// Emits `(source, target, distance)` rows from a source's distance array,
@@ -1141,11 +1502,8 @@ fn johnson<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     trace!("potential", "{h:?}");
     // Per worker: one source's search; rows spooled per block (design Q5
     // §5.6, `Sched::map_spooled`), no n² matrix.
-    r.sched.reduce_workers(
-        r.mem,
-        0,
-        kernels::dijkstra_bytes(n, p.edge_count()) + n * size_of::<bool>(),
-    )?;
+    r.sched
+        .reduce_workers(r.mem, 0, kernels::dijkstra_bytes(n) + n * size_of::<bool>())?;
     let mut rows = OutRows::new();
     let sched = r.sched;
     sched.map_spooled(r.mem, &mut rows, |_, range, out| {
@@ -1161,13 +1519,18 @@ fn johnson<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
 
 /// Dijkstra from `s` on Johnson's reweighted costs `c(u, x) + h(u) −
 /// h(x)` for the step from `u` to `x`, returning the true distances.
-fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: bool) -> Vec<f64> {
+pub(super) fn reweighted_dijkstra<I: Ix>(
+    p: &DiskProjection<I>,
+    s: usize,
+    h: &[f64],
+    w: bool,
+) -> Vec<f64> {
     let n = p.node_count();
     let mut dist = vec![f64::INFINITY; n];
     let mut visited = vec![false; n];
-    let mut heap = BinaryHeap::new();
+    let mut heap = SearchHeap::new(n);
     dist[s] = 0.0;
-    heap.push(MinScored(0.0, s));
+    heap.push(MinScored(0.0, s), |_| true);
     while let Some(MinScored(d, u)) = heap.pop() {
         if visited[u] {
             continue;
@@ -1181,7 +1544,7 @@ fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: boo
             let next = d + (c + h[u] - h[x]);
             if next < dist[x] {
                 dist[x] = next;
-                heap.push(MinScored(next, x));
+                heap.push(MinScored(next, x), |e| !visited[e.1] && e.0 == dist[e.1]);
             }
         }
     }
@@ -1197,6 +1560,7 @@ fn run_floyd(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => floyd(p, r))
 }
 
+/// Floyd-Warshall (module documentation, Origins).
 fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
@@ -1207,23 +1571,51 @@ fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     if (0..n).any(|v| p.out_w(v, w).any(|(x, _, c)| x.index() == v && c < 0.0)) {
         return Err(negative_cycle());
     }
-    // petgraph's matrix and its map of every pair.
-    r.mem.grow(n.saturating_mul(n).saturating_mul(8 + 48))?;
-    let d = petgraph::algo::floyd_warshall(p, |e| kernels::cost(p, w, e.id()))
-        .map_err(|_| negative_cycle())?;
-    trace!("petgraph", "{} pairs", d.len());
-    let mut pairs: Vec<((usize, usize), f64)> = d
-        .into_iter()
-        .filter(|(_, x)| *x < f64::MAX)
-        .map(|((a, b), x)| ((a.index(), b.index()), x))
-        .collect();
-    pairs.sort_unstable_by_key(|x| x.0);
+    // The distance from `i` to `j` at `i * n + j`; infinite where no path is
+    // known. petgraph's sentinel is `f64::MAX`, which is also a cost, and
+    // from which a large negative cost makes a finite distance (rmp #483).
+    let mut dist = r.mem.vec(n.saturating_mul(n), f64::INFINITY)?;
+    for v in 0..n {
+        r.mem.st.tick()?;
+        for (x, _, c) in p.out_w(v, w) {
+            let d = &mut dist[v * n + x.index()];
+            if *d > c {
+                *d = c;
+            }
+        }
+    }
+    for v in 0..n {
+        dist[v * n + v] = 0.0;
+    }
+    for k in 0..n {
+        for i in 0..n {
+            r.mem.st.tick()?;
+            for j in 0..n {
+                // Read again for each `j`: on a negative cycle, row `k` and
+                // column `k` change during their own pass.
+                let through = dist[i * n + k] + dist[k * n + j];
+                if dist[i * n + j] > through && through > f64::NEG_INFINITY {
+                    dist[i * n + j] = through;
+                }
+            }
+        }
+    }
+    if (0..n).any(|v| dist[v * n + v] < 0.0) {
+        return Err(negative_cycle());
+    }
+    trace!("petgraph", "{} pairs", dist.len());
     let mut rows = OutRows::new();
-    for ((s, t), x) in pairs {
-        r.emit(
-            &mut rows,
-            vec![id_value(p, s), id_value(p, t), Value::Float(x)],
-        )?;
+    for s in 0..n {
+        for t in 0..n {
+            r.mem.st.tick()?;
+            let x = dist[s * n + t];
+            if x < f64::INFINITY {
+                r.emit(
+                    &mut rows,
+                    vec![id_value(p, s), id_value(p, t), Value::Float(x)],
+                )?;
+            }
+        }
     }
     Ok(rows_output(rows))
 }
@@ -1237,6 +1629,9 @@ fn run_seidel(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn seidel<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let mut comp = r.mem.vec(n, NONE)?;
+    // The lists of members and the headers of the matrices, their growth
+    // included.
+    r.mem.grow(n.saturating_mul(160))?;
     let mut components: Vec<Vec<usize>> = Vec::new();
     for s in 0..n {
         if comp[s] != NONE {
@@ -1259,10 +1654,13 @@ fn seidel<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
         members.sort_unstable();
         components.push(members);
     }
-    let mut dist: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+    // One matrix per component, in place of a map of pairs.
+    let mut dist: Vec<DMatrix<u64>> = Vec::with_capacity(components.len());
     for members in &components {
         let k = members.len();
-        r.mem.grow(k.saturating_mul(k).saturating_mul(8 * 8 + 48))?;
+        // Of the matrices of [`apd`], those that one level of its recursion
+        // holds; each level reserves the one it passes on.
+        r.mem.grow(matrix_bytes(k).saturating_mul(4))?;
         r.mem.check_now()?;
         let local = |v: usize| members.binary_search(&v).expect("a member");
         let mut a = DMatrix::<u64>::zeros(k, k);
@@ -1276,32 +1674,50 @@ fn seidel<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
             }
         }
         trace!("component", "{members:?}");
-        let d = apd(a);
-        for (i, v) in members.iter().enumerate() {
-            for (j, x) in members.iter().enumerate() {
-                dist.insert((*v, *x), d[(i, j)]);
-            }
-        }
+        dist.push(apd(r.mem, a)?);
     }
     let mut rows = OutRows::new();
-    for ((s, t), d) in dist {
-        r.emit(
-            &mut rows,
-            vec![id_value(p, s), id_value(p, t), Value::Float(d as f64)],
-        )?;
+    for s in 0..n {
+        let (members, d) = (&components[comp[s]], &dist[comp[s]]);
+        let i = members.binary_search(&s).expect("a member");
+        for (j, t) in members.iter().enumerate() {
+            r.mem.st.tick()?;
+            r.emit(
+                &mut rows,
+                vec![
+                    id_value(p, s),
+                    id_value(p, *t),
+                    Value::Float(d[(i, j)] as f64),
+                ],
+            )?;
+        }
     }
     Ok(rows_output(rows))
 }
 
+/// The bytes of a square matrix of [`apd`] with `k` rows.
+fn matrix_bytes(k: usize) -> usize {
+    k.saturating_mul(k).saturating_mul(size_of::<u64>())
+}
+
 /// graphalgs's `apd` (module documentation): the distance matrix of the
-/// connected graph with 0/1 adjacency matrix `a`.
+/// connected graph with 0/1 adjacency matrix `a`. The recursion is as deep
+/// as the logarithm of the graph's diameter, and each level keeps its `A`,
+/// so each reserves one matrix; the other matrices of a level never exceed
+/// the three that the caller reserves beside its own (rmp #416).
+///
+/// # Errors
+///
+/// As [`Mem::grow`]; 25N14 once the statement is stopped.
 #[allow(non_snake_case, reason = "the names of Seidel's paper and graphalgs")]
-fn apd(A: DMatrix<u64>) -> DMatrix<u64> {
+fn apd(mem: &mut Mem<'_>, A: DMatrix<u64>) -> Result<DMatrix<u64>, Error> {
     let n = A.nrows();
     if (0..n).all(|i| (0..n).all(|j| i == j || A[(i, j)] != 0)) {
         trace!("apd", "complete");
-        return A;
+        return Ok(A);
     }
+    mem.grow(matrix_bytes(n))?;
+    mem.check_now()?;
     let Z = &A * &A;
     let mut B = DMatrix::<u64>::zeros(n, n);
     for i in 0..n {
@@ -1311,7 +1727,8 @@ fn apd(A: DMatrix<u64>) -> DMatrix<u64> {
             }
         }
     }
-    let T = apd(B);
+    drop(Z);
+    let T = apd(mem, B)?;
     let X = &T * &A;
     let degree: Vec<u64> = A.row_iter().map(|row| row.sum()).collect();
     let mut D = DMatrix::<u64>::zeros(n, n);
@@ -1331,7 +1748,7 @@ fn apd(A: DMatrix<u64>) -> DMatrix<u64> {
             .map(|i| (0..n).map(|j| D[(i, j)]).collect::<Vec<_>>())
             .collect::<Vec<_>>()
     );
-    D
+    Ok(D)
 }
 
 fn run_all_pairs(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -1346,8 +1763,12 @@ fn all_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     let n = p.node_count();
     // Per worker: one source's search; rows spooled per block (design Q5
     // §5.6, `Sched::map_spooled`), no n² matrix.
-    r.sched
-        .reduce_workers(r.mem, 0, kernels::dijkstra_bytes(n, p.edge_count()))?;
+    let search = if w {
+        kernels::dijkstra_bytes(n)
+    } else {
+        bfs_bytes(n)
+    };
+    r.sched.reduce_workers(r.mem, 0, search)?;
     let mut rows = OutRows::new();
     let sched = r.sched;
     sched.map_spooled(r.mem, &mut rows, |_, range, out| {
@@ -1380,7 +1801,9 @@ fn run_all_shortest_between(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// c(u, v) = d(v)`, the cheapest edge of each pair, as NetworkX's
 /// `all_shortest_paths` builds them (`shortest_paths/generic.py`,
 /// `_build_paths_from_predecessors`; BSD-3-Clause, method only); paths
-/// are enumerated from the target back, with an explicit stack.
+/// are enumerated from the target back, with an explicit stack. As there, a
+/// node already on the path is passed over: a cycle of cost 0 leads back to
+/// it, and the stack would grow without end (rmp #416).
 fn all_shortest_between<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
@@ -1390,80 +1813,115 @@ fn all_shortest_between<I: Ix>(
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
     let n = p.node_count();
-    r.mem
-        .grow(2 * kernels::dijkstra_bytes(n, p.edge_count()) + p.edge_count() * 16)?;
+    r.mem.grow(kernels::dijkstra_bytes(n))?;
     let tree = kernels::dijkstra(p, s, w, None);
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     if tree.dist[t].is_infinite() {
-        return Ok(rows_output(rows));
+        return Ok(rows.output());
     }
-    // The predecessors of each node on a shortest path: (node, edge).
-    let preds = |v: usize| -> Vec<(usize, usize)> {
-        let mut best: BTreeMap<usize, (usize, f64)> = BTreeMap::new();
-        for (u, slot, c) in p.inc_w(v, w) {
-            let u = u.index();
-            if u == v || tree.dist[u].is_infinite() {
-                continue;
-            }
-            let e = best.entry(u).or_insert((slot, c));
-            if c < e.1 {
-                *e = (slot, c);
-            }
-        }
-        let out: Vec<(usize, usize)> = best
-            .into_iter()
-            .filter(|(u, (_, c))| tree.dist[*u] + c == tree.dist[v])
-            .map(|(u, (slot, _))| (u, slot))
-            .collect();
-        trace!(
-            "preds",
-            "{v} {:?}",
-            out.iter().map(|x| x.0).collect::<Vec<_>>()
-        );
-        out
-    };
-    // Depth-first from the target: a stack of (node, its predecessors,
-    // the next one).
-    let mut nodes = vec![t];
+    // Depth-first from the target: per node of the path, where its
+    // predecessors start in `preds` and the next one to take. Every list
+    // grows through `Mem`.
+    let mut on_path = r.mem.vec(n, false)?;
+    let mut nodes: Vec<usize> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
-    let mut stack = vec![(preds(t), 0usize)];
+    let mut preds: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut entering: Vec<Entering> = Vec::new();
+    r.mem.push(&mut nodes, t)?;
+    on_path[t] = true;
+    shortest_preds(p, r.mem, w, &tree, t, &mut entering, &mut preds)?;
+    r.mem.push(&mut stack, (0, 0))?;
     loop {
+        // The number of paths may be exponential in the depth (rmp #417).
+        r.mem.st.tick()?;
         let v = *nodes.last().expect("a node");
-        if v == s {
+        let next = if v == s {
+            rows.fit(r, nodes.len())?;
             let mut ns = nodes.clone();
             let mut ss = slots.clone();
             ns.reverse();
             ss.reverse();
             trace!("path", "{ns:?}");
             let costs = tree.costs(&ns);
-            let row = path_row(p, rows.len(), &ns, &ss, &costs);
-            r.emit(&mut rows, row)?;
-            stack.pop();
-            nodes.pop();
-            slots.pop();
-        }
-        let Some((ps, at)) = stack.last_mut() else {
-            break;
-        };
-        if let Some(&(u, slot)) = ps.get(*at) {
-            *at += 1;
-            nodes.push(u);
-            slots.push(slot);
-            let next = if u == s { Vec::new() } else { preds(u) };
-            stack.push((next, 0));
-            if u != s && stack.len() % 1024 == 0 {
-                r.mem.check_now()?;
-            }
+            rows.push(p, r, (&ns, &ss, &costs), None)?;
+            None
         } else {
-            stack.pop();
-            nodes.pop();
-            slots.pop();
-            if stack.is_empty() {
-                break;
+            let (_, at) = stack.last_mut().expect("the node's predecessors");
+            *at += 1;
+            preds.get(*at - 1).copied()
+        };
+        match next {
+            Some((u, _)) if on_path[u] => {}
+            Some((u, slot)) => {
+                r.mem.push(&mut nodes, u)?;
+                r.mem.push(&mut slots, slot)?;
+                on_path[u] = true;
+                let from = preds.len();
+                r.mem.push(&mut stack, (from, from))?;
+                if u != s {
+                    shortest_preds(p, r.mem, w, &tree, u, &mut entering, &mut preds)?;
+                }
+            }
+            None => {
+                let (from, _) = stack.pop().expect("the node's predecessors");
+                preds.truncate(from);
+                nodes.pop();
+                slots.pop();
+                on_path[v] = false;
+                if nodes.is_empty() {
+                    break;
+                }
             }
         }
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
+}
+
+/// An incoming edge of a node in [`shortest_preds`]: its other node, its
+/// place among the node's incoming edges, the edge and its cost.
+type Entering = (usize, usize, usize, f64);
+
+/// Appends to `out` the predecessors `(u, edge)` of `v` on the shortest
+/// paths of `tree`, by index, each with its cheapest edge, the first of equal
+/// ones. `entering` is a buffer kept between the calls.
+///
+/// # Errors
+///
+/// As [`Mem::grow`].
+fn shortest_preds<I: Ix>(
+    p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
+    w: bool,
+    tree: &Tree,
+    v: usize,
+    entering: &mut Vec<Entering>,
+    out: &mut Vec<(usize, usize)>,
+) -> Result<(), Error> {
+    entering.clear();
+    for (u, slot, c) in p.inc_w(v, w) {
+        let u = u.index();
+        if u != v && tree.dist[u].is_finite() {
+            let at = entering.len();
+            mem.push(entering, (u, at, slot, c))?;
+        }
+    }
+    entering.sort_unstable_by(|a, b| {
+        // No cost is NaN ([`non_negative`]).
+        let by_cost = a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal);
+        a.0.cmp(&b.0).then(by_cost).then(a.1.cmp(&b.1))
+    });
+    entering.dedup_by_key(|x| x.0);
+    entering.retain(|(u, _, _, c)| tree.dist[*u] + c == tree.dist[v]);
+    for &(u, _, slot, _) in &*entering {
+        mem.push(out, (u, slot))?;
+    }
+    trace!(
+        "preds",
+        "{v} {:?}",
+        entering.iter().map(|x| x.0).collect::<Vec<_>>()
+    );
+    Ok(())
 }
 
 fn run_yens(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -1480,6 +1938,11 @@ struct Route {
 }
 
 impl Route {
+    /// The heap bytes of the route's lists.
+    fn heap_bytes(&self) -> usize {
+        (self.nodes.capacity() + self.slots.capacity()) * size_of::<usize>()
+    }
+
     fn key(&self) -> (f64, usize, &[usize]) {
         (self.cost, self.nodes.len(), &self.slots)
     }
@@ -1515,20 +1978,31 @@ fn yens_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
     let t = key_node(p, r, "targetNode")?;
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let routes = yens(p, r, w, s, t, k)?;
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for route in routes {
-        let mut costs = vec![0.0];
-        for slot in &route.slots {
-            let c = costs[costs.len() - 1] + kernels::cost(p, w, *slot);
-            costs.push(c);
-        }
-        let row = path_row(p, rows.len(), &route.nodes, &route.slots, &costs);
-        r.emit(&mut rows, row)?;
+        r.mem.st.tick()?;
+        rows.fit(r, route.nodes.len())?;
+        let costs = costs_along(p, w, &route.slots);
+        rows.push(p, r, (&route.nodes, &route.slots, &costs), None)?;
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }
 
+/// Bytes of the spur routes that a wave of [`yens`] may hold before they are
+/// merged, beside one route per worker.
+const WAVE_BYTES: usize = 1 << 20;
+
+/// Bytes of one list in the set of the routes seen, its elements aside, and
+/// of one edge in a set of removed edges: a node of a `BTreeSet` is at least
+/// 5/11 full.
+const VISITED_ENTRY: usize = 96;
+const REMOVED_ENTRY: usize = 32;
+
 /// Yen's `k` shortest paths from `s` to `t` (module documentation).
+///
+/// Memory: a wave of spur routes is reserved at its bound, `n` nodes and
+/// edges each; a route, its entry in `visited` and its place in `candidates`
+/// and `routes` are reserved when it is kept, whatever `k` is.
 fn yens<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
@@ -1538,22 +2012,35 @@ fn yens<I: Ix>(
     k: usize,
 ) -> Result<Vec<Route>, Error> {
     let n = p.node_count();
-    let m = p.edge_count();
+    // The largest route, and how many of them a wave holds.
+    let route_bytes = 2 * n * size_of::<usize>() + size_of::<Option<Route>>();
+    let wave = (WAVE_BYTES / route_bytes).min(n);
     r.sched.reduce_workers(
         r.mem,
-        kernels::dijkstra_bytes(n, m) + n,
-        kernels::dijkstra_bytes(n, m) + n,
+        // The first search, the root costs of a round, and a wave.
+        kernels::dijkstra_bytes(n) + 2 * n * size_of::<usize>() + wave * route_bytes,
+        // One search and its removed nodes, its walk (two lists that double
+        // as they grow) and its route.
+        kernels::dijkstra_bytes(n) + n + 4 * n * size_of::<usize>() + route_bytes,
     )?;
+    let workers = r.sched.worker_count();
+    let wave = wave.max(workers);
     let first = kernels::dijkstra(p, s, w, Some(t));
     let Some((nodes, slots)) = first.walk(t) else {
         return Ok(Vec::new());
     };
-    let mut routes = vec![Route {
+    let route = Route {
         cost: first.dist[t],
         nodes,
         slots,
         spur: 0,
-    }];
+    };
+    // Each worker's set of removed edges has at most one edge per accepted
+    // route.
+    let removed_bytes = workers * REMOVED_ENTRY;
+    let mut routes: Vec<Route> = Vec::new();
+    r.mem.grow(route.heap_bytes() + removed_bytes)?;
+    r.mem.push(&mut routes, route)?;
     let mut visited: BTreeSet<Vec<usize>> = BTreeSet::new();
     let mut candidates: BinaryHeap<std::cmp::Reverse<Route>> = BinaryHeap::new();
     for ki in 0..k.saturating_sub(1) {
@@ -1561,100 +2048,103 @@ fn yens<I: Ix>(
             break;
         }
         r.mem.check_now()?;
-        let previous = routes[ki].clone();
-        let mut root_costs = vec![0.0];
+        let previous = &routes[ki];
+        let mut root_costs = Vec::with_capacity(previous.slots.len() + 1);
+        root_costs.push(0.0);
         for slot in &previous.slots {
             let c = root_costs[root_costs.len() - 1] + kernels::cost(p, w, *slot);
             root_costs.push(c);
         }
-        // The spur positions of this round, by node index for the blocks.
-        let mut spurs: Vec<(usize, usize)> = (previous.spur..previous.nodes.len() - 1)
-            .map(|i| (previous.nodes[i], i))
-            .collect();
-        spurs.sort_unstable();
-        let found = &routes;
-        let parts = r.sched.map(|_, range| {
-            let lo = spurs.partition_point(|(v, _)| *v < range.start);
-            let hi = spurs.partition_point(|(v, _)| *v < range.end);
-            let mut out = Vec::new();
-            for &(spur_node, i) in &spurs[lo..hi] {
-                let root_nodes = &previous.nodes[..i];
-                let root_slots = &previous.slots[..i];
-                // The removed edges: at most one per route found, not a
-                // flag per edge (design Q5 §5.6).
-                let mut removed_edges: BTreeSet<usize> = BTreeSet::new();
-                for route in found {
-                    if route.slots.len() > i
-                        && route.nodes[..i] == *root_nodes
-                        && route.slots[..i] == *root_slots
-                        && route.nodes[i] == spur_node
-                    {
-                        removed_edges.insert(route.slots[i]);
-                    }
-                }
-                let mut removed_nodes = vec![false; n];
-                for v in root_nodes {
-                    removed_nodes[*v] = true;
-                }
-                let tree = filtered_dijkstra(p, w, spur_node, t, &removed_nodes, &removed_edges);
-                if let Some((spur_nodes, spur_slots)) = tree.walk(t) {
-                    let mut nodes = root_nodes.to_vec();
-                    nodes.extend(spur_nodes);
-                    let mut slots = root_slots.to_vec();
-                    slots.extend(spur_slots);
-                    out.push((
-                        i,
-                        Route {
-                            cost: root_costs[i] + tree.dist[t],
-                            nodes,
-                            slots,
-                            spur: i,
-                        },
-                    ));
+        let last = previous.nodes.len() - 1;
+        trace!("round", "{ki} spurs {}..{last}", previous.spur);
+        // The route that leaves `previous` at position `i`, if any.
+        let spur_route = |i: usize| -> Option<Route> {
+            let spur_node = previous.nodes[i];
+            let root_nodes = &previous.nodes[..i];
+            let root_slots = &previous.slots[..i];
+            // The removed edges: at most one per route found, not a flag
+            // per edge (design Q5 §5.6).
+            let mut removed_edges: BTreeSet<usize> = BTreeSet::new();
+            for route in &routes {
+                if route.slots.len() > i
+                    && route.nodes[..i] == *root_nodes
+                    && route.slots[..i] == *root_slots
+                    && route.nodes[i] == spur_node
+                {
+                    removed_edges.insert(route.slots[i]);
                 }
             }
-            out
-        })?;
-        let mut round: Vec<(usize, Route)> = parts.into_iter().flatten().collect();
-        round.sort_by_key(|(i, _)| *i);
-        trace!(
-            "round",
-            "{ki} spurs {}..{}",
-            previous.spur,
-            previous.nodes.len() - 1
-        );
-        for (_, route) in round {
-            if visited.insert(route.slots.clone()) {
+            let mut removed_nodes = vec![false; n];
+            for v in root_nodes {
+                removed_nodes[*v] = true;
+            }
+            let tree = filtered_dijkstra(p, w, spur_node, t, &removed_nodes, &removed_edges);
+            let (spur_nodes, spur_slots) = tree.walk(t)?;
+            // Allocated at their length: they may be kept.
+            let mut nodes = Vec::with_capacity(i + spur_nodes.len());
+            nodes.extend_from_slice(root_nodes);
+            nodes.extend(spur_nodes);
+            let mut slots = Vec::with_capacity(i + spur_slots.len());
+            slots.extend_from_slice(root_slots);
+            slots.extend(spur_slots);
+            Some(Route {
+                cost: root_costs[i] + tree.dist[t],
+                nodes,
+                slots,
+                spur: i,
+            })
+        };
+        // The spur positions, in order, by waves.
+        let mut from = previous.spur;
+        while from < last {
+            let count = wave.min(last - from);
+            let found = r.sched.resized(count).map(|_, range| {
+                range
+                    .map(|at| spur_route(from + at))
+                    .collect::<Vec<Option<Route>>>()
+            })?;
+            from += count;
+            for route in found.into_iter().flatten().flatten() {
+                if visited.contains(&route.slots) {
+                    continue;
+                }
                 trace!(
                     "candidate",
                     "{:?} {:?} {}", route.cost, route.nodes, route.spur
                 );
-                candidates.push(std::cmp::Reverse(route));
+                r.mem.grow(
+                    route.heap_bytes() + route.slots.len() * size_of::<usize>() + VISITED_ENTRY,
+                )?;
+                visited.insert(route.slots.clone());
+                r.mem.push_heap(&mut candidates, std::cmp::Reverse(route))?;
             }
         }
         if let Some(std::cmp::Reverse(route)) = candidates.pop() {
             let c = route.cost;
             trace!("accept", "{c:?} {:?}", route.nodes);
-            routes.push(route);
+            r.mem.grow(removed_bytes)?;
+            r.mem.push(&mut routes, route)?;
             while routes.len() < k {
                 match candidates.peek() {
                     Some(std::cmp::Reverse(next)) if next.cost == c => {
                         let std::cmp::Reverse(next) = candidates.pop().expect("peeked");
                         trace!("accept", "{c:?} {:?}", next.nodes);
-                        routes.push(next);
+                        r.mem.grow(removed_bytes)?;
+                        r.mem.push(&mut routes, next)?;
                     }
                     _ => break,
                 }
             }
         }
     }
-    routes.sort();
+    // No two routes are equal, and the stable sort needs a buffer.
+    routes.sort_unstable();
     routes.truncate(k);
     Ok(routes)
 }
 
 /// Dijkstra from `s` to `t` without the removed nodes and edges.
-fn filtered_dijkstra<I: Ix>(
+pub(super) fn filtered_dijkstra<I: Ix>(
     p: &DiskProjection<I>,
     w: bool,
     s: usize,
@@ -1672,9 +2162,9 @@ fn filtered_dijkstra<I: Ix>(
     let n = p.node_count();
     let mut tree = Tree::new(n);
     let mut visited = removed_nodes.to_vec();
-    let mut heap = BinaryHeap::new();
+    let mut heap = SearchHeap::new(n);
     tree.dist[s] = 0.0;
-    heap.push(MinScored(0.0, s));
+    heap.push(MinScored(0.0, s), |_| true);
     while let Some(MinScored(d, u)) = heap.pop() {
         if visited[u] {
             continue;
@@ -1693,7 +2183,9 @@ fn filtered_dijkstra<I: Ix>(
                 tree.dist[x] = next;
                 tree.pred[x] = u;
                 tree.slot[x] = slot;
-                heap.push(MinScored(next, x));
+                heap.push(MinScored(next, x), |e| {
+                    !visited[e.1] && e.0 == tree.dist[e.1]
+                });
             }
         }
     }
@@ -1714,55 +2206,50 @@ fn k_shortest<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
     };
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let d = k_shortest_costs(p, r, s, goal, k, w)?;
-    // The pairs: at most one per node.
-    r.mem
-        .grow(d.iter().flatten().count() * size_of::<(usize, f64)>())?;
-    let pairs: Vec<(usize, f64)> = d
-        .iter()
-        .enumerate()
-        .filter_map(|(v, c)| c.map(|c| (v, c)))
-        .collect();
-    trace!("petgraph", "{pairs:?}");
+    let pairs = || d.iter().enumerate().filter_map(|(v, c)| c.map(|c| (v, c)));
+    trace!("petgraph", "{:?}", pairs().collect::<Vec<_>>());
     let mut rows = OutRows::new();
-    for (v, c) in pairs {
+    for (v, c) in pairs() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(c)])?;
     }
     Ok(rows_output(rows))
 }
 
-/// A heap entry of [`k_shortest_costs`]: petgraph's `MinScored` (0.8.3
+/// A heap entry of [`k_shortest_costs`] and [`petgraph_astar`]: petgraph's `MinScored` (0.8.3
 /// `src/scored.rs`, MIT, licence text in [`super::projection`]): the
 /// smallest score first, equal scores equal, NaN last.
 #[derive(Debug, Clone, Copy)]
-struct KMin<I>(f64, I);
+struct KMin<K, I>(K, I);
 
-impl<I> PartialEq for KMin<I> {
+impl<K: PartialOrd, I> PartialEq for KMin<K, I> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
-impl<I> Eq for KMin<I> {}
+impl<K: PartialOrd, I> Eq for KMin<K, I> {}
 
-impl<I> PartialOrd for KMin<I> {
+impl<K: PartialOrd, I> PartialOrd for KMin<K, I> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<I> Ord for KMin<I> {
+impl<K: PartialOrd, I> Ord for KMin<K, I> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        let (a, b) = (self.0, other.0);
+        let (a, b) = (&self.0, &other.0);
+        // Not equal to itself: NaN, or a tuple that holds one.
+        let nan = |x: &K| x.partial_cmp(x) != Some(Ordering::Equal);
         if a == b {
             Ordering::Equal
         } else if a < b {
             Ordering::Greater
         } else if a > b {
             Ordering::Less
-        } else if a.is_nan() && b.is_nan() {
+        } else if nan(a) && nan(b) {
             Ordering::Equal
-        } else if a.is_nan() {
+        } else if nan(a) {
             Ordering::Less
         } else {
             Ordering::Greater
@@ -1849,6 +2336,7 @@ fn k_shortest_costs<I: Ix>(
     admit(s, 0.0);
     r.mem.push_heap(&mut visit_next, KMin(0.0, I::new(s)))?;
     while let Some(KMin(node_score, node)) = visit_next.pop() {
+        r.mem.st.tick()?;
         let v = node.index();
         counter[v] += 1;
         let current = counter[v];
@@ -1895,6 +2383,7 @@ enum RelDir {
 fn all_simple<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let start = node_index(p, &r.args[0], "start_node")?;
     let end = node_index(p, &r.args[1], "end_node")?;
+    reserve_names(r.mem, &r.args[2])?;
     let names: Vec<String> = match &r.args[2] {
         Value::List(l) => l
             .iter()
@@ -1972,22 +2461,23 @@ fn all_simple<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
             .find(|(t, _)| *t == Some(ty))
             .map_or(RelDir::None, |(_, d)| *d)
     };
-    // The edges `DFS` follows from `v`: incoming then outgoing.
-    let follow = |v: usize, visited: &[bool]| -> Vec<(usize, usize)> {
-        let mut seen: Vec<usize> = Vec::new();
-        let mut out = Vec::new();
-        let sides: &[(bool, bool)] = &[(false, !all_out), (true, !all_in)];
-        for &(outgoing, active) in sides {
+    // Appends to `out` the edges `DFS` follows from `v`: incoming then
+    // outgoing. `seen` is a buffer kept between the calls.
+    let follow = |mem: &mut Mem<'_>,
+                  v: usize,
+                  visited: &[bool],
+                  seen: &mut Vec<usize>,
+                  out: &mut Vec<(usize, usize)>|
+     -> Result<(), Error> {
+        seen.clear();
+        for (outgoing, active) in [(false, !all_out), (true, !all_in)] {
             if !active {
                 continue;
             }
             let always = if outgoing { any_out } else { any_in };
-            let adj: Vec<(usize, usize)> = if outgoing {
-                p.out(v).map(|(x, s)| (x.index(), s)).collect()
-            } else {
-                p.inc(v).map(|(x, s)| (x.index(), s)).collect()
-            };
+            let adj = if outgoing { p.out(v) } else { p.inc(v) };
             for (x, slot) in adj {
+                let x = x.index();
                 if visited[x] {
                     continue;
                 }
@@ -1998,25 +2488,30 @@ fn all_simple<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
                     RelDir::Incoming
                 };
                 if always || wanted == RelDir::Any || wanted == current {
-                    out.push((x, slot));
+                    mem.push(out, (x, slot))?;
                 } else if wanted == RelDir::Both {
                     if outgoing && seen.contains(&x) {
-                        out.push((x, slot));
+                        mem.push(out, (x, slot))?;
                     } else if !outgoing {
-                        seen.push(x);
+                        mem.push(seen, x)?;
                     }
                 }
             }
         }
-        out
+        Ok(())
     };
-    let n = p.node_count();
-    let mut visited = r.mem.vec(n, false)?;
-    r.mem.grow(4 * n * size_of::<usize>())?;
+    let mut visited = r.mem.vec(p.node_count(), false)?;
     let mut rows = OutRows::new();
-    let mut nodes = vec![start];
+    let mut row = HighWater::default();
+    let mut nodes: Vec<usize> = Vec::new();
     let mut slots: Vec<usize> = Vec::new();
-    let mut frames: Vec<(Vec<(usize, usize)>, usize)> = Vec::new();
+    // Per node of the path: where the edges it follows start in `edges`, and
+    // the next one to take. They hold the edges of every node of the path,
+    // so each growth is reserved first (rmp #416).
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    r.mem.push(&mut nodes, start)?;
     loop {
         // Enter the last node of the path (MAGE `DFS`).
         let v = *nodes.last().expect("a node");
@@ -2030,29 +2525,29 @@ fn all_simple<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
                 .flatten()
                 .collect::<Vec<_>>()
         );
-        let next = if v == end {
+        let from = edges.len();
+        if v == end {
             trace!("emit", "");
+            row.fit(r.mem, path_value_bytes(nodes.len()))?;
             let path = kernels::path_value(p, &nodes, &slots);
             r.emit(&mut rows, vec![path])?;
-            Vec::new()
-        } else if slots.len() as i64 == max_length {
-            Vec::new()
-        } else {
+        } else if slots.len() as i64 != max_length {
             visited[v] = true;
             r.mem.check_now()?;
-            follow(v, &visited)
-        };
-        frames.push((next, 0));
+            follow(r.mem, v, &visited, &mut seen, &mut edges)?;
+        }
+        r.mem.push(&mut frames, (from, from))?;
         loop {
-            let Some((edges, at)) = frames.last_mut() else {
+            let Some((from, at)) = frames.last_mut() else {
                 return Ok(rows_output(rows));
             };
             if let Some(&(x, slot)) = edges.get(*at) {
                 *at += 1;
-                nodes.push(x);
-                slots.push(slot);
+                r.mem.push(&mut nodes, x)?;
+                r.mem.push(&mut slots, slot)?;
                 break;
             }
+            edges.truncate(*from);
             frames.pop();
             let left = nodes.pop().expect("a node");
             visited[left] = false;
@@ -2080,7 +2575,8 @@ fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     numeric(p, w)?;
     let levels = kernels::levels(p, r.sched, r.mem)?;
     let n = p.node_count();
-    r.mem.grow(n * 32)?;
+    // The tree, the results of a level (32 bytes per node) and two flags.
+    r.mem.grow(n * 58)?;
     let mut t = Tree::new(n);
     for level in &levels {
         let dist = &t.dist;
@@ -2132,9 +2628,15 @@ fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
             reached[v] = true;
         }
     }
-    let mut rows = OutRows::new();
+    let mut rows = PathRows::default();
     for v in (0..n).filter(|v| reached[*v]) {
-        emit_tree_path(p, r, &mut rows, &t, v)?;
+        rows.fit(r, path_len(&t, v))?;
+        // An edge of cost `Infinity` makes a longest path, unlike a
+        // shortest one.
+        if let Some((nodes, slots)) = t.trail(v) {
+            let costs = t.costs(&nodes);
+            rows.push(p, r, (&nodes, &slots, &costs), None)?;
+        }
     }
-    Ok(rows_output(rows))
+    Ok(rows.output())
 }

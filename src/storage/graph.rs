@@ -42,11 +42,22 @@
 //! transaction: it reads the latest committed rows and errors out on one
 //! its snapshot does not see (R-PG @ `1f22453`
 //! `src/backend/utils/adt/ri_triggers.c:2683-2699`).
+//!
+//! **Label changes in a graph of a closed type** (rmp #432). An edge type
+//! names the labels of its endpoints, so a label change and an edge
+//! insertion at one node must not both commit unseen by each other. The
+//! executor, which knows the type (`src/query/exec/write.rs`), makes the
+//! label change take the node's existence X before it writes
+//! ([`Transaction::lock_relabel`]) and read the edges committed after its
+//! snapshot ([`Transaction::edge_since`]), as a node delete does; the edge
+//! insertion, with its existence S held, reads the labels committed after
+//! its snapshot ([`Transaction::labels_since`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{Definition, Kind, TokenKind};
+use crate::index::build::{Phase, pause};
 use crate::index::{Derived, DerivedWrite, Element, Entity};
 use crate::storage::btree::node::{ADJ_KEY_LEN, Stamps};
 use crate::storage::btree::{Store, Tree};
@@ -63,6 +74,7 @@ use crate::types::record;
 #[cfg(test)]
 mod check_tests;
 pub(crate) mod degree;
+pub(crate) mod elements;
 #[cfg(test)]
 mod tests;
 
@@ -681,6 +693,100 @@ impl Transaction {
         Ok(false)
     }
 
+    /// Takes the existence lock of `node` in X mode for a change of its
+    /// labels in a graph of a closed type (module documentation), before
+    /// the change is written: a transaction that holds the lock in S mode
+    /// and goes on to write the node's record then finds that record free.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Deadlock`]; [`Error::Serialization`] for a node deleted
+    /// after the snapshot; errors of [`Transaction::lock_resource`].
+    pub(crate) fn lock_relabel(&mut self, g: &Graph, node: u64) -> Result<()> {
+        self.check_active()?;
+        self.graph_writer(g)?;
+        self.existence(g, node, Mode::X)
+    }
+
+    /// The latest committed labels of `node` in `g` if its record was
+    /// written after the snapshot; `None` if it was not, if this
+    /// transaction wrote it (it then holds the record's X lock) or if the
+    /// node does not exist. Under the node's existence lock and in a graph
+    /// of a closed type, the labels stay so until this transaction ends.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors; [`Error::Corruption`] for a malformed record.
+    pub(crate) fn labels_since(&mut self, g: &Graph, node: u64) -> Result<Option<Vec<u64>>> {
+        self.check_active()?;
+        let key = element_key(node);
+        if g.nodes.is_pending() {
+            return Ok(None);
+        }
+        match self.writes.get(g.nodes.id(), &key) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(None),
+            Err(e) => return Err(self.abort_with(e)),
+        }
+        let mut v = Vec::new();
+        let r = self.engine().store().get_stamped(g.nodes, &key, &mut v);
+        match r {
+            Ok(Some(st)) if st.created > self.snapshot() && st.deleted == 0 => NodeBytes::new(v)
+                .map(|n| Some(n.labels))
+                .ok_or_else(|| corrupt("malformed node record")),
+            Ok(_) => Ok(None),
+            Err(e) => Err(self.abort_with(e)),
+        }
+    }
+
+    /// The first live adjacency entry of `node` in `g`, from key `from`
+    /// (`None`: the first), that was committed after the snapshot, and the
+    /// key to resume from, `None` when the node's entries are done. Reads
+    /// at most `limit` entries, so that the caller can check its status.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors; [`Error::Corruption`] for a malformed key.
+    pub(crate) fn edge_since(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        from: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Option<Adj>, Option<Vec<u8>>)> {
+        self.check_active()?;
+        if g.adj.is_pending() {
+            return Ok((None, None));
+        }
+        let range = Interval::prefix(&node.to_be_bytes());
+        let snapshot = self.snapshot();
+        let (mut n, mut found, mut resume) = (0, None, None);
+        let r = self.engine().store().scan_range_stamped(
+            g.adj,
+            from.unwrap_or(&range.lo),
+            range.hi.as_deref(),
+            |k, _, st| {
+                n += 1;
+                if st.deleted == 0 && st.created > snapshot {
+                    found = Some(decode_adj(k));
+                }
+                if found.is_none() && n < limit {
+                    return true;
+                }
+                resume = Some([k, &[0]].concat());
+                false
+            },
+        );
+        if let Err(e) = r {
+            return Err(self.abort_with(e));
+        }
+        match found {
+            Some(None) => Err(corrupt("malformed adjacency key")),
+            Some(a) => Ok((a, resume)),
+            None => Ok((None, resume)),
+        }
+    }
+
     /// Creates an edge of type `ty` from `src` to `dst` in `g`, with
     /// `props`, and returns its identifier.
     ///
@@ -1071,6 +1177,7 @@ fn push_degree(
             key: key.to_vec(),
             value: value.map(|v| v.to_vec()),
             stamp: 0,
+            exempt: false,
         },
         true,
     )
@@ -1326,17 +1433,17 @@ pub(crate) fn derive(
 /// ([`crate::catalog::stats::StatKey::is_exact`]): one scan of each live
 /// graph's node tree and of the adjacency prefix of each labelled node,
 /// and one of each ONLINE index. Open never runs it (TS-17); the integrity
-/// check runs it under the commit latch, so it needs no snapshot.
+/// check runs it under the commit latch, so it needs no snapshot. It reads
+/// through `store`, of the same database.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a malformed record or key or
 /// a graph tree that the directory does not list.
-pub(crate) fn recount(core: &Core) -> Result<BTreeMap<StatKey, u64>> {
+pub(crate) fn recount(core: &Core, store: &Store<'_>) -> Result<BTreeMap<StatKey, u64>> {
     #[cfg(test)]
     core.recounts
         .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
-    let store = core.store();
     let graphs: Vec<(u64, u64, u64)> = core
         .catalog
         .objects()
@@ -1397,7 +1504,7 @@ pub(crate) fn recount(core: &Core) -> Result<BTreeMap<StatKey, u64>> {
             return Err(e);
         }
     }
-    crate::index::recount(core, &mut counts)?;
+    crate::index::recount(core, store, &mut counts)?;
     Ok(counts)
 }
 
@@ -1413,6 +1520,18 @@ impl Problems {
     fn push(&mut self, msg: String) {
         if self.0.len() < crate::storage::check::MAX_PROBLEMS {
             self.0.push(msg);
+        }
+    }
+
+    /// Reports the corruption that ended a part of the check, so that the
+    /// other parts still run; any other error is the caller's.
+    fn corruption(&mut self, r: Result<()>) -> Result<()> {
+        match r {
+            Err(Error::Corruption(m)) => {
+                self.push(m);
+                Ok(())
+            }
+            r => r,
         }
     }
 }
@@ -1649,6 +1768,9 @@ impl Engine {
     /// - each adjacency entry belongs to an edge record that it matches;
     /// - a live edge's endpoints are live nodes of the graph; a deleted
     ///   edge's endpoint, if present, was not deleted before it;
+    /// - each record decodes, its identifier was given out and is that of
+    ///   one element, its names exist, and it satisfies the constraints
+    ///   ([`elements::check`]);
     /// - each node's degree entries match its adjacency entries, and a
     ///   node without them is below the threshold ([`degree::check`]);
     /// - the catalog cache equals the catalog tree's latest committed
@@ -1690,7 +1812,9 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::Unusable`]; storage errors, among them
-    /// [`Error::MemoryLimit`] when the pool cannot hold a page.
+    /// [`Error::MemoryLimit`] when the pool cannot hold a page;
+    /// [`Error::Stopped`], at the next page read, once this handle's request
+    /// is stopped.
     pub(crate) fn check_graphs(&self) -> Result<Vec<String>> {
         self.check_graphs_except(&[])
     }
@@ -1705,7 +1829,8 @@ impl Engine {
     pub(crate) fn check_graphs_except(&self, raw: &[u64]) -> Result<Vec<String>> {
         let core = self.core();
         core.health.check()?;
-        let store = self.store();
+        // Every pass reads through it, so a stop ends each of them.
+        let store = self.request_store();
         let _latch = store.lock();
         core.health.check()?;
         let mut p = Problems::default();
@@ -1737,11 +1862,21 @@ impl Engine {
                 adj,
                 degree: d.degree,
             };
-            check_graph(&store, gid, &g, &mut p)?;
-            degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m))?;
+            pause(core, Phase::CheckingGraph);
+            let next = core.ids.current().next_element_id;
+            let r = elements::check(core, &store, &g, next, &mut |m| p.push(m));
+            p.corruption(r)?;
+            let r = check_graph(&store, gid, &g, &mut p);
+            p.corruption(r)?;
+            pause(core, Phase::CheckingDegrees);
+            let r = degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m));
+            p.corruption(r)?;
         }
-        crate::index::check(core, &mut |m| p.push(m))?;
-        match recount(core) {
+        pause(core, Phase::CheckingIndexes);
+        let r = crate::index::check(core, &store, &mut |m| p.push(m));
+        p.corruption(r)?;
+        pause(core, Phase::Recounting);
+        match recount(core, &store) {
             Ok(want) => {
                 let got = core.catalog.stats().exact();
                 let got = &got;
@@ -1780,7 +1915,7 @@ impl Engine {
     ///
     /// As [`Engine::check_integrity`].
     pub(crate) fn check_integrity_except(&self, raw: &[u64]) -> Result<Vec<String>> {
-        let mut problems = self.store().check()?.problems;
+        let mut problems = self.request_store().check()?.problems;
         problems.extend(self.check_graphs_except(raw)?);
         Ok(problems)
     }

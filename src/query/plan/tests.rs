@@ -176,6 +176,35 @@ fn point(x: i64, y: i64) -> Value {
     ))
 }
 
+/// rmp #478: a composite index has no entry for an element without one of
+/// its properties, so an equality on the first ones alone does not use it,
+/// and the rows are those found without the index.
+#[test]
+fn a_composite_index_loses_no_element_without_a_later_property() {
+    let (_dir, e) = db();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let insert = "INSERT (:A {x: 1}), (:A {x: 1, y: 2}), (:A {y: 2}), (:A {x: 1, y: 3})";
+    rows_in(&mut tx, insert, &Params::new()).unwrap();
+    tx.commit().unwrap();
+    let id = index(&e, SchemaKind::Range, "A", &["x", "y"]);
+    for (q, n, seeks) in [
+        ("MATCH (n:A) WHERE n.x = 1 RETURN n", 3, false),
+        ("MATCH (n:A {x: 1}) RETURN n", 3, false),
+        ("MATCH (n:A) WHERE n.x = 1 AND n.y > 2 RETURN n", 1, true),
+        ("MATCH (n:A {x: 1, y: 2}) RETURN n", 1, true),
+        ("MATCH (n:A) WHERE n.y = 2 RETURN n", 2, false),
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert_eq!(rows_in(&mut tx, q, &Params::new()).unwrap().len(), n, "{q}");
+        tx.commit().unwrap();
+        let d = plan_of(&e, q, &Params::new());
+        let used = nodes(&d)
+            .into_iter()
+            .any(|o| o.details.contains(&format!("index #{id}")));
+        assert_eq!(used, seeks, "{q}: {d:#?}");
+    }
+}
+
 lpg_test! {
     /// For seeded graphs and queries, results with and without each of the
     /// five index kinds of FR-IDX-001 (single-property, composite, lookup,
@@ -373,7 +402,7 @@ lpg_test! {
             for _ in 0..4 {
                 let g = component(&mut rng, k);
                 assert_eq!(g.edges.len(), k);
-                let o = join::order(&g);
+                let o = join::order(&g).expect("a connected component");
                 assert_eq!(o.steps.len(), k);
                 let want = brute_min(&g);
                 assert!(
@@ -387,7 +416,7 @@ lpg_test! {
         }
         assert_eq!(greedy() - start, 0);
         let g = component(&mut rng, 8);
-        let o = join::order(&g);
+        let o = join::order(&g).expect("a connected component");
         assert_eq!(o.steps.len(), 8);
         assert_eq!(greedy() - start, 1);
         // Through the planner: a pattern of 8 expansions.
@@ -615,7 +644,12 @@ fn an_into_check_runs_before_the_filters_that_read_a_record() {
         .into_iter()
         .filter(|(_, x)| x.contains("Labels(") || x.contains("Prop("))
         .collect();
-    assert!(readers.len() >= 3, "{d:#?}");
+    // Consecutive filters are one operator, its predicates joined by AND.
+    let predicates: usize = readers
+        .iter()
+        .map(|(_, x)| x.matches("Labels(").count() + x.matches("Prop(").count())
+        .sum();
+    assert!(predicates >= 3, "{d:#?}");
     // Pre-order from the subplan's root: a smaller position is above.
     for (i, x) in &readers {
         assert!(*i < into, "{x} below the Expand(Into): {d:#?}");
@@ -682,5 +716,54 @@ fn a_label_scan_drops_the_label_filters_it_implies() {
             assert!(kept.iter().all(|k| labels[0].contains(k)), "{q}: {d:#?}");
         }
         assert_eq!(&sorted(rows(&e, q)), want, "{q}");
+    }
+}
+
+/// rmp #382: a subquery under both plans of the body of a quantified step is
+/// planned and described once, so 25 of them inside each other take a plan
+/// of a few hundred operators, not 2^25.
+#[test]
+fn subqueries_nested_in_quantified_bodies_are_described_once() {
+    let (_d, e) = db();
+    let mut text = "RETURN 1 AS x".to_string();
+    for i in 0..25 {
+        text =
+            format!("MATCH (a{i})-[k{i}:K WHERE EXISTS {{ {text} }}]->{{0,1}}(b{i}) RETURN 1 AS x");
+    }
+    let d = plan_of(&e, &text, &Params::new());
+    let all = nodes(&d);
+    let mut subplans: Vec<&str> = all
+        .iter()
+        .filter(|n| n.name == SUBPLAN)
+        .map(|n| n.details.as_str())
+        .collect();
+    subplans.sort_unstable();
+    subplans.dedup();
+    assert_eq!(subplans.len(), 25);
+    assert_eq!(all.iter().filter(|n| n.name == SUBPLAN).count(), 25);
+}
+
+/// rmp #386: planning checks the status of its request at every clause and
+/// every component of a pattern, and ends at the check that finds it
+/// stopped.
+#[test]
+fn planning_stops_with_the_request() {
+    let (_d, e) = db();
+    for text in [
+        "LET a = 1 ".to_string() + &"FILTER a = 1 ".repeat(100) + "RETURN a",
+        "MATCH (a)".to_string() + &", ()".repeat(100) + " RETURN a",
+    ] {
+        let status = Arc::new(crate::tx::status::Status::new(e.core().mvcc.locks.clone()));
+        let e = e.share().with_status(status);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        spy::CHECKS.set(0);
+        explain(&text, &mut tx, &session(), &Params::new()).unwrap();
+        assert!(spy::CHECKS.get() >= 100, "{} checks", spy::CHECKS.get());
+        spy::CHECKS.set(0);
+        spy::STOP_AT.set(Some(50));
+        let r = explain(&text, &mut tx, &session(), &Params::new());
+        spy::STOP_AT.set(None);
+        assert_eq!(r.unwrap_err().code(), "25N14");
+        assert_eq!(spy::CHECKS.get(), 50);
     }
 }

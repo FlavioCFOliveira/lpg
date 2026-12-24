@@ -57,7 +57,7 @@
 //! ones, and the index keys end with the element, so two transactions never
 //! write one index key.
 //!
-//! **Reads** ([`Transaction::index_scan_chunk`], [`Transaction::index_within`])
+//! **Reads** ([`Transaction::index_scan_chunk`], [`Transaction::within_chunk`])
 //! use an index only from the snapshot that sees its definition ONLINE
 //! (TS-18), read its entries at the snapshot, record the ranges they read
 //! (TS-15 Read sets), and apply the transaction's own record changes.
@@ -76,13 +76,18 @@
 //! one or more of the specified properties are not subject to this rule";
 //! "Nodes or relationships without the constrained property are not
 //! subject to this rule", <https://neo4j.com/docs/cypher-manual/current/schema/constraints/create-constraints/>,
-//! read 2026-10-08). Creation is in [`build`].
+//! read 2026-10-08). NaN is not equal to NaN, so a write never finds two
+//! elements with NaN in a constrained property duplicates
+//! ([`exempt_from_unique`]); creation does, as in Neo4j. Creation is in
+//! [`build`].
 
 pub(crate) mod build;
 pub(crate) mod side;
 
 #[cfg(test)]
 mod check_tests;
+#[cfg(test)]
+mod nan_tests;
 #[cfg(test)]
 mod tests;
 
@@ -91,7 +96,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) use build::{Builds, restart_builds};
 
 use crate::catalog::stats::{Delta, StatKey};
-use crate::catalog::{CATALOG_TREE, Kind, name_key};
+use crate::catalog::{CATALOG_TREE, Kind, TokenKind, name_key};
 use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
 use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
@@ -162,7 +167,7 @@ impl PropertyType {
             Value::LocalDateTime(_) => PropertyType::LocalDateTime,
             Value::ZonedTime(_) => PropertyType::ZonedTime,
             Value::ZonedDateTime(_) => PropertyType::ZonedDateTime,
-            Value::YearToMonth(_) | Value::DayToSecond(_) => PropertyType::Duration,
+            Value::Duration(_) => PropertyType::Duration,
             Value::Point(_) => PropertyType::Point,
             Value::Bytes(_) => PropertyType::Bytes,
             _ => return None,
@@ -568,6 +573,21 @@ fn values(def: &SchemaDef, el: &Element) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether a write of `el` is exempt from the uniqueness that `def`, a
+/// uniqueness or node-key constraint or the index it owns, requires: a
+/// constrained property is NaN, which equals no value, itself included
+/// (rmp #450). One such property exempts a composite key; a NaN inside a
+/// list does not exempt. Both are Neo4j 2026.09.0's behaviour, observed.
+/// The index holds the element's entry all the same.
+///
+/// Elements with one key encoding are all exempt or none is, because every
+/// NaN has one encoding that no other value has ([`key::encode`]).
+pub(crate) fn exempt_from_unique(def: &SchemaDef, el: &Element) -> bool {
+    def.props
+        .iter()
+        .any(|&p| matches!(prop(&el.props, p), Some(Value::Float(f)) if f.is_nan()))
+}
+
 /// Checks an index key against the stamped-key limit: index trees are
 /// stamped, so a key leaves 8 bytes for a version entry (TS-05 Key size,
 /// format version 2).
@@ -733,6 +753,9 @@ pub(crate) struct DerivedWrite {
     pub(crate) value: Option<Vec<u8>>,
     /// The commit timestamp it stamps, or 0 for a frozen write.
     pub(crate) stamp: u64,
+    /// Whether it puts an index entry exempt from uniqueness
+    /// ([`exempt_from_unique`]).
+    pub(crate) exempt: bool,
 }
 
 /// The ONLINE switch of an index build (TS-18 step 6), carried by the
@@ -761,6 +784,25 @@ pub(crate) struct OwnKeys {
     _charge: Option<Reservation>,
     /// Whether the transaction changed any element of the index's entity.
     changed: bool,
+}
+
+/// A search of a point index around a point, read in chunks
+/// ([`Transaction::within_scan`]). It holds its position and the keys of
+/// [`OwnKeys`], and no element.
+pub(crate) struct WithinScan {
+    index: u64,
+    /// The elements' tree.
+    tree: Tree,
+    entity: Entity,
+    prop: u64,
+    center: Point,
+    radius: f64,
+    /// The Hilbert ranges to read, inclusive, ascending and disjoint.
+    ranges: Vec<(u64, u64)>,
+    /// The range being read, and the key to go on from in it.
+    next: usize,
+    resume: Option<Vec<u8>>,
+    own: Option<OwnKeys>,
 }
 
 fn stat(graph: u64, index: u64, distinct: bool) -> StatKey {
@@ -843,6 +885,8 @@ pub(crate) const PLACEHOLDER_TS: u64 = u64::MAX;
 const SPILL_PUT: u8 = 1;
 /// Flag of a spilled derived write: stamped with the commit's timestamp.
 const SPILL_STAMPED: u8 = 2;
+/// Flag of a spilled derived write: [`DerivedWrite::exempt`].
+const SPILL_EXEMPT: u8 = 4;
 
 /// The derived writes of a large commit (TS-16 Large path, L3): a spill
 /// map keyed by tree identifier and key, so that they are bounded in
@@ -1007,6 +1051,9 @@ impl<'p> Derived<'p> {
         if w.stamp != 0 {
             flags |= SPILL_STAMPED;
         }
+        if w.exempt {
+            flags |= SPILL_EXEMPT;
+        }
         let mut v = Vec::with_capacity(1 + w.value.as_ref().map_or(0, Vec::len));
         v.push(flags);
         v.extend_from_slice(w.value.as_deref().unwrap_or_default());
@@ -1084,6 +1131,9 @@ struct Ordered {
     /// The group in progress: its tree and value prefix.
     cur: Option<(u64, Vec<u8>)>,
     added: usize,
+    /// Whether the group's added keys are exempt from uniqueness, which is
+    /// one answer for the whole group ([`exempt_from_unique`]).
+    exempt: bool,
     removed: HashSet<Vec<u8>>,
     /// The distinct-key counts of the created indexes.
     stats: Delta,
@@ -1093,7 +1143,16 @@ struct Ordered {
 }
 
 impl Ordered {
-    fn feed(&mut self, store: &Store<'_>, tree: u64, key: &[u8], put: bool) -> Result<()> {
+    /// Takes the next write in `(tree, key)` order: a put, `exempt` from
+    /// uniqueness or not, or a delete.
+    fn feed(
+        &mut self,
+        store: &Store<'_>,
+        tree: u64,
+        key: &[u8],
+        put: bool,
+        exempt: bool,
+    ) -> Result<()> {
         if !self.trees.contains_key(&tree) {
             return Ok(());
         }
@@ -1104,6 +1163,7 @@ impl Ordered {
         }
         if put {
             self.added += 1;
+            self.exempt = exempt;
         } else {
             self.removed.insert(key.to_vec());
         }
@@ -1116,6 +1176,7 @@ impl Ordered {
         };
         let (tree, unique, created) = self.trees[&id];
         let added = std::mem::take(&mut self.added);
+        let exempt = std::mem::take(&mut self.exempt);
         let removed = std::mem::take(&mut self.removed);
         if added == 0 {
             return Ok(());
@@ -1123,7 +1184,7 @@ impl Ordered {
         if let Some((graph, index)) = created {
             self.stats.add(stat(graph, index, true), 1);
         }
-        if unique {
+        if unique && !exempt {
             if added > 1 {
                 return Err(Error::ConstraintViolation(Violation::ValueInUse));
             }
@@ -1213,6 +1274,7 @@ pub(crate) fn derive(
         trees: HashMap::new(),
         cur: None,
         added: 0,
+        exempt: false,
         removed: HashSet::new(),
         stats: Delta::default(),
         watch: false,
@@ -1281,6 +1343,7 @@ pub(crate) fn derive(
                         for k in &added {
                             check_index_key(k)?;
                         }
+                        let exempt = new.as_ref().is_some_and(|e| exempt_from_unique(def, e));
                         if let Some(side_tree) = side {
                             let ops = removed
                                 .iter()
@@ -1293,6 +1356,7 @@ pub(crate) fn derive(
                                         key: side::record_key(ts, seq).to_vec(),
                                         value: Some(side::record_value(op, k)),
                                         stamp: 0,
+                                        exempt: false,
                                     },
                                     false,
                                 )?;
@@ -1318,6 +1382,7 @@ pub(crate) fn derive(
                                     key: k.clone(),
                                     value: None,
                                     stamp: ts,
+                                    exempt: false,
                                 },
                                 true,
                             )?;
@@ -1329,6 +1394,7 @@ pub(crate) fn derive(
                                     key: k.clone(),
                                     value: Some(Vec::new()),
                                     stamp: ts,
+                                    exempt,
                                 },
                                 true,
                             )?;
@@ -1351,15 +1417,15 @@ pub(crate) fn derive(
                 d.writes
                     .sort_by(|a, b| (a.tree.id(), &a.key).cmp(&(b.tree.id(), &b.key)));
                 for w in &d.writes {
-                    ordered.feed(store, w.tree.id(), &w.key, w.value.is_some())?;
+                    ordered.feed(store, w.tree.id(), &w.key, w.value.is_some(), w.exempt)?;
                 }
             }
             Some(s) => {
                 let mut cur = s.map.cursor(&[], &core.pool)?;
                 while let Some((k, v)) = cur.next()? {
                     let t = u64::from_be_bytes(k[..8].try_into().expect("8-byte tree"));
-                    let put = v.first().is_some_and(|f| f & SPILL_PUT != 0);
-                    ordered.feed(store, t, &k[8..], put)?;
+                    let is = |flag| v.first().is_some_and(|f| f & flag != 0);
+                    ordered.feed(store, t, &k[8..], is(SPILL_PUT), is(SPILL_EXEMPT))?;
                 }
             }
         }
@@ -1421,6 +1487,7 @@ impl<'s> BatchTarget<'s> {
                 key,
                 value: present.then(Vec::new),
                 stamp: 0,
+                exempt: false,
             })
             .collect()
     }
@@ -1537,20 +1604,23 @@ pub(crate) fn count(store: &Store<'_>, tree: Tree) -> Result<(u64, u64)> {
 }
 
 /// The entry counts of every ONLINE index of the catalog cache, recounted
-/// ([`crate::storage::graph::recount`]): the index statistics every commit
-/// keeps exact.
+/// ([`crate::storage::graph::recount`]) through `store`: the index
+/// statistics every commit keeps exact.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a missing index tree.
-pub(crate) fn recount(core: &Core, counts: &mut BTreeMap<StatKey, u64>) -> Result<()> {
-    let store = core.store();
+pub(crate) fn recount(
+    core: &Core,
+    store: &Store<'_>,
+    counts: &mut BTreeMap<StatKey, u64>,
+) -> Result<()> {
     let defs: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
     for def in defs
         .iter()
         .filter(|s| s.kind.is_index() && s.state == State::Online)
     {
-        let (entries, _) = count(&store, tree_of(&store, def.tree)?)?;
+        let (entries, _) = count(store, tree_of(store, def.tree)?)?;
         if entries > 0 {
             counts.insert(stat(def.graph, def.id, false), entries);
         }
@@ -1771,8 +1841,7 @@ fn indexes_are_clean(
     Ok(out)
 }
 
-pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
-    let store = core.store();
+pub(crate) fn check(core: &Core, store: &Store<'_>, push: &mut dyn FnMut(String)) -> Result<()> {
     let all: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
     let defs: Vec<&SchemaDef> = all
         .iter()
@@ -1810,7 +1879,7 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
             })
             .collect();
         let pairs: Vec<(&SchemaDef, Tree)> = group.iter().map(|&(j, t)| (defs[j], t)).collect();
-        let r = indexes_are_clean(&store, *elements, &pairs)?;
+        let r = indexes_are_clean(store, *elements, &pairs)?;
         for (&(j, _), c) in group.iter().zip(r) {
             clean[j] = Some(c);
         }
@@ -1821,7 +1890,7 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
             Err(m) => push(m.clone()),
             Ok((elements, t)) => {
                 if clean[i] != Some(true) {
-                    check_index_exact(&store, def, *elements, *t, push)?;
+                    check_index_exact(store, def, *elements, *t, push)?;
                 }
             }
         }
@@ -2119,16 +2188,118 @@ impl Transaction {
         })
     }
 
-    /// The elements of graph `g` whose property of point index `id` is a
-    /// point at most `radius` from `center` ([`spatial::distance`],
-    /// FR-TYPE-005), ascending: the candidates of the Hilbert ranges
-    /// covering [`spatial::distance_boxes`], each range recorded as a read,
-    /// filtered by the exact distance of the record the snapshot sees.
+    /// A search of point index `id` of graph `g` for the elements whose
+    /// property is a point at most `radius` from `center`
+    /// ([`spatial::distance`], FR-TYPE-005), read by
+    /// [`Transaction::within_chunk`]: the Hilbert ranges covering
+    /// [`spatial::distance_boxes`], merged where they meet, so that no
+    /// element is read twice.
     ///
     /// # Errors
     ///
     /// As [`Transaction::index_scan_chunk`]; [`Error::InvalidArgument`] if `id`
     /// is not a point index.
+    pub(crate) fn within_scan(
+        &mut self,
+        g: &Graph,
+        id: u64,
+        center: &Point,
+        radius: f64,
+    ) -> Result<WithinScan> {
+        let (def, _) = self.online_index(g, id)?;
+        if def.kind != SchemaKind::Point {
+            return Err(Error::InvalidArgument("not a point index"));
+        }
+        let mut all: Vec<(u64, u64)> = spatial::distance_boxes(center, radius)
+            .iter()
+            .flat_map(|(lo, hi)| spatial::box_ranges(lo, hi).unwrap_or_default())
+            .collect();
+        all.sort_unstable();
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match ranges.last_mut() {
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => ranges.push((a, b)),
+            }
+        }
+        Ok(WithinScan {
+            index: id,
+            tree: match def.entity {
+                Entity::Node => g.nodes,
+                Entity::Edge => g.edges,
+            },
+            entity: def.entity,
+            prop: def.props[0],
+            center: *center,
+            radius,
+            ranges,
+            next: 0,
+            resume: None,
+            own: None,
+        })
+    }
+
+    /// Appends to `out` the next elements of `scan` and their distances, in
+    /// no order, reading at most `limit` index keys, at least one: the
+    /// candidates of a Hilbert range, recorded as a read, filtered by the
+    /// exact distance of the record the snapshot sees. Returns whether the
+    /// search goes on; a chunk may append nothing and still go on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::index_scan_chunk`].
+    pub(crate) fn within_chunk(
+        &mut self,
+        g: &Graph,
+        scan: &mut WithinScan,
+        limit: usize,
+        out: &mut Vec<(u64, f64)>,
+    ) -> Result<bool> {
+        let Some(&(a, b)) = scan.ranges.get(scan.next) else {
+            return Ok(false);
+        };
+        let srid = scan.center.srid().code().to_be_bytes();
+        let from = match scan.resume.take() {
+            Some(r) => r,
+            None => [&srid[..], &a.to_be_bytes()].concat(),
+        };
+        let to = match b.checked_add(1) {
+            Some(n) => Some([&srid[..], &n.to_be_bytes()].concat()),
+            None => crate::tx::conflict::Interval::prefix(&srid).hi,
+        };
+        let (ids, resume) = self.index_scan_chunk(
+            g,
+            scan.index,
+            &from,
+            to.as_deref(),
+            limit.max(1),
+            &mut scan.own,
+        )?;
+        if resume.is_none() {
+            scan.next += 1;
+        }
+        scan.resume = resume;
+        for e in ids {
+            let Some(v) = self.get(scan.tree, &element_key(e))? else {
+                continue;
+            };
+            let el = decode_element(scan.entity, &v)
+                .ok_or_else(|| Error::Corruption("malformed record".into()))?;
+            if let Some(Value::Point(p)) = prop(&el.props, scan.prop)
+                && let Some(d) = spatial::distance(&scan.center, p).filter(|d| *d <= scan.radius)
+            {
+                out.push((e, d));
+            }
+        }
+        Ok(scan.next < scan.ranges.len())
+    }
+
+    /// Every element of a search ([`Transaction::within_scan`]), ascending.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::within_scan`].
+    #[cfg(test)]
     pub(crate) fn index_within(
         &mut self,
         g: &Graph,
@@ -2136,46 +2307,13 @@ impl Transaction {
         center: &Point,
         radius: f64,
     ) -> Result<Vec<u64>> {
-        let (def, _) = self.online_index(g, id)?;
-        if def.kind != SchemaKind::Point {
-            return Err(Error::InvalidArgument("not a point index"));
-        }
-        let srid = center.srid().code().to_be_bytes();
-        let mut candidates = BTreeSet::new();
-        // One cursor per Hilbert range; this transaction's record changes
-        // are derived once for all of them (TS-14 Cursors, TS-18 Own
-        // writes).
-        let mut own = None;
-        for (lo, hi) in spatial::distance_boxes(center, radius) {
-            for (a, b) in spatial::box_ranges(&lo, &hi).unwrap_or_default() {
-                let from = [&srid[..], &a.to_be_bytes()].concat();
-                let to = match b.checked_add(1) {
-                    Some(n) => Some([&srid[..], &n.to_be_bytes()].concat()),
-                    None => crate::tx::conflict::Interval::prefix(&srid).hi,
-                };
-                let (ids, _) =
-                    self.index_scan_chunk(g, id, &from, to.as_deref(), usize::MAX, &mut own)?;
-                candidates.extend(ids);
-            }
-        }
-        let tree = match def.entity {
-            Entity::Node => g.nodes,
-            Entity::Edge => g.edges,
-        };
+        let mut scan = self.within_scan(g, id, center, radius)?;
         let mut out = Vec::new();
-        for e in candidates {
-            let Some(v) = self.get(tree, &element_key(e))? else {
-                continue;
-            };
-            let el = decode_element(def.entity, &v)
-                .ok_or_else(|| Error::Corruption("malformed record".into()))?;
-            if let Some(Value::Point(p)) = prop(&el.props, def.props[0])
-                && spatial::distance(center, p).is_some_and(|d| d <= radius)
-            {
-                out.push(e);
-            }
-        }
-        Ok(out)
+        // Small chunks, so that a range takes several.
+        while self.within_chunk(g, &mut scan, 7, &mut out)? {}
+        let mut ids: Vec<u64> = out.into_iter().map(|(e, _)| e).collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// The write-time part of uniqueness and node-key constraints (TS-18,
@@ -2188,6 +2326,7 @@ impl Transaction {
     /// ends and then checks again, as PostgreSQL's `_bt_check_unique` waits
     /// for the inserter of a conflicting entry and then rechecks (R-PG @
     /// `1f22453` `src/backend/access/nbtree/nbtinsert.c:411, 584-599`).
+    /// An exempt element ([`exempt_from_unique`]) takes no lock.
     ///
     /// # Errors
     ///
@@ -2218,6 +2357,9 @@ impl Transaction {
             Entity::Edge => g.edges,
         };
         for (c, ix) in pairs {
+            if exempt_from_unique(&c, el) {
+                continue;
+            }
             let Some(value) = values(&c, el) else {
                 continue;
             };
@@ -2368,8 +2510,25 @@ fn validate(
     token: u64,
     props: &[u64],
 ) -> Result<()> {
-    use crate::catalog::TokenKind;
     let tokens = &engine.core().catalog.tokens;
+    if fits(kind, entity, token, props, |id| tokens.kind(id)) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(
+            "an index or constraint of this kind cannot have these tokens or properties",
+        ))
+    }
+}
+
+/// Whether an index or constraint of `kind` on `entity` can have `token`
+/// and `props`, whose kinds `kind_of` gives.
+pub(crate) fn fits(
+    kind: SchemaKind,
+    entity: Entity,
+    token: u64,
+    props: &[u64],
+    kind_of: impl Fn(u64) -> Option<TokenKind>,
+) -> bool {
     let n = props.len();
     let shape = match kind {
         SchemaKind::Lookup => n == 0 && token == 0,
@@ -2379,19 +2538,13 @@ fn validate(
     };
     let distinct = props.iter().collect::<HashSet<_>>().len() == n;
     let token_ok = kind == SchemaKind::Lookup
-        || tokens.kind(token)
+        || kind_of(token)
             == Some(match entity {
                 Entity::Node => TokenKind::Label,
                 Entity::Edge => TokenKind::EdgeType,
             });
     let props_ok = props
         .iter()
-        .all(|&p| tokens.kind(p) == Some(TokenKind::PropertyKey));
-    if shape && distinct && token_ok && props_ok {
-        Ok(())
-    } else {
-        Err(Error::InvalidArgument(
-            "an index or constraint of this kind cannot have these tokens or properties",
-        ))
-    }
+        .all(|&p| kind_of(p) == Some(TokenKind::PropertyKey));
+    shape && distinct && token_ok && props_ok
 }

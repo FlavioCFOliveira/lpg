@@ -619,14 +619,18 @@ impl Parser<'_> {
                 }
             }
             _ => {
-                // temporalDurationType: DURATION ( temporalDurationQualifier ).
-                self.expect(T::LeftParen)?;
-                let year_to_month = self.temporal_duration_qualifier()?;
-                self.expect(T::RightParen)?;
-                if year_to_month {
-                    TemporalKind::DurationYearToMonth
+                // temporalDurationType: DURATION ( temporalDurationQualifier );
+                // DURATION alone is lpg's (rmp #451).
+                if self.eat(T::LeftParen) {
+                    let year_to_month = self.temporal_duration_qualifier()?;
+                    self.expect(T::RightParen)?;
+                    if year_to_month {
+                        TemporalKind::DurationYearToMonth
+                    } else {
+                        TemporalKind::DurationDayToSecond
+                    }
                 } else {
-                    TemporalKind::DurationDayToSecond
+                    TemporalKind::Duration
                 }
             }
         };

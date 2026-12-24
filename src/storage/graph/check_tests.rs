@@ -8,7 +8,9 @@ use rand::{RngExt, SeedableRng};
 
 use super::*;
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+use crate::sync::Arc;
 use crate::tx::Isolation;
+use crate::tx::status::{Reason, Status};
 use crate::tx::tests::{db, pause_gc};
 
 /// Both passes over the default graph of `e`, under the commit latch, as
@@ -288,5 +290,70 @@ fn a_collection_stopped_between_two_chunks_is_no_problem() {
     store
         .scan_prefix_stamped(g.adj, b"", |k, _, _| panic!("entry left: {k:?}"))
         .unwrap();
+    assert_eq!(e.check_integrity().unwrap(), Vec::<String>::new());
+}
+
+/// rmp #413: every pass of the check reads through the store it is given,
+/// so a stopped request ends each of them, and changes nothing.
+#[test]
+fn a_stop_ends_each_pass() {
+    let (_d, e) = db();
+    let label = e.token(TokenKind::Label, "L").unwrap();
+    let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+    raw(&e, &|tx, g| {
+        let [a, b] = [(); 2].map(|()| tx.create_node(g, &[label], &[]).unwrap());
+        tx.create_edge(g, a, b, ty, &[]).unwrap();
+    });
+    let (g, degrees) = {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        tx.abort();
+        (g, e.store().tree(g.degree).unwrap().unwrap())
+    };
+    let core = e.core();
+    let status = Arc::new(Status::new(core.mvcc.locks.clone()));
+    let h = Engine::handle(e.core_arc()).with_status(status.clone());
+    let all = || -> Vec<(&str, Result<()>)> {
+        let store = h.request_store();
+        let _latch = store.lock();
+        let mut found = Vec::new();
+        let mut push = |m: String| found.push(m);
+        let mut p = Problems::default();
+        let r = vec![
+            (
+                "catalog",
+                crate::catalog::check(core, &store, &[], &mut push),
+            ),
+            ("graph", graph_is_clean(&store, &g).map(|c| assert!(c))),
+            (
+                "graph, exact",
+                check_graph_exact(&store, DEFAULT_GRAPH_ID, &g, &mut p),
+            ),
+            (
+                "degrees",
+                degree::check(
+                    &store,
+                    DEFAULT_GRAPH_ID,
+                    (g.nodes, g.adj, degrees),
+                    &mut push,
+                ),
+            ),
+            ("indexes", crate::index::check(core, &store, &mut push)),
+            ("recount", recount(core, &store).map(drop)),
+        ];
+        assert_eq!((found, p.0), (vec![], vec![]));
+        r
+    };
+    for (pass, r) in all() {
+        r.unwrap_or_else(|x| panic!("{pass}: {x}"));
+    }
+    assert!(status.stop(Reason::Terminated));
+    for (pass, r) in all() {
+        assert!(
+            matches!(r, Err(Error::Stopped(Reason::Terminated))),
+            "{pass}: {r:?}"
+        );
+    }
+    assert!(matches!(h.check_integrity(), Err(Error::Stopped(_))));
     assert_eq!(e.check_integrity().unwrap(), Vec::<String>::new());
 }

@@ -4,11 +4,14 @@
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
-use jiff::{SignedDuration, Span, Timestamp, Unit};
+use jiff::{SignedDuration, Span, Timestamp};
 
 use super::*;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::functions::{Func, TABLE};
+use crate::test_support::r#gen::values::point;
+use crate::types::Srid;
+use crate::types::duration::tests::dur;
 use crate::types::{ZonedDateTime, ZonedTime};
 
 fn now() -> Timestamp {
@@ -88,8 +91,8 @@ fn sample(f: Func) -> Vec<Value> {
     // A valid argument list of each arity-1 or arity-2 function.
     match f {
         Func::Left | Func::Right => vec![Value::string("abc"), Value::Int(1)],
-        Func::Abs => vec![Value::YearToMonth(-3)],
-        Func::DurationBetween | Func::DurationBetweenMonths => vec![
+        Func::Abs => vec![dur(-3, 0, 0, 0)],
+        Func::DurationBetween | Func::DurationBetweenMonths | Func::DurationBetweenSeconds => vec![
             Value::Date(Date::constant(2020, 1, 1)),
             Value::Date(Date::constant(2021, 3, 1)),
         ],
@@ -135,6 +138,18 @@ fn each_operator_and_function_returns_null_for_a_null_argument() {
         (
             "COALESCE(NULL, NULL)",
             Expr::Coalesce(vec![Expr::Lit(Value::Null); 2]),
+        ),
+        ("NULLIF(NULL, 1)", Expr::NullIf(null(), one())),
+        (
+            "CASE NULL WHEN 1 THEN 1 END",
+            Expr::Switch(
+                null(),
+                vec![(
+                    vec![When::Cmp(CmpOp::Eq, Expr::Lit(Value::Int(1)))],
+                    Expr::Lit(Value::Int(1)),
+                )],
+                null(),
+            ),
         ),
         (
             "CASE WHEN FALSE THEN 1 END",
@@ -188,6 +203,54 @@ fn each_operator_and_function_returns_null_for_a_null_argument() {
         ev(&Expr::IsTruth(null(), false, Truth::Unknown)).unwrap(),
         Value::Bool(true)
     );
+}
+
+/// rmp #474: `<`, `<=`, `>` and `>=` of two values of one group. Every
+/// expected row is Neo4j 2026.09.0's answer to the same comparisons.
+/// Nodes, edges and paths are left out: lpg gives them no order (rmp #201).
+#[test]
+fn values_of_one_group_compare_as_in_neo4j() {
+    let p = |y| point(Srid::Cartesian2D, &[1.0, y]);
+    let l = |v: &[Value]| Value::List(v.to_vec().into());
+    let r = |f: &[(&str, Value)]| {
+        Value::Record(f.iter().map(|(n, v)| ((*n).into(), v.clone())).collect())
+    };
+    let (i, nan) = (Value::Int, || Value::Float(f64::NAN));
+    let (t, f, u) = (Some(true), Some(false), None);
+    for (a, b, want) in [
+        (p(2.0), p(2.0), [u, t, u, t]),
+        (p(2.0), p(3.0), [u, u, u, u]),
+        (p(2.0), point(Srid::Wgs84_2D, &[1.0, 2.0]), [u, u, u, u]),
+        (l(&[p(2.0)]), l(&[p(2.0)]), [f, t, f, t]),
+        (l(&[p(2.0)]), l(&[p(3.0)]), [u, u, u, u]),
+        (nan(), i(1), [f, f, f, f]),
+        (nan(), nan(), [f, f, f, f]),
+        (l(&[nan()]), l(&[i(1)]), [u, u, u, u]),
+        (l(&[nan()]), l(&[nan()]), [u, u, u, u]),
+        (l(&[i(1), nan()]), l(&[i(2), nan()]), [t, t, f, f]),
+        (l(&[i(1), i(2)]), l(&[i(1), Value::Null]), [u, u, u, u]),
+        (l(&[]), l(&[Value::Null]), [t, t, f, f]),
+        (r(&[("x", i(1))]), r(&[("x", i(2))]), [t, t, f, f]),
+        (r(&[("x", i(2))]), r(&[("y", i(0))]), [t, t, f, f]),
+        (
+            r(&[("y", i(0))]),
+            r(&[("x", i(1)), ("y", i(1))]),
+            [t, t, f, f],
+        ),
+        (r(&[("x", i(1))]), r(&[("x", Value::Null)]), [u, u, u, u]),
+    ] {
+        for (op, want) in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge]
+            .into_iter()
+            .zip(want)
+        {
+            let got = compare(op, &a, &b);
+            assert_eq!(
+                got,
+                want.map_or(Value::Null, Value::Bool),
+                "{a:?} {op:?} {b:?}"
+            );
+        }
+    }
 }
 
 /// BR-GQL-002 acceptance: `1 = 1.0` is TRUE, `1 < 'a'` is NULL, NULL sorts
@@ -281,8 +344,8 @@ fn integer_overflow_and_division_by_zero_fail_with_class_22_codes() {
     assert_eq!(
         code(a(
             ArithOp::Add,
-            Value::YearToMonth(i64::MAX),
-            Value::YearToMonth(1)
+            dur(i64::MAX / 2_629_746, 0, 0, 0),
+            dur(1, 0, 0, 0)
         )),
         "22015"
     );
@@ -405,45 +468,30 @@ fn temporal_functions_return_what_jiff_computes() {
     // Durations.
     assert_eq!(
         call(Func::Duration, vec![Value::string("P1Y2M")]),
-        Value::YearToMonth(14)
+        dur(14, 0, 0, 0)
     );
     assert_eq!(
         call(Func::Duration, vec![Value::string("PT36H")]),
-        Value::DayToSecond(DayToSecond::new(36 * 3600, 0).unwrap())
+        dur(0, 0, 36 * 3600, 0)
     );
     assert_eq!(
         call(Func::Duration, vec![record(&[("days", 1), ("hours", 2)])]),
-        Value::DayToSecond(DayToSecond::new(SignedDuration::from_hours(26).as_secs(), 0).unwrap())
+        dur(0, 1, 7_200, 0)
     );
     let (a, b) = (Date::constant(2020, 1, 31), Date::constant(2021, 3, 1));
-    let jd = b
-        .to_datetime(Time::midnight())
-        .duration_since(a.to_datetime(Time::midnight()));
-    assert_eq!(
-        call(Func::DurationBetween, vec![Value::Date(a), Value::Date(b)]),
-        Value::DayToSecond(DayToSecond::new(jd.as_secs(), i64::from(jd.subsec_nanos())).unwrap())
-    );
-    let months = a
-        .to_datetime(Time::midnight())
-        .until((Unit::Month, b.to_datetime(Time::midnight())))
-        .unwrap()
-        .get_months();
-    assert_eq!(
-        call(
-            Func::DurationBetweenMonths,
-            vec![Value::Date(a), Value::Date(b)]
-        ),
-        Value::YearToMonth(i64::from(months))
-    );
-    assert_eq!(
-        call(Func::Abs, vec![Value::YearToMonth(-5)]),
-        Value::YearToMonth(5)
-    );
+    for (f, want) in [
+        (Func::DurationBetween, dur(13, 1, 0, 0)),
+        (Func::DurationBetweenMonths, dur(13, 0, 0, 0)),
+        (Func::DurationBetweenSeconds, dur(0, 0, 395 * 86_400, 0)),
+    ] {
+        assert_eq!(call(f, vec![Value::Date(a), Value::Date(b)]), want, "{f:?}");
+    }
+    assert_eq!(call(Func::Abs, vec![dur(-5, 0, 0, 0)]), dur(5, 0, 0, 0));
     // Instant ± duration.
     let plus = ev(&Expr::Arith(
         ArithOp::Add,
         lit(Value::Date(Date::constant(2024, 1, 31))),
-        lit(Value::YearToMonth(1)),
+        lit(dur(1, 0, 0, 0)),
     ))
     .unwrap();
     assert_eq!(
@@ -455,29 +503,23 @@ fn temporal_functions_return_what_jiff_computes() {
         )
     );
     let zdt = Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(now(), Offset::UTC)));
-    match ev(&Expr::Arith(
-        ArithOp::Sub,
-        lit(zdt),
-        lit(Value::DayToSecond(DayToSecond::new(90, 0).unwrap())),
-    ))
-    .unwrap()
-    {
+    match ev(&Expr::Arith(ArithOp::Sub, lit(zdt), lit(dur(0, 0, 90, 0)))).unwrap() {
         Value::ZonedDateTime(z) => assert_eq!(
             z.zoned.timestamp(),
             now().checked_sub(SignedDuration::from_secs(90)).unwrap()
         ),
         other => panic!("{other:?}"),
     }
-    let d2 = |s: i64| Value::DayToSecond(DayToSecond::new(s, 0).unwrap());
+    let d2 = |s: i64| dur(0, 0, s, 0);
     assert_eq!(
         ev(&Expr::Arith(ArithOp::Add, lit(d2(90)), lit(d2(30)))).unwrap(),
-        Value::DayToSecond(DayToSecond::new(SignedDuration::from_secs(120).as_secs(), 0).unwrap())
+        dur(0, 0, SignedDuration::from_secs(120).as_secs(), 0)
     );
     // Errors.
     let late = ev(&Expr::Arith(
         ArithOp::Add,
         lit(Value::Date(Date::MAX)),
-        lit(Value::YearToMonth(12)),
+        lit(dur(12, 0, 0, 0)),
     ))
     .unwrap_err();
     assert_eq!(late.code(), "22008");
@@ -614,13 +656,8 @@ fn accumulators_ignore_nulls_widen_sums_and_deduplicate() {
     }
     assert_eq!(agg(AggKind::Count, false, &[]).unwrap(), Value::Int(0));
     assert_eq!(
-        agg(
-            AggKind::Sum,
-            false,
-            &[Value::YearToMonth(1), Value::YearToMonth(2)]
-        )
-        .unwrap(),
-        Value::YearToMonth(3)
+        agg(AggKind::Sum, false, &[dur(1, 0, 0, 0), dur(2, 0, 0, 0)]).unwrap(),
+        dur(3, 0, 0, 0)
     );
     assert_eq!(
         agg(AggKind::Sum, false, &[Value::Int(1), Value::string("a")])
@@ -640,4 +677,87 @@ fn constant_folding_replaces_constant_calls_and_keeps_failing_ones() {
     assert!(matches!(div, Expr::Arith(..)));
     let param = Expr::Arith(ArithOp::Add, Box::new(Expr::Param(0)), lit(Value::Int(1))).fold();
     assert!(matches!(param, Expr::Arith(_, ref a, _) if **a == Expr::Param(0)));
+}
+
+/// An environment that counts the reads of its parameters: `$0` is 1, `$1`
+/// is 2, any other is NULL.
+struct Counting(std::cell::Cell<usize>);
+
+impl Env for Counting {
+    fn param(&self, i: usize) -> Value {
+        self.0.set(self.0.get() + 1);
+        match i {
+            0 => Value::Int(1),
+            1 => Value::Int(2),
+            _ => Value::Null,
+        }
+    }
+    fn property(&mut self, _: &Value, _: u64) -> Result<Value, Error> {
+        Err(internal("a property read without a graph"))
+    }
+    fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
+        Err(internal("a label read without a graph"))
+    }
+    fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn value_query(&mut self, _: usize, _: Slot, _: &[Value]) -> Result<Value, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn now(&self) -> Timestamp {
+        now()
+    }
+    fn principal(&self) -> &str {
+        ""
+    }
+    fn token(&self, _: TokenKind, _: &str) -> Option<u64> {
+        None
+    }
+}
+
+/// rmp #382: `NULLIF` and a simple `CASE` evaluate their operand once,
+/// whichever result they give, and give what the searched `CASE` that ISO
+/// defines them by gives.
+#[test]
+fn nullif_and_simple_case_evaluate_their_operand_once() {
+    let int = |i| Expr::Lit(Value::Int(i));
+    let param = |i| Box::new(Expr::Param(i));
+    let case = |operand: usize| {
+        Expr::Switch(
+            param(operand),
+            vec![
+                (vec![When::IsNull(false)], int(10)),
+                (
+                    vec![When::Cmp(CmpOp::Eq, int(7)), When::Cmp(CmpOp::Lt, int(2))],
+                    int(20),
+                ),
+            ],
+            Box::new(int(30)),
+        )
+    };
+    for (e, want) in [
+        (Expr::NullIf(param(0), Box::new(int(1))), Value::Null),
+        (Expr::NullIf(param(0), Box::new(int(2))), Value::Int(1)),
+        (Expr::NullIf(param(9), Box::new(int(2))), Value::Null),
+        (case(9), Value::Int(10)),
+        (case(0), Value::Int(20)),
+        (case(1), Value::Int(30)),
+    ] {
+        // Folding keeps the operand and the result.
+        for e in [e.clone(), e.fold()] {
+            let mut env = Counting(std::cell::Cell::new(0));
+            assert_eq!(eval(&e, &[], &mut env).unwrap(), want, "{e:?}");
+            assert_eq!(env.0.get(), 1, "{e:?}");
+        }
+    }
+    assert_eq!(case(0).slots(), Vec::<Slot>::new());
+    let read = Expr::Switch(
+        Box::new(Expr::Slot(1)),
+        vec![(
+            vec![When::Cmp(CmpOp::Eq, Expr::Slot(2))],
+            Expr::NullIf(Box::new(Expr::Slot(3)), Box::new(Expr::Slot(4))),
+        )],
+        Box::new(Expr::Slot(5)),
+    );
+    assert_eq!(read.slots(), [1, 2, 3, 4, 5]);
 }

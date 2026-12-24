@@ -21,14 +21,16 @@ mod graph {
     }
 
     fn assert_intact(e: &Engine) {
-        let p = e.check_integrity().unwrap();
+        let mut p = e.check_integrity().unwrap();
+        // These tests number property keys without naming them.
+        p.retain(|m| !m.contains("has PropertyKey"));
         assert!(p.is_empty(), "{p:?}");
     }
 
     /// The statistics equal an exact recount of the latest committed state.
     fn assert_stats_exact(e: &Engine, what: &str) {
         let got = e.core().catalog.stats().exact();
-        let want = recount(e.core()).unwrap();
+        let want = recount(e.core(), &e.store()).unwrap();
         assert!(got == want, "{what}: statistics {got:?}, recount {want:?}");
     }
 
@@ -400,11 +402,34 @@ mod graph {
                 .collect();
             tx.commit().unwrap();
             let mut m = Edges::new();
+            // The precondition of each round below: more than 50 of its
+            // expansions return edges. A round's own churn may delete live
+            // edges, so the workload grows until the round has them
+            // (rmp #403: 46 for seed 4DC165D5EF297C9C after 30 rounds).
+            let nonempty_of = |m: &Edges| {
+                let mut n = 0;
+                for &node in &nodes {
+                    for dir in [OUT, IN] {
+                        for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
+                            n += usize::from(!model_expand(m, node, dir, ty).is_empty());
+                        }
+                    }
+                }
+                n
+            };
             churn(&e, &mut rng, &nodes, &t, &mut m, 30);
             for iso in [Isolation::Snapshot, Isolation::Serializable] {
+                while nonempty_of(&m) <= 50 {
+                    churn(&e, &mut rng, &nodes, &t, &mut m, 1);
+                }
                 let mut s = e.begin(iso).unwrap();
                 let at_s = m.clone();
+                // An edge that the later commits leave alone, for the
+                // transaction's own delete below: they may delete every
+                // other one (rmp #403: seed 5EED1001DC).
+                let (y, kept) = m.pop_first().unwrap();
                 churn(&e, &mut rng, &nodes, &t, &mut m, 20);
+                m.insert(y, kept);
                 assert!(at_s != m, "precondition: later commits changed the edges");
                 let g = graph(&mut s);
                 let mut nonempty = 0;
@@ -422,9 +447,8 @@ mod graph {
                 let mut own = at_s.clone();
                 let x = s.create_edge(&g, nodes[0], nodes[1], t[0], &[]).unwrap();
                 own.insert(x, (nodes[0], nodes[1], t[0]));
-                // An edge live at the snapshot and still live now: deleting it
+                // `y` is live at the snapshot and still live now: deleting it
                 // meets no later change.
-                let y = *at_s.keys().find(|k| m.contains_key(k)).unwrap();
                 assert!(s.delete_edge(&g, y).unwrap());
                 own.remove(&y);
                 for &n in &nodes[..4] {
@@ -1494,58 +1518,55 @@ fn shuttle_graph_writers_and_checkpoints_keep_the_statistics_exact() {
     use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
     use crate::tx::Isolation;
     use crate::tx::tests::{db, reopen};
-    // 4 MiB stacks, as the harness's: the default 60 KiB stack overflows
-    // (SIGSEGV, measured 2026-12-20 at `c587235`).
-    ::shuttle::Runner::new(
-        ::shuttle::scheduler::RandomScheduler::new(300),
-        crate::test_support::concurrent::shuttle_config(),
-    )
-    .run(|| {
-        let (d, e) = db();
-        let l = e.token(TokenKind::Label, "L").unwrap();
-        let ty = e.token(TokenKind::EdgeType, "T").unwrap();
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-        let hub = tx.create_node(&g, &[], &[]).unwrap();
-        tx.commit().unwrap();
-        ::shuttle::thread::scope(|s| {
-            for _ in 0..2 {
-                let e = &e;
-                s.spawn(move || {
-                    for _ in 0..2 {
-                        let mut tx = e.begin(Isolation::Serializable).unwrap();
-                        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-                        let n = tx.create_node(&g, &[l], &[]).unwrap();
-                        tx.create_edge(&g, n, hub, ty, &[]).unwrap();
-                        tx.commit().unwrap();
+    crate::test_support::concurrent::check_random(
+        || {
+            let (d, e) = db();
+            let l = e.token(TokenKind::Label, "L").unwrap();
+            let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+            let hub = tx.create_node(&g, &[], &[]).unwrap();
+            tx.commit().unwrap();
+            ::shuttle::thread::scope(|s| {
+                for _ in 0..2 {
+                    let e = &e;
+                    s.spawn(move || {
+                        for _ in 0..2 {
+                            let mut tx = e.begin(Isolation::Serializable).unwrap();
+                            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+                            let n = tx.create_node(&g, &[l], &[]).unwrap();
+                            tx.create_edge(&g, n, hub, ty, &[]).unwrap();
+                            tx.commit().unwrap();
+                        }
+                    });
+                }
+                s.spawn(|| {
+                    // The hub gains a label while edges reach it: the
+                    // committer counts its edges inside the serial section.
+                    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+                    tx.add_label(&g, hub, l).unwrap();
+                    match tx.commit() {
+                        Ok(_) | Err(crate::storage::error::Error::Serialization) => {}
+                        Err(other) => panic!("{other:?}"),
                     }
                 });
-            }
-            s.spawn(|| {
-                // The hub gains a label while edges reach it: the
-                // committer counts its edges inside the serial section.
-                let mut tx = e.begin(Isolation::Snapshot).unwrap();
-                let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-                tx.add_label(&g, hub, l).unwrap();
-                match tx.commit() {
-                    Ok(_) | Err(crate::storage::error::Error::Serialization) => {}
-                    Err(other) => panic!("{other:?}"),
-                }
+                s.spawn(|| {
+                    e.checkpoint().unwrap();
+                });
             });
-            s.spawn(|| {
-                e.checkpoint().unwrap();
-            });
-        });
-        let exact = |e: &Engine| {
-            let got = e.core().catalog.stats().exact();
-            assert_eq!(got, recount(e.core()).unwrap());
-            let p = e.check_integrity().unwrap();
-            assert!(p.is_empty(), "{p:?}");
-        };
-        exact(&e);
-        e.close().unwrap();
-        let e = reopen(d.path());
-        exact(&e);
-        e.close().unwrap();
-    });
+            let exact = |e: &Engine| {
+                let got = e.core().catalog.stats().exact();
+                assert_eq!(got, recount(e.core(), &e.store()).unwrap());
+                let p = e.check_integrity().unwrap();
+                assert!(p.is_empty(), "{p:?}");
+            };
+            exact(&e);
+            e.close().unwrap();
+            let e = reopen(d.path());
+            exact(&e);
+            e.close().unwrap();
+        },
+        300,
+    );
 }

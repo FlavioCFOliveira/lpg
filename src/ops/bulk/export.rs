@@ -19,6 +19,7 @@ use std::path::Path;
 use super::dump::{DumpCatalog, DumpObject, DumpWriter, Scope as DumpScope};
 use super::files::{Outputs, io_error};
 use super::{ExportSummary, Format};
+use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::index::SchemaDef;
@@ -170,6 +171,8 @@ pub(crate) struct Seen {
     pub(crate) types: BTreeSet<TypeName>,
     /// A string value, or a string element of a list, is empty.
     pub(crate) empty_string: bool,
+    /// A string element of a list holds `;`, the CSV array delimiter.
+    pub(crate) delimiter: bool,
     /// A float value is NaN or infinite.
     pub(crate) non_finite: bool,
     /// A point value, or a point element of a list, has a NaN or infinite
@@ -188,7 +191,10 @@ impl Seen {
             Value::List(items) => {
                 for i in items.iter() {
                     match i {
-                        Value::String(s) => self.empty_string |= s.is_empty(),
+                        Value::String(s) => {
+                            self.empty_string |= s.is_empty();
+                            self.delimiter |= s.contains(';');
+                        }
                         Value::Float(x) => self.non_finite |= !x.is_finite(),
                         Value::Point(p) => self.non_finite_point |= !finite(p),
                         _ => {}
@@ -215,10 +221,14 @@ impl Seen {
 pub(crate) struct Analysis {
     pub(crate) node: BTreeMap<String, Seen>,
     pub(crate) edge: BTreeMap<String, Seen>,
+    /// A node label is empty or holds `;`: a CSV `:LABEL` field cannot
+    /// hold it.
+    pub(crate) typed_labels: bool,
 }
 
 impl Analysis {
     pub(crate) fn node(&mut self, n: &NodeOut) {
+        self.typed_labels |= n.labels.iter().any(|l| l.is_empty() || l.contains(';'));
         for (k, v) in &n.props {
             self.node.entry(k.clone()).or_default().add(v);
         }
@@ -229,6 +239,43 @@ impl Analysis {
             self.edge.entry(k.clone()).or_default().add(v);
         }
     }
+}
+
+/// The type of [`labels_lexical`].
+fn labels_type() -> TypeName {
+    TypeName::List(Some(Box::new(TypeName::String)))
+}
+
+/// The labels as a `LIST<STRING>` in its lexical form: how CSV and GraphML
+/// write labels that their plain form, which has no escape, cannot hold
+/// (rmp #456).
+pub(crate) fn labels_lexical(labels: &[String]) -> String {
+    let items: Vec<Value> = labels.iter().map(|l| Value::string(l)).collect();
+    crate::types::lexical::lexical(&Value::List(items.into()))
+}
+
+/// The labels that `text` states in the form of [`labels_lexical`].
+///
+/// # Errors
+///
+/// 22018 for any other text.
+pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>, Error> {
+    // An empty list has no element type: its form is not one of `t`.
+    if text == "[]" {
+        return Ok(Vec::new());
+    }
+    let t = labels_type();
+    let labels = match super::model::typed_value(&t, text)? {
+        Value::List(items) => items
+            .iter()
+            .map(|i| match i {
+                Value::String(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    labels.ok_or_else(|| super::model::lexical_error(&t))
 }
 
 /// Contents of the nodes and edges of a query result, read in its
@@ -288,15 +335,33 @@ pub(crate) fn elements(v: &Value, nodes: &mut Vec<u64>, edges: &mut Vec<u64>) {
 /// from transaction `tx`: each is looked up in every graph the snapshot
 /// sees, since element identifiers are unique in the database (TS-07).
 ///
+/// A result can hold an element its statement never read, such as one given
+/// as a parameter (rmp #381). So `auth` is asked `TRAVERSE` and `READ` on
+/// the graph of each element before its contents are kept, once per graph
+/// while `asked` lives.
+///
 /// # Errors
 ///
-/// Storage errors; 50N00 for a malformed record.
+/// 42NFF for a refusal; storage errors; 50N00 for a malformed record.
 pub(crate) fn read_contents(
     engine: &Engine,
     tx: &mut Transaction,
     values: &[Value],
     into: &mut ContentsMap,
+    asked: &mut BTreeSet<u64>,
+    auth: &dyn Fn(&[Request]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let mut allow = |tx: &mut Transaction, graph: u64| -> Result<(), Error> {
+        if asked.contains(&graph) {
+            return Ok(());
+        }
+        auth(&[
+            on_graph(tx, Action::Traverse, graph)?,
+            on_graph(tx, Action::Read, graph)?,
+        ])?;
+        asked.insert(graph);
+        Ok(())
+    };
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for v in values {
         elements(v, &mut nodes, &mut edges);
@@ -315,6 +380,7 @@ pub(crate) fn read_contents(
         }
         for g in &graphs {
             if let Some((labels, props)) = tx.node(g, id)? {
+                allow(tx, g.id)?;
                 let labels = labels
                     .into_iter()
                     .map(|t| token_name(engine, t))
@@ -330,6 +396,7 @@ pub(crate) fn read_contents(
         }
         for g in &graphs {
             if let Some(e) = tx.edge(g, id)? {
+                allow(tx, g.id)?;
                 let ty = token_name(engine, e.ty)?;
                 into.edges
                     .insert(id, (ty, e.src, e.dst, named(engine, e.props)?));
@@ -391,7 +458,7 @@ pub(crate) fn stored(
             .map(|n| out.create(n))
             .collect::<Result<_, _>>()?;
         let summary = stored_in(engine, &mut tx, scope, format, &mut out, &files)?;
-        out.commit()?;
+        out.commit_after(|| last_stop(engine))?;
         Ok(summary)
     })();
     tx.abort();
@@ -568,7 +635,8 @@ pub(crate) trait Rows {
 ///
 /// # Errors
 ///
-/// The statement's errors; as [`stored`].
+/// The statement's errors; as [`stored`]; 25N14 once `engine`'s request is
+/// stopped before the files are renamed.
 pub(crate) fn query(
     engine: &Engine,
     rows: &mut dyn Rows,
@@ -587,6 +655,19 @@ pub(crate) fn query(
         Format::GraphMl => super::graphml::write_rows(engine, rows, w, &mut summary)?,
         Format::Dump => unreachable!("checked: the dump does not cover query results"),
     }
-    out.commit()?;
+    out.commit_after(|| last_stop(engine))?;
     Ok(summary)
+}
+
+/// The last point a stop can end an export at, before its first rename.
+///
+/// # Errors
+///
+/// 25N14 if the request was stopped.
+fn last_stop(engine: &Engine) -> Result<(), Error> {
+    use crate::index::build::{Phase, pause};
+    pause(engine.core(), Phase::ExportSynced);
+    engine.begin_commit()?;
+    pause(engine.core(), Phase::ExportRenaming);
+    Ok(())
 }

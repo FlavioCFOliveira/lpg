@@ -13,13 +13,20 @@
 //!   once per input row, with a context ([`ReadContext`],
 //!   [`WriteContext`]) that gives the caller's transaction and snapshot
 //!   through nested GQL, the cancellation status and the memory tracker.
-//!   The rows it returns are pulled one batch at a time and charged to
-//!   the memory cap while the batch is held; memory the routine allocates
-//!   on its own is not (FR-LIM-006).
+//!   The rows it returns are pulled one batch at a time, a batch of large
+//!   values ending early, and charged to the memory cap while a batch
+//!   shares them; memory the routine allocates on its own is not, unless it
+//!   reserves it ([`ReadContext::reserve`]; FR-LIM-006).
 //! * **Read-only** is enforced three ways (TS-24): [`ReadContext`] has no
 //!   write method; the binder rejects a read-write routine in a query,
 //!   where only reads are allowed (42N02); and nested GQL run through a
 //!   read-only context fails with 42N02 if it would modify data.
+//! * **Authorisation** (TS-23; rmp #381, #429). A call asks the execute
+//!   action of the routine's kind on its name ([`RoutineRef::execute`]) and
+//!   the actions the routine declares ([`RoutineRef::requests`]). Every
+//!   built-in routine declares the data it reads, so that its call is
+//!   refused before its code is entered; an application's routine reaches
+//!   data only through nested GQL, which is authorised when it runs.
 //!
 //! The descriptor table (a name, its parameters with defaults, its result
 //! columns, its mode and its implementation, looked up by name) is ported
@@ -44,6 +51,7 @@ use crate::gqlstatus::codes;
 use crate::query::exec::{Cx, Held, State};
 use crate::sync::{Arc, PoisonError, RwLock};
 use crate::tx::Transaction;
+use crate::tx::status::Status;
 use crate::types::Value;
 
 /// A parameter of a routine: its name and, when an argument may be left
@@ -181,8 +189,15 @@ impl ReadContext<'_> {
     }
 
     /// Charges `bytes` of the routine's own memory to the memory cap until
-    /// the current batch of its rows is returned. Memory a routine does
-    /// not charge is not counted (FR-LIM-006).
+    /// the rows of this call end: once their iterator has returned its last
+    /// row or an error, or is dropped. Memory a routine does not charge is
+    /// not counted (FR-LIM-006).
+    ///
+    /// The charges of one call add up, and none can be given back earlier: a
+    /// routine reserves what it keeps for its rows, not each temporary
+    /// buffer. The iterator cannot reserve, since the context ends with the
+    /// call. The values of the rows it returns are charged apart, and need
+    /// no reservation if the iterator makes them as it goes.
     ///
     /// # Errors
     ///
@@ -246,6 +261,8 @@ pub(crate) enum Body {
     Write(Arc<dyn WriteProcedure>),
     Function(Arc<dyn Function>),
     Builtin(builtin::Builtin),
+    /// A built-in function of the similarity and link-prediction family.
+    Gds(crate::algo::functions::Gds),
     /// A graph algorithm in one of its modes ([`crate::algo`]).
     Algo(&'static crate::algo::Entry, crate::algo::AlgoMode),
 }
@@ -291,6 +308,10 @@ impl Routine {
                 Ok(Box::new(std::iter::once(Ok(vec![v]))))
             }
             Body::Builtin(b) => builtin::run(*b, &mut { read }, args),
+            Body::Gds(g) => {
+                let v = g.call(&mut { read }, args)?;
+                Ok(Box::new(std::iter::once(Ok(vec![v]))))
+            }
             Body::Algo(e, m) => crate::algo::invoke(e, *m, &mut { read }, args),
         }
     }
@@ -307,14 +328,39 @@ impl RoutineRef {
         &self.0
     }
 
-    /// The actions a call can perform, asked before the statement runs
-    /// (TS-23): each with whether it concerns every graph (`true`) or the
-    /// working graph.
+    /// The execute action a call asks on the routine's name (TS-23; rmp
+    /// #429), by Neo4j's rule (Operations Manual, "DBMS EXECUTE
+    /// privileges", read 2026-12-22): every procedure and every function
+    /// but the built-in functions, "which are always executable".
+    pub(crate) fn execute(&self) -> Option<Action> {
+        match self.0.body {
+            Body::Read(_) | Body::Write(_) | Body::Algo(..) => Some(Action::ExecuteProcedure),
+            Body::Function(_) | Body::Gds(_) => Some(Action::ExecuteFunction),
+            Body::Builtin(b) => builtin::execute(b),
+        }
+    }
+
+    /// The actions on data a call can perform, asked before the statement
+    /// runs (TS-23): each with whether it concerns every graph (`true`) or
+    /// the working graph. An application's routine declares none: the
+    /// statements it runs are asked about when they run.
     pub(crate) fn requests(&self) -> Vec<(Action, bool)> {
         match self.0.body {
             Body::Builtin(b) => builtin::requests(b),
             Body::Algo(e, m) => crate::algo::requests(e, m),
-            _ => Vec::new(),
+            Body::Gds(g) => g.requests(),
+            Body::Read(_) | Body::Write(_) | Body::Function(_) => Vec::new(),
+        }
+    }
+
+    /// Whether a value the routine returns can hold a node, an edge or a
+    /// path, whose contents an expression could then read (TS-23, Elements
+    /// that no scan gives). The functions of [`Body::Gds`] return numbers.
+    pub(crate) fn yields_elements(&self) -> bool {
+        match self.0.body {
+            Body::Read(_) | Body::Write(_) | Body::Function(_) | Body::Algo(..) => true,
+            Body::Gds(_) => false,
+            Body::Builtin(b) => builtin::yields_elements(b),
         }
     }
 }
@@ -401,15 +447,22 @@ impl Registry {
 /// What the API layer provides to statements: authorisation of nested
 /// statements and the transaction list of `show_transactions`.
 pub(crate) trait Host: Send + Sync {
-    /// Asks every request for `principal`, blocking the statement's thread.
+    /// Asks every request for `principal`, blocking the statement's thread
+    /// until the authoriser answers or `status` is stopped.
     ///
     /// # Errors
     ///
-    /// 42NFF for a refused request.
-    fn authorise(&self, principal: &str, requests: &[Request]) -> Result<(), Error>;
+    /// 42NFF for a refused request; 25N14 for a stop.
+    fn authorise(
+        &self,
+        principal: &str,
+        requests: &[Request],
+        status: Option<&Arc<Status>>,
+    ) -> Result<(), Error>;
 
-    /// The `show_transactions` rows `principal` may see (FR-OBS-003).
-    fn transactions(&self, principal: &str) -> Vec<Vec<Value>>;
+    /// The `show_transactions` rows `principal` may see (FR-OBS-003); a
+    /// stop of `status` ends the wait for the authoriser.
+    fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>>;
 }
 
 /// The registry and host of a session, as statements see them.
@@ -461,3 +514,6 @@ impl fmt::Debug for Procs {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests;

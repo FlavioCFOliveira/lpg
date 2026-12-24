@@ -12,14 +12,16 @@
 //!
 //! * **Three-valued logic.** A boolean is `Value::Bool` or `Value::Null`
 //!   (UNKNOWN). `AND`, `OR`, `NOT` and `IS [NOT] TRUE | FALSE | UNKNOWN`
-//!   follow the truth tables of ISO/IEC 39075 (and SQL); filters keep only
-//!   TRUE ([`is_true`]).
+//!   follow the truth tables of ISO/IEC 39075 (and SQL); filters and `CASE`
+//!   branches take only TRUE, and refuse a value that is not a truth value
+//!   ([`condition`]).
 //! * **Comparison** (IV002, IV010; user decision 2026-10-07): values of
 //!   different type groups ([`crate::types::Group`]) are not comparable,
 //!   so `=` is FALSE and `<`, `<=`, `>`, `>=` are NULL; integers and floats
 //!   are one group and compare exactly. Within a group the order is
-//!   [`crate::types::total_cmp`]. NaN equals nothing and orders with
-//!   nothing (Neo4j: `NaN = NaN` is false).
+//!   [`crate::types::total_cmp`], except that nodes, edges and paths have
+//!   none, nor have two durations or two points unless they are equal (TS-21, "Order comparison within a group"; rmp #474). NaN
+//!   equals nothing and orders with nothing (Neo4j: `NaN = NaN` is false).
 //! * **Arithmetic** (IA010 "Erro sempre", IA011, ID063–ID067): exact
 //!   `INT64`; an overflow, `INT64` minimum ÷ −1 and an infinite or NaN
 //!   `FLOAT64` result raise 22003; a zero divisor raises 22012; integer
@@ -42,10 +44,13 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
-use crate::types::{DayToSecond, Group, Value, total_cmp};
+use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
+
+/// The bytes of a value in a list.
+const SLOT: u64 = size_of::<Value>() as u64;
 
 /// A comparison operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +196,11 @@ pub(crate) enum Expr {
     /// A searched `CASE`: the result of the first condition that is TRUE,
     /// else the `ELSE` result.
     Case(Vec<(Expr, Expr)>, Box<Expr>),
+    /// `NULLIF(a, b)`: NULL if `a = b` is TRUE, else `a`, evaluated once.
+    NullIf(Box<Expr>, Box<Expr>),
+    /// A simple `CASE`: the operand, evaluated once; per `WHEN` its tests of
+    /// the operand and its result; the `ELSE` result.
+    Switch(Box<Expr>, Vec<(Vec<When>, Expr)>, Box<Expr>),
     /// `COALESCE`.
     Coalesce(Vec<Expr>),
     /// A record constructor, only as the argument of a temporal function
@@ -203,6 +213,27 @@ pub(crate) enum Expr {
     ValueQuery(usize, Slot),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
+}
+
+/// A `WHEN` operand of a simple `CASE`: a test of the case operand.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum When {
+    /// A comparison with a value, the case operand on the left.
+    Cmp(CmpOp, Expr),
+    /// `IS [NOT] NULL`.
+    IsNull(bool),
+    /// `IS [NOT] [form] NORMALIZED`.
+    IsNormalized(bool, NormalForm),
+}
+
+impl When {
+    /// The test with `f` applied to the value it compares with.
+    pub(crate) fn map(self, f: impl FnOnce(Expr) -> Expr) -> When {
+        match self {
+            When::Cmp(op, x) => When::Cmp(op, f(x)),
+            w @ (When::IsNull(_) | When::IsNormalized(..)) => w,
+        }
+    }
 }
 
 /// What an expression reads beyond its row.
@@ -252,6 +283,57 @@ pub(crate) trait Env {
         let _ = edge;
         Err(internal("an edge read without a graph"))
     }
+    /// Charges `bytes` that the evaluation is about to allocate for a
+    /// value it builds (rmp #415): every operator and function whose result
+    /// has no fixed size asks before it builds it.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the statement's memory refuses them. An
+    /// environment without a statement grants them: a folded constant is
+    /// built from the text's literals.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+    /// Gives back `bytes` charged that the value built does not keep.
+    fn uncharge(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+    /// Counts `bytes` that the evaluation is about to walk without building
+    /// a value, for the statement's status check.
+    ///
+    /// # Errors
+    ///
+    /// The status check's: 25N14 once the statement is stopped.
+    fn walk(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+    /// Fails when a value of `bytes`, shared parts counted at each
+    /// occurrence, is larger than the memory of the statement: such a value
+    /// could be neither encoded nor copied (rmp #411).
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73.
+    fn check_size(&self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+}
+
+/// `v`, a list or a record just built, if it keeps to the limits of a
+/// value ([`limits`]; rmp #411).
+///
+/// # Errors
+///
+/// 22N11 past the limits; those of [`Env::check_size`].
+pub(crate) fn admit(v: Value, env: &dyn Env) -> Result<Value, Error> {
+    let bytes = limits::measure(&v, limits::MAX_BYTES)
+        .map_err(|r| super::exec::refused(&format!("a {}", type_name(&v)), r))?;
+    env.check_size(bytes)?;
+    Ok(v)
 }
 
 /// An environment without graph, parameters or subqueries: evaluation of
@@ -321,8 +403,7 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::LocalDateTime(_) => "LOCAL DATETIME",
         Value::ZonedTime(_) => "ZONED TIME",
         Value::ZonedDateTime(_) => "ZONED DATETIME",
-        Value::YearToMonth(_) => "DURATION(YEAR TO MONTH)",
-        Value::DayToSecond(_) => "DURATION(DAY TO SECOND)",
+        Value::Duration(_) => "DURATION",
         Value::String(_) => "STRING",
         Value::Bytes(_) => "BYTES",
         Value::List(_) => "LIST",
@@ -332,13 +413,15 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Whether a filter keeps a row: only TRUE.
+/// Whether a comparison's result is TRUE. A value that a statement supplies
+/// as a condition goes to [`condition`], which refuses one that is not a
+/// truth value (rmp #438).
 pub(crate) fn is_true(v: &Value) -> bool {
     matches!(v, Value::Bool(true))
 }
 
-/// The truth of a search condition's value: TRUE keeps the row, FALSE and
-/// NULL (unknown) drop it.
+/// The truth of a search condition's value: TRUE keeps the row, or takes
+/// the branch of a `CASE`; FALSE and NULL (unknown) do not.
 ///
 /// # Errors
 ///
@@ -426,68 +509,84 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// The order of two lists for `<`, `<=`, `>`, `>=`: element by element,
-/// the first pair that is not equal decides, and a proper prefix is less
-/// (Neo4j's list comparison; openCypher TCK @ `677cbaf`
-/// `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2] >= [3,
-/// null]` FALSE, `[1, 2] >= [1, null]` NULL). A deciding pair that is
-/// UNKNOWN or unordered makes the comparison so.
-fn list_order(a: &[Value], b: &[Value]) -> Option<Option<Ordering>> {
-    for (x, y) in a.iter().zip(b) {
+/// The order of `pairs`: the first pair that is not equal decides, `None`
+/// when that pair is UNKNOWN; without one, the order is `rest`.
+fn first_order<'v>(
+    pairs: impl Iterator<Item = (&'v Value, &'v Value)>,
+    rest: Ordering,
+) -> Option<Ordering> {
+    for (x, y) in pairs {
         match order(x, y)? {
-            Some(Ordering::Equal) => {}
+            Ordering::Equal => {}
             decided => return Some(decided),
         }
     }
-    Some(Some(a.len().cmp(&b.len())))
+    Some(rest)
 }
 
-/// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN.
-/// `Some(None)` when either is NaN: every such comparison is FALSE.
-fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
-    if a.is_null() || b.is_null() || a.group() != b.group() {
+/// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN
+/// (TS-21, "Order comparison within a group"; rmp #474).
+fn order(a: &Value, b: &Value) -> Option<Ordering> {
+    if a.is_null() || b.is_null() || a.group() != b.group() || is_nan(a) || is_nan(b) {
         return None;
     }
     match (a, b) {
-        (Value::Float(x), _) | (_, Value::Float(x)) if x.is_nan() => Some(None),
-        (Value::YearToMonth(_), Value::DayToSecond(_))
-        | (Value::DayToSecond(_), Value::YearToMonth(_)) => None,
-        _ => match a.group() {
-            Group::Number
-            | Group::String
-            | Group::Bytes
-            | Group::Boolean
-            | Group::Date
-            | Group::LocalTime
-            | Group::LocalDateTime
-            | Group::ZonedTime
-            | Group::ZonedDateTime
-            | Group::Duration => Some(Some(total_cmp(a, b))),
-            Group::List => match (a, b) {
-                (Value::List(x), Value::List(y)) => list_order(x, y),
-                _ => None,
-            },
-            _ => None,
-        },
+        // Two durations or two points have no order, unless they are
+        // equal: a month has no fixed length (rmp #451), a plane no order.
+        (Value::Duration(_), _) | (Value::Point(_), _) => {
+            (equals(a, b) == Some(true)).then_some(Ordering::Equal)
+        }
+        // A proper prefix is less (openCypher TCK @ `677cbaf`
+        // `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2]
+        // >= [3, null]` FALSE, `[1, 2] >= [1, null]` NULL).
+        (Value::List(x), Value::List(y)) => {
+            first_order(x.iter().zip(y.iter()), x.len().cmp(&y.len()))
+        }
+        // The number of fields, then their names, then their values.
+        (Value::Record(x), Value::Record(y)) => {
+            let (x, y) = (sorted_fields(x), sorted_fields(y));
+            let names = x.len().cmp(&y.len()).then_with(|| {
+                x.iter()
+                    .map(|f| f.0.as_bytes())
+                    .cmp(y.iter().map(|f| f.0.as_bytes()))
+            });
+            if names.is_ne() {
+                return Some(names);
+            }
+            first_order(x.iter().zip(&y).map(|(p, q)| (&p.1, &q.1)), Ordering::Equal)
+        }
+        // References have no order in a comparison (rmp #201).
+        (Value::Node(_) | Value::Edge(_) | Value::Path(_), _) => None,
+        _ => Some(total_cmp(a, b)),
     }
+}
+
+fn is_nan(v: &Value) -> bool {
+    matches!(v, Value::Float(f) if f.is_nan())
 }
 
 /// A comparison in three-valued logic.
 pub(crate) fn compare(op: CmpOp, a: &Value, b: &Value) -> Value {
-    let t = match op {
+    let test = |t: fn(Ordering) -> bool| {
+        // A NaN beside a number is FALSE; inside a list, UNKNOWN.
+        if (is_nan(a) || is_nan(b)) && a.group() == b.group() {
+            return Some(false);
+        }
+        order(a, b).map(t)
+    };
+    // UNKNOWN for equal values too, as openCypher and Neo4j have it.
+    let strict = |t| match a.group() {
+        Group::Duration | Group::Point => None,
+        _ => test(t),
+    };
+    of_truth(match op {
         CmpOp::Eq => equals(a, b),
         CmpOp::Ne => equals(a, b).map(|e| !e),
-        _ => order(a, b).map(|o| {
-            o.is_some_and(|o| match op {
-                CmpOp::Lt => o == Ordering::Less,
-                CmpOp::Le => o != Ordering::Greater,
-                CmpOp::Gt => o == Ordering::Greater,
-                CmpOp::Ge => o != Ordering::Less,
-                CmpOp::Eq | CmpOp::Ne => unreachable!("handled above"),
-            })
-        }),
-    };
-    of_truth(t)
+        CmpOp::Lt => strict(Ordering::is_lt),
+        CmpOp::Le => test(Ordering::is_le),
+        CmpOp::Gt => strict(Ordering::is_gt),
+        CmpOp::Ge => test(Ordering::is_ge),
+    })
 }
 
 /// A finite `FLOAT64` result, else 22003 (IA010: GA01 not supported).
@@ -569,24 +668,12 @@ pub(crate) fn negate(v: &Value) -> Result<Value, Error> {
             .map(Value::Int)
             .ok_or_else(|| out_of_range("the negation of the INT64 minimum")),
         Value::Float(f) => Ok(Value::Float(-f)),
-        Value::YearToMonth(m) => m
-            .checked_neg()
-            .map(Value::YearToMonth)
-            .ok_or_else(|| Error::new(codes::C22015, "interval field overflow")),
-        Value::DayToSecond(d) => negate_d2s(*d).map(Value::DayToSecond),
+        Value::Duration(d) => functions::duration(d.checked_neg()),
         other => Err(invalid_type(&format!(
             "unary minus of {}",
             type_name(other)
         ))),
     }
-}
-
-/// The negation of a day-to-second duration.
-pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
-    d.seconds
-        .checked_neg()
-        .and_then(|s| DayToSecond::new(s, -i64::from(d.nanos)))
-        .ok_or_else(|| Error::new(codes::C22015, "interval field overflow"))
 }
 
 /// `a || b` of character strings (IW017; IL009: longer than 2³² − 1 bytes
@@ -597,8 +684,8 @@ pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
 /// # Errors
 ///
 /// As above; 22G03 for operands that are not both character strings or
-/// both lists.
-pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
+/// both lists; those of `env` for the memory of the result.
+pub(crate) fn concat(a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, Error> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::List(x), Value::List(y)) => {
@@ -608,9 +695,20 @@ pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
                     "list data, right truncation: a concatenation of more than 4 294 967 295 elements",
                 ));
             }
-            Ok(Value::List(x.iter().chain(y.iter()).cloned().collect()))
+            env.charge(16 + SLOT * (x.len() + y.len()) as u64)?;
+            admit(
+                Value::List(x.iter().chain(y.iter()).cloned().collect()),
+                env,
+            )
         }
-        (Value::Path(x), Value::Path(y)) => functions::path::concat(x, y),
+        (Value::Path(x), Value::Path(y)) => {
+            // The identifiers, and the shared copy the value keeps.
+            let bytes = 16 + 8 * (x.len() + y.len()) as u64;
+            env.charge(2 * bytes)?;
+            let v = functions::path::concat(x, y)?;
+            env.uncharge(bytes);
+            Ok(v)
+        }
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -618,10 +716,15 @@ pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
                     "string data, right truncation: a concatenation longer than 4 294 967 295 bytes",
                 ));
             }
+            // The text, and the shared copy the value keeps.
+            let bytes = 16 + (x.len() + y.len()) as u64;
+            env.charge(2 * bytes)?;
             let mut s = String::with_capacity(x.len() + y.len());
             s.push_str(x);
             s.push_str(y);
-            Ok(Value::string(&s))
+            let v = Value::string(&s);
+            env.uncharge(bytes);
+            Ok(v)
         }
         _ => Err(invalid_type(&format!(
             "|| of {} and {}",
@@ -629,6 +732,83 @@ pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
             type_name(b)
         ))),
     }
+}
+
+/// The bytes a comparison of `a` and `b` walks at most; 0 for values of a
+/// fixed size.
+fn compared_bytes(a: &Value, b: &Value) -> u64 {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.len().min(y.len()) as u64,
+        (Value::Bytes(x), Value::Bytes(y)) => x.len().min(y.len()) as u64,
+        (Value::Path(x), Value::Path(y)) => 8 * x.len().min(y.len()) as u64,
+        (Value::List(x), Value::List(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|(x, y)| SLOT + compared_bytes(x, y))
+            .sum(),
+        (Value::Record(x), Value::Record(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|((_, x), (_, y))| SLOT + compared_bytes(x, y))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// [`compare`], its walk counted.
+fn compare_in(op: CmpOp, a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, Error> {
+    let bytes = compared_bytes(a, b);
+    if bytes > 0 {
+        env.walk(bytes)?;
+    }
+    Ok(compare(op, a, b))
+}
+
+/// `v IS [NOT] form NORMALIZED`.
+fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Result<Value, Error> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::String(s) => {
+            let bytes = super::unicode::normalize_bytes(s, form);
+            env.charge(bytes)?;
+            let is = super::unicode::is_normalized(s, form);
+            env.uncharge(bytes);
+            Ok(Value::Bool(is != not))
+        }
+        other => Err(invalid_type(&format!(
+            "IS NORMALIZED of {}",
+            type_name(other)
+        ))),
+    }
+}
+
+/// Evaluates a simple `CASE` ([`Expr::Switch`]), its operand once: the
+/// tests run in the order of the text until one is TRUE.
+#[inline(never)]
+fn switch(
+    operand: &Expr,
+    whens: &[(Vec<When>, Expr)],
+    otherwise: &Expr,
+    row: &[Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let v = eval(operand, row, env)?;
+    for (tests, result) in whens {
+        for t in tests {
+            let is = match t {
+                When::Cmp(op, x) => {
+                    let x = eval(x, row, env)?;
+                    compare_in(*op, &v, &x, env)?
+                }
+                When::IsNull(not) => Value::Bool(v.is_null() != *not),
+                When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
+            };
+            if is_true(&is) {
+                return eval(result, row, env);
+            }
+        }
+    }
+    eval(otherwise, row, env)
 }
 
 /// Evaluates `e` over `row`.
@@ -707,19 +887,13 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Bool(is != *not)
         }
         Expr::IsNull(x, not) => Value::Bool(eval(x, row, env)?.is_null() != *not),
-        Expr::IsNormalized(x, not, form) => match eval(x, row, env)? {
-            Value::Null => Value::Null,
-            Value::String(s) => Value::Bool(super::unicode::is_normalized(&s, *form) != *not),
-            other => {
-                return Err(invalid_type(&format!(
-                    "IS NORMALIZED of {}",
-                    type_name(&other)
-                )));
-            }
-        },
+        Expr::IsNormalized(x, not, form) => {
+            let v = eval(x, row, env)?;
+            normalized(&v, *not, *form, env)?
+        }
         Expr::Cmp(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
-            compare(*op, &l, &r)
+            compare_in(*op, &l, &r, env)?
         }
         Expr::Arith(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
@@ -727,11 +901,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Neg(x) => negate(&eval(x, row, env)?)?,
         Expr::Pos(x) => match eval(x, row, env)? {
-            v @ (Value::Null
-            | Value::Int(_)
-            | Value::Float(_)
-            | Value::YearToMonth(_)
-            | Value::DayToSecond(_)) => v,
+            v @ (Value::Null | Value::Int(_) | Value::Float(_) | Value::Duration(_)) => v,
             other => {
                 return Err(invalid_type(&format!(
                     "unary plus of {}",
@@ -741,7 +911,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         },
         Expr::Concat(a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
-            concat(&l, &r)?
+            concat(&l, &r, env)?
         }
         Expr::Call(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
@@ -750,17 +920,29 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             }
             if *f == Func::PathValue {
                 // Its edges' endpoints are read from the graph.
+                env.charge(16 + 8 * vals.len() as u64)?;
                 return functions::path::value(&vals, env);
             }
-            functions::call(*f, &vals, env.now())?
+            functions::call_in(*f, &vals, env)?
         }
         Expr::Case(whens, otherwise) => {
             for (c, r) in whens {
-                if is_true(&eval(c, row, env)?) {
+                if condition(&eval(c, row, env)?)? {
                     return eval(r, row, env);
                 }
             }
             eval(otherwise, row, env)?
+        }
+        Expr::NullIf(a, b) => {
+            let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
+            if is_true(&compare_in(CmpOp::Eq, &l, &r, env)?) {
+                Value::Null
+            } else {
+                l
+            }
+        }
+        Expr::Switch(operand, whens, otherwise) => {
+            return switch(operand, whens, otherwise, row, env);
         }
         Expr::Coalesce(xs) => {
             for x in xs {
@@ -772,11 +954,12 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Null
         }
         Expr::Record(fields) => {
+            env.charge(16 + (SLOT + 16) * fields.len() as u64)?;
             let mut out = Vec::with_capacity(fields.len());
             for (n, x) in fields {
                 out.push((n.clone(), eval(x, row, env)?));
             }
-            Value::Record(Arc::from(out))
+            admit(Value::Record(Arc::from(out)), env)?
         }
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
@@ -814,7 +997,8 @@ impl Expr {
             | Expr::Or(a, b)
             | Expr::Cmp(_, a, b)
             | Expr::Arith(_, a, b)
-            | Expr::Concat(a, b) => {
+            | Expr::Concat(a, b)
+            | Expr::NullIf(a, b) => {
                 a.walk(f);
                 b.walk(f);
             }
@@ -822,6 +1006,18 @@ impl Expr {
             Expr::Case(ws, e) => {
                 for (c, r) in ws {
                     c.walk(f);
+                    r.walk(f);
+                }
+                e.walk(f);
+            }
+            Expr::Switch(x, ws, e) => {
+                x.walk(f);
+                for (tests, r) in ws {
+                    for t in tests {
+                        if let When::Cmp(_, x) = t {
+                            x.walk(f);
+                        }
+                    }
                     r.walk(f);
                 }
                 e.walk(f);
@@ -862,7 +1058,7 @@ impl Expr {
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Labels(..) => constant = false,
-            Expr::Call(f, _) if !functions::row(*f).deterministic => constant = false,
+            Expr::Call(f, args) if !functions::deterministic(*f, args) => constant = false,
             _ => {}
         });
         constant
@@ -913,6 +1109,17 @@ impl Expr {
             Expr::Coalesce(xs) => Expr::Coalesce(xs.into_iter().map(Expr::fold).collect()),
             Expr::Case(ws, e) => Expr::Case(
                 ws.into_iter().map(|(c, r)| (c.fold(), r.fold())).collect(),
+                b(e),
+            ),
+            Expr::NullIf(x, y) => Expr::NullIf(b(x), b(y)),
+            Expr::Switch(x, ws, e) => Expr::Switch(
+                b(x),
+                ws.into_iter()
+                    .map(|(tests, r)| {
+                        let tests = tests.into_iter().map(|t| t.map(Expr::fold)).collect();
+                        (tests, r.fold())
+                    })
+                    .collect(),
                 b(e),
             ),
             Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, x.fold())).collect()),

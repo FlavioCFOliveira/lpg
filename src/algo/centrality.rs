@@ -14,7 +14,11 @@
 //! * **035** (`betweenness/BetweennessCentrality.java`,
 //!   `UnweightedForwardTraverser.java`, `WeightedForwardTraverser.java`):
 //!   Brandes's accumulation from every source (or a sample), over
-//!   outgoing edges; a parallel edge is one more shortest path; each
+//!   outgoing edges; a parallel edge is one more shortest path; a weight
+//!   that is missing, negative or 0 fails with 22N11: at 0 the shortest
+//!   paths between two nodes cannot be counted as nodes are settled, and
+//!   GDS's figures depend on its queue's order (rmp #483); an edge of
+//!   weight `Infinity` leads nowhere, as in the path entries; each
 //!   dependency is halved in the `UNDIRECTED` orientation, as GDS halves
 //!   it on an undirected graph.
 //! * **038, 039** (`closeness/ClosenessCentrality.java`,
@@ -93,9 +97,10 @@ use petgraph::visit::{EdgeRef, IntoEdgesDirected};
 use rand::{Rng, RngExt};
 
 use super::config::{Def, Key, Ty};
-use super::kernels::MinScored;
+use super::kernels::{MinScored, SearchHeap};
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::{Sched, rng};
+use super::sched::{Gate, Pace, Sched, rng};
+use super::structure::sort_paced;
 use super::{Arg, ArgDefault, Entry, OutRows, Output, Run, SCORE, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -292,22 +297,28 @@ fn run_betweenness(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// The sources of a betweenness run (module documentation).
+///
+/// # Errors
+///
+/// The status check's error.
 fn sources<I: Ix>(
     p: &DiskProjection<I>,
     sched: &Sched,
     size: Option<usize>,
     seed: u64,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, Error> {
     let n = p.node_count();
     let Some(size) = size.filter(|s| *s < n) else {
-        return (0..n).collect();
+        return Ok((0..n).collect());
     };
+    let mut pace = Pace::new(sched);
     let max = (0..n).map(|v| p.out_degree(v)).max().unwrap_or(0);
     let mut picked = vec![false; n];
     if max > 0 {
         for b in 0..n.div_ceil(super::sched::block_size(n)) {
             let mut g = rng(seed, b);
             for v in sched.range(b) {
+                pace.step(1)?;
                 let factor = g.random_range(1..=max);
                 picked[v] = factor <= p.out_degree(v);
             }
@@ -322,12 +333,12 @@ fn sources<I: Ix>(
         out.extend(more);
         out.sort_unstable();
     }
-    out
+    Ok(out)
 }
 
 /// The state of Brandes's accumulation from one source; `touched` lists
 /// the nodes the last source reached, whose state is reset first.
-struct Brandes {
+pub(super) struct Brandes {
     sigma: Vec<f64>,
     delta: Vec<f64>,
     dist: Vec<f64>,
@@ -336,10 +347,12 @@ struct Brandes {
     pos: Vec<usize>,
     stack: Vec<usize>,
     touched: Vec<usize>,
+    /// The heap of a weighted search, empty between two searches.
+    heap: SearchHeap,
 }
 
 impl Brandes {
-    fn new(n: usize) -> Brandes {
+    pub(super) fn new(n: usize, weighted: bool) -> Brandes {
         Brandes {
             sigma: vec![0.0; n],
             delta: vec![0.0; n],
@@ -347,7 +360,8 @@ impl Brandes {
             settled: vec![false; n],
             pos: vec![0; n],
             stack: Vec::with_capacity(n),
-            touched: Vec::new(),
+            touched: Vec::with_capacity(n),
+            heap: SearchHeap::new(if weighted { n } else { 0 }),
         }
     }
 
@@ -359,16 +373,18 @@ impl Brandes {
     }
 
     /// Adds the dependencies of source `s` to `acc`, divided by
-    /// `divisor` (module documentation).
-    fn add<I: Ix>(
+    /// `divisor` (module documentation). At `false` `pace` stopped and
+    /// `acc` holds a part of them.
+    pub(super) fn add<I: Ix, G: Gate>(
         &mut self,
         p: &DiskProjection<I>,
         s: usize,
         weighted: bool,
         divisor: f64,
         acc: &mut [f64],
-    ) {
-        for v in std::mem::take(&mut self.touched) {
+        pace: &mut Pace<G>,
+    ) -> bool {
+        for v in self.touched.drain(..) {
             self.sigma[v] = 0.0;
             self.delta[v] = 0.0;
             self.dist[v] = f64::INFINITY;
@@ -379,9 +395,11 @@ impl Brandes {
         self.sigma[s] = 1.0;
         self.dist[s] = 0.0;
         if weighted {
-            let mut heap = BinaryHeap::new();
-            heap.push(MinScored(0.0, s));
-            while let Some(MinScored(d, u)) = heap.pop() {
+            self.heap.push(MinScored(0.0, s), |_| true);
+            while let Some(MinScored(d, u)) = self.heap.pop() {
+                if !pace.go(1) {
+                    return false;
+                }
                 if self.settled[u] || d > self.dist[u] {
                     continue;
                 }
@@ -389,6 +407,9 @@ impl Brandes {
                 self.pos[u] = self.stack.len();
                 self.stack.push(u);
                 for (w, slot) in p.out(u) {
+                    if !pace.go(1) {
+                        return false;
+                    }
                     let w = w.index();
                     if self.settled[w] {
                         continue;
@@ -398,7 +419,9 @@ impl Brandes {
                         self.touch(w);
                         self.dist[w] = next;
                         self.sigma[w] = self.sigma[u];
-                        heap.push(MinScored(next, w));
+                        let (settled, dist) = (&self.settled, &self.dist);
+                        self.heap
+                            .push(MinScored(next, w), |e| !settled[e.1] && e.0 == dist[e.1]);
                     } else if next == self.dist[w] {
                         self.sigma[w] += self.sigma[u];
                     }
@@ -411,7 +434,13 @@ impl Brandes {
                 let u = self.stack[head];
                 head += 1;
                 let du = self.dist[u];
+                if !pace.go(1) {
+                    return false;
+                }
                 for (w, _) in p.out(u) {
+                    if !pace.go(1) {
+                        return false;
+                    }
                     let w = w.index();
                     if self.dist[w].is_infinite() {
                         self.touch(w);
@@ -439,6 +468,9 @@ impl Brandes {
             // unchanged: the deltas are bit-identical.
             if weighted {
                 for e in p.edges_directed(I::new(w), petgraph::Direction::Incoming) {
+                    if !pace.go(1) {
+                        return false;
+                    }
                     let v = e.source().index();
                     if self.settled[v]
                         && self.pos[v] < i
@@ -449,6 +481,9 @@ impl Brandes {
                 }
             } else {
                 for (v, _) in p.inc(w) {
+                    if !pace.go(1) {
+                        return false;
+                    }
                     let v = v.index();
                     if self.dist[v] + 1.0 == self.dist[w] {
                         self.delta[v] += self.sigma[v] * coeff;
@@ -463,17 +498,31 @@ impl Brandes {
             "source",
             "{s} order={:?} sigma={:?} delta={:?}", self.stack, self.sigma, self.delta
         );
+        true
     }
 }
 
 fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.str("relationshipWeightProperty").is_some();
+    if weighted && p.edge_values(0).any(|w| w.is_nan() || w <= 0.0) {
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: the relationship weights of a betweenness run \
+             must be numbers greater than 0",
+        ));
+    }
     let size = match r.cfg.get("samplingSize") {
         Value::Int(i) => Some(usize::try_from(*i).unwrap_or(usize::MAX)),
         _ => None,
     };
-    let src = sources(p, r.sched, size, r.cfg.int("samplingSeed").cast_unsigned());
+    // The sources: with sampling, also a flag per node and the growth and
+    // sort of a list of at most `size`.
+    r.mem.grow(match size.filter(|s| *s < n) {
+        Some(size) => n + 4 * size * size_of::<usize>(),
+        None => n * size_of::<usize>(),
+    })?;
+    let src = sources(p, r.sched, size, r.cfg.int("samplingSeed").cast_unsigned())?;
     trace!("sources", "{src:?}");
     let divisor = if p.orientation == super::projection::Orientation::Undirected {
         2.0
@@ -481,15 +530,19 @@ fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         1.0
     };
     // Per worker: a partial array and Brandes's state (`sigma`, `delta`,
-    // `dist`, `settled`, `pos`, `stack`); no predecessor lists.
+    // `dist`, `settled`, `pos`, `stack`, `touched`), and the heap of a
+    // weighted search, whose size does not depend on the edges
+    // ([`SearchHeap`], rmp #416); no predecessor lists.
+    let heap = if weighted { SearchHeap::bytes(n) } else { 0 };
     r.sched.reduce_workers(
         r.mem,
-        src.len() * size_of::<usize>(),
-        n * (4 * size_of::<f64>() + 2 * size_of::<usize>() + 1),
+        0,
+        n * (4 * size_of::<f64>() + 3 * size_of::<usize>() + 1) + heap,
     )?;
     let mut acc = r.mem.vec(n, 0.0f64)?;
     let src = &src;
-    r.sched.fold(
+    let sched = r.sched;
+    sched.fold(
         &mut acc,
         |_, range| {
             let lo = src.partition_point(|v| *v < range.start);
@@ -498,9 +551,12 @@ fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 return None;
             }
             let mut part = vec![0.0; n];
-            let mut b = Brandes::new(n);
+            let mut b = Brandes::new(n, weighted);
+            let mut pace = Pace::new(sched);
             for s in &src[lo..hi] {
-                b.add(p, *s, weighted, divisor, &mut part);
+                if !b.add(p, *s, weighted, divisor, &mut part, &mut pace) {
+                    break;
+                }
             }
             Some(part)
         },
@@ -517,15 +573,17 @@ fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
 }
 
 /// The number of nodes at each distance 1, 2, … from `v` over incoming
-/// edges (module documentation), with `dist` all `u32::MAX` on entry
-/// and on return.
-fn reverse_depths<I: Ix>(
+/// edges (module documentation) into `counts`, with `dist` all `u32::MAX`
+/// on entry and on return. At `false` `pace` stopped and neither holds.
+fn reverse_depths<I: Ix, G: Gate>(
     p: &DiskProjection<I>,
     v: usize,
     dist: &mut [u32],
     queue: &mut Vec<usize>,
-) -> Vec<u64> {
-    let mut counts = Vec::new();
+    counts: &mut Vec<u64>,
+    pace: &mut Pace<G>,
+) -> bool {
+    counts.clear();
     queue.clear();
     queue.push(v);
     dist[v] = 0;
@@ -534,7 +592,13 @@ fn reverse_depths<I: Ix>(
         let u = queue[head];
         head += 1;
         let d = dist[u];
+        if !pace.go(1) {
+            return false;
+        }
         for (w, _) in p.inc(u) {
+            if !pace.go(1) {
+                return false;
+            }
             let w = w.index();
             if dist[w] == u32::MAX {
                 dist[w] = d + 1;
@@ -549,7 +613,7 @@ fn reverse_depths<I: Ix>(
     for u in queue.iter() {
         dist[*u] = u32::MAX;
     }
-    counts
+    true
 }
 
 /// One value per node from the depth counts of its reverse BFS.
@@ -559,14 +623,23 @@ fn by_depths<I: Ix>(
     value: impl Fn(&[u64]) -> f64 + Sync,
 ) -> Result<Output, Error> {
     let n = p.node_count();
-    r.sched
-        .reduce_workers(r.mem, 0, n * (size_of::<u32>() + 2 * size_of::<usize>()))?;
+    // Per worker: the distances, and the queue and the counts by depth, both
+    // allocated for `n` entries.
+    r.sched.reduce_workers(
+        r.mem,
+        0,
+        n * (size_of::<u32>() + size_of::<usize>() + size_of::<u64>()),
+    )?;
     let mut values = r.mem.vec(n, 0.0f64)?;
-    r.sched.fill(&mut values, |_, range, out| {
+    let sched = r.sched;
+    sched.fill(&mut values, |_, range, out| {
         let mut dist = vec![u32::MAX; n];
-        let mut queue = Vec::new();
+        let (mut queue, mut counts) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut pace = Pace::new(sched);
         for (x, v) in out.iter_mut().zip(range) {
-            let counts = reverse_depths(p, v, &mut dist, &mut queue);
+            if !reverse_depths(p, v, &mut dist, &mut queue, &mut counts, &mut pace) {
+                return;
+            }
             *x = value(&counts);
             trace!("depths", "{v} {counts:?} {x:?}");
         }
@@ -630,6 +703,9 @@ fn katz<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     let mut next = r.mem.vec(n, 0.0f64)?;
     let mut ur = r.mem.vec(n, 0.0f64)?;
     let mut order: Vec<usize> = r.mem.vec(n, 0usize)?;
+    // The second array of the sort.
+    r.mem.grow(n * size_of::<usize>())?;
+    let mut pace = Pace::new(r.sched);
     if p.edge_count() > 0 {
         let max = (0..n).map(|v| p.out_degree(v)).max().unwrap_or(0) as f64;
         let gamma = max / (1.0 - alpha * alpha * max);
@@ -638,7 +714,13 @@ fn katz<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
             k += 1;
             r.mem.check_now()?;
             for v in 0..n {
-                next[v] = p.inc(v).map(|(u, _)| omega[u.index()]).sum();
+                let mut read = 1;
+                next[v] = p
+                    .inc(v)
+                    .inspect(|_| read += 1)
+                    .map(|(u, _)| omega[u.index()])
+                    .sum();
+                pace.step(read)?;
                 c[v] += alpha.powi(k) * next[v];
                 ur[v] = c[v] + alpha.powi(k + 1) * next[v] * gamma;
             }
@@ -646,7 +728,11 @@ fn katz<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
             for (i, o) in order.iter_mut().enumerate() {
                 *o = i;
             }
-            order.sort_by(|a, b| c[*b].total_cmp(&c[*a]).then(a.cmp(b)));
+            if !sort_paced(&mut order, &mut pace, |a, b| {
+                c[*b].total_cmp(&c[*a]).then(a.cmp(b))
+            }) {
+                r.sched.status()?;
+            }
             trace!("round", "{k} c={c:?} ur={ur:?} order={order:?}");
             if order.windows(2).all(|w| ur[w[1]] - epsilon < c[w[0]]) {
                 trace!("stop", "{k}");
@@ -849,11 +935,21 @@ struct Cascades {
 
 impl Cascades {
     /// The mean number of nodes the cascades from `set` activate, the set
-    /// included; `seen` is all false on entry and on return.
-    fn spread<I: Ix>(&self, p: &DiskProjection<I>, set: &[usize], seen: &mut [bool]) -> f64 {
+    /// included; `seen` is all false on entry and on return. When `pace`
+    /// stops, neither holds and the mean is meaningless.
+    fn spread<I: Ix, G: Gate>(
+        &self,
+        p: &DiskProjection<I>,
+        pace: &mut Pace<G>,
+        set: &[usize],
+        seen: &mut [bool],
+    ) -> f64 {
         let mut total = 0u64;
-        let mut queue = Vec::new();
+        let mut queue = Vec::with_capacity(p.node_count());
         for j in 0..self.count {
+            if !pace.go(1 + set.len()) {
+                return 0.0;
+            }
             queue.clear();
             for s in set {
                 if !seen[*s] {
@@ -867,6 +963,9 @@ impl Cascades {
                 let u = queue[head];
                 head += 1;
                 for (w, slot) in p.out(u) {
+                    if !pace.go(1) {
+                        return 0.0;
+                    }
                     let w = w.index();
                     if !seen[w] && coins.live(slot, self.prob) {
                         seen[w] = true;
@@ -893,13 +992,24 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
         key: rng(r.cfg.seed(), 0).get_seed(),
         count: r.cfg.int("monteCarloSimulations").cast_unsigned(),
     };
-    r.sched
-        .reduce_workers(r.mem, n * size_of::<usize>(), n * (1 + size_of::<usize>()))?;
+    // Shared: the heap below, of a float and two words per node, and the
+    // seed set. Per worker: the nodes seen and the queue of a cascade; the
+    // serial selection uses those of one worker.
+    r.sched.reduce_workers(
+        r.mem,
+        (3 * n + k) * size_of::<usize>(),
+        n * (1 + size_of::<usize>()),
+    )?;
     let mut single = r.mem.vec(n, 0.0f64)?;
-    r.sched.fill(&mut single, |_, range, out| {
+    let sched = r.sched;
+    sched.fill(&mut single, |_, range, out| {
         let mut seen = vec![false; n];
+        let mut pace = Pace::new(sched);
         for (x, v) in out.iter_mut().zip(range) {
-            *x = cascades.spread(p, &[v], &mut seen);
+            if !pace.go(1) {
+                return;
+            }
+            *x = cascades.spread(p, &mut pace, &[v], &mut seen);
         }
     })?;
     // CELF: a max-heap of (gain, round of the gain, node), ties to the
@@ -923,6 +1033,7 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     let mut rows = OutRows::new();
     let mut total = 0.0;
     let mut seen = vec![false; n];
+    let mut pace = Pace::new(sched);
     while set.len() < k {
         let Some(Item(gain, round, v)) = heap.pop() else {
             break;
@@ -938,9 +1049,9 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
             )?;
             continue;
         }
-        r.mem.check_now()?;
         set.push(v);
-        let with = cascades.spread(p, &set, &mut seen);
+        let with = cascades.spread(p, &mut pace, &set, &mut seen);
+        sched.status()?;
         set.pop();
         trace!("gain", "{v} {:?}", with - total);
         heap.push(Item(with - total, set.len(), v));

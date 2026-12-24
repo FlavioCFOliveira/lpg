@@ -387,11 +387,23 @@ impl Replay {
 
     /// Adds what was collected to `st`, loaded from the statistics tree,
     /// whose S must be the last marker's and below every commit collected.
+    /// Without a marker, S must be `checkpoint`, the commit timestamp of
+    /// `CONTROL`: a checkpoint saves the statistics at its redo point and
+    /// writes the same timestamp there. A data file of another moment or
+    /// of another database holds another S (rmp #476).
     ///
     /// # Errors
     ///
-    /// [`Error::Corruption`] when the tree's S contradicts the records.
-    pub(crate) fn apply(self, st: &mut Stats) -> Result<()> {
+    /// [`Error::Corruption`] when the tree's S contradicts the records or
+    /// `CONTROL`.
+    pub(crate) fn apply(self, st: &mut Stats, checkpoint: u64) -> Result<()> {
+        if self.saved.is_none() && st.saved_ts != checkpoint {
+            return Err(Error::Corruption(format!(
+                "the data file holds the state of commit {}, CONTROL that of commit {checkpoint}: \
+                 they are of different moments or databases",
+                st.saved_ts
+            )));
+        }
         if self.saved.is_some_and(|s| s != st.saved_ts)
             || self.min_ts.is_some_and(|m| m <= st.saved_ts)
         {

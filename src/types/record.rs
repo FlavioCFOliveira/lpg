@@ -36,7 +36,8 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 
-use super::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
+use super::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
+use crate::storage::btree::node;
 use crate::sync::Arc;
 
 const NULL: u8 = 0;
@@ -55,8 +56,12 @@ const LOCAL_TIME: u8 = 12;
 const LOCAL_DATE_TIME: u8 = 13;
 const ZONED_TIME: u8 = 14;
 const ZONED_DATE_TIME: u8 = 15;
-const YEAR_TO_MONTH: u8 = 16;
-const DAY_TO_SECOND: u8 = 17;
+/// A duration of months alone, as format version 2 wrote it: read, never
+/// written (rmp #451).
+const MONTHS: u8 = 16;
+/// A duration: class 1 is every component, the form written; class 0 is
+/// seconds and nanoseconds alone, as format version 2 wrote it.
+const DURATION: u8 = 17;
 const POINT: u8 = 18;
 
 /// Tags reserved for the numeric types not supported (BR-GQL-002): UINT64
@@ -76,8 +81,47 @@ pub(crate) enum TooLarge {
     Range,
 }
 
-fn put_varint(out: &mut Vec<u8>, v: u64) {
-    crate::storage::btree::node::put_varint(out, v);
+/// What the encoder writes to: the bytes ([`Vec`]), or only their number
+/// ([`Length`]).
+trait Out {
+    fn byte(&mut self, b: u8);
+    fn bytes(&mut self, b: &[u8]);
+    fn varint(&mut self, v: u64);
+}
+
+impl Out for Vec<u8> {
+    fn byte(&mut self, b: u8) {
+        self.push(b);
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.extend_from_slice(b);
+    }
+
+    fn varint(&mut self, v: u64) {
+        node::put_varint(self, v);
+    }
+}
+
+/// The number of bytes an encoding takes, none of which is kept.
+struct Length(u64);
+
+impl Out for Length {
+    fn byte(&mut self, _: u8) {
+        self.0 += 1;
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.0 += b.len() as u64;
+    }
+
+    fn varint(&mut self, v: u64) {
+        self.0 += node::varint_len(v) as u64;
+    }
+}
+
+fn put_varint(out: &mut impl Out, v: u64) {
+    out.varint(v);
 }
 
 fn zigzag(v: i64) -> u64 {
@@ -104,22 +148,38 @@ fn width(class: u8) -> usize {
     [0, 1, 2, 4, 8][usize::from(class)]
 }
 
-fn put_uint(out: &mut Vec<u8>, v: u64, class: u8) {
-    out.extend_from_slice(&v.to_le_bytes()[..width(class)]);
+fn put_uint(out: &mut impl Out, v: u64, class: u8) {
+    out.bytes(&v.to_le_bytes()[..width(class)]);
 }
 
 /// The class and bytes of a length or count, at most `u32`.
-fn put_len(out: &mut Vec<u8>, header: u8, n: usize) -> Result<(), TooLarge> {
+fn put_len(out: &mut impl Out, header: u8, n: usize) -> Result<(), TooLarge> {
     let n = u32::try_from(n).map_err(|_| TooLarge::Size)?;
     let class = width_class(u64::from(n)).min(3);
-    out.push(header << 3 | class);
+    out.byte(header << 3 | class);
     put_uint(out, u64::from(n), class);
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread writes durations as format version 2 did.
+    static FORMAT_2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the durations that this thread encodes in the forms of
+/// format version 2, for the tests of its migration.
+#[cfg(test)]
+pub(crate) fn with_format_2<T>(f: impl FnOnce() -> T) -> T {
+    FORMAT_2.set(true);
+    let r = f();
+    FORMAT_2.set(false);
+    r
+}
+
 /// Appends a value as header byte and payload.
-fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
-    let head = |out: &mut Vec<u8>, tag: u8, class: u8| out.push(tag << 3 | class);
+fn put_value<O: Out>(out: &mut O, v: &Value) -> Result<(), TooLarge> {
+    let head = |out: &mut O, tag: u8, class: u8| out.byte(tag << 3 | class);
     match v {
         Value::Null => head(out, NULL, 0),
         Value::Bool(b) => head(out, BOOL, u8::from(*b)),
@@ -143,19 +203,19 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             let narrow = *f as f32;
             if f64::from(narrow).to_bits() == f.to_bits() {
                 head(out, FLOAT, 3);
-                out.extend_from_slice(&narrow.to_le_bytes());
+                out.bytes(&narrow.to_le_bytes());
             } else {
                 head(out, FLOAT, 4);
-                out.extend_from_slice(&f.to_le_bytes());
+                out.bytes(&f.to_le_bytes());
             }
         }
         Value::String(s) => {
             put_len(out, STRING, s.len())?;
-            out.extend_from_slice(s.as_bytes());
+            out.bytes(s.as_bytes());
         }
         Value::Bytes(b) => {
             put_len(out, BYTES, b.len())?;
-            out.extend_from_slice(b);
+            out.bytes(b);
         }
         Value::List(items) => {
             put_len(out, LIST, items.len())?;
@@ -168,7 +228,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             for (name, value) in fields.iter() {
                 u32::try_from(name.len()).map_err(|_| TooLarge::Size)?;
                 put_varint(out, name.len() as u64);
-                out.extend_from_slice(name.as_bytes());
+                out.bytes(name.as_bytes());
                 put_value(out, value)?;
             }
         }
@@ -227,37 +287,45 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             // same on a host without the zone or with other rules (TS-21).
             if let Some(n) = name {
                 put_varint(out, n.len() as u64);
-                out.extend_from_slice(n.as_bytes());
+                out.bytes(n.as_bytes());
             }
             put_varint(out, zigzag(i64::from(z.zoned.offset().seconds())));
         }
-        Value::YearToMonth(m) => {
-            head(out, YEAR_TO_MONTH, 0);
-            put_varint(out, zigzag(*m));
-        }
-        Value::DayToSecond(d) => {
-            if d.nanos >= 1_000_000_000 {
-                return Err(TooLarge::Range);
+        #[cfg(test)]
+        Value::Duration(d) if FORMAT_2.get() => {
+            assert_eq!(d.days(), 0, "format version 2 has no days");
+            if d.months() != 0 {
+                assert_eq!((d.seconds(), d.nanos()), (0, 0), "months alone");
+                head(out, MONTHS, 0);
+                put_varint(out, zigzag(d.months()));
+            } else {
+                head(out, DURATION, 0);
+                put_varint(out, zigzag(d.seconds()));
+                put_varint(out, u64::from(d.nanos()));
             }
-            head(out, DAY_TO_SECOND, 0);
-            put_varint(out, zigzag(d.seconds));
-            put_varint(out, u64::from(d.nanos));
+        }
+        Value::Duration(d) => {
+            head(out, DURATION, 1);
+            for n in [d.months(), d.days(), d.seconds()] {
+                put_varint(out, zigzag(n));
+            }
+            put_varint(out, u64::from(d.nanos()));
         }
         Value::Point(p) => {
             head(out, POINT, 0);
             put_varint(out, u64::from(p.srid().code()));
             for c in p.coords() {
-                out.extend_from_slice(&c.to_le_bytes());
+                out.bytes(&c.to_le_bytes());
             }
         }
     }
     Ok(())
 }
 
-fn put_date(out: &mut Vec<u8>, d: Date) {
+fn put_date(out: &mut impl Out, d: Date) {
     put_varint(out, zigzag(i64::from(d.year())));
-    out.push(d.month() as u8);
-    out.push(d.day() as u8);
+    out.byte(d.month() as u8);
+    out.byte(d.day() as u8);
 }
 
 /// Encodes a record with `labels` and properties `props` (key token,
@@ -312,11 +380,34 @@ pub(crate) fn encode(
 
 /// The bytes `v` takes in the record encoding: its header and payload
 /// (TS-21), the measure of the byte limit (FR-LIM-002). A value the
-/// encoding cannot hold is measured by what it wrote before failing.
+/// encoding cannot hold is measured by what it writes before failing.
+///
+/// The encoder counts them without writing them: a value of shared parts may
+/// take far more bytes encoded than in memory (rmp #411).
 pub(crate) fn value_size(v: &Value) -> u64 {
-    let mut out = Vec::new();
-    let _ = put_value(&mut out, v);
-    out.len() as u64
+    let mut n = Length(0);
+    let _ = put_value(&mut n, v);
+    n.0
+}
+
+/// The memory that decoding a value takes on the heap (TS-20 Rows in
+/// flight).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Built {
+    /// The bytes of the value, besides its own slot.
+    pub(crate) bytes: u64,
+    /// The bytes of its lists, records and paths. Each is read into a
+    /// vector, which holds up to twice them, and then copied.
+    pub(crate) copied: u64,
+}
+
+impl Built {
+    /// Adds a shared slice of `n` elements of `size` bytes.
+    fn slice(&mut self, size: usize, n: usize) {
+        let bytes = size as u64 * n as u64;
+        self.bytes += 16 + bytes;
+        self.copied += bytes;
+    }
 }
 
 /// A cursor over encoded bytes; every read is checked.
@@ -344,6 +435,11 @@ impl Reader<'_> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
+            // The tenth byte holds the highest bit alone: any other bit
+            // would be lost (rmp #460).
+            if shift == 63 && b > 1 {
+                return None;
+            }
             v |= u64::from(b & 0x7F) << shift;
             if b < 0x80 {
                 return Some(v);
@@ -490,14 +586,16 @@ impl Reader<'_> {
                 };
                 Value::ZonedDateTime(Box::new(z))
             }
-            YEAR_TO_MONTH if class == 0 => Value::YearToMonth(unzigzag(self.varint()?)),
-            DAY_TO_SECOND if class == 0 => {
+            MONTHS if class == 0 => IsoDuration::stored(unzigzag(self.varint()?), 0, 0, 0)?.into(),
+            DURATION if class <= 1 => {
+                let (mut months, mut days) = (0, 0);
+                if class == 1 {
+                    months = unzigzag(self.varint()?);
+                    days = unzigzag(self.varint()?);
+                }
                 let seconds = unzigzag(self.varint()?);
                 let nanos = u32::try_from(self.varint()?).ok()?;
-                if nanos >= 1_000_000_000 {
-                    return None;
-                }
-                Value::DayToSecond(DayToSecond { seconds, nanos })
+                IsoDuration::stored(months, days, seconds, nanos)?.into()
             }
             POINT if class == 0 => {
                 let srid = Srid::from_code(u32::try_from(self.varint()?).ok()?)?;
@@ -505,7 +603,7 @@ impl Reader<'_> {
                 for _ in 0..srid.dims() {
                     c.push(f64::from_le_bytes(self.take(8)?.try_into().ok()?));
                 }
-                Value::Point(Box::new(Point::new(srid, &c)?))
+                Value::Point(Box::new(Point::stored(srid, &c)?))
             }
             _ => return None,
         })
@@ -613,17 +711,102 @@ impl Reader<'_> {
                 // `ZonedDateTime::stored` and `with_offset` cannot fail.
                 Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
             }
-            YEAR_TO_MONTH if class == 0 => {
+            MONTHS if class == 0 => {
                 self.varint()?;
             }
-            DAY_TO_SECOND if class == 0 => {
-                self.varint()?;
+            DURATION if class <= 1 => {
+                // The months and days of class 1, then the seconds.
+                for _ in 0..=2 * class {
+                    self.varint()?;
+                }
                 if u32::try_from(self.varint()?).ok()? >= 1_000_000_000 {
                     return None;
                 }
             }
             _ => {
                 self.payload(h, depth)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Skips the value whose header byte `h` was just read and returns the
+    /// items it holds ([`count_items`]).
+    fn count(&mut self, h: u8, depth: u32) -> Option<u64> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let (tag, class) = (h >> 3, h & 7);
+        if !matches!(tag, LIST | RECORD | PATH) {
+            self.skip(h, depth, false)?;
+            return Some(0);
+        }
+        let n = self.len(class)?;
+        // Each item takes a byte at least, so the sum cannot overflow.
+        let mut items = 0;
+        for _ in 0..n {
+            items += 1;
+            if tag == PATH {
+                self.varint()?;
+                continue;
+            }
+            if tag == RECORD {
+                let len = usize::try_from(self.varint()?).ok()?;
+                self.take(len)?;
+            }
+            let h = self.byte()?;
+            items += self.count(h, depth + 1)?;
+        }
+        Some(items)
+    }
+
+    /// Skips the value whose header byte `h` was just read and adds to `s`
+    /// what [`Reader::payload`] would build for it.
+    fn built(&mut self, h: u8, depth: u32, s: &mut Built) -> Option<()> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let (tag, class) = (h >> 3, h & 7);
+        match tag {
+            STRING | BYTES => {
+                let n = self.len(class)?;
+                self.take(n)?;
+                s.bytes += 16 + n as u64;
+            }
+            LIST => {
+                let n = self.len(class)?;
+                s.slice(size_of::<Value>(), n);
+                for _ in 0..n {
+                    let h = self.byte()?;
+                    self.built(h, depth + 1, s)?;
+                }
+            }
+            RECORD => {
+                let n = self.len(class)?;
+                s.slice(size_of::<(Arc<str>, Value)>(), n);
+                for _ in 0..n {
+                    let len = usize::try_from(self.varint()?).ok()?;
+                    self.take(len)?;
+                    s.bytes += 16 + len as u64;
+                    let h = self.byte()?;
+                    self.built(h, depth + 1, s)?;
+                }
+            }
+            PATH => {
+                let n = self.len(class)?;
+                s.slice(size_of::<u64>(), n);
+                for _ in 0..n {
+                    self.varint()?;
+                }
+            }
+            _ => {
+                self.skip(h, depth, false)?;
+                // As `query::exec::value_bytes` counts them.
+                s.bytes += match tag {
+                    MONTHS | DURATION | POINT => 32,
+                    ZONED_DATE_TIME => 96,
+                    _ => 0,
+                };
             }
         }
         Some(())
@@ -728,6 +911,34 @@ pub(crate) fn decode_selected<'k>(
     Some((labels, props))
 }
 
+/// The items a decoded record `b` holds: its list items, record fields and
+/// path elements, nested ones included, counted without building a value.
+/// `token` is called with each label token and property key. `None` only
+/// for bytes that [`decode`] refuses too: a caller that must know the
+/// memory of a record before it decodes it asks here (TS-26 Record
+/// memory).
+pub(crate) fn count_items(b: &[u8], mut token: impl FnMut(u64)) -> Option<u64> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
+    let mut label = 0u64;
+    for _ in 0..r.varint()? {
+        label = label.checked_add(r.varint()?)?;
+        token(label);
+    }
+    let mut items = 0;
+    let mut prev: Option<u64> = None;
+    while r.at < b.len() {
+        let (h, k) = r.prop_head(prev)?;
+        token(k);
+        items += r.count(h, 0)?;
+        prev = Some(k);
+    }
+    Some(items)
+}
+
 /// Checks a record as [`decode`] does and returns its labels and the
 /// offset of its properties, without building any property: `None`
 /// exactly when [`decode`] returns `None`. [`property`] then reads one
@@ -806,6 +1017,21 @@ pub(crate) fn decode_value(b: &[u8]) -> Option<(Value, usize)> {
     Some((v, r.at))
 }
 
+/// What [`decode_value`] builds from the start of `b`, and the bytes it
+/// takes, without building it. `None` only for bytes [`decode_value`]
+/// refuses.
+pub(crate) fn value_built(b: &[u8]) -> Option<(Built, usize)> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let mut s = Built::default();
+    let h = r.byte()?;
+    r.built(h, 0, &mut s)?;
+    Some((s, r.at))
+}
+
 /// Appends the row `row` (TS-21 Row codec): its slot count as a varint,
 /// then each slot as [`encode_value`] writes it.
 ///
@@ -821,6 +1047,32 @@ pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarg
     Ok(())
 }
 
+/// The slots a decoded row has room for before any is read: a damaged count
+/// allocates no more.
+const ROW_SLOTS: usize = 1024;
+
+/// What [`decode_row`] builds from `b`, without building it. The slots of
+/// the row count only as copied, and only past [`ROW_SLOTS`], where their
+/// vector grows: its owner charges them. `None` only for bytes
+/// [`decode_row`] refuses.
+pub(crate) fn row_built(b: &[u8]) -> Option<Built> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let n = usize::try_from(r.varint()?).ok()?;
+    let mut s = Built::default();
+    if n > ROW_SLOTS {
+        s.copied = size_of::<Value>() as u64 * n as u64;
+    }
+    for _ in 0..n {
+        let h = r.byte()?;
+        r.built(h, 0, &mut s)?;
+    }
+    Some(s)
+}
+
 /// Decodes a row [`encode_row`] wrote, which must take all of `b`. `None`
 /// for malformed bytes.
 pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
@@ -830,7 +1082,7 @@ pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
         max_depth: ROW_DEPTH,
     };
     let n = usize::try_from(r.varint()?).ok()?;
-    let mut row = Vec::with_capacity(n.min(1024));
+    let mut row = Vec::with_capacity(n.min(ROW_SLOTS));
     for _ in 0..n {
         row.push(r.value(0)?);
     }

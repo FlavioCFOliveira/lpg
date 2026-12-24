@@ -46,7 +46,8 @@
 //! * **Size.** At most [`CAPACITY`] entries, the default of Neo4j's
 //!   `server.memory.query_cache.per_db_cache_num_entries` and Memgraph's
 //!   `query_plan_cache_max_size`; the least recently used is evicted. Each
-//!   entry's memory is reserved from the cap, and the entries together
+//!   entry's memory, the parameter values it keeps included, is reserved
+//!   from the cap, and the entries together
 //!   hold at most a [`BUDGET_SHARE`]th of it: older entries are evicted to
 //!   make room, and a plan is not cached when it alone exceeds that share
 //!   or the cap refuses it. A reservation that the buffer pool cannot
@@ -61,10 +62,11 @@ use std::collections::HashMap;
 use crate::catalog::stats::StatKey;
 use crate::obs::names::plan_cache::{HITS, MISSES};
 use crate::query::binder::SessionCtx;
+use crate::query::exec::value_bytes;
 use crate::query::plan::Consult;
 use crate::storage::btree::Tree;
 use crate::storage::memory::Reservation;
-use crate::sync::{Arc, Mutex, PoisonError};
+use crate::sync::{Arc, Mutex, MutexGuard};
 use crate::tx::Transaction;
 use crate::tx::conflict::Interval;
 use crate::types::Value;
@@ -79,7 +81,8 @@ pub(crate) const DIVERGENCE: f64 = 0.75;
 /// operator workspace (Q_op, TS-08 Quotas).
 pub(crate) const BUDGET_SHARE: u64 = 16;
 
-/// Bytes charged per entry besides its text and its read intervals: with
+/// Bytes charged per entry besides its text, its read intervals and its
+/// parameter values: with
 /// [`PLAN_BYTES_PER_TEXT_BYTE`], an estimate of the compiled statement's
 /// heap that covers the measured heap of every LDBC SNB interactive
 /// statement, 4 935 to 29 744 bytes for texts of 128 to 1 246 bytes, at
@@ -213,10 +216,27 @@ impl<T> std::fmt::Debug for PlanCache<T> {
 }
 
 impl<T> PlanCache<T> {
+    /// The cache, locked. A thread that panicked under the lock may have
+    /// left the map and its counts apart, so the cache starts empty again:
+    /// its statements are compiled again.
+    fn lru(&self) -> MutexGuard<'_, Lru<T>> {
+        self.lru.lock().unwrap_or_else(|poisoned| {
+            let mut g = poisoned.into_inner();
+            g.map.clear();
+            g.len = 0;
+            g.bytes = 0;
+            // The model checkers' mutexes stay poisoned: every later use
+            // then empties the cache, which is as correct.
+            #[cfg(not(any(loom, shuttle)))]
+            self.lru.clear_poison();
+            g
+        })
+    }
+
     /// The entry of `text` in `scope`, marked used; counted as a hit or a
     /// miss only by [`PlanCache::count`].
     pub(crate) fn get(&self, text: &str, scope: Scope) -> Option<Arc<Entry<T>>> {
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         g.clock += 1;
         let now = g.clock;
         let v = g.map.get_mut(text)?;
@@ -228,7 +248,7 @@ impl<T> PlanCache<T> {
     /// An entry of `text` in any scope (its parse is the same in every
     /// scope).
     pub(crate) fn any(&self, text: &str) -> Option<Arc<Entry<T>>> {
-        let g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = self.lru();
         g.map.get(text)?.first().map(|(_, e, _)| e.clone())
     }
 
@@ -259,8 +279,17 @@ impl<T> PlanCache<T> {
             .iter()
             .map(|(_, iv)| 64 + iv.lo.len() + iv.hi.as_ref().map_or(0, Vec::len))
             .sum();
-        let bytes =
-            ENTRY_BYTES + (text.len() as u64) * (1 + PLAN_BYTES_PER_TEXT_BYTE) + reads_bytes as u64;
+        // Each entry is charged the whole of the values it keeps, which the
+        // application or another entry may share: whichever drops a value
+        // last, an entry never holds one that is not reserved, and it
+        // releases what it reserved.
+        let params_bytes: usize = params
+            .iter()
+            .map(|(_, v)| size_of::<usize>() + value_bytes(v))
+            .sum();
+        let bytes = ENTRY_BYTES
+            + (text.len() as u64) * (1 + PLAN_BYTES_PER_TEXT_BYTE)
+            + (reads_bytes + params_bytes) as u64;
         let core = tx.engine().core();
         let budget = core.accountant.cap() / BUDGET_SHARE;
         if bytes > budget {
@@ -268,7 +297,7 @@ impl<T> PlanCache<T> {
         }
         // Room first: the entries evicted release their reservations.
         {
-            let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.lru();
             g.remove(text, scope);
             while g.bytes + bytes > budget && g.len > 0 {
                 g.evict();
@@ -286,7 +315,7 @@ impl<T> PlanCache<T> {
             bytes,
             _charge: charge,
         });
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         g.clock += 1;
         let now = g.clock;
         // Another thread may have kept the same statement meanwhile.
@@ -306,7 +335,7 @@ impl<T> PlanCache<T> {
     /// `false` when the cache is empty. The buffer pool calls it when no
     /// frame can be freed for a reservation (`Pool::set_reclaim`).
     pub(crate) fn evict_one(&self) -> bool {
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         if g.len == 0 {
             return false;
         }
@@ -317,7 +346,7 @@ impl<T> PlanCache<T> {
     /// Entries held (tests).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.lru.lock().unwrap_or_else(PoisonError::into_inner).len
+        self.lru().len
     }
 }
 

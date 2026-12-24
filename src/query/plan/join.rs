@@ -120,28 +120,18 @@ impl Graph {
         }
     }
 
-    /// The cost of the start `v`.
-    fn start_cost(&self, v: usize) -> f64 {
-        if self.bound[v] { 1.0 } else { self.nodes[v] }
-    }
-
     /// The cost of a given order (no feasibility check beyond the steps'
-    /// own), for the exhaustive enumeration of the tests and for the
-    /// greedy path.
+    /// own), for the exhaustive enumeration of the tests.
+    #[cfg(test)]
     pub(crate) fn cost_of(&self, start: usize, edges: &[usize]) -> Option<f64> {
-        let mut covered = 1u64 << start;
-        let mut set = 0u64;
-        let mut cost = self.start_cost(start);
+        let mut p = Prefix::new(self, start);
         for &e in edges {
-            let (a, b, _) = self.edges[e];
-            if covered & (1 << a | 1 << b) == 0 {
+            if !p.touches(e) {
                 return None;
             }
-            covered |= 1 << a | 1 << b;
-            set |= 1 << e;
-            cost += self.card_from(start, set);
+            p.add(e);
         }
-        Some(cost)
+        Some(p.cost)
     }
 
     /// `card(S)` of a plan started at `start`: the start node counts with
@@ -162,41 +152,95 @@ impl Graph {
         c
     }
 
-    /// The steps of an edge order from `start`.
-    fn steps(&self, start: usize, edges: &[usize]) -> Vec<Step> {
-        let mut covered = 1u64 << start;
-        edges
-            .iter()
-            .map(|&e| {
-                let (a, b, _) = self.edges[e];
-                let from = if covered & (1 << a) != 0 { a } else { b };
-                let other = if from == a { b } else { a };
-                let into = covered & (1 << other) != 0;
-                covered |= 1 << a | 1 << b;
-                Step {
-                    edge: e,
-                    from,
-                    into,
-                }
-            })
-            .collect()
+    /// The estimate of node `v`: 1 when the input binds it.
+    fn node(&self, v: usize) -> f64 {
+        if self.bound[v] { 1.0 } else { self.nodes[v] }
+    }
+
+    /// The plan that expands `edges` in this order from `start`.
+    fn plan(&self, start: usize, edges: &[usize]) -> Order {
+        let mut p = Prefix::new(self, start);
+        let steps = edges.iter().map(|&e| p.add(e)).collect();
+        Order {
+            start,
+            steps,
+            cost: p.cost,
+        }
     }
 }
 
-/// The cheapest order of a connected component (module documentation).
-pub(crate) fn order(g: &Graph) -> Order {
+/// A plan being extended: the nodes it covers, the cardinality of its
+/// last prefix and its cost. Its size is not limited, and an extension
+/// changes the cardinality by the factors of the added edge and of the
+/// node it covers, so that it costs no pass over the prefix (rmp #384:
+/// 64-bit masks gave a wrong plan from 64 nodes on). PostgreSQL's
+/// `Relids` likewise grow with the query (R-PG `src/backend/nodes/bitmapset.c`),
+/// where Kuzu refuses more than `MAX_NUM_QUERY_VARIABLES = 64`
+/// (`src/include/binder/query/query_graph.h:11`).
+struct Prefix<'g> {
+    g: &'g Graph,
+    covered: Vec<bool>,
+    card: f64,
+    cost: f64,
+}
+
+impl<'g> Prefix<'g> {
+    /// The plan of the start `v` alone.
+    fn new(g: &'g Graph, v: usize) -> Prefix<'g> {
+        let mut covered = vec![false; g.nodes.len()];
+        covered[v] = true;
+        Prefix {
+            g,
+            covered,
+            card: g.node(v),
+            cost: g.node(v),
+        }
+    }
+
+    /// Whether edge `e` touches a covered node.
+    fn touches(&self, e: usize) -> bool {
+        let (a, b, _) = self.g.edges[e];
+        self.covered[a] || self.covered[b]
+    }
+
+    /// The factor by which adding edge `e` multiplies the cardinality.
+    fn factor(&self, e: usize) -> f64 {
+        let (a, b, p) = self.g.edges[e];
+        let new = |v: usize| if self.covered[v] { 1.0 } else { self.g.node(v) };
+        p * new(a) * if a == b { 1.0 } else { new(b) }
+    }
+
+    /// Adds edge `e` and returns its step.
+    fn add(&mut self, e: usize) -> Step {
+        self.card *= self.factor(e);
+        self.cost += self.card;
+        let (a, b, _) = self.g.edges[e];
+        let from = if self.covered[a] { a } else { b };
+        let other = if from == a { b } else { a };
+        let into = self.covered[other];
+        self.covered[a] = true;
+        self.covered[b] = true;
+        Step {
+            edge: e,
+            from,
+            into,
+        }
+    }
+}
+
+/// The cheapest order of a connected component (module documentation);
+/// `None` when `g` is not connected, which has none.
+pub(crate) fn order(g: &Graph) -> Option<Order> {
     let k = g.edges.len();
+    if g.nodes.len() > k + 1 {
+        return None;
+    }
     if k == 0 {
         let start = g
             .starts()
             .into_iter()
-            .min_by(|&a, &b| g.start_cost(a).total_cmp(&g.start_cost(b)))
-            .unwrap_or(0);
-        return Order {
-            start,
-            steps: Vec::new(),
-            cost: g.start_cost(start),
-        };
+            .min_by(|&a, &b| g.node(a).total_cmp(&g.node(b)))?;
+        return Some(g.plan(start, &[]));
     }
     if k > MAX_EXACT {
         GREEDY_PLANS.fetch_add(1, Ordering::Relaxed);
@@ -205,15 +249,17 @@ pub(crate) fn order(g: &Graph) -> Order {
     exact(g)
 }
 
-/// Exact dynamic programming over (start, connected edge subset).
-fn exact(g: &Graph) -> Order {
+/// Exact dynamic programming over (start, connected edge subset). At most
+/// [`MAX_EXACT`] connected edges have at most [`MAX_EXACT`] + 1 nodes, so
+/// `u64` masks hold both sets.
+fn exact(g: &Graph) -> Option<Order> {
     let k = g.edges.len();
     let mut best_order: Option<Order> = None;
     for start in g.starts() {
         // best[set] = (cost, last edge, previous set) for plans from start.
         let mut best: HashMap<u64, (f64, usize, u64)> = HashMap::new();
         let full = (1u64 << k) - 1;
-        let start_cost = g.start_cost(start);
+        let start_cost = g.node(start);
         // Subsets in order of size, so every predecessor is done first.
         let mut sets: Vec<u64> = (1..=full).collect();
         sets.sort_by_key(|s| s.count_ones());
@@ -256,52 +302,36 @@ fn exact(g: &Graph) -> Order {
             }
             edges.reverse();
             if best_order.as_ref().is_none_or(|o| cost < o.cost) {
-                best_order = Some(Order {
-                    start,
-                    steps: g.steps(start, &edges),
-                    cost,
-                });
+                best_order = Some(g.plan(start, &edges));
             }
         }
     }
-    best_order.expect("a connected component has a plan")
+    best_order
 }
 
 /// Greedy extension (Kuzu's approximate levels).
-fn greedy(g: &Graph) -> Order {
-    let k = g.edges.len();
+fn greedy(g: &Graph) -> Option<Order> {
     let mut best: Option<Order> = None;
     for start in g.starts() {
-        let mut covered = 1u64 << start;
-        let mut set = 0u64;
-        let mut edges = Vec::new();
-        while edges.len() < k {
-            let next = (0..k)
-                .filter(|&e| set & (1 << e) == 0)
-                .filter(|&e| {
-                    let (a, b, _) = g.edges[e];
-                    covered & (1 << a | 1 << b) != 0
-                })
-                .min_by(|&x, &y| {
-                    g.card_from(start, set | 1 << x)
-                        .total_cmp(&g.card_from(start, set | 1 << y))
-                });
-            let Some(e) = next else { break };
-            let (a, b, _) = g.edges[e];
-            covered |= 1 << a | 1 << b;
-            set |= 1 << e;
-            edges.push(e);
-        }
-        if let Some(cost) = g.cost_of(start, &edges)
-            && edges.len() == k
-            && best.as_ref().is_none_or(|o| cost < o.cost)
+        let mut p = Prefix::new(g, start);
+        let mut left: Vec<usize> = (0..g.edges.len()).collect();
+        let mut steps = Vec::with_capacity(left.len());
+        while let Some((at, _)) = left
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| p.touches(**e))
+            .map(|(at, e)| (at, p.card * p.factor(*e)))
+            .min_by(|(_, x), (_, y)| x.total_cmp(y))
         {
+            steps.push(p.add(left.remove(at)));
+        }
+        if left.is_empty() && best.as_ref().is_none_or(|o| p.cost < o.cost) {
             best = Some(Order {
                 start,
-                steps: g.steps(start, &edges),
-                cost,
+                steps,
+                cost: p.cost,
             });
         }
     }
-    best.expect("a connected component has a plan")
+    best
 }

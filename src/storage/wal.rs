@@ -33,8 +33,22 @@
 //! (`src/backend/access/transam/xloginsert.c:474-477`).
 //!
 //! **Segments.** Files `wal-<g>-<lsn>` of [`SEGMENT_SIZE`] bytes, each
-//! holding [`SEGMENT_FRAMES`] frames; the bytes after the last frame are not
-//! part of the stream. A segment exists before any group writes into it or
+//! holding [`SEGMENT_FRAMES`] frames, then the [`TRAILER`] bytes that name
+//! the database, which are not part of the stream:
+//!
+//! | Offset | Size | Field |
+//! |---|---|---|
+//! | [`SEGMENT_SPAN`] | 4 | CRC-32C of the 24 bytes after it |
+//! | + 4 | 8 | magic `LPGWALS\0` |
+//! | + 12 | 16 | database UUID, as in `CONTROL` |
+//! | + 28 | 228 | zero |
+//!
+//! The trailer is written once, when the segment is created, and stays when
+//! the segment is recycled. Without it, recovery would replay the log of
+//! another database whose positions and salts, which are small counters,
+//! fit (rmp #489). PostgreSQL writes the system identifier into the header
+//! of each segment and checks it as it reads (R-PG @ `9d8a5ab`
+//! `src/backend/access/transam/xlogreader.c:1384-1391`). A segment exists before any group writes into it or
 //! ends in it, and it is made durable (`sync_data`, then `sync_dir`) before
 //! it is used (TS-09 creation order).
 //!
@@ -90,7 +104,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::error::{Error, Health, Result};
+use super::error::{Error, Health, Result, is_no_space};
 use super::page::PAGE_SIZE;
 use super::{Storage, StorageFile};
 use crate::obs::MetricsSink;
@@ -118,6 +132,50 @@ pub(crate) const SEGMENT_SIZE: u64 = 16 << 20;
 pub(crate) const SEGMENT_FRAMES: u64 = SEGMENT_SIZE / FRAME_BYTES;
 /// LSNs one segment holds.
 pub(crate) const SEGMENT_SPAN: u64 = SEGMENT_FRAMES * FRAME_BYTES;
+/// Bytes of the fields of a segment's trailer, at offset [`SEGMENT_SPAN`].
+pub(crate) const TRAILER: usize = 28;
+const _: () = assert!(SEGMENT_SPAN + TRAILER as u64 <= SEGMENT_SIZE);
+
+const TRAILER_MAGIC: [u8; 8] = *b"LPGWALS\0";
+
+/// The trailer of a segment of the database `uuid`.
+pub(crate) fn encode_trailer(uuid: &[u8; 16]) -> [u8; TRAILER] {
+    let mut t = [0u8; TRAILER];
+    t[4..12].copy_from_slice(&TRAILER_MAGIC);
+    t[12..28].copy_from_slice(uuid);
+    let crc = crc32c::crc32c(&t[4..]);
+    t[0..4].copy_from_slice(&crc.to_le_bytes());
+    t
+}
+
+/// The database UUID a segment's trailer holds, or `None` if it is damaged.
+fn decode_trailer(t: &[u8; TRAILER]) -> Option<[u8; 16]> {
+    let crc = u32::from_le_bytes(t[0..4].try_into().expect("4-byte field"));
+    (crc == crc32c::crc32c(&t[4..]) && t[4..12] == TRAILER_MAGIC)
+        .then(|| t[12..28].try_into().expect("16-byte field"))
+}
+
+/// Checks that the segment `file`, named `name`, belongs to the database
+/// `uuid`.
+///
+/// # Errors
+///
+/// [`Error::Corruption`] for a segment of another database or with a
+/// damaged trailer; [`Error::Io`].
+pub(crate) fn check_database(file: &dyn StorageFile, name: &str, uuid: &[u8; 16]) -> Result<()> {
+    let mut t = [0u8; TRAILER];
+    // A short read leaves zeros, which fail the checksum.
+    file.read_at(&mut t, SEGMENT_SPAN)?;
+    match decode_trailer(&t) {
+        Some(u) if u == *uuid => Ok(()),
+        Some(_) => Err(Error::Corruption(format!(
+            "WAL segment {name} belongs to another database than CONTROL"
+        ))),
+        None => Err(Error::Corruption(format!(
+            "the trailer of WAL segment {name} fails its checksum"
+        ))),
+    }
+}
 
 /// Frame kind of a frame that is not the last of its group.
 pub(crate) const KIND_RECORDS: u8 = 1;
@@ -140,11 +198,18 @@ pub(crate) fn group_buffer_frames(cap: u64) -> usize {
 /// Bytes of the zero buffer a new segment is written from.
 const ZERO_CHUNK: usize = 1 << 20;
 
-/// The zeros a new segment is written from ([`Wal::create_segment`]). A
+/// A zero buffer that starts at a page boundary.
+#[repr(C, align(4096))]
+pub(crate) struct ZeroChunk(pub(crate) [u8; ZERO_CHUNK]);
+
+/// The zeros a new segment is written from ([`Wal::create_segment`]), and
+/// those a spill run is padded with (`spill::pad`). A
 /// zero-initialised static takes no heap and no charge: until then a 1 MiB
 /// `Vec` was allocated for each segment creation, outside the memory cap
 /// (design D13; rmp #88).
-static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
+// PERF: page-aligned, so that the cost of the kernel's copy does not depend
+// on where the linker places the static (rmp #320).
+pub(crate) static ZEROS: ZeroChunk = ZeroChunk([0; ZERO_CHUNK]);
 
 /// Name of a segment being created, before it is renamed to its segment
 /// name ([`Wal::create_segment`]). Not a segment name.
@@ -693,6 +758,8 @@ struct Flow {
     failed: Option<(io::ErrorKind, String)>,
     /// Set by [`Wal::stop`].
     stop: bool,
+    /// Set when the writer ends: a group not durable by then never is.
+    ended: bool,
     /// Incremented by every undone commit (TS-16 step 6).
     undo_epoch: u64,
 }
@@ -793,6 +860,11 @@ impl Progress {
                 break;
             }
             if f.stop {
+                // Under the latch that found no group left: a commit that
+                // joins after this point waits for no one.
+                f.ended = true;
+                drop(f);
+                self.durable_cv.notify_all();
                 return Work::Stop;
             }
             f = self
@@ -905,7 +977,10 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// The writer's failure, as [`Error::Io`] (the unusable latch is set);
+    /// [`Error::WriterStopped`] once the writer has ended without group
+    /// `seq` (the database is closing), so no call waits for a writer that
+    /// no longer runs (rmp #413).
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         let mut f = self.flow();
         if f.joined < seq {
@@ -918,6 +993,9 @@ impl Progress {
             }
             if let Some((kind, msg)) = &f.failed {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if f.ended {
+                return Err(Error::WriterStopped);
             }
             f = self
                 .durable_cv
@@ -955,6 +1033,9 @@ impl Progress {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
             }
             health.check()?;
+            if f.ended {
+                return Err(Error::WriterStopped);
+            }
             // The writer flushes whatever has joined; a commit still in its
             // apply step joins or is undone, and both wake this wait.
             f = self
@@ -1008,6 +1089,8 @@ pub(crate) struct Wal {
     location: PathBuf,
     storage: Arc<dyn Storage>,
     generation: u64,
+    /// Database UUID, for the trailer of each new segment.
+    uuid: [u8; 16],
     /// Salt of this open (TS-09); set before the writer starts.
     salt: AtomicU64,
     segments: Mutex<SegmentMap>,
@@ -1138,6 +1221,7 @@ impl Wal {
         location: &Path,
         storage: Arc<dyn Storage>,
         generation: u64,
+        uuid: [u8; 16],
         segments: BTreeMap<u64, Box<dyn StorageFile>>,
         durable_lsn: Arc<AtomicU64>,
         counters: Counters,
@@ -1152,6 +1236,7 @@ impl Wal {
             location: location.to_path_buf(),
             storage,
             generation,
+            uuid,
             salt: AtomicU64::new(0),
             segments: Mutex::new(segments),
             create: Mutex::new(()),
@@ -1225,9 +1310,26 @@ impl Wal {
         self.salt.store(salt, Ordering::Release);
     }
 
-    /// The salt of this open.
+    /// The salt of this open; 0 until [`Wal::set_salt`].
     pub(crate) fn salt(&self) -> u64 {
         self.salt.load(Ordering::Acquire)
+    }
+
+    /// The salt to seal frames with. A group sealed before the open has its
+    /// salt would carry 0, below the salt of every group before it: the next
+    /// open would not take it as part of the log, although pages it covers
+    /// may be in the data file (TS-09 Salt; rmp #378).
+    ///
+    /// # Errors
+    ///
+    /// If no salt is set. The caller sets the unusable latch.
+    fn sealing_salt(&self) -> io::Result<u64> {
+        match self.salt() {
+            0 => Err(io::Error::other(
+                "a WAL frame would be sealed before this open has a salt",
+            )),
+            salt => Ok(salt),
+        }
     }
 
     /// The durable LSN.
@@ -1255,22 +1357,6 @@ impl Wal {
         self.sink.gauge(SIZE, n * SEGMENT_SIZE);
     }
 
-    /// Creates segment `lsn` (TS-09): the zeros are written to
-    /// [`TEMP_SEGMENT`] and synced, which is then renamed to the segment's
-    /// name and made durable with `sync_dir`. A crash at any point leaves
-    /// either no file with the segment's name or a complete, synced one, so
-    /// open never finds a partial segment under a segment name; open
-    /// removes a leftover [`TEMP_SEGMENT`]. PostgreSQL creates a segment the
-    /// same way: it fills and fsyncs `xlogtemp.<pid>`, installs it with
-    /// `durable_rename` (R-PG `src/backend/access/transam/xlog.c:3343-3459,
-    /// 3675-3720`), and removes leftover temporary segments at recovery
-    /// (`RemoveTempXlogFiles`, `xlog.c:3940-3965`).
-    ///
-    /// On ENOSPC the temporary file is removed and the error returned with
-    /// the database usable (FR-REC-007); any other failure sets the unusable
-    /// latch. Called with the creation latch held, so one segment is
-    /// created at a time; the segment map stays free for the writer and the
-    /// committers meanwhile.
     /// Syncs the database directory, which makes the segment names the
     /// WAL changed durable. The test-only switch
     /// [`TestPoints::skip_sync_dir`] skips it (a planted defect).
@@ -1286,6 +1372,22 @@ impl Wal {
         self.storage.sync_dir(&self.location)
     }
 
+    /// Creates segment `lsn` (TS-09): the zeros and the trailer are written
+    /// to [`TEMP_SEGMENT`] and synced, which is then renamed to the segment's
+    /// name and made durable with `sync_dir`. A crash at any point leaves
+    /// either no file with the segment's name or a complete, synced one, so
+    /// open never finds a partial segment under a segment name; open
+    /// removes a leftover [`TEMP_SEGMENT`]. PostgreSQL creates a segment the
+    /// same way: it fills and fsyncs `xlogtemp.<pid>`, installs it with
+    /// `durable_rename` (R-PG `src/backend/access/transam/xlog.c:3343-3459,
+    /// 3675-3720`), and removes leftover temporary segments at recovery
+    /// (`RemoveTempXlogFiles`, `xlog.c:3940-3965`).
+    ///
+    /// On ENOSPC the temporary file is removed and the error returned with
+    /// the database usable (FR-REC-007); any other failure sets the unusable
+    /// latch. Called with the creation latch held, so one segment is
+    /// created at a time; the segment map stays free for the writer and the
+    /// committers meanwhile.
     fn create_segment(&self, lsn: u64) -> Result<Box<dyn StorageFile>> {
         let temp = self.location.join(TEMP_SEGMENT);
         let path = self.path(lsn);
@@ -1296,13 +1398,15 @@ impl Wal {
         let mut at = 0;
         let mut r = Ok(());
         while at < SEGMENT_SIZE && r.is_ok() {
-            r = file.write_at(&ZEROS, at);
+            r = file.write_at(&ZEROS.0, at);
             at += ZERO_CHUNK as u64;
         }
-        let r = r.and_then(|()| file.sync_data());
+        let r = r
+            .and_then(|()| file.write_at(&encode_trailer(&self.uuid), SEGMENT_SPAN))
+            .and_then(|()| file.sync_data());
         if let Err(e) = r {
             drop(file);
-            if e.kind() == io::ErrorKind::StorageFull {
+            if is_no_space(&e) {
                 // Leave no partial file for the next attempt to trip on.
                 if let Err(e) = self
                     .storage
@@ -1445,8 +1549,11 @@ impl Wal {
     /// A failed write or sync, as [`Error::Io`]: the unusable latch is set
     /// and every waiter fails.
     fn persist(&self, mut g: ClosedGroup) -> Result<(Vec<u8>, u64)> {
-        g.seal(self.salt());
-        match self.write_group(&g) {
+        let written = self.sealing_salt().and_then(|salt| {
+            g.seal(salt);
+            self.write_group(&g)
+        });
+        match written {
             Ok(syncs) => {
                 let end = g.end();
                 // The group's metrics are sent before its commits are woken,
@@ -1468,9 +1575,10 @@ impl Wal {
                 // documents as "nothing applied, database usable"
                 // (FR-REC-007): a full device is reported as another kind,
                 // its cause kept in the message.
-                let kind = match e.kind() {
-                    io::ErrorKind::StorageFull => io::ErrorKind::Other,
-                    k => k,
+                let kind = if is_no_space(&e) {
+                    io::ErrorKind::Other
+                } else {
+                    e.kind()
                 };
                 let msg = format!("the WAL group write failed: {e}; the database is unusable");
                 let _ = self.health.fail(Error::Io(e));
@@ -1528,7 +1636,9 @@ impl Wal {
         let from = group.start + first * FRAME_BYTES;
         self.ensure_through(from + n * FRAME_BYTES)?;
         self.health.check()?;
-        let salt = self.salt();
+        let salt = self
+            .sealing_salt()
+            .map_err(|e| self.health.fail(e.into()))?;
         let bytes = n as usize * FRAME_SIZE;
         for (i, f) in group.frames[..bytes]
             .as_chunks_mut::<FRAME_SIZE>()
@@ -1660,7 +1770,7 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// As [`Progress::wait_durable`].
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         self.progress.wait_durable(seq)
     }

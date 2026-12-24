@@ -95,6 +95,11 @@ pub(crate) fn pool() -> Option<&'static rayon_core::ThreadPool> {
     Some(POOL.get_or_init(|| p))
 }
 
+/// Tests: the next task [`run_shared`] spawns panics.
+#[cfg(test)]
+pub(crate) static PANIC_ONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 std::thread_local! {
     /// Tests: the next this many pool starts on this thread fail, as a
@@ -242,11 +247,24 @@ pub(crate) fn run_shared(k: usize, tasks: Option<&Tasks>, body: impl Fn(usize) +
                 },
                 None => None,
             };
-            s.spawn(move |_| {
+            let task = move |_: &rayon_core::Scope<'_>| {
                 let _statement = crate::storage::counters::enter_statement(statement);
+                #[cfg(test)]
+                assert!(
+                    !PANIC_ONE.swap(false, Ordering::SeqCst),
+                    "a test panic in a worker"
+                );
                 body(w);
                 drop(token);
-            });
+            };
+            // The allocation counter is per thread. What `spawn` allocates
+            // here, a box and at times a block of the pool's queue, is freed
+            // on a pool thread and would stay on this thread's count for ever
+            // (rmp #416). The task runs, and is counted, on the pool's thread.
+            #[cfg(test)]
+            allocation_counter::opt_out(|| s.spawn(task));
+            #[cfg(not(test))]
+            s.spawn(task);
             ran += 1;
         }
         body(0);

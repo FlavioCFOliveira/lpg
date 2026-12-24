@@ -6,8 +6,7 @@
 //! [`role`] returns that role and the test performs it instead.
 //!
 //! The child is the same libtest binary (`std::env::current_exe`), started
-//! with `--exact <test> --nocapture --test-threads=1` and the variable
-//! [`ROLE_VAR`]. nextest builds the same libtest binaries, so this works
+//! with [`ARGS`], the name of the test and the variable [`ROLE_VAR`]. nextest builds the same libtest binaries, so this works
 //! under both `cargo test` and `cargo nextest run`.
 
 use std::ffi::OsStr;
@@ -17,6 +16,15 @@ use std::thread::JoinHandle;
 
 /// The variable that carries the role into the child.
 pub(crate) const ROLE_VAR: &str = "LPG_TEST_CHILD_ROLE";
+
+/// The arguments of the child before the name of its test. An ignored test
+/// runs in the child too, since its parent was asked to run.
+const ARGS: [&str; 4] = [
+    "--nocapture",
+    "--test-threads=1",
+    "--include-ignored",
+    "--exact",
+];
 
 /// The role of this process: `None` in the parent, the role in a child.
 pub(crate) fn role() -> Option<String> {
@@ -34,7 +42,34 @@ pub(crate) fn role() -> Option<String> {
 pub(crate) fn run(test: &str, role: &str, vars: &[(&str, &OsStr)]) -> Output {
     let exe = std::env::current_exe().expect("path of the test binary");
     let out = Command::new(exe)
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(ARGS)
+        .arg(test)
+        .env(ROLE_VAR, role)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("1 passed") || stdout.contains("1 failed"),
+        "the child ran no test named {test}:\n{stdout}\nstandard error:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// [`run`] in a child whose file mode creation mask is `umask` (octal),
+/// set by a shell that then becomes the child.
+pub(crate) fn run_with_umask(
+    umask: &str,
+    test: &str,
+    role: &str,
+    vars: &[(&str, &OsStr)],
+) -> Output {
+    let out = Command::new("sh")
+        .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
+        .arg(std::env::current_exe().expect("path of the test binary"))
+        .args(ARGS)
+        .arg(test)
         .env(ROLE_VAR, role)
         .envs(vars.iter().copied())
         .output()
@@ -92,7 +127,8 @@ impl Spawned {
 pub(crate) fn spawn(test: &str, role: &str, vars: &[(&str, &OsStr)]) -> Spawned {
     let exe = std::env::current_exe().expect("path of the test binary");
     let mut child = Command::new(exe)
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(ARGS)
+        .arg(test)
         .env(ROLE_VAR, role)
         .envs(vars.iter().copied())
         .stdout(Stdio::piped())

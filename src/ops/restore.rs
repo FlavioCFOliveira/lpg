@@ -8,7 +8,8 @@
 //! 4. Create and lock `LOCK`; fail again if the target holds `CONTROL`,
 //!    which a create may have written since step 1; write `data-<g>`, reserved to its length at
 //!    `stop`, and one 16 MiB zero-filled segment per artefact segment with
-//!    the copied bytes at their offsets, and [`BACKUP_END`] holding `stop`;
+//!    the copied bytes at their offsets and the trailer that names the
+//!    database (TS-09), and [`BACKUP_END`] holding `stop`;
 //!    `sync_data` each, then `sync_dir`.
 //! 5. Write `CONTROL` last: one valid slot, the artefact's authoritative
 //!    slot with its redo point set to `start` and the clean-shutdown flag
@@ -53,7 +54,9 @@ use crate::storage::engine::{
 use crate::storage::error::{Error, Result};
 use crate::storage::page::PAGE_SIZE;
 use crate::storage::spill::temp::TempPlan;
-use crate::storage::wal::{SEGMENT_SIZE, TEMP_SEGMENT, parse_segment_name, segment_name};
+use crate::storage::wal::{
+    SEGMENT_SIZE, SEGMENT_SPAN, TEMP_SEGMENT, encode_trailer, parse_segment_name, segment_name,
+};
 use crate::storage::{Storage, StorageFile};
 
 /// Longest `MANIFEST` restore reads: one segment's size, room for some
@@ -214,7 +217,7 @@ pub(crate) fn restore_with(
         if let Some((g, lsn)) = parse_segment_name(f.name.as_ref()) {
             // Step 4 writes the bytes at this offset of a segment.
             let offset = m.start.max(lsn) - lsn;
-            if g != m.generation || offset.checked_add(f.len).is_none_or(|e| e > SEGMENT_SIZE) {
+            if g != m.generation || offset.checked_add(f.len).is_none_or(|e| e > SEGMENT_SPAN) {
                 return Err(Error::Corruption(format!(
                     "backup file {} does not belong to the backup",
                     f.name
@@ -278,7 +281,7 @@ pub(crate) fn restore_with(
     let mut written = Vec::new();
     let src = s.open(&artefact.join(&data))?;
     let f = create_or_truncate(s, &target.join(&data))?;
-    f.reserve(0, m.data_len)?;
+    crate::storage::reserve(&*f, 0, m.data_len)?;
     copy_range(&*src, 0, &*f, 0, src.len()?, &mut buf, 0, &|e| e)?;
     written.push(f);
     for &(lsn, len) in &segments {
@@ -291,6 +294,8 @@ pub(crate) fn restore_with(
             f.write_at(&buf[..n], at)?;
             at += n as u64;
         }
+        // The artefact holds the frames alone.
+        f.write_at(&encode_trailer(&m.uuid), SEGMENT_SPAN)?;
         let offset = m.start.max(lsn) - lsn;
         let src = s.open(&artefact.join(&name))?;
         copy_range(&*src, 0, &*f, offset, len, &mut buf, 0, &|e| e)?;

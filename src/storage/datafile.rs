@@ -13,6 +13,14 @@
 //! | 56 | 8 | page count: pages `0..page_count` are in use or free-listed |
 //! | 64 | 8 | tail trunk of the free list (0: none) |
 //! | 72 | 8 | free page count: listed pages not yet taken, trunks excluded |
+//! | 80 | 16 | database UUID, as in `CONTROL`; never changes |
+//!
+//! The UUID names the database the file belongs to, so that open refuses
+//! the data file of another one ([`Datafile::check_database`]; rmp #489), as
+//! PostgreSQL's WAL segments repeat the system identifier of `pg_control`
+//! (R-PG @ `9d8a5ab` `src/include/access/xlog_internal.h:65`) and Lucene's
+//! index files the identifier of their segment (R-LUCENE @ `3d903e3`
+//! `codecs/CodecUtil.java:364`).
 //!
 //! Without the page count, the pages that are reserved but unused could
 //! not be told from used ones after a reopen. SQLite keeps the same field
@@ -40,6 +48,9 @@ use crate::obs::MetricsSink;
 use crate::obs::names::store_size::{DATABASE, RESERVED_UNUSED};
 
 const MAGIC: [u8; 8] = *b"LPGDATA\0";
+
+/// Where page 0 holds the database UUID.
+const UUID: std::ops::Range<usize> = 80..96;
 
 /// Minimum extent: 64 MiB of pages (TS-05).
 pub(crate) const MIN_EXTENT_PAGES: u64 = (64 << 20) / PAGE_BYTES;
@@ -81,6 +92,8 @@ pub(crate) struct Header {
     pub(crate) next_tree_id: u64,
     /// Pages in use or on the free list.
     pub(crate) page_count: u64,
+    /// Database UUID; must equal `CONTROL`'s (TS-05).
+    pub(crate) uuid: [u8; 16],
 }
 
 impl Header {
@@ -94,6 +107,7 @@ impl Header {
         buf[56..64].copy_from_slice(&self.page_count.to_le_bytes());
         buf[64..72].copy_from_slice(&self.free_list_tail.to_le_bytes());
         buf[72..80].copy_from_slice(&self.free_pages.to_le_bytes());
+        buf[UUID].copy_from_slice(&self.uuid);
         page::seal(buf, 0);
     }
 
@@ -127,6 +141,7 @@ impl Header {
             page_count: u64_at(56),
             free_list_tail: u64_at(64),
             free_pages: u64_at(72),
+            uuid: buf[UUID].try_into().expect("16 bytes"),
         })
     }
 }
@@ -145,9 +160,9 @@ pub(crate) struct Datafile {
 }
 
 impl Datafile {
-    /// Creates `path` with its first extent reserved, page 0, page 1 and
-    /// the trees `trees` written, and syncs it. Page 1 is the root leaf of
-    /// the tree directory (TS-05); without it, the first read of page 1
+    /// Creates `path` for the database `uuid` with its first extent
+    /// reserved, page 0, page 1 and the trees `trees` written, and syncs it.
+    /// Page 1 is the root leaf of the tree directory (TS-05); without it, the first read of page 1
     /// would fail its checksum. Tree `i + 1` of `trees` is rooted at page
     /// `i + 2`, a single leaf holding its entries, sorted, unstamped
     /// (frozen, TS-06), written directly and not through the WAL: the
@@ -162,6 +177,7 @@ impl Datafile {
         storage: &dyn Storage,
         path: &Path,
         format_version: u32,
+        uuid: [u8; 16],
         health: Arc<Health>,
         sink: Arc<dyn MetricsSink>,
         trees: &[Bootstrap<'_>],
@@ -188,6 +204,7 @@ impl Datafile {
             free_pages: 0,
             next_tree_id: 1 + n,
             page_count: 2 + n,
+            uuid,
         }
         .encode(&mut buf);
         data.write_page(0, &buf)?;
@@ -281,6 +298,32 @@ impl Datafile {
         })
     }
 
+    /// Checks that the file belongs to the database `uuid`: page 0 holds
+    /// the magic and that UUID. Called before recovery, when page 0 may be
+    /// torn, so its checksum is left to [`Datafile::load_header`]. Both
+    /// fields lie in the first 512-byte sector and no write changes them,
+    /// so a page torn between sectors still holds them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corruption`] for the file of another database, or for one
+    /// whose first sector is damaged; [`Error::Io`].
+    pub(crate) fn check_database(&self, uuid: &[u8; 16]) -> Result<()> {
+        let mut buf = vec![0u8; PAGE_SIZE];
+        self.read_page_unverified(0, &mut buf)?;
+        if buf[24..32] != MAGIC {
+            return Err(Error::Corruption(
+                "page 0 of the data file is not a header page".into(),
+            ));
+        }
+        if buf[UUID] != *uuid {
+            return Err(Error::Corruption(
+                "the data file belongs to another database than CONTROL".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reads the header page and takes its page count as the pages in use.
     ///
     /// # Errors
@@ -347,11 +390,17 @@ impl Datafile {
 
     /// Makes sure at least `pages` reserved pages beyond those in use exist
     /// at the time of the call, reserving whole extents as needed with one
-    /// `reserve` call (TS-05).
+    /// `reserve` call (TS-05), then syncing the file, so that its new length
+    /// is durable before any page of the extent is used.
+    ///
+    /// Without the sync, a power loss could leave the file at its old
+    /// length with a durable header page count beyond it: a bulk build
+    /// commits the count of its pages, which have no full-page image in the
+    /// WAL that would make redo extend the file (rmp #379).
     ///
     /// # Errors
     ///
-    /// ENOSPC ([`std::io::ErrorKind::StorageFull`]) if the storage is full;
+    /// ENOSPC or EDQUOT ([`Error::is_no_space`]) if no space is left;
     /// nothing changes and the database stays usable (FR-REC-007).
     /// [`std::io::ErrorKind::FileTooLarge`] if the file would exceed
     /// [`MAX_PAGES`]; nothing changes. Any other I/O error sets the unusable
@@ -374,7 +423,7 @@ impl Datafile {
             return Ok(());
         }
         let len = (target - reserved) * PAGE_BYTES;
-        if let Err(e) = self.file.reserve(reserved * PAGE_BYTES, len) {
+        if let Err(e) = super::reserve(&*self.file, reserved * PAGE_BYTES, len) {
             let e = Error::from(e);
             return Err(if e.is_no_space() {
                 e
@@ -382,6 +431,9 @@ impl Datafile {
                 self.health.fail(e)
             });
         }
+        self.file
+            .sync_data()
+            .map_err(|e| self.health.fail(e.into()))?;
         self.reserved.store(target, Ordering::Release);
         self.report();
         Ok(())
@@ -534,7 +586,8 @@ mod tests {
 
     fn create(storage: &dyn Storage, path: &Path) -> (Datafile, Arc<RecordingSink>) {
         let sink = Arc::new(RecordingSink::default());
-        let data = Datafile::create(storage, path, 1, Arc::default(), sink.clone(), &[]).unwrap();
+        let data =
+            Datafile::create(storage, path, 1, [7; 16], Arc::default(), sink.clone(), &[]).unwrap();
         (data, sink)
     }
 
@@ -572,7 +625,8 @@ mod tests {
                 free_list_tail: 0,
                 free_pages: 0,
                 next_tree_id: 1,
-                page_count: 2
+                page_count: 2,
+                uuid: [7; 16],
             }
         );
         assert_eq!(data.unused_pages(), MIN_EXTENT_PAGES - 2);
@@ -675,9 +729,60 @@ mod tests {
 
         let s = FaultStorage::new(Box::new(FsStorage));
         let (data, _) = create(&s, &dir.path().join("data-2"));
-        s.fail_sync_data(2);
+        s.fail_sync_data(s.count(Kind::SyncData) + 1);
         assert!(matches!(data.sync(), Err(Error::Io(_))));
         assert!(data.health.is_unusable());
+    }
+
+    /// rmp #402: a reservation refused by a quota (`EDQUOT`) changes
+    /// nothing and leaves the database usable, as `ENOSPC` does; one that a
+    /// signal interrupts (`EINTR`) is made again; any other failure, and a
+    /// failed sync of the extension, set the unusable latch.
+    #[test]
+    fn a_quota_or_an_interrupted_reserve_leaves_the_database_usable() {
+        use crate::storage::fault::Fault;
+        let dir = crate::test_support::graph_dir();
+        let s = FaultStorage::new(Box::new(FsStorage));
+        s.skip_device_sync();
+        let next = |k| s.count(k) + 1;
+        let (data, _) = create(&s, &dir.path().join("data-1"));
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Quota);
+        let err = data.ensure(MIN_EXTENT_PAGES).unwrap_err();
+        assert!(err.is_no_space(), "{err}");
+        assert_eq!(data.reserved_pages(), MIN_EXTENT_PAGES);
+        data.health.check().unwrap();
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Interrupted);
+        data.ensure(MIN_EXTENT_PAGES).unwrap();
+        assert_eq!(data.reserved_pages(), 2 * MIN_EXTENT_PAGES);
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Eio);
+        assert!(matches!(
+            data.ensure(2 * MIN_EXTENT_PAGES),
+            Err(Error::Io(_))
+        ));
+        assert!(data.health.is_unusable());
+        let (data, _) = create(&s, &dir.path().join("data-2"));
+        s.fail_nth(Kind::SyncData, next(Kind::SyncData), Fault::Eio);
+        assert!(data.ensure(MIN_EXTENT_PAGES).is_err());
+        assert!(data.health.is_unusable());
+        assert_eq!(data.reserved_pages(), MIN_EXTENT_PAGES);
+    }
+
+    /// rmp #379: an extension is durable once `ensure` returns: a power
+    /// loss right after it keeps the file's new length.
+    #[test]
+    fn an_extension_survives_a_power_loss() {
+        let dir = crate::test_support::graph_dir();
+        let path = dir.path().join("data-1");
+        let s = FaultStorage::new(Box::new(FsStorage));
+        s.skip_device_sync();
+        let (data, _) = create(&s, &path);
+        s.sync_dir(dir.path()).unwrap();
+        data.ensure(MIN_EXTENT_PAGES).unwrap();
+        s.crash(Crash::DropAll).unwrap();
+        assert_eq!(
+            FsStorage.open(&path).unwrap().len().unwrap(),
+            2 * MIN_EXTENT_PAGES * PAGE_BYTES
+        );
     }
 
     /// TS-12 page number binding (#23): a valid image of page A written at
@@ -789,6 +894,7 @@ mod tests {
             free_pages: 0,
             next_tree_id: 1,
             page_count: MIN_EXTENT_PAGES + 1,
+            uuid: [7; 16],
         }
         .encode(&mut buf);
         data.write_page(0, &buf).unwrap();

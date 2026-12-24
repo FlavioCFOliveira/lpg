@@ -2,19 +2,33 @@
 //!
 //! Positional I/O uses [`std::os::unix::fs::FileExt`]; `available_space` uses
 //! `fstatvfs` and `reserve` uses `fallocate` through `rustix`, since `std`
-//! offers neither. `try_lock` uses [`File::try_lock`] (`flock`, TS-27).
+//! offers neither. Files are created with mode `0600` and directories with
+//! `0700`, whatever the umask (TS-05 Modes). `try_lock` uses [`File::try_lock`] (`flock`, TS-27).
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use rustix::fs::{FallocateFlags, fallocate, fstatvfs};
 
 use super::{Storage, StorageFile, StorageLock};
 
+/// The mode of every file [`FsStorage`] creates: read and write for the
+/// owner only, PostgreSQL's `PG_FILE_MODE_OWNER` (R-PG @ `4aa1e5c`
+/// `src/include/common/file_perm.h:38`).
+const FILE_MODE: u32 = 0o600;
+/// The mode of every directory it creates: PostgreSQL's
+/// `PG_DIR_MODE_OWNER` (`file_perm.h:32`).
+const DIR_MODE: u32 = 0o700;
+
 /// [`Storage`] on the local filesystem. Paths are used as given.
+///
+/// Every file it creates has mode `0600` and every directory `0700`,
+/// whatever the process's umask: database, backup and export files, and
+/// import reports. The mode of a file that exists is not changed. An
+/// application that shares an export changes its mode afterwards.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FsStorage;
 
@@ -41,6 +55,7 @@ impl Storage for FsStorage {
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(FILE_MODE)
             .open(path)?;
         Ok(Box::new(FsFile(file)))
     }
@@ -91,10 +106,10 @@ impl Storage for FsStorage {
         }
     }
 
-    /// `std::fs::create_dir`: fails with `AlreadyExists` when `path`
-    /// exists (`EEXIST`).
+    /// `mkdir(2)`: fails with `AlreadyExists` when `path` exists
+    /// (`EEXIST`).
     fn create_dir(&self, path: &Path) -> io::Result<()> {
-        fs::create_dir(path)
+        DirBuilder::new().mode(DIR_MODE).create(path)
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {

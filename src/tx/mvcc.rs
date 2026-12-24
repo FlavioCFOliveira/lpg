@@ -122,8 +122,9 @@ pub(crate) struct Mvcc {
     pub(crate) serializable: Readers,
     /// Committed write-key sets.
     pub(crate) committed: Committed,
-    /// The lock table.
-    pub(crate) locks: LockTable,
+    /// The lock table, shared with the statuses whose stops end its waits
+    /// ([`super::status::Status`]).
+    pub(crate) locks: crate::sync::Arc<LockTable>,
     /// Garbage-collection wake-up.
     gc: Mutex<GcSignal>,
     gc_cv: Condvar,
@@ -224,6 +225,11 @@ impl Mvcc {
     pub(crate) fn stop_gc(&self) {
         self.gc().stop = true;
         self.gc_cv.notify_all();
+    }
+
+    /// Whether the garbage collector was asked to stop.
+    pub(crate) fn gc_stopped(&self) -> bool {
+        self.gc().stop
     }
 
     /// Waits until a commit notifies, `interval` passes or a stop; returns

@@ -1,12 +1,14 @@
 //! Import (TS-26; FR-IMP-002 to FR-IMP-005, UC-OPS-003; rmp #57).
 //!
-//! [`run`] checks the request, creates the report, resolves and authorises
-//! the target, opens the input as a [`Source`] and imports it by one
+//! [`run`] checks the request, resolves and authorises the target, creates
+//! the report, opens the input as a [`Source`] and imports it by one
 //! transaction ([`transactional`]) or by the fast initial load
 //! ([`super::fast::load`]); a database-scope dump is imported as TS-26
-//! item D fixes ([`database`]). The report is committed whatever the
-//! outcome, so an aborted import's report names the record that stopped it
-//! (FR-IMP-004).
+//! item D fixes ([`database`]). A refused import therefore leaves every
+//! file as it was (rmp #405). Only a database-scope import reads its dump
+//! before it asks: what it creates, and so what it asks, is in the dump.
+//! Once created, the report is committed whatever the outcome, so an
+//! aborted import's report names the record that stopped it (FR-IMP-004).
 //!
 //! **Transactional import** (TS-26): one transaction through
 //! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
@@ -15,28 +17,32 @@
 //! identifiers and the uniqueness values it checks within the input are
 //! one [`SpillMap`] each ([`ImportMap`]; design Q4 of M-S8Q, rmp #92),
 //! each with a workspace of its own ([`MapWorkspace`]): they spill to
-//! `tmp/` at its quota instead of failing at the cap. Each record is checked before it is written: duplicate
-//! input identifiers, unknown or skipped endpoints, and the graph's
-//! constraints (existence, type and node-key existence per record,
-//! uniqueness against the committed data and within the input), so that
+//! `tmp/` at its quota instead of failing at the cap. Each record is
+//! checked before it is written: duplicate input identifiers, unknown or
+//! skipped endpoints, the graph's constraints (existence, type and node-key
+//! existence per record, uniqueness against the committed data and within
+//! the input) and its closed graph type ([`TypeCheck`]), so that
 //! a skipped record never reaches the commit's own checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::dump::{self, Scope};
 use super::model::{
-    Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
-    UNKNOWN_ENDPOINT, resolve,
+    Ahead, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SHARED_ID,
+    SKIPPED_ENDPOINT, Tokens, UNKNOWN_ENDPOINT, resolve,
 };
 use super::{
     Format, ImportMode, ImportRequest, ImportSummary, ImportTarget, check_import, invalid_argument,
 };
 use crate::auth::{Action, Object, Request};
-use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, TokenKind};
+use crate::catalog::{
+    DEFAULT_GRAPH, DEFAULT_GRAPH_ID, DEFAULT_SCHEMA, DEFAULT_SCHEMA_ID, Kind, TokenKind,
+};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, State, schema_key};
 use crate::storage::btree::Keys;
+use crate::storage::btree::node::put_varint;
 use crate::storage::engine::Engine;
 use crate::storage::error::Error as StorageError;
 use crate::storage::memory::Reservation;
@@ -46,6 +52,7 @@ use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx::{Isolation, Transaction};
 
 use super::model::Source;
+use super::types::{End, TypeCheck};
 
 /// The data actions of an import into the graph at `path` owned by
 /// `owner` (TS-26 Authorisation).
@@ -96,10 +103,33 @@ pub(crate) fn run(
 ) -> Result<ImportSummary, Error> {
     check_import(req)?;
     let storage = engine.core().storage.clone();
-    let mut report = Report::create(&*storage, &req.report_location, &req.report, req.on_invalid)?;
-    let r = run_with(engine, req, principal, memory_limit, auth, &mut report);
-    let invalid = report.count;
-    let committed = report.commit();
+    let mut report = ReportSlot {
+        storage: &*storage,
+        req,
+        report: None,
+    };
+    let mut skipped = None;
+    let r = run_with(
+        engine,
+        req,
+        principal,
+        memory_limit,
+        auth,
+        &mut report,
+        &mut skipped,
+    );
+    // A failed import skipped nothing: it added nothing.
+    let skipped = skipped.filter(|_| r.is_ok());
+    let (invalid, committed) = match report.report {
+        Some(mut report) => {
+            let count = report.count;
+            let mut lines = skipped.iter().flat_map(|s| &s.all);
+            let written =
+                lines.try_for_each(|(pos, d)| report.skipped(&req.nodes[0].name, *pos, d));
+            (count, written.and_then(|()| report.commit()))
+        }
+        None => (0, Ok(())),
+    };
     // The data commit is the import's commit point: after it the outcome
     // is success whatever happens to the report, which is reported beside
     // the counts (rmp #57 DECISION on FINDING 456). Before it, a failed
@@ -108,6 +138,8 @@ pub(crate) fn run(
         Ok(mut summary) => {
             summary.invalid = invalid;
             summary.report_error = committed.err();
+            let skipped = skipped.into_iter().flat_map(|s| s.all);
+            summary.skipped_definitions = skipped.map(|(_, d)| d).collect();
             Ok(summary)
         }
         Err(e) => Err(match committed {
@@ -117,13 +149,34 @@ pub(crate) fn run(
     }
 }
 
+/// The report of an import, created once every request is allowed.
+struct ReportSlot<'s> {
+    storage: &'s dyn crate::storage::Storage,
+    req: &'s ImportRequest,
+    report: Option<Report<'s>>,
+}
+
+impl<'s> ReportSlot<'s> {
+    /// Creates the report file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Report::create`].
+    fn create(&mut self) -> Result<&mut Report<'s>, Error> {
+        let r = self.req;
+        let report = Report::create(self.storage, &r.report_location, &r.report, r.on_invalid)?;
+        Ok(self.report.insert(report))
+    }
+}
+
 fn run_with(
     engine: &Engine,
     req: &ImportRequest,
     principal: &str,
     memory_limit: Option<u64>,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-    report: &mut Report<'_>,
+    report: &mut ReportSlot<'_>,
+    skipped: &mut Option<dump::Skipped>,
 ) -> Result<ImportSummary, Error> {
     let storage = engine.core().storage.clone();
     let open = |name: &str| -> Result<Box<dyn crate::storage::StorageFile>, Error> {
@@ -134,9 +187,15 @@ fn run_with(
                 _ => super::files::io_error(e),
             })
     };
+    let check = || engine.check_stopped().map_err(Error::from);
     if req.target == ImportTarget::Database {
         let file = open(&req.nodes[0].name)?;
-        let d = dump::verify(&*file, &req.nodes[0].name, Some(&engine.core().pool))?;
+        let d = dump::verify(
+            &*file,
+            &req.nodes[0].name,
+            Some(&engine.core().pool),
+            &check,
+        )?;
         if d.scope != Scope::Database {
             return Err(invalid_argument(
                 "a graph-scope dump imports into a graph, not a database",
@@ -149,7 +208,10 @@ fn run_with(
     };
     let (graph, path, owner) = graph_at(engine, path)?;
     auth(&data_requests(&path, &owner))?;
+    let report = report.create()?;
+    let pool = &engine.core().pool;
     let mut go = |source: &mut dyn Source| -> Result<ImportSummary, Error> {
+        let source = &mut Ahead::new(engine, source);
         let (nodes, edges) = match req.mode {
             ImportMode::Transactional => {
                 let mut tx = engine.begin(Isolation::Serializable)?;
@@ -178,12 +240,18 @@ fn run_with(
     match req.format {
         Format::Dump => {
             let file = open(&req.nodes[0].name)?;
-            let d = dump::verify(&*file, &req.nodes[0].name, Some(&engine.core().pool))?;
+            let d = dump::verify(
+                &*file,
+                &req.nodes[0].name,
+                Some(&engine.core().pool),
+                &check,
+            )?;
             if d.scope != Scope::Graph {
                 return Err(invalid_argument(
                     "a database-scope dump imports into a database, not a graph",
                 ));
             }
+            *skipped = Some(d.skipped_definitions()?);
             go(&mut d.graph(0))
         }
         Format::JsonLines => {
@@ -192,6 +260,7 @@ fn run_with(
                 &*storage,
                 &req.location,
                 file,
+                pool,
             ))
         }
         Format::GraphMl => {
@@ -200,15 +269,16 @@ fn run_with(
                 &*storage,
                 &req.location,
                 file,
+                pool,
+                &check,
             ))
         }
         Format::Csv => {
-            let input = super::csv::Input::new(&*storage, req);
-            go(&mut if req.mode == ImportMode::FastLoad {
-                input.parallel(req.workers.get(), engine)
-            } else {
-                input
-            })
+            let workers = match req.mode {
+                ImportMode::Transactional => 1,
+                ImportMode::FastLoad => req.workers.get(),
+            };
+            go(&mut super::csv::Input::new(&*storage, req, workers, engine))
         }
     }
 }
@@ -304,13 +374,15 @@ impl MapWorkspace {
     /// # Errors
     ///
     /// 51N73 at the transaction's memory limit, 51N72 at the cap.
-    fn must_grow(&mut self, tx: &Transaction, bytes: u64) -> Result<(), Error> {
+    fn must_grow(&mut self, tx: &mut Transaction, bytes: u64) -> Result<(), Error> {
         let want = self
             .used
             .checked_add(bytes)
             .ok_or(StorageError::MemoryLimit { requested: bytes })?;
         let have = self.reserved();
         if want > have {
+            // The write set gives way first (rmp #455).
+            tx.make_room(want - have)?;
             self.reserve(tx, want - have)?;
         }
         self.used = want;
@@ -329,7 +401,7 @@ impl Drop for MapWorkspace {
 /// A [`MapWorkspace`] lent to its [`SpillMap`] with the transaction.
 struct MapBudget<'w, 't> {
     ws: &'w mut MapWorkspace,
-    tx: &'t Transaction,
+    tx: &'t mut Transaction,
 }
 
 impl Budget for MapBudget<'_, '_> {
@@ -398,7 +470,7 @@ impl ImportMap {
     ///
     /// 51N72, 51N73 for memory the map cannot work without; 50N00 when a
     /// spill file cannot be written or read (ENOSPC included).
-    fn insert(&mut self, key: &[u8], value: &[u8], tx: &Transaction) -> Result<(), Error> {
+    fn insert(&mut self, key: &[u8], value: &[u8], tx: &mut Transaction) -> Result<(), Error> {
         if key.len() > RUN_KEY {
             if !self.long.contains_key(key) {
                 self.ws
@@ -432,19 +504,72 @@ struct State_<'r, 's> {
     report: &'r mut Report<'s>,
     tokens: Tokens,
     constraints: Constraints,
-    /// `(space, id)` keys ([`super::fast::id_key`]) to element
-    /// identifiers, 8 bytes little-endian.
+    types: TypeCheck,
+    /// `(space, id)` keys ([`super::fast::id_key`]) to nodes
+    /// ([`TypeCheck::put_end`]), each followed by its [`graph_tag`].
     map: ImportMap,
-    /// The `(space, id)` keys of skipped nodes, with empty values.
+    /// The `(space, id)` keys of skipped nodes, those that the source could
+    /// not read included, with their [`graph_tag`]s.
     skipped: ImportMap,
     /// The owned-index prefixes taken in this import, with empty values.
     unique: ImportMap,
 }
 
+/// What an import knows of an input identifier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// No record has it.
+    No,
+    /// A node of the import or a skipped one has it.
+    Taken,
+    /// A record of another graph of the document has it ([`SHARED_ID`]).
+    OtherGraph,
+}
+
+/// The bytes that tell the graph of the record at `pos` from the others of
+/// its document; empty for a format without them.
+fn graph_tag(pos: Pos) -> Vec<u8> {
+    let mut tag = Vec::new();
+    if let Some(g) = pos.graph() {
+        put_varint(&mut tag, g);
+    }
+    tag
+}
+
 impl State_<'_, '_> {
+    /// Whether an earlier record has the identifier of key `k`, for a
+    /// record with the [`graph_tag`] `tag`.
+    fn seen(&mut self, k: &[u8], tag: &[u8]) -> Result<Seen, Error> {
+        let of = |first: &[u8]| {
+            if first == tag {
+                Seen::Taken
+            } else {
+                Seen::OtherGraph
+            }
+        };
+        let end = self.types.end_len();
+        if let Some(v) = self.map.get(k)? {
+            return Ok(of(&v[end..]));
+        }
+        Ok(self.skipped.get(k)?.map_or(Seen::No, of))
+    }
+
     /// Reports `inv`; under abort its error stops the import.
     fn invalid(&mut self, inv: Invalid) -> Result<(), Error> {
         self.report.invalid(inv)
+    }
+
+    /// Reports the node `id` at `pos` of `file`, whose identifier a node of
+    /// another graph of the document has, and returns the error that ends
+    /// the import whichever option is set.
+    fn shared(&mut self, file: &Arc<str>, pos: Pos, id: &str) -> Error {
+        self.report.refuse(Invalid {
+            file: file.clone(),
+            pos,
+            id: Some(id.to_owned()),
+            space: String::new(),
+            error: Box::new(super::invalid_input(SHARED_ID)),
+        })
     }
 
     /// Whether an owned-index prefix of `keys` is already taken in this
@@ -458,7 +583,7 @@ impl State_<'_, '_> {
         Ok(false)
     }
 
-    fn take_unique(&mut self, keys: &[(u64, Vec<u8>)], tx: &Transaction) -> Result<(), Error> {
+    fn take_unique(&mut self, keys: &[(u64, Vec<u8>)], tx: &mut Transaction) -> Result<(), Error> {
         for (_, k) in keys {
             self.unique.insert(crate::index::prefix_of(k), &[], tx)?;
         }
@@ -500,41 +625,57 @@ pub(crate) fn transactional(
         report,
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
+        types: TypeCheck::of(tx, engine, graph)?,
         map: ImportMap::new(engine),
         skipped: ImportMap::new(engine),
         unique: ImportMap::new(engine),
     };
     let (mut nodes, mut edges) = (0u64, 0u64);
+    let mut end = Vec::new();
     source.nodes(&mut |item| {
         let n = match item {
             Ok(n) => n,
-            Err(inv) => return st.invalid(inv),
+            Err(inv) => {
+                if let Some(id) = &inv.id {
+                    let k = super::fast::id_key(&inv.space, id);
+                    let tag = graph_tag(inv.pos);
+                    match st.seen(&k, &tag)? {
+                        Seen::No => st.skipped.insert(&k, &tag, tx)?,
+                        Seen::Taken => {}
+                        Seen::OtherGraph => return Err(st.shared(&inv.file, inv.pos, id)),
+                    }
+                }
+                return st.invalid(inv);
+            }
         };
+        let tag = graph_tag(n.pos);
         let key = n.id.as_ref().map(|id| super::fast::id_key(&n.space, id));
-        let fail = |st: &mut State_<'_, '_>, tx: &Transaction, e: Error| -> Result<(), Error> {
-            if let Some(k) = &key
-                && !st.map.contains(k)?
-                && !st.skipped.contains(k)?
-            {
-                st.skipped.insert(k, &[], tx)?;
+        let fail = |st: &mut State_<'_, '_>, tx: &mut Transaction, e: Error| -> Result<(), Error> {
+            if let Some(k) = &key {
+                st.skipped.insert(k, &tag, tx)?;
             }
             st.invalid(Invalid {
                 file: n.file.clone(),
                 pos: n.pos,
                 id: n.id.clone(),
+                space: n.space.clone(),
                 error: Box::new(e),
             })
         };
-        if let Some(k) = &key
-            && (st.map.contains(k)? || st.skipped.contains(k)?)
-        {
-            return st.invalid(Invalid::new(
-                &n.file,
-                n.pos,
-                n.id.as_deref(),
-                codes::C22N05,
-                &format!("input failed validation: {DUPLICATE_ID}"),
-            ));
+        if let (Some(k), Some(id)) = (&key, &n.id) {
+            match st.seen(k, &tag)? {
+                Seen::No => {}
+                Seen::Taken => {
+                    return st.invalid(Invalid::new(
+                        &n.file,
+                        n.pos,
+                        Some(id),
+                        codes::C22N05,
+                        &format!("input failed validation: {DUPLICATE_ID}"),
+                    ));
+                }
+                Seen::OtherGraph => return Err(st.shared(&n.file, n.pos, id)),
+            }
         }
         let r = match resolve(&mut st.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
@@ -545,6 +686,10 @@ pub(crate) fn transactional(
         if let Err(e) = st.constraints.check(Entity::Node, &el) {
             return fail(&mut st, tx, e);
         }
+        let node_type = match st.types.node(&el) {
+            Ok(t) => t,
+            Err(e) => return fail(&mut st, tx, e),
+        };
         let keys = st.constraints.unique_keys(Entity::Node, 0, &el);
         if st.unique_taken(&keys)? {
             return fail(
@@ -561,7 +706,10 @@ pub(crate) fn transactional(
         };
         st.take_unique(&keys, tx)?;
         if let Some(k) = &key {
-            st.map.insert(k, &id.to_le_bytes(), tx)?;
+            end.clear();
+            st.types.put_end(End { id, node_type }, &mut end);
+            end.extend_from_slice(&tag);
+            st.map.insert(k, &end, tx)?;
         }
         nodes += 1;
         Ok(())
@@ -576,19 +724,22 @@ pub(crate) fn transactional(
                 file: e.file.clone(),
                 pos: e.pos,
                 id: e.id.clone(),
+                space: String::new(),
                 error: Box::new(err),
             })
         };
-        let mut ends = [0u64; 2];
+        let mut ends = [End {
+            id: 0,
+            node_type: 0,
+        }; 2];
         for (i, (space, id)) in [&e.start, &e.end].into_iter().enumerate() {
             let k = super::fast::id_key(space, id);
-            let found = st.map.get(&k)?.map(|v| {
-                // Every value of the identifier map is an 8-byte element
-                // identifier, and a spill file's blocks are checked.
-                u64::from_le_bytes(v.try_into().expect("an 8-byte identifier map value"))
-            });
+            // Every value of the identifier map begins with an `End`, and a
+            // spill file's blocks are checked.
+            let len = st.types.end_len();
+            let found = st.map.get(&k)?.map(|v| End::read(&v[..len]));
             match found {
-                Some(id) => ends[i] = id,
+                Some(end) => ends[i] = end,
                 None => {
                     let why = if st.skipped.contains(&k)? {
                         SKIPPED_ENDPOINT
@@ -616,6 +767,9 @@ pub(crate) fn transactional(
         if let Err(err) = st.constraints.check(Entity::Edge, &el) {
             return invalid(&mut st, err);
         }
+        if let Err(err) = st.types.edge(&el, ends[0], ends[1]) {
+            return invalid(&mut st, err);
+        }
         let keys = st.constraints.unique_keys(Entity::Edge, 0, &el);
         if st.unique_taken(&keys)? {
             return invalid(
@@ -624,7 +778,7 @@ pub(crate) fn transactional(
                     .into(),
             );
         }
-        match tx.create_edge(&g, ends[0], ends[1], r.tokens[0], &r.props) {
+        match tx.create_edge(&g, ends[0].id, ends[1].id, r.tokens[0], &r.props) {
             Ok(_) => {}
             Err(err @ StorageError::ConstraintViolation(_)) => {
                 return invalid(&mut st, err.into());
@@ -638,24 +792,6 @@ pub(crate) fn transactional(
     Ok((nodes, edges))
 }
 
-/// The absolute path of dump object `id` (TS-17 catalog paths).
-fn dump_path(objects: &[dump::DumpObject], id: u64) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut at = id;
-    let mut steps = 0;
-    while at != crate::catalog::ROOT {
-        let o = objects.iter().find(|o| o.id == at)?;
-        parts.push(o.name.as_str());
-        at = o.parent;
-        steps += 1;
-        if steps > objects.len() {
-            return None;
-        }
-    }
-    parts.reverse();
-    Some(format!("/{}", parts.join("/")))
-}
-
 /// The create action of a catalog object of `kind`.
 fn create_action(kind: Kind) -> Action {
     match kind {
@@ -666,22 +802,30 @@ fn create_action(kind: Kind) -> Action {
     }
 }
 
-/// The objects `create` writes, which a database import maps instead of
-/// creating: the default schema `/public` and the default graph
-/// `/public/lpg` (TS-17 Creation).
-fn default_object(path: &str) -> Option<u64> {
-    match path {
-        "/public" => Some(DEFAULT_SCHEMA_ID),
-        "/public/lpg" => Some(DEFAULT_GRAPH_ID),
+/// The path of the default schema.
+const SCHEMA_PATH: &str = "/public";
+/// The path of the default graph.
+const GRAPH_PATH: &str = "/public/lpg";
+
+/// The object of a new database that takes the place of dump object `p`:
+/// the default schema or the default graph (TS-17 Creation), which keep
+/// their identifiers because sessions find their home by them.
+fn default_object(p: &dump::Placed<'_>) -> Option<u64> {
+    match (p.object.kind, p.path.as_str()) {
+        (Kind::Schema, SCHEMA_PATH) => Some(DEFAULT_SCHEMA_ID),
+        (Kind::Graph, GRAPH_PATH) => Some(DEFAULT_GRAPH_ID),
         _ => None,
     }
 }
 
 /// Imports a database-scope dump (TS-26 item D, rmp #55 DECISION 402 and
 /// 413): the target catalog must hold only `/public` and an empty
-/// `/public/lpg`; one transaction creates the dump's other objects
-/// (directories, schemas, graph types, then graphs, owned by `principal`)
-/// and every index and constraint definition, ONLINE with empty trees;
+/// `/public/lpg`; the dump's catalog is checked whole before anything is
+/// created ([`dump::Dump::check_catalog`]); one transaction drops the
+/// default graph and schema that the dump lacks, creates the dump's other
+/// objects (directories, schemas, graph types, then graphs, owned by
+/// `principal`), gives the default graph its graph type, and creates every
+/// index and constraint definition, ONLINE with empty trees;
 /// then each graph is fast-loaded, which builds those indexes and checks
 /// those constraints. A failure after that transaction leaves what it
 /// created, and the graphs loaded before it.
@@ -690,10 +834,12 @@ fn database(
     d: &dump::Dump<'_>,
     principal: &str,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-    report: &mut Report<'_>,
+    report: &mut ReportSlot<'_>,
     workers: usize,
 ) -> Result<ImportSummary, Error> {
     let core = engine.core();
+    let placement = d.check_catalog()?;
+    let objects = &placement.objects;
     let not_empty = || {
         Error::new(
             codes::C51N41,
@@ -719,62 +865,87 @@ fn database(
     {
         return Err(not_empty());
     }
-    let mut objects = d.catalog.objects.clone();
-    let rank = |k: Kind| match k {
-        Kind::Directory => 0,
-        Kind::Schema => 1,
-        Kind::GraphType => 2,
-        Kind::Graph => 3,
-    };
-    objects.sort_by_key(|o| (rank(o.kind), o.id));
-    let mut paths = HashMap::new();
-    for o in &objects {
-        let p = dump_path(&objects, o.id)
-            .ok_or_else(|| super::invalid_input("a native dump object without a parent"))?;
-        paths.insert(o.id, p);
-    }
+    let schema = objects
+        .iter()
+        .find(|p| p.object.kind == Kind::Schema && p.path == SCHEMA_PATH);
+    let graph = objects
+        .iter()
+        .find(|p| p.object.kind == Kind::Graph && p.path == GRAPH_PATH);
     // TS-26 Authorisation: the create action of each object created, on
     // its path; the index and constraint actions on each graph with
-    // definitions; the data actions on each graph.
+    // definitions; the data actions on each graph. A default object that
+    // the dump lacks is dropped, and a default graph with a graph type is
+    // replaced, as `CREATE OR REPLACE GRAPH` replaces one. A default graph
+    // that stays as it is loses its lookup indexes to the dump's
+    // definitions, which asks `DROP INDEX`; those of a graph that is
+    // dropped or replaced go with it, as `DROP GRAPH` takes them.
+    //
+    // The owner of each request is the one a statement would give
+    // (`auth::catalog_requests`): that of an object that exists for what is
+    // done to it, that of the parent for a creation, and `principal` for
+    // what the import creates and for the root.
+    let recorded = |id: u64| {
+        let objects = core.catalog.objects();
+        objects
+            .get(&id)
+            .map(|o| o.owner.clone())
+            .unwrap_or_default()
+    };
+    let schema_owner = recorded(DEFAULT_SCHEMA_ID);
+    let graph_owner = recorded(DEFAULT_GRAPH_ID);
     let mut requests: Vec<Request> = Vec::new();
-    for o in &objects {
-        let p = &paths[&o.id];
-        if default_object(p).is_none() {
-            requests.push((
-                create_action(o.kind),
-                Object::Catalog(p.clone()),
-                principal.to_owned(),
-            ));
+    let default_graph = Object::Catalog(GRAPH_PATH.to_owned());
+    requests.push(if graph.is_some_and(|p| p.object.graph_type == 0) {
+        (Action::DropIndex, default_graph, graph_owner.clone())
+    } else {
+        (Action::DropGraph, default_graph, graph_owner.clone())
+    });
+    if schema.is_none() {
+        let default_schema = Object::Catalog(SCHEMA_PATH.to_owned());
+        requests.push((Action::DropSchema, default_schema, schema_owner.clone()));
+    }
+    let mut definers: HashSet<(u64, bool)> = HashSet::new();
+    for s in &d.definitions {
+        // An owned index comes with its constraint.
+        if !s.kind.is_index() || s.link == 0 {
+            definers.insert((s.graph, s.kind.is_index()));
+        }
+    }
+    for p in objects {
+        let o = p.object;
+        let owner = match default_object(p) {
+            Some(DEFAULT_GRAPH_ID) => &graph_owner,
+            Some(_) => &schema_owner,
+            None => principal,
+        };
+        let mut ask = |action, owner: &str| {
+            requests.push((action, Object::Catalog(p.path.clone()), owner.to_owned()));
+        };
+        if default_object(p).is_none() || o.graph_type != 0 {
+            let in_default = schema.is_some_and(|s| s.object.id == o.parent);
+            let parent = if in_default { &schema_owner } else { principal };
+            ask(create_action(o.kind), parent);
+        }
+        if definers.contains(&(o.id, true)) {
+            ask(Action::CreateIndex, owner);
+        }
+        if definers.contains(&(o.id, false)) {
+            ask(Action::CreateConstraint, owner);
         }
         if o.kind == Kind::Graph {
-            requests.extend(data_requests(p, principal));
-            let defs = d.definitions.iter().filter(|s| s.graph == o.id);
-            for s in defs {
-                let action = if !s.kind.is_index() {
-                    Action::CreateConstraint
-                } else if s.link == 0 {
-                    Action::CreateIndex
-                } else {
-                    // An owned index comes with its constraint.
-                    continue;
-                };
-                requests.push((action, Object::Catalog(p.clone()), principal.to_owned()));
-            }
+            requests.extend(data_requests(&p.path, owner));
         }
     }
     requests.sort();
     requests.dedup();
     auth(&requests)?;
+    let report = report.create()?;
     let mut tokens = Tokens::new(engine);
     let token = |tokens: &mut Tokens, id: u64, kind: TokenKind| -> Result<u64, Error> {
         let name = d
-            .catalog
-            .tokens
-            .iter()
-            .find(|(t, k, _)| *t == id && *k == kind)
-            .map(|(_, _, n)| n.clone())
+            .token(id, kind)
             .ok_or_else(|| super::invalid_input("a definition names an unknown token"))?;
-        tokens.get(kind, &name)
+        tokens.get(kind, name)
     };
     // One transaction: objects, then definitions.
     let mut tx = engine.begin(Isolation::Serializable)?;
@@ -818,8 +989,26 @@ fn database(
         crate::index::build::pause(core, crate::index::build::Phase::DatabaseChecked);
         let mut ids: HashMap<u64, u64> = HashMap::new();
         ids.insert(crate::catalog::ROOT, crate::catalog::ROOT);
-        for o in &objects {
-            if let Some(existing) = default_object(&paths[&o.id]) {
+        // A default object that the source had dropped is dropped here too.
+        if graph.is_none() {
+            tx.drop_object(DEFAULT_SCHEMA_ID, DEFAULT_GRAPH)?;
+        }
+        if schema.is_none() {
+            tx.drop_object(crate::catalog::ROOT, DEFAULT_SCHEMA)?;
+        }
+        for p in objects {
+            let o = p.object;
+            let graph_type = if o.graph_type == 0 {
+                None
+            } else {
+                Some(*ids.get(&o.graph_type).ok_or_else(|| {
+                    super::invalid_input("a graph whose graph type the dump lacks")
+                })?)
+            };
+            if let Some(existing) = default_object(p) {
+                if let Some(t) = graph_type {
+                    tx.retype_empty_graph(existing, t)?;
+                }
                 ids.insert(o.id, existing);
                 continue;
             }
@@ -832,16 +1021,7 @@ fn database(
                 Kind::GraphType => {
                     tx.create_graph_type(parent, &o.name, principal, &o.definition)?
                 }
-                Kind::Graph => {
-                    let gt = if o.graph_type == 0 {
-                        None
-                    } else {
-                        Some(*ids.get(&o.graph_type).ok_or_else(|| {
-                            super::invalid_input("a graph whose graph type the dump lacks")
-                        })?)
-                    };
-                    tx.create_graph(parent, &o.name, principal, gt)?
-                }
+                Kind::Graph => tx.create_graph(parent, &o.name, principal, graph_type)?,
             };
             ids.insert(o.id, new);
         }
@@ -849,12 +1029,26 @@ fn database(
         // and those `create_graph` gave each new graph, give way to the
         // dump's definitions, so the restored graphs have exactly the
         // source's indexes (TS-18 Default lookup indexes).
-        for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
-            let graph = ids[&o.id];
+        for p in objects.iter().filter(|p| p.object.kind == Kind::Graph) {
+            let graph = ids[&p.object.id];
             for def in tx.schema_defs(graph)? {
                 tx.drop_schema(graph, def.id)?;
             }
         }
+        // The definitions' tokens, created together (rmp #400).
+        let used: HashSet<u64> = d
+            .definitions
+            .iter()
+            .flat_map(|s| s.props.iter().copied().chain([s.token]))
+            .collect();
+        let names: Vec<(TokenKind, String)> = d
+            .catalog
+            .tokens
+            .iter()
+            .filter(|(id, _, _)| used.contains(id))
+            .map(|(_, kind, name)| (*kind, name.clone()))
+            .collect();
+        engine.create_tokens(&names)?;
         let mut def_ids: HashMap<u64, u64> = HashMap::new();
         for s in &d.definitions {
             def_ids.insert(s.id, core.ids.catalog()?);
@@ -911,8 +1105,19 @@ fn database(
     };
     tx.commit()?;
     let mut summary = ImportSummary::default();
-    for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
-        let (n, e) = super::fast::load(engine, ids[&o.id], &mut d.graph(o.id), report, workers)?;
+    for o in objects.iter().map(|p| p.object) {
+        if o.kind != Kind::Graph {
+            continue;
+        }
+        // The commit before this load was not the import's last: a stop
+        // takes effect again, one that came during that commit included.
+        if let Some(s) = engine.status() {
+            s.resume();
+        }
+        engine.check_stopped()?;
+        let mut records = d.graph(o.id);
+        let source = &mut Ahead::new(engine, &mut records);
+        let (n, e) = super::fast::load(engine, ids[&o.id], source, report, workers)?;
         summary.nodes += n;
         summary.edges += e;
     }

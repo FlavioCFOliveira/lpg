@@ -61,7 +61,10 @@
 //!   (`eccentricity`, `diameter`, `radius`, `weighted_eccentricity`; MIT,
 //!   "Copyright (c) 2021 PrototypeRailGun", licence text in
 //!   [`super::paths`]): a breadth-first search per node, or petgraph's
-//!   `bellman_ford` with `relationshipWeightProperty`; the eccentricity is
+//!   `bellman_ford` (0.8.3 `src/algo/bellman_ford.rs`; MIT, licence text
+//!   in [`super::projection`]; copied without the predecessors, with the
+//!   status check inside, rmp #417) with `relationshipWeightProperty`; the
+//!   eccentricity is
 //!   the largest distance, infinite when a node is unreachable; the
 //!   diameter the largest and the radius the smallest eccentricity.
 //!   Modified: `f64` instead of `f32`; a negative cycle fails with 22N11.
@@ -94,6 +97,9 @@ use super::derived::Derived;
 use super::kernels::{self, Simple, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
+use super::sched::{Gate, Pace, Sched};
+use super::structure::sort_paced;
+use super::traversal::list_row_bytes;
 use super::{Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -210,7 +216,7 @@ pub(crate) const LAPLACIAN: Entry = Entry {
 
 /// The nodes whose projected degree exceeds `maxDegree`, and fails on a
 /// `labelFilter` (not supported: its GDS semantics are unverified).
-fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, Error> {
+fn excluded<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<bool>, Error> {
     if !r.cfg.names("labelFilter").is_empty() {
         return Err(Error::new(
             codes::C22N11,
@@ -218,14 +224,18 @@ fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, 
         ));
     }
     let max = usize::try_from(r.cfg.int("maxDegree")).unwrap_or(usize::MAX);
-    Ok((0..p.node_count()).map(|v| p.out_degree(v) > max).collect())
+    let mut ex = r.mem.vec(p.node_count(), false)?;
+    for (v, x) in ex.iter_mut().enumerate() {
+        *x = p.out_degree(v) > max;
+    }
+    Ok(ex)
 }
 
 /// The triangles of each node over `s`, without the excluded nodes; −1
 /// for an excluded node (module documentation), counted once each over the
 /// degree-ordered orientation ([`Oriented`], rmp #176).
 fn triangle_counts(s: &Simple, ex: &[bool], r: &mut Run<'_, '_>) -> Result<Vec<i64>, Error> {
-    let up = Oriented::of(s, None, Some(ex), r.mem)?;
+    let up = Oriented::of(s, None, Some(ex), r.mem, r.sched)?;
     let t = up.triangles(r, false)?;
     drop(up);
     r.mem.grow(s.len() * size_of::<i64>())?;
@@ -261,20 +271,28 @@ impl Oriented {
     ///
     /// # Errors
     ///
-    /// As [`Mem::grow`] and [`RunCsr`]; the graphs' read errors.
+    /// As [`Mem::grow`] and [`RunCsr`]; the graphs' read errors; the
+    /// status check's error.
     fn of(
         sym: &Simple,
         dir: Option<&Simple>,
         ex: Option<&[bool]>,
         mem: &mut Mem<'_>,
+        sched: &Sched,
     ) -> Result<Oriented, Error> {
+        let mut pace = Pace::new(sched);
         let out = |v: usize| ex.is_some_and(|ex| ex[v]);
         let n = sym.len();
-        // The degrees, the ranks and the node of each rank.
+        // The degrees, the node of each rank, and the sort's second array,
+        // then the ranks.
         mem.grow(n * 3 * size_of::<usize>())?;
         let degree: Vec<usize> = (0..n).map(|v| sym.of(v).len()).collect();
         let mut node: Vec<usize> = (0..n).collect();
-        node.sort_unstable_by_key(|v| (degree[*v], *v));
+        if !sort_paced(&mut node, &mut pace, |a, b| {
+            (degree[*a], *a).cmp(&(degree[*b], *b))
+        }) {
+            sched.status()?;
+        }
         drop(degree);
         let mut rank = vec![0usize; n];
         for (i, v) in node.iter().enumerate() {
@@ -283,12 +301,13 @@ impl Oriented {
         let mut b = RunCsr::new(mem, n, true, Equal::Sum);
         let mut seq = 0u64;
         for v in 0..n {
-            mem.st.tick()?;
+            pace.step(1)?;
             if out(v) {
                 continue;
             }
             if let Some(dir) = dir {
                 for u in dir.of(v) {
+                    pace.step(1)?;
                     if out(u) {
                         continue;
                     }
@@ -302,6 +321,7 @@ impl Oriented {
                 }
             } else {
                 for u in sym.of(v) {
+                    pace.step(1)?;
                     if rank[v] < rank[u] && !out(u) {
                         b.push(mem, rank[v], rank[u], seq, UP | DOWN)?;
                         seq += 1;
@@ -348,13 +368,18 @@ impl Oriented {
                 1
             }
         };
-        r.sched.map(|_, range| {
+        let sched = r.sched;
+        sched.map(|_, range| {
+            let mut pace = Pace::new(sched);
             let mut a_cols: Vec<u64> = Vec::with_capacity(widest);
             let mut a_pays: Vec<u64> = Vec::with_capacity(widest);
             let mut b_cols: Vec<u64> = Vec::with_capacity(widest);
             let mut b_pays: Vec<u64> = Vec::with_capacity(widest);
             for a in range {
                 self.up.row_into(a, &mut a_cols, &mut a_pays);
+                if !pace.go(1 + a_cols.len()) {
+                    return;
+                }
                 let mut own = 0u64;
                 for (i, (&b, &fab)) in a_cols.iter().zip(&a_pays).enumerate() {
                     let b = b as usize;
@@ -368,6 +393,10 @@ impl Oriented {
                     // memory check allocates nothing per triangle.
                     #[cfg(test)]
                     let mut each = super::trace::on().then(Vec::new);
+                    // The merge visits each entry of both rows at most once.
+                    if !pace.go(1 + a_cols.len() - i + b_cols.len()) {
+                        return;
+                    }
                     // Both rows ascend: a merge.
                     let (mut x, mut y) = (i + 1, 0);
                     while x < a_cols.len() && y < b_cols.len() {
@@ -436,34 +465,38 @@ fn run_triangles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn triangles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let ex = excluded(p, r)?;
     let s = kernels::simple(p, r.mem)?;
-    let parts = r.sched.map(|_, range| {
-        let mut out = Vec::new();
+    let mut rows = OutRows::new();
+    let sched = r.sched;
+    // The number of triangles is bounded by m^1.5 only: each block spools
+    // its rows.
+    sched.map_spooled(r.mem, &mut rows, |_, range, out| {
+        let mut pace = Pace::new(sched);
         for a in range {
             if ex[a] {
                 continue;
             }
             let na = s.of(a);
             for (i, b) in na.iter().enumerate() {
+                if !pace.go(1) {
+                    return Ok(());
+                }
                 if b <= a || ex[b] {
                     continue;
                 }
                 let nb = s.of(b);
                 for c in na.from(i + 1) {
+                    if !pace.go(1) {
+                        return Ok(());
+                    }
                     if !ex[c] && nb.contains(c) {
-                        out.push((a, b, c));
+                        out.emit(&[id_value(p, a), id_value(p, b), id_value(p, c)])?;
                     }
                 }
             }
         }
-        out
+        Ok(())
     })?;
-    let mut rows = OutRows::new();
-    for (a, b, c) in parts.into_iter().flatten() {
-        r.emit(
-            &mut rows,
-            vec![id_value(p, a), id_value(p, b), id_value(p, c)],
-        )?;
-    }
+    s.check()?;
     Ok(Output::Rows {
         rows,
         extra: Vec::new(),
@@ -490,7 +523,7 @@ fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
     let t: Vec<f64> = if r.cfg.has("triangleCountProperty") {
         p.node_values(0, r.mem)?
     } else {
-        let up = Oriented::of(&s, None, None, r.mem)?;
+        let up = Oriented::of(&s, None, None, r.mem, r.sched)?;
         up.triangles(r, false)?
             .into_iter()
             .map(|c| c as f64)
@@ -524,10 +557,10 @@ fn directed_clustering<I: Ix>(
     // Under `UNDIRECTED` the outgoing rows are `both`'s: every pair is an
     // edge both ways.
     let up = if p.orientation == Orientation::Undirected {
-        Oriented::of(&both, None, None, r.mem)?
+        Oriented::of(&both, None, None, r.mem, r.sched)?
     } else {
         let out = kernels::simple(p, r.mem)?;
-        Oriented::of(&both, Some(&out), None, r.mem)?
+        Oriented::of(&both, Some(&out), None, r.mem, r.sched)?
     };
     let t = up.triangles(r, true)?;
     drop(up);
@@ -578,13 +611,23 @@ fn run_eccentricity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// graphalgs's breadth-first distances from `s`: infinity where `s` does
 /// not reach.
-fn bfs_distances<I: Ix>(p: &DiskProjection<I>, s: usize) -> Vec<f64> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn bfs_distances<I: Ix>(
+    p: &DiskProjection<I>,
+    s: usize,
+    pace: &mut Pace<&Sched>,
+) -> Result<Vec<f64>, Error> {
     let mut dist = vec![f64::INFINITY; p.node_count()];
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(p.node_count());
     dist[s] = 0.0;
     queue.push_back(s);
     while let Some(v) = queue.pop_front() {
+        pace.step(1)?;
         for (w, _) in p.out(v) {
+            pace.step(1)?;
             let w = w.index();
             if dist[w].is_infinite() {
                 dist[w] = dist[v] + 1.0;
@@ -592,29 +635,69 @@ fn bfs_distances<I: Ix>(p: &DiskProjection<I>, s: usize) -> Vec<f64> {
             }
         }
     }
-    dist
+    Ok(dist)
+}
+
+/// petgraph's `bellman_ford` (module documentation): the distances from
+/// `s`, infinite where `s` does not reach, or 22N11 for a negative cycle.
+///
+/// # Errors
+///
+/// That error; the status check's.
+fn bellman_ford<I: Ix>(
+    p: &DiskProjection<I>,
+    s: usize,
+    pace: &mut Pace<&Sched>,
+) -> Result<Vec<f64>, Error> {
+    let n = p.node_count();
+    let mut dist = vec![f64::INFINITY; n];
+    dist[s] = 0.0;
+    for _ in 1..n {
+        let mut changed = false;
+        for i in 0..n {
+            pace.step(1)?;
+            for (j, _, w) in p.out_w(i, true) {
+                pace.step(1)?;
+                let j = j.index();
+                if dist[i] + w < dist[j] {
+                    dist[j] = dist[i] + w;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..n {
+        pace.step(1)?;
+        for (j, _, w) in p.out_w(i, true) {
+            pace.step(1)?;
+            if dist[i] + w < dist[j.index()] {
+                return Err(Error::new(
+                    codes::C22N11,
+                    "invalid argument: the projection holds a negative cycle",
+                ));
+            }
+        }
+    }
+    Ok(dist)
 }
 
 fn eccentricity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
+    super::paths::numeric(p, weighted)?;
     r.mem.grow(4 * n * size_of::<f64>())?;
     let mut ecc = Vec::with_capacity(n);
+    let mut pace = Pace::new(r.sched);
     for v in 0..n {
-        if v % 64 == 0 {
-            r.mem.check_now()?;
-        }
+        // The distances are filled, then read: two passes over them.
+        pace.step(1 + n / 4)?;
         let dist = if weighted {
-            petgraph::algo::bellman_ford(p, I::new(v))
-                .map_err(|_| {
-                    Error::new(
-                        codes::C22N11,
-                        "invalid argument: the projection holds a negative cycle",
-                    )
-                })?
-                .distances
+            bellman_ford(p, v, &mut pace)?
         } else {
-            bfs_distances(p, v)
+            bfs_distances(p, v, &mut pace)?
         };
         trace!("dist", "{v} {dist:?}");
         ecc.push(dist.into_iter().fold(0.0f64, f64::max));
@@ -639,16 +722,19 @@ fn run_girth(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// The length of the shortest cycle (module documentation), infinite
-/// without one.
-pub(crate) fn girth_of<I: Ix>(p: &DiskProjection<I>) -> f64 {
+/// without one. `pace` stopping makes the answer meaningless.
+fn girth_of<I: Ix, G: Gate>(p: &DiskProjection<I>, pace: &mut Pace<G>) -> f64 {
     const NONE: usize = usize::MAX;
     let n = p.node_count();
     let undirected = p.orientation == Orientation::Undirected;
     let mut best = usize::MAX;
     let mut depth = vec![NONE; n];
     let mut tree = vec![NONE; n];
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(n);
     for s in 0..n {
+        if !pace.go(1 + n / 4) {
+            return f64::NAN;
+        }
         depth.fill(NONE);
         tree.fill(NONE);
         depth[s] = 0;
@@ -667,6 +753,9 @@ pub(crate) fn girth_of<I: Ix>(p: &DiskProjection<I>) -> f64 {
                 break;
             }
             for (w, _) in p.out(v) {
+                if !pace.go(1) {
+                    return f64::NAN;
+                }
                 let w = w.index();
                 if undirected {
                     // Tree edges, parallel copies included, close no cycle.
@@ -702,7 +791,8 @@ pub(crate) fn girth_of<I: Ix>(p: &DiskProjection<I>) -> f64 {
 
 fn girth<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     r.mem.grow(4 * p.node_count() * size_of::<usize>())?;
-    let g = girth_of(p);
+    let g = girth_of(p, &mut Pace::new(r.sched));
+    r.sched.status()?;
     let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::Float(g)])?;
     Ok(Output::Rows {
@@ -717,12 +807,22 @@ fn run_laplacian(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// graphalgs's `laplacian_matrix` over the projection (module
 /// documentation).
-pub(crate) fn laplacian_of<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> DMatrix<f64> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn laplacian_of<I: Ix>(
+    p: &DiskProjection<I>,
+    weighted: bool,
+    pace: &mut Pace<&Sched>,
+) -> Result<DMatrix<f64>, Error> {
     let n = p.node_count();
     let mut kirch = DMatrix::from_element(n, n, 0.0f64);
     let mut diagonal = vec![0.0f64; n];
     for i in 0..n {
+        pace.step(1)?;
         for (j, _, cost) in p.out_w(i, weighted) {
+            pace.step(1)?;
             let j = j.index();
             if i == j {
                 continue;
@@ -735,20 +835,21 @@ pub(crate) fn laplacian_of<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> DMat
     for (i, d) in diagonal.into_iter().enumerate() {
         kirch[(i, i)] = d;
     }
-    kirch
+    Ok(kirch)
 }
 
 fn laplacian<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     r.mem
         .grow(n.saturating_mul(n).saturating_mul(size_of::<f64>()) + n * size_of::<f64>())?;
+    // One row of the result.
+    r.mem.grow(list_row_bytes(n))?;
     let weighted = r.cfg.has("relationshipWeightProperty");
-    let m = laplacian_of(p, weighted);
+    let mut pace = Pace::new(r.sched);
+    let m = laplacian_of(p, weighted, &mut pace)?;
     let mut rows = OutRows::new();
     for i in 0..n {
-        if i % 64 == 0 {
-            r.mem.check_now()?;
-        }
+        pace.step(1 + n)?;
         let values: Vec<Value> = m.row(i).iter().map(|x| Value::Float(*x)).collect();
         r.emit(&mut rows, vec![id_value(p, i), Value::List(values.into())])?;
     }

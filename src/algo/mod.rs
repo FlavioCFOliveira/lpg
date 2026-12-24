@@ -89,7 +89,7 @@ pub(crate) mod config;
 mod cycles;
 mod derived;
 mod flow;
-mod functions;
+pub(crate) mod functions;
 mod kernels;
 mod matching;
 mod measures;
@@ -105,6 +105,12 @@ mod similarity;
 mod structure;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_arguments;
+#[cfg(test)]
+mod tests_bounds_a;
+#[cfg(test)]
+mod tests_bounds_b;
 #[cfg(test)]
 mod tests_centrality;
 #[cfg(test)]
@@ -123,6 +129,8 @@ mod tests_limits;
 mod tests_parscan;
 #[cfg(test)]
 mod tests_paths;
+#[cfg(test)]
+mod tests_random;
 #[cfg(test)]
 mod tests_readconc;
 #[cfg(test)]
@@ -151,6 +159,7 @@ use crate::query::exec::write::Written;
 use crate::query::exec::{Cx, Held, Workspace};
 use crate::storage::spill::{Fixed, OP_KIND, RowSpool};
 use crate::types::Value;
+use crate::types::limits::Given;
 use config::{
     COMMON, Config, Key, NODE_LABELS, NODE_WRITE, ORIENTATION, RELATIONSHIP_TYPES, SEED,
     WRITE_RELATIONSHIP_TYPE,
@@ -159,7 +168,7 @@ use mem::Mem;
 #[cfg(test)]
 pub(crate) use paths::haversine_nm;
 use projection::{Any, Orientation, Spec, with_projection};
-use sched::Sched;
+use sched::{Gate, Pace, Sched};
 
 /// The stream columns of a node score (`algorithm-entries.md` Score).
 pub(crate) const SCORE: &[&str] = &["nodeId", "score"];
@@ -590,6 +599,8 @@ impl OutRows {
                 .spool
                 .insert(Box::new(RowSpool::new(mem.tx.engine().spill_dir(OP_KIND)))),
         };
+        // An entry may return a row per node, edge or node pair (rmp #417).
+        mem.st.tick()?;
         let mut b = mem.budget(&mut self.ws);
         spool.push(rec, &mut b)?;
         self.len += 1;
@@ -608,8 +619,7 @@ impl OutRows {
         mut other: sched::BlockRows,
     ) -> Result<(), Error> {
         while let Some(rec) = other.spool.next(&mut other.budget)? {
-            let rec = rec.to_vec();
-            self.push_record(mem, &rec)?;
+            self.push_record(mem, rec)?;
         }
         Ok(())
     }
@@ -723,21 +733,25 @@ pub(crate) fn routines() -> Vec<Routine> {
 pub(crate) fn call(
     procs: &Procs,
     name: &str,
-    mut parameters: crate::Parameters,
-) -> Result<(String, crate::Parameters), Error> {
+    mut parameters: Given,
+) -> Result<(String, Given), Error> {
     let no_such = || Error::new(codes::C42N08, format!("no such procedure: {name}"));
     let routine = procs.get(name).ok_or_else(no_such)?;
     let r = routine.get();
-    if !matches!(r.body, Body::Algo(..)) && !functions::is_function(name) {
+    if !matches!(r.body, Body::Algo(..) | Body::Gds(_)) {
         return Err(no_such());
     }
-    if let Some(k) = parameters
+    if parameters
         .keys()
-        .find(|k| !r.sig.params.iter().any(|p| p.name == **k))
+        .any(|k| !r.sig.params.iter().any(|p| p.name == *k))
     {
+        let names: Vec<&str> = r.sig.params.iter().map(|p| p.name.as_str()).collect();
         return Err(Error::new(
             codes::C22N11,
-            format!("invalid argument: the procedure {name} has no parameter {k}"),
+            format!(
+                "invalid argument: unknown parameter of the procedure {name}, which takes {}",
+                names.join(", ")
+            ),
         ));
     }
     let given = r
@@ -746,14 +760,15 @@ pub(crate) fn call(
         .iter()
         .rposition(|p| parameters.contains_key(&p.name))
         .map_or(0, |i| i + 1);
-    let mut args = crate::Parameters::new();
+    let mut args = Given(crate::Parameters::new());
     let mut list = Vec::with_capacity(given);
     for (i, p) in r.sig.params[..given].iter().enumerate() {
         let v = parameters
+            .0
             .remove(&p.name)
             .or_else(|| p.default.clone())
             .unwrap_or(Value::Null);
-        args.insert(format!("p{i}"), v);
+        args.0.insert(format!("p{i}"), v);
         list.push(format!("$p{i}"));
     }
     let quoted: Vec<String> = name
@@ -785,7 +800,7 @@ pub(crate) fn requests(e: &Entry, mode: AlgoMode) -> Vec<(Action, bool)> {
 
 /// The keys of `e` in `mode`: the common keys, `randomSeed`, the entry's,
 /// then `writeProperty`.
-fn keys(e: &Entry, mode: AlgoMode) -> Vec<Key> {
+pub(crate) fn keys(e: &Entry, mode: AlgoMode) -> Vec<Key> {
     let mut k = COMMON.to_vec();
     if e.randomised {
         k.push(SEED);
@@ -806,6 +821,37 @@ fn vector_names(cfg: &Config, key: &str) -> Vec<String> {
         Value::Record(_) => cfg.props(key).into_iter().map(|(n, _)| n).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Refuses a name that no element of the database ever had, as GDS's
+/// projection does: a misspelt label, edge type or property would
+/// otherwise select nothing, or read as NaN, without notice (rmp #480).
+///
+/// # Errors
+///
+/// 22N11 for an unknown name, without the name: no error shows what a
+/// configuration holds (FR-OBS-002).
+fn known<'a>(
+    mem: &Mem<'_>,
+    kind: TokenKind,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<(), Error> {
+    let what = match kind {
+        TokenKind::Label => "label",
+        TokenKind::EdgeType => "edge type",
+        _ => "property",
+    };
+    for name in names {
+        if mem.tx.engine().token_id(kind, name).is_none() {
+            return Err(Error::new(
+                codes::C22N11,
+                format!(
+                    "invalid argument: the configuration names a {what} that the database does not hold"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `None` for `["*"]`, else the names.
@@ -928,6 +974,8 @@ pub(crate) fn project(
     args: &[Value],
 ) -> Result<Projected, Error> {
     let ((cfg, graph, other), phase) = measure(mem, PhaseKind::Projection, |mem| {
+        #[cfg(test)]
+        oracle::note_graph(mem, g);
         let positional = &args[..e.args.len()];
         let mut cfg = Config::parse(&args[e.args.len()], &keys(e, mode))?;
         // ALG-121 with `semantics: 'GRAPHALYTICS'` is defined on directed
@@ -962,6 +1010,26 @@ pub(crate) fn project(
                 .flat_map(|k| vector_names(&cfg, k))
                 .collect(),
         };
+        let named = e.named_node_props;
+        known(mem, TokenKind::Label, spec.labels.iter().flatten())?;
+        known(mem, TokenKind::EdgeType, spec.types.iter().flatten())?;
+        known(
+            mem,
+            TokenKind::PropertyKey,
+            spec.edge_props
+                .iter()
+                // The name an entry takes by default is no misspelling.
+                .filter(|p| {
+                    let own = |a: &Arg| matches!(a.default, ArgDefault::Str(d) if d == p.as_str());
+                    !e.edge_args.iter().any(|i| own(&e.args[*i]))
+                })
+                .chain(&spec.vector_props)
+                .chain(
+                    spec.node_props
+                        .iter()
+                        .filter(|p| !named.contains(&p.as_str())),
+                ),
+        )?;
         let orientation = Orientation::of(cfg.str(ORIENTATION));
         // FR-ALG-008: the build's workers are `readConcurrency`'s, not
         // `concurrency`'s, which bounds the computation only.
@@ -973,6 +1041,8 @@ pub(crate) fn project(
                 types: filter(&cfg, "otherRelationshipTypes"),
                 ..Spec::default()
             };
+            known(mem, TokenKind::Label, other.labels.iter().flatten())?;
+            known(mem, TokenKind::EdgeType, other.types.iter().flatten())?;
             Some(projection::build(
                 mem,
                 g,
@@ -1079,22 +1149,11 @@ pub(crate) fn invoke(
 ) -> Result<Rows, Error> {
     let g = cx.st.graphs[cx.graph];
     let mut mem = Mem::new(cx.tx, cx.st);
-    let attempt = |mem: &mut Mem<'_>| -> Result<_, Error> {
+    let (p, (out, computed)) = mem.or_on_disk(|mem| {
         let p = project(e, mode, mem, &g, args)?;
         let r = compute(&p, mem)?;
         Ok((p, r))
-    };
-    let (p, (out, computed)) = match attempt(&mut mem) {
-        // A run that held memory of the free part of the cap (its arrays,
-        // caches or sorts; rmp #240 round 2) and then found too little for
-        // the rest of its build or its computation runs again on disk, as
-        // it ran before: memory held in arrays cannot be given back.
-        Err(err) if matches!(err.code(), "51N72" | "51N73") && mem.took_free() => {
-            mem.no_free();
-            attempt(&mut mem)?
-        }
-        r => r?,
-    };
+    })?;
     let Projected {
         cfg,
         graph,
@@ -1157,9 +1216,15 @@ fn spooled_rows(
 ) -> Result<Rows, Error> {
     let pool = cx.tx.engine().core_arc();
     match mode {
-        AlgoMode::Stream => Ok(Box::new(std::iter::from_fn(move || {
-            rows.next_row(&pool.pool).transpose()
-        }))),
+        AlgoMode::Stream => {
+            // Weak: a stream held past `close` must not keep the database's
+            // files open.
+            let core = crate::sync::Arc::downgrade(&pool);
+            Ok(Box::new(std::iter::from_fn(move || match core.upgrade() {
+                Some(core) => rows.next_row(&core.pool).transpose(),
+                None => Some(Err(crate::api::closed_error())),
+            })))
+        }
         AlgoMode::Write => {
             let writing = Instant::now();
             let mut failed = None;
@@ -1182,7 +1247,7 @@ fn spooled_rows(
                 edge_props_written: written.2,
                 ran_iterations: None,
                 did_converge: None,
-                values: &[],
+                distribution: Value::Null,
                 pre,
                 compute,
                 write: millis(writing),
@@ -1218,7 +1283,7 @@ pub(crate) fn bench_rows(
 ) -> Result<(Rows, Held), Error> {
     let g = cx.st.graphs[cx.graph];
     let times = (millis_of(p.phase.elapsed), millis_of(computed.elapsed));
-    let mut mem = Mem::with_held(cx.tx, cx.st, held);
+    let mut mem = Mem::resume(cx.tx, cx.st, held, mem::Share::default());
     match out {
         Output::NodeFloats {
             values,
@@ -1271,11 +1336,13 @@ fn oracle_check(
         ^ other.map_or(0, |o| {
             with_projection!(o, p => p.fingerprint()).rotate_left(1)
         });
-    let key = oracle::key(e.stream, &cfg.record(), positional, fp);
+    let shown = oracle::shown(cfg);
+    let key = oracle::key(e.stream, &shown, positional, fp);
     let pool = mem.tx.engine().core_arc();
     match out {
         Ok(Output::Rows { rows, extra }) => {
             let all = rows.rows(&pool.pool);
+            oracle::dump(e.stream, key, &shown, positional, Ok(&all));
             oracle::check(e.stream, key, Ok(&all));
             let mut again = OutRows::new();
             for r in &all {
@@ -1294,6 +1361,7 @@ fn oracle_check(
                 .zip(&values)
                 .map(|(id, x)| vec![Value::Int(id.cast_signed()), Value::Float(*x)])
                 .collect();
+            oracle::dump(e.stream, key, &shown, positional, Ok(&rows));
             oracle::check(e.stream, key, Ok(&rows));
             Ok(Output::NodeFloats {
                 values,
@@ -1302,6 +1370,7 @@ fn oracle_check(
             })
         }
         Err(err) => {
+            oracle::dump(e.stream, key, &shown, positional, Err(&err));
             oracle::check(e.stream, key, Err(err.code()));
             Err(err)
         }
@@ -1340,13 +1409,27 @@ fn node_floats(
                         .map(|(id, x)| (*id, Value::Float(*x))),
                 )
             })?;
+            // The values are written, so their array is sorted, and the
+            // sort's second array takes the place of the identifiers in
+            // `held`.
+            drop(ids);
+            let distribution = if e.write_columns.contains(&"centralityDistribution") {
+                let check = cx.st.check.clone();
+                let go_on = || check.as_ref().is_none_or(|c| c(0).is_ok());
+                let go_on: &dyn Fn() -> bool = &go_on;
+                let record = distribution(values, &mut Pace::new(go_on));
+                cx.check()?;
+                record
+            } else {
+                Value::Null
+            };
             let summary = Summary {
                 written,
                 rels_written: 0,
                 edge_props_written: 0,
                 ran_iterations,
                 did_converge,
-                values: &values,
+                distribution,
                 pre,
                 compute,
                 write: millis(writing),
@@ -1649,7 +1732,7 @@ struct Summary<'a> {
     edge_props_written: u64,
     ran_iterations: Option<u64>,
     did_converge: Option<bool>,
-    values: &'a [f64],
+    distribution: Value,
     pre: Value,
     compute: Value,
     write: Value,
@@ -1673,7 +1756,7 @@ impl Summary<'_> {
             "relationshipPropertiesWritten" => int(self.edge_props_written),
             "ranIterations" => self.ran_iterations.map_or(Value::Null, int),
             "didConverge" => self.did_converge.map_or(Value::Null, Value::Bool),
-            "centralityDistribution" => distribution(self.values),
+            "centralityDistribution" => self.distribution.clone(),
             "preProcessingMillis" => self.pre.clone(),
             "computeMillis" => self.compute.clone(),
             "postProcessingMillis" => Value::Int(0),
@@ -1689,15 +1772,20 @@ impl Summary<'_> {
     }
 }
 
-/// `centralityDistribution` of `values` (module documentation).
-fn distribution(values: &[f64]) -> Value {
-    let mut xs: Vec<f64> = values.iter().copied().filter(|x| !x.is_nan()).collect();
+/// `centralityDistribution` of `xs` (module documentation), which it sorts
+/// with [`structure::sort_paced`]: the caller reserves the second array of
+/// that sort, as long as `xs`. When `pace` stops, the record is meaningless
+/// and the caller fails with the check's error.
+fn distribution<G: Gate>(mut xs: Vec<f64>, pace: &mut Pace<G>) -> Value {
+    xs.retain(|x| !x.is_nan());
     let field = |k: &str, v: f64| (Arc::<str>::from(k), Value::Float(v));
     if xs.is_empty() {
         return Value::Record(Vec::new().into());
     }
     let mean = xs.iter().sum::<f64>() / xs.len() as f64;
-    xs.sort_unstable_by(f64::total_cmp);
+    if !structure::sort_paced(&mut xs, pace, f64::total_cmp) {
+        return Value::Null;
+    }
     let at = |p: f64| {
         let rank = (p / 100.0 * xs.len() as f64).ceil() as usize;
         xs[rank.clamp(1, xs.len()) - 1]
@@ -1721,7 +1809,8 @@ fn distribution(values: &[f64]) -> Value {
 /// The memory check of every run under test (rmp #95 acceptance): the
 /// bytes the run's reservations added at their peak cover the heap the
 /// run grew by, measured by the allocation counter on the calling thread
-/// plus the sum of the worker threads' peaks, within
+/// (with what the workers left allocated) plus the worker threads' peaks
+/// beyond that (`sched::probe::Heap`), within
 /// [`mem_check::TOLERANCE`]. Reservations are counted by their guards
 /// (`MemoryAccountant::guarded_peak`), not by the accountant's total, in
 /// which the pool's evictions release frame charges as a reservation

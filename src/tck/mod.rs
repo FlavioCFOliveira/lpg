@@ -70,20 +70,12 @@ type Exception = (
 const RETURN6: &str = "clauses/return/Return6.feature";
 const ORDER_BY2: &str = "clauses/return-orderby/ReturnOrderBy2.feature";
 const ORDER_BY6: &str = "clauses/return-orderby/ReturnOrderBy6.feature";
-const TEMPORAL1: &str = "expressions/temporal/Temporal1.feature";
-const TEMPORAL2: &str = "expressions/temporal/Temporal2.feature";
 const CREATE1: &str = "statements/catalog-modifying/create/schemas/Create1.feature";
 const DROP1: &str = "statements/catalog-modifying/drop/drop1.feature";
-const DUR7: &str = "Scenario Outline: [7] Should parse duration from string";
 /// `--` starts a comment in GQL (`GQL.g4` `SIMPLE_COMMENT_MINUS`), feature
 /// GB02; the query's `(a)--(b)` is a comment from `--` to the line end.
 const GB02: &str = "`--` begins a GB02 comment in GQL";
 const GF20: &str = "an aggregate in a sort key is GF20 (rmp #43 binder)";
-/// `<duration string>`: `<iso8601 years and months>` or `<iso8601 days and
-/// time>`, a fraction only on seconds, no weeks, no mixed form
-/// (`ISO_IEC_39075(en).bnf.txt:2639-2670`); lpg's two duration types
-/// (GV41, TS-21) hold no mixed value.
-const DURATION: &str = "not a GQL duration string (ISO BNF insert 2639-2670; GV41 types)";
 const DIRS: &str = "needs CREATE SCHEMA to create its parent directory; FR-CAT-005 kept (DECISION 386 on rmp #52): directories only through the API";
 
 /// `+` is numeric or datetime addition in GQL (`GQL.g4` 20.21, 20.26);
@@ -120,8 +112,17 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [condition/22g04/comparing-a-number-with-a-string] Comparing values of unrelated types raises values not comparable",
         "",
         Why::Divergence,
-        Instead::Succeeds,
+        Instead::Returns("null"),
         "`<` across type groups is NULL (IV002, IV010; user decision 2026-10-07); gql-compat expects 22G04",
+    ),
+    (
+        "lpg",
+        GC_VALUE,
+        "Scenario: [condition/22014/incompatible-temporal-units] Adding hours to a date raises incompatible temporal instant unit groups",
+        "",
+        Why::Divergence,
+        Instead::Returns("'2024-01-01'"),
+        "a date takes the whole days of the seconds and ignores the rest, as Neo4j (user decision 2026-12-22, rmp #451); gql-compat expects 22G14",
     ),
     (
         "opencypher",
@@ -259,66 +260,12 @@ const EXCEPTIONS: &[Exception] = &[
         GF20,
     ),
     (
-        "opencypher",
-        TEMPORAL1,
-        "Scenario Outline: [12] Should construct duration",
-        "{years: 12, months: 5, days: 14, hours: 16, minutes: 12, seconds: 70} | 'P12Y5M14DT16H13M10S'",
-        Why::NotGql,
-        Instead::Fails("22G07"),
-        "a duration of years and days: no GV41 duration type holds it (TS-21)",
-    ),
-    (
-        "opencypher",
-        TEMPORAL2,
-        DUR7,
-        "'P5M1.5D' | 'P5M1DT12H'",
-        Why::NotGql,
-        Instead::Fails("22G0H"),
-        DURATION,
-    ),
-    (
-        "opencypher",
-        TEMPORAL2,
-        DUR7,
-        "'P0.75M' | 'P22DT19H51M49.5S'",
-        Why::NotGql,
-        Instead::Fails("22G0H"),
-        DURATION,
-    ),
-    (
-        "opencypher",
-        TEMPORAL2,
-        DUR7,
-        "'P2.5W' | 'P17DT12H'",
-        Why::NotGql,
-        Instead::Fails("22G0H"),
-        DURATION,
-    ),
-    (
-        "opencypher",
-        TEMPORAL2,
-        DUR7,
-        "'P12Y5M14DT16H12M70S' | 'P12Y5M14DT16H13M10S'",
-        Why::NotGql,
-        Instead::Fails("22G0H"),
-        DURATION,
-    ),
-    (
-        "opencypher",
-        TEMPORAL2,
-        DUR7,
-        "'P2012-02-02T14:37:21.545' | 'P2012Y2M2DT14H37M21.545S'",
-        Why::NotGql,
-        Instead::Fails("22G0H"),
-        DURATION,
-    ),
-    (
         "opengql-tck",
         "expressions/aggregation/Aggregation3.feature",
         "Scenario: [1] Sum only non-null values",
         "",
         Why::Divergence,
-        Instead::Fails("42000"),
+        Instead::SetupFails("42000"),
         "defective upstream (DECISION 386 on rmp #52): its setup INSERTs give the bound 'p' labels, and its header names n.name, sum(n.num)",
     ),
     (
@@ -327,7 +274,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [4] Raise error condition creating a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
     (
@@ -345,7 +292,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [4] Raise error condition creating a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
     (
@@ -354,7 +301,7 @@ const EXCEPTIONS: &[Exception] = &[
         "Scenario: [3] Raise error condition dropping a schema whose name identifies a directory",
         "",
         Why::Divergence,
-        Instead::FailsCaused("42000", "42002"),
+        Instead::SetupFails("42000"),
         DIRS,
     ),
 ];

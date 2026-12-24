@@ -79,13 +79,14 @@ use std::path::{Path, PathBuf};
 use crate::obs::MetricsSink;
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::sync::Arc;
-use crate::sync::atomic::Ordering;
+use crate::sync::atomic::{AtomicU64, Ordering};
 
 use super::btree::MAX_KEY;
-use super::engine::{Core, Engine};
-use super::error::{Error, Result};
+use super::engine::Engine;
+use super::error::{Error, Result, is_no_space};
 use super::memory::Reservation;
 use super::pool::Pool;
+use super::wal::ZEROS;
 use super::{Storage, StorageFile};
 use temp::Tiers;
 
@@ -171,9 +172,13 @@ pub(crate) fn clear_tmp(storage: &dyn Storage, location: &Path) -> Result<()> {
 enum Names {
     /// `<kind>-<n>` with `n` from the database's per-open counter, in its
     /// temporary locations, which open emptied: a collision is a bug. The
-    /// handle keeps the core, so that a statement's operator can own its
-    /// files (TS-20 Memory, Ownership).
-    Shared { core: Arc<Core>, kind: &'static str },
+    /// handle owns what it uses, so that a statement's operator can own its
+    /// files (TS-20 Memory, Ownership), and not the engine's core: a stream
+    /// held past `close` must not keep the database's files and `LOCK`.
+    Shared {
+        next: Arc<AtomicU64>,
+        kind: &'static str,
+    },
     /// `<prefix>-<n>` in a directory of the caller (tests and the
     /// laboratory), which no open empties: a file of the same name is a
     /// leftover of a crashed run and is replaced.
@@ -237,11 +242,8 @@ impl SpillDir {
         let (name, replace) = match &mut self.names {
             // Relaxed: the counter only has to hand out each value once,
             // which every atomic read-modify-write guarantees.
-            Names::Shared { core, kind } => (
-                format!(
-                    "{kind}-{}",
-                    core.spill_names.fetch_add(1, Ordering::Relaxed)
-                ),
+            Names::Shared { next, kind } => (
+                format!("{kind}-{}", next.fetch_add(1, Ordering::Relaxed)),
                 false,
             ),
             Names::Own { prefix, next } => {
@@ -270,11 +272,14 @@ impl Engine {
     /// The spill files of kind `kind` (TS-05 Names: `ws`, `sort`, `op`,
     /// `proj`) in this database's temporary locations (TS-05 Locations).
     pub(crate) fn spill_dir(&self, kind: &'static str) -> SpillDir {
-        let core = self.core_arc();
+        let core = self.core();
         SpillDir {
             tiers: core.temp.clone(),
             sink: core.sink.clone(),
-            names: Names::Shared { core, kind },
+            names: Names::Shared {
+                next: core.spill_names.clone(),
+                kind,
+            },
         }
     }
 }
@@ -330,7 +335,7 @@ impl Segment {
                         tier: tier as u32,
                     });
                 }
-                Err(e) if temp::is_full(&e) => tiers.full(tier),
+                Err(e) if is_no_space(&e) => tiers.full(tier),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -486,7 +491,7 @@ impl SpillFile {
                 match self.handle_of(self.segs.len() - 1) {
                     Ok(f) => match f.write_at(buf, at) {
                         Ok(()) => Ok(true),
-                        Err(e) if temp::is_full(&e) => {
+                        Err(e) if is_no_space(&e) => {
                             // Give back what the failed write took: the
                             // segment ends at its last whole write.
                             let _ = f.set_len(at);
@@ -807,8 +812,6 @@ const PAD: u32 = u32::MAX;
 /// Bytes of a block-index entry on disk before its key: position,
 /// ordinal and key length.
 const INDEX_HEAD: usize = 8 + 8 + 2;
-/// Zero bytes the writer pads with.
-static ZEROS: [u8; PAYLOAD] = [0; PAYLOAD];
 
 /// Bits of a run's Bloom filter per key: LevelDB's recommended setting
 /// (R-LEVELDB @ `2946558` `include/leveldb/filter_policy.h`,
@@ -891,13 +894,13 @@ impl Bloom {
 fn pad(w: &mut SpillWriter, rest: usize) -> Result<()> {
     if rest < RECORD_HEAD {
         // Fewer bytes than a record header: skipped by rule.
-        return w.write(&ZEROS[..rest]);
+        return w.write(&ZEROS.0[..rest]);
     }
     let mut h = [0u8; RECORD_HEAD];
     h[..4].copy_from_slice(&PAD.to_le_bytes());
     h[4..].copy_from_slice(&((rest - RECORD_HEAD) as u32).to_le_bytes());
     w.write(&h)?;
-    w.write(&ZEROS[..rest - RECORD_HEAD])
+    w.write(&ZEROS.0[..rest - RECORD_HEAD])
 }
 
 /// Writes a run: records in strictly increasing key order.
@@ -1702,6 +1705,18 @@ pub(crate) trait Budget {
     fn tick(&mut self) -> std::result::Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Called with the bytes of a record by a loop over records of any size
+    /// (a merge pass, the comparisons of a sort's long keys): a status check
+    /// by bytes, where [`Budget::tick`] checks by records.
+    ///
+    /// # Errors
+    ///
+    /// As [`Budget::tick`].
+    fn walked(&mut self, bytes: u64) -> std::result::Result<(), Self::Error> {
+        let _ = bytes;
+        Ok(())
+    }
 }
 
 /// Asks `b` for `bytes`, past its quota if it refuses them.
@@ -1723,6 +1738,8 @@ pub(crate) fn grow<B: Budget>(b: &mut B, bytes: u64) -> std::result::Result<(), 
 pub(crate) struct Fixed {
     res: Reservation,
     used: u64,
+    /// The status whose stop ends the work ([`Budget::tick`]).
+    status: Option<crate::sync::Arc<crate::tx::status::Status>>,
 }
 
 impl Fixed {
@@ -1735,7 +1752,14 @@ impl Fixed {
         Ok(Fixed {
             res: pool.reserve(bytes)?,
             used: 0,
+            status: None,
         })
+    }
+
+    /// This budget for the work of the request of `engine`'s handle.
+    pub(crate) fn of(mut self, engine: &crate::storage::engine::Engine) -> Fixed {
+        self.status = engine.status().cloned();
+        self
     }
 
     /// Bytes reserved.
@@ -1768,6 +1792,13 @@ impl Budget for Fixed {
         }
         self.used = t;
         Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        match self.status.as_ref().and_then(|s| s.reason()) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2295,11 +2326,42 @@ impl SpillMap {
     ///
     /// As [`SpillMap::insert`].
     pub(crate) fn release<B: Budget>(&mut self, b: &mut B) -> std::result::Result<u64, B::Error> {
+        self.release_to(b, 0)
+    }
+
+    /// [`SpillMap::release`] for a user that goes on inserting: the grant
+    /// keeps what the map needs to take one more entry and to compact its
+    /// runs, so that memory given to others cannot leave it without that.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::insert`].
+    pub(crate) fn release_spare<B: Budget>(
+        &mut self,
+        b: &mut B,
+    ) -> std::result::Result<u64, B::Error> {
+        let runs = (MAX_RUNS + 1) * (2 * RUN_READER_MEMORY + RUN_KEY + self.longest);
+        let entry = (RUN_KEY + self.longest) as u64 + MAP_ENTRY + FILTER_KEY;
+        let keep = runs as u64 + entry + FREEZE;
+        // Another run would give nothing back.
+        if self.spilled() && self.granted <= self.accel() + keep {
+            return Ok(0);
+        }
+        self.release_to(b, keep)
+    }
+
+    /// Freezes the in-memory entries, and gives back the grant past what
+    /// the map holds then and past `keep` bytes.
+    fn release_to<B: Budget>(
+        &mut self,
+        b: &mut B,
+        keep: u64,
+    ) -> std::result::Result<u64, B::Error> {
         if !self.mem.is_empty() {
             self.freeze(b)?;
         }
-        let keep = self.used();
-        let freed = self.granted.saturating_sub(keep);
+        let keep = self.used().max(self.accel() + keep).min(self.granted);
+        let freed = self.granted - keep;
         self.granted = keep;
         Ok(freed)
     }

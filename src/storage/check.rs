@@ -20,7 +20,7 @@
 //!   `contrib/amcheck/verify_nbtree.c`: item order, high key, parent key
 //!   against child high key, sibling links). Each version entry has a
 //!   delete stamp and follows the current entry of its base key (TS-06
-//!   Version entries).
+//!   Version entries). No stamp is later than the last commit.
 //! - **Garbage completeness** (TS-14 Garbage tree, design D6). Every
 //!   entry with a delete stamp, version entries included, and every
 //!   dropped tree has its garbage-tree entry, and the garbage tree holds no
@@ -44,7 +44,8 @@
 //!   claimer.
 //!
 //! The cross-tree checks run after this one, under the commit latch
-//! ([`crate::storage::engine::Engine::check_graphs`]): adjacency against
+//! ([`crate::storage::engine::Engine::check_graphs`]): the records against
+//! the identifier counter, the names and the constraints, adjacency against
 //! edges, ONLINE indexes against data in both directions
 //! ([`crate::index::check`]), and the statistics against a recount.
 //! Leaves of either key form ([`super::btree::Keys`]) are decoded by their
@@ -65,6 +66,10 @@ use super::page::{self, PAGE_SIZE, PageType};
 
 /// Problems reported before the check stops listing them.
 pub(crate) const MAX_PROBLEMS: usize = 1000;
+
+/// The pages the check goes over in its bitmap, without reading them, before
+/// it asks again whether it is stopped.
+const PAGES_PER_CHECK: u64 = 1 << 16;
 
 /// An order-independent fingerprint of a set of entries, for the cross-tree
 /// checks that compare the entries one tree needs with those another holds
@@ -199,6 +204,8 @@ struct Checker<'s, 'e> {
     /// Delete-stamped entries found, each with its garbage entry or a
     /// problem reported.
     stamped: u64,
+    /// The last commit timestamp: no entry has a later stamp.
+    newest: u64,
     /// Page buffers of visits that have ended, one per tree level at most
     /// (rmp #221).
     pages: Vec<Vec<u8>>,
@@ -242,6 +249,7 @@ impl Checker<'_, '_> {
     /// dirty, else from the data file with its checksum verified. Returns
     /// `false` after reporting a checksum failure.
     fn load(&mut self, p: u64) -> Result<bool> {
+        self.store.check_stopped()?;
         if let Some((pin, true)) = self.store.pool.resident(p) {
             let g = pin.read()?;
             self.buf.copy_from_slice(&g);
@@ -495,7 +503,14 @@ impl Checker<'_, '_> {
                 .filter(|g| g.id() != id && id != DIRECTORY.id());
             let check_versions = self.freed_below.is_none();
             let base = &mut self.base;
+            let newest = self.newest;
             match node::leaf_entries(page, |_, e| {
+                if e.stamps.created.max(e.stamps.deleted) > newest {
+                    versions_bad.push(format!(
+                        "entry {:?} created at {} and deleted at {}, after the last commit {newest}",
+                        e.key, e.stamps.created, e.stamps.deleted
+                    ));
+                }
                 if probe.is_some() && e.stamps.deleted != 0 {
                     deleted.push((e.stamps.deleted, e.key.to_vec()));
                 }
@@ -724,7 +739,9 @@ impl Store<'_> {
     ///
     /// I/O errors; [`Error::Unusable`] if the latch was already set;
     /// [`Error::MemoryLimit`] if the membership bitmap (one bit per page)
-    /// does not fit the cap.
+    /// does not fit the cap; [`Error::Stopped`], at the next page read or
+    /// after [`PAGES_PER_CHECK`] pages of the bitmap, once the request the
+    /// store is for is stopped.
     pub(crate) fn check(&self) -> Result<Report> {
         self.health.check()?;
         let st = self.lock();
@@ -748,6 +765,7 @@ impl Store<'_> {
             garbage: self.trees.garbage(),
             freed_below: None,
             stamped: 0,
+            newest: st.log_ref().counters.commit_ts,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;
@@ -766,6 +784,9 @@ impl Store<'_> {
                 // has not written yet, with no valid image.
                 for (first, len) in ranges {
                     for p in first..first + len {
+                        if p.is_multiple_of(PAGES_PER_CHECK) {
+                            self.check_stopped()?;
+                        }
                         c.claim(p, Owner::Build(owner), &from);
                     }
                 }
@@ -794,6 +815,9 @@ impl Store<'_> {
             c.check_garbage(g, &listed)?;
         }
         for p in 0..page_count {
+            if p.is_multiple_of(PAGES_PER_CHECK) {
+                self.check_stopped()?;
+            }
             if c.claimed[(p / 64) as usize] & (1 << (p % 64)) == 0 {
                 c.problem(format!("page {p} is in no tree and not free"));
             }

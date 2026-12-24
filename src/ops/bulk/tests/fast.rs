@@ -550,7 +550,7 @@ fn a_load_requested_during_a_backup_waits_for_it() {
     let (d, e) = crate::tx::tests::db();
     let dir = files_dir(&d, "x");
     generated_jsonl(&e, &dir, "in", 4, 30, 40);
-    let latch = e.core().try_backup_or_load().expect("no load runs");
+    let latch = e.core().mvcc.locks.bulk.try_load().expect("no load runs");
     let waits = e
         .core()
         .load_waits

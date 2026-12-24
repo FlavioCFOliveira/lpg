@@ -97,6 +97,7 @@ fn reference_traces() {
             if !name.starts_with(&filter) {
                 continue;
             }
+            super::oracle::case(&format!("trace_a {name}"));
             let gname = c["graph"].as_str().expect("graph").to_string();
             if !graphs.contains_key(&gname) {
                 graphs.insert(gname.clone(), build(&all["graphs"][&gname]).await);
@@ -654,7 +655,7 @@ fn two_opt_moves() {
         .map(|x| x.as_str().unwrap())
         .collect();
     let rec = super::trace::Recording::start();
-    super::cycles::two_opt(&dm, &mut route);
+    super::cycles::two_opt(&dm, &mut route, &|| true);
     assert_steps("188 2-opt", &rec.take(), &want);
 }
 

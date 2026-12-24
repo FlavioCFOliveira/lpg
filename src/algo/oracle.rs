@@ -19,12 +19,32 @@
 //! per test process, then merged ([`merge`]). A run whose key is in the
 //! file must give the same digest; a run whose key is not in it is not
 //! checked.
+//!
+//! A digest only shows that the rows did not change. With
+//! `LPG_ALGO_ORACLE_DUMP=<dir>` set, every run also writes what an
+//! independent program needs to check the rows themselves (rmp #470):
+//!
+//! * `<dir>/graph-<hash>.json`, once per stored graph: every node with its
+//!   labels and properties and every edge with its type, ends and
+//!   properties, read from the storage trees and not from the projection;
+//! * `<dir>/runs-<process>.jsonl`, once per key: the key, whether the
+//!   digest file holds it, the procedure, the test, the case, the graph's
+//!   hash, the positional arguments, the configuration, and the rows or the
+//!   error.
+//!
+//! `docs/evidence/golden-validation/` holds the program that checks them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
+use serde_json::{Value as Json, json};
+
+use super::config::Config;
+use super::mem::Mem;
+use crate::storage::graph::{Graph, decode_edge, element_of};
 use crate::types::Value;
+use crate::types::record;
 
 /// FNV-1a, 64 bits.
 #[derive(Clone, Copy)]
@@ -74,6 +94,23 @@ static RECORDED: LazyLock<HashMap<u64, (u64, usize)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The parameter record of a run, with the key `noSourceNodes` when the call
+/// gave an empty `sourceNodes`: it selects no source, while the default, which
+/// the record shows as the same empty list, selects every node (rmp #480).
+pub(crate) fn shown(cfg: &Config) -> Value {
+    let record = cfg.record();
+    if !(cfg.given("sourceNodes") && cfg.has("sourceNodes") && cfg.nodes("sourceNodes").is_empty())
+    {
+        return record;
+    }
+    let Value::Record(fields) = record else {
+        panic!("a configuration is a record");
+    };
+    let mut fields = fields.to_vec();
+    fields.push(("noSourceNodes".into(), Value::Bool(true)));
+    Value::Record(fields.into())
+}
+
 /// The key of a run (module documentation).
 pub(crate) fn key(stream: &str, config: &Value, args: &[Value], fingerprint: u64) -> u64 {
     let mut h = Fnv::default();
@@ -118,6 +155,11 @@ pub(crate) fn check(stream: &str, key: u64, outcome: Result<&[Vec<Value>], &str>
     };
     let digest = h.finish();
     if let Some(dir) = std::env::var_os("LPG_ALGO_ORACLE_RECORD") {
+        // Another error than a refused argument or value comes from what a
+        // test does to the database, not from the call.
+        if outcome.is_err_and(|code| !code.starts_with("22")) {
+            return;
+        }
         let path = std::path::Path::new(&dir).join(format!("{}.txt", std::process::id()));
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -134,6 +176,173 @@ pub(crate) fn check(stream: &str, key: u64, outcome: Result<&[Vec<Value>], &str>
              recorded {rows})"
         );
     }
+}
+
+/// The most nodes plus edges of a graph that [`note_graph`] writes; the
+/// larger graphs of the memory tests are named by their size only.
+const DUMP_LIMIT: usize = 50_000;
+
+/// The hash of the graph the last projection read. Process-wide: a
+/// recording runs each test in a process of its own, and a test runs its
+/// statements one after the other.
+static GRAPH: Mutex<String> = Mutex::new(String::new());
+
+/// The name of the case the test runs ([`case`]).
+static CASE: Mutex<String> = Mutex::new(String::new());
+
+/// The directory of the dump (module documentation), if one is asked for.
+fn dump_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LPG_ALGO_ORACLE_DUMP").map(std::path::PathBuf::from)
+}
+
+/// Names the case of the runs that follow, for the dump.
+pub(crate) fn case(name: &str) {
+    name.clone_into(&mut CASE.lock().expect("the case"));
+}
+
+/// `v` for the dump: integers, booleans, strings and null as themselves; a
+/// float as `{"f": text}` with the shortest digits that read back to it;
+/// every other type under a key that names it.
+fn json(v: &Value) -> Json {
+    match v {
+        Value::Null => Json::Null,
+        Value::Bool(b) => json!(b),
+        Value::Int(i) => json!(i),
+        Value::Float(f) => json!({"f": format!("{f:?}")}),
+        Value::String(s) => json!(&**s),
+        Value::Node(id) => json!({"node": id}),
+        Value::Edge(id) => json!({"edge": id}),
+        Value::Path(ids) => json!({"path": &**ids}),
+        Value::List(xs) => xs.iter().map(json).collect(),
+        Value::Record(fields) => {
+            let fields: serde_json::Map<String, Json> = fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), json(v)))
+                .collect();
+            json!({ "record": fields })
+        }
+        other => json!({"other": format!("{other:?}")}),
+    }
+}
+
+/// Writes graph `g`, as `mem`'s transaction reads it, to the dump (module
+/// documentation), and keeps its hash for the runs that follow. Does
+/// nothing without a dump directory.
+///
+/// # Panics
+///
+/// When the graph cannot be read or the file cannot be written.
+pub(crate) fn note_graph(mem: &mut Mem<'_>, g: &Graph) {
+    let Some(dir) = dump_dir() else { return };
+    let mut entries: [Vec<(u64, Vec<u8>)>; 2] = Default::default();
+    let mut left = DUMP_LIMIT;
+    for (tree, out) in [g.nodes, g.edges].into_iter().zip(&mut entries) {
+        let mut lo = Vec::new();
+        while left > 0 {
+            let next = mem.tx.scan_chunk(tree, &lo, None, left.min(1024), |k, v| {
+                out.push((element_of(k).expect("an element key"), v.to_vec()));
+                true
+            });
+            // Refused by the memory limit the test sets: the run is too.
+            let Ok(next) = next else {
+                *GRAPH.lock().expect("the graph's hash") = "unread".to_string();
+                return;
+            };
+            left = DUMP_LIMIT.saturating_sub(out.len());
+            match next {
+                Some(k) => lo = k,
+                None => break,
+            }
+        }
+    }
+    if left == 0 {
+        *GRAPH.lock().expect("the graph's hash") = "large".to_string();
+        return;
+    }
+    let name = |id: u64| {
+        let (_, name) = mem.tx.engine().token_name(id).expect("a token");
+        name
+    };
+    let props = |ps: &[(u64, Value)]| -> serde_json::Map<String, Json> {
+        ps.iter().map(|(k, v)| (name(*k), json(v))).collect()
+    };
+    let nodes: Vec<Json> = entries[0]
+        .iter()
+        .map(|(id, v)| {
+            let (labels, ps) = record::decode(v).expect("a node record");
+            let mut labels: Vec<String> = labels.iter().map(|l| name(*l)).collect();
+            labels.sort();
+            json!([id, labels, props(&ps)])
+        })
+        .collect();
+    let edges: Vec<Json> = entries[1]
+        .iter()
+        .map(|(id, v)| {
+            let e = decode_edge(v).expect("an edge record");
+            json!([id, e.src, e.dst, name(e.ty), props(&e.props)])
+        })
+        .collect();
+    let text = json!({"nodes": nodes, "edges": edges}).to_string();
+    let mut h = Fnv::default();
+    h.bytes(text.as_bytes());
+    let hash = format!("{:016x}", h.finish());
+    let path = dir.join(format!("graph-{hash}.json"));
+    if !path.exists() {
+        let part = dir.join(format!("part-{hash}-{}", std::process::id()));
+        std::fs::write(&part, text).expect("the graph file");
+        std::fs::rename(&part, &path).expect("the graph file");
+    }
+    *GRAPH.lock().expect("the graph's hash") = hash;
+}
+
+/// Writes one run to the dump (module documentation), once per key.
+///
+/// # Panics
+///
+/// When the file cannot be written.
+pub(crate) fn dump(
+    stream: &str,
+    key: u64,
+    config: &Value,
+    args: &[Value],
+    outcome: Result<&[Vec<Value>], &crate::Error>,
+) {
+    static SEEN: LazyLock<Mutex<HashSet<(u64, String)>>> = LazyLock::new(Default::default);
+    let Some(dir) = dump_dir() else { return };
+    let graph = GRAPH.lock().expect("the graph's hash").clone();
+    let case = CASE.lock().expect("the case").clone();
+    if !SEEN.lock().expect("the keys").insert((key, case.clone())) {
+        return;
+    }
+    let (rows, error) = match outcome {
+        Ok(rows) => (
+            rows.iter()
+                .map(|r| r.iter().map(json).collect::<Json>())
+                .collect(),
+            Json::Null,
+        ),
+        Err(e) => (Json::Null, json!(e.to_string())),
+    };
+    let test: Vec<String> = std::env::args().filter(|a| a.contains("::")).collect();
+    let line = json!({
+        "key": format!("{key:016x}"),
+        "proc": stream,
+        "test": test.first(),
+        "case": case,
+        "graph": graph,
+        "args": args.iter().map(json).collect::<Json>(),
+        "config": json(config),
+        "rows": rows,
+        "error": error,
+        "recorded": RECORDED.contains_key(&key),
+    });
+    let path = dir.join(format!("runs-{}.jsonl", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("the dump file");
+    writeln!(f, "{line}").expect("a dump line");
 }
 
 /// Merges the record files of `dir` into the digest file, sorted by key.

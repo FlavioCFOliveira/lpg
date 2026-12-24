@@ -64,6 +64,7 @@ use super::page::{self, PageType};
 use super::pool::{PinnedPage, Pool, Ring};
 use super::wal::record::Encoded;
 use super::wal::{Counters, OpenGroup, Wal};
+use crate::tx::status::Status;
 
 pub(crate) use node::MAX_KEY;
 
@@ -948,6 +949,9 @@ pub(crate) struct Store<'e> {
     pub(crate) data: &'e Datafile,
     pub(crate) trees: &'e Trees,
     pub(crate) health: &'e Health,
+    /// The request whose stop ends the reads
+    /// ([`crate::storage::engine::Engine::request_store`]).
+    pub(crate) status: Option<&'e Status>,
 }
 
 crate::sync::thread_local! {
@@ -956,6 +960,31 @@ crate::sync::thread_local! {
 }
 
 impl<'e> Store<'e> {
+    /// Fails once the request these reads are for is stopped, if they are
+    /// for one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn check_stopped(&self) -> Result<()> {
+        match self.status.and_then(Status::reason) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
+    }
+
+    /// Pins page `p` for a look-up, a scan or a walk of an overflow chain,
+    /// through `ring` when given ([`Pool::fetch_in`]), unless the request is
+    /// stopped: each of them ends at its next page.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::fetch`] and [`Store::check_stopped`].
+    fn page(&self, p: u64, ring: Option<&mut Ring>) -> Result<PinnedPage<'e>> {
+        self.check_stopped()?;
+        self.pool.fetch_in(p, ring)
+    }
+
     /// A format error found in page `p` while open: corruption, which
     /// makes the database unusable (TS-12).
     fn corrupt(&self, p: u64, what: &str) -> Error {
@@ -992,7 +1021,7 @@ impl<'e> Store<'e> {
             if steps > self.data.page_count() + 1 {
                 return Err(self.corrupt(page_no, "descent does not end"));
             }
-            let pin = self.pool.fetch_in(page_no, ring.as_deref_mut())?;
+            let pin = self.page(page_no, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1035,7 +1064,7 @@ impl<'e> Store<'e> {
         // Whether `page_no` is a live inner page of `tree`, its pivots in
         // `out`.
         let inner = |page_no: u64, out: &mut Pivots| -> Result<bool> {
-            let pin = self.pool.fetch_in(page_no, None)?;
+            let pin = self.page(page_no, None)?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1081,7 +1110,7 @@ impl<'e> Store<'e> {
         let mut page_no = tree.root;
         let mut pivots = Pivots::default();
         loop {
-            let pin = self.pool.fetch_in(page_no, None)?;
+            let pin = self.page(page_no, None)?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1223,6 +1252,9 @@ impl<'e> Store<'e> {
                 if refused {
                     return Ok(None);
                 }
+                if !node::links_agree(p) {
+                    return Err(self.corrupt(page_no, "malformed leaf"));
+                }
                 let right = node::right(p);
                 let hk = node::high_key(p);
                 // As [`Copied::take`]: no later leaf can hold a key of the
@@ -1265,6 +1297,13 @@ impl<'e> Store<'e> {
 
     /// Appends the `len` bytes of the overflow chain starting at `first` to
     /// `out`, holding one page latch at a time.
+    ///
+    /// The chain must end with the value's last byte. A chain that comes
+    /// back to one of its pages is found by Brent's method (R. P. Brent, "An
+    /// improved Monte Carlo factorization algorithm", BIT 20, 1980): the
+    /// walk compares each page with one marked at the last power of two of
+    /// its steps, so `out` grows to a few times the bytes of the chain's
+    /// distinct pages at most, whatever length is stored.
     fn read_overflow(&self, tree: Tree, len: u64, first: u64, out: &mut Vec<u8>) -> Result<()> {
         self.read_overflow_in(tree, len, first, out, None)
     }
@@ -1281,11 +1320,19 @@ impl<'e> Store<'e> {
     ) -> Result<()> {
         let start = out.len();
         let mut p = first;
+        let (mut mark, mut steps) = (NONE, 0u64);
         while ((out.len() - start) as u64) < len {
             if p == NONE {
                 return Err(self.corrupt(first, "overflow chain ends early"));
             }
-            let pin = self.pool.fetch_in(p, ring.as_deref_mut())?;
+            if p == mark {
+                return Err(self.corrupt(p, "overflow chain is a cycle"));
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                mark = p;
+            }
+            let pin = self.page(p, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::page_type(&g) != Some(PageType::Overflow) || page::tree(&g) != tree.id {
                 return Err(self.corrupt(p, "not an overflow page of this tree"));
@@ -1295,7 +1342,7 @@ impl<'e> Store<'e> {
             out.extend_from_slice(bytes);
             p = next;
         }
-        if (out.len() - start) as u64 != len {
+        if (out.len() - start) as u64 != len || p != NONE {
             return Err(self.corrupt(first, "overflow chain longer than its value"));
         }
         Ok(())
@@ -1729,7 +1776,9 @@ impl Copied {
     /// `prefix` and are at or above the scan position `from`, raises `from`
     /// to the leaf's high key, and returns the leaf to continue at: its
     /// right link, unless no later key can start with `prefix`. `None` on a
-    /// malformed leaf.
+    /// malformed leaf, which includes one whose links disagree: a leaf
+    /// without a high key does not move the position, so a right link of
+    /// its own would give its entries again without end (rmp #492).
     fn take(
         &mut self,
         p: &[u8],
@@ -1760,6 +1809,9 @@ impl Copied {
                 self.items.push((key, value, st));
                 true
             })?;
+        }
+        if !node::is_deleted(p) && !node::links_agree(p) {
+            return None;
         }
         let right = node::right(p);
         let hk = node::high_key(p);

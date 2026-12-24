@@ -73,7 +73,7 @@ fn stats_delta_items_split_within_the_limit_and_replay_exactly() {
     for b in &bodies {
         r2.add(false, 5, b).unwrap();
     }
-    r2.apply(&mut st).unwrap();
+    r2.apply(&mut st, 4).unwrap();
     assert!(
         st.counts
             .keys()
@@ -89,7 +89,7 @@ fn stats_delta_items_split_within_the_limit_and_replay_exactly() {
         saved_ts: 5,
         ..Stats::default()
     };
-    r.apply(&mut st).unwrap();
+    r.apply(&mut st, 0).unwrap();
     // Contradictions and damage.
     let mut r = Replay::default();
     r.add(true, 7, &[]).unwrap();
@@ -106,12 +106,17 @@ fn stats_delta_items_split_within_the_limit_and_replay_exactly() {
             saved: Some(7),
             ..Replay::default()
         }
-        .apply(&mut st)
+        .apply(&mut st, 6)
         .is_err()
     );
     let mut low = Replay::default();
     low.add(false, 6, &[]).unwrap();
-    assert!(low.apply(&mut st).is_err(), "a commit at S");
+    assert!(low.apply(&mut st, 6).is_err(), "a commit at S");
+    // Without a marker, S is the timestamp of `CONTROL` (rmp #476).
+    for (checkpoint, ok) in [(5, false), (6, true), (7, false)] {
+        let r = Replay::default().apply(&mut st, checkpoint);
+        assert_eq!(r.is_ok(), ok, "CONTROL at {checkpoint}: {r:?}");
+    }
     let mut r = Replay::default();
     assert!(r.add(false, 9, b"Q").is_err(), "unknown item");
     assert!(r.add(false, 9, &bodies[0][..20]).is_err(), "truncated item");
@@ -277,7 +282,7 @@ lpg_test! {
                 assert!(p.is_empty(), "seed {seed} iteration {i}: {p:?}");
                 assert_eq!(
                     e.core().catalog.stats().exact(),
-                    crate::storage::graph::recount(e.core()).unwrap(),
+                    crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
                     "seed {seed} iteration {i}: the statistics differ from a recount"
                 );
                 dense |= !crate::storage::graph::degree::entries(
@@ -310,7 +315,7 @@ lpg_test! {
             assert_eq!(e.core().recounts.load(Ordering::Relaxed), 0);
             assert_eq!(
                 e.core().catalog.stats().exact(),
-                crate::storage::graph::recount(e.core()).unwrap()
+                crate::storage::graph::recount(e.core(), &e.store()).unwrap()
             );
             assert!(e.check_integrity().unwrap().is_empty());
             eprintln!(

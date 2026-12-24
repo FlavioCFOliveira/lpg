@@ -21,7 +21,7 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use crate::sync::Arc;
-use crate::types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
+use crate::types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 /// A zoned date-time with the named zone of `text`.
 pub(crate) fn zoned(text: &str) -> Value {
@@ -149,11 +149,22 @@ fn zoned_date_time(rng: &mut ChaCha8Rng) -> Value {
 }
 
 fn year_to_month(rng: &mut ChaCha8Rng) -> Value {
-    Value::YearToMonth(small(rng) * [1, 13][rng.random_range(0..2)])
+    let months = small(rng) * [1, 13][rng.random_range(0..2)];
+    IsoDuration::new(months, 0, 0, 0).unwrap().into()
 }
 
+/// A duration of seconds, half of the time with months and days too: a
+/// month has the average length of twice 1 314 873 s, so different
+/// durations of one length are frequent.
 fn day_to_second(rng: &mut ChaCha8Rng) -> Value {
-    Value::DayToSecond(DayToSecond::new(small(rng) * 1_314_873, small(rng) * 500_000_000).unwrap())
+    let (mut months, mut days) = (0, 0);
+    if rng.random_bool(0.5) {
+        (months, days) = (small(rng), small(rng));
+    }
+    let (seconds, nanos) = (small(rng) * 1_314_873, small(rng) * 500_000_000);
+    IsoDuration::new(months, days, seconds, nanos)
+        .unwrap()
+        .into()
 }
 
 fn point_value(rng: &mut ChaCha8Rng) -> Value {
@@ -164,7 +175,7 @@ fn point_value(rng: &mut ChaCha8Rng) -> Value {
         Srid::Wgs84_3D,
     ][rng.random_range(0..4)];
     let c: Vec<f64> = (0..srid.dims())
-        .map(|_| [0.0, -0.0, 1.0, -1.0, 2.5, f64::NAN][rng.random_range(0..6)])
+        .map(|_| [0.0, -0.0, 1.0, -1.0, 2.5, 90.0][rng.random_range(0..6)])
         .collect();
     point(srid, &c)
 }
@@ -309,7 +320,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(kinds.len(), 19, "{kinds:?}");
+        assert_eq!(kinds.len(), 18, "{kinds:?}");
         assert!(nan && inf && ninf && nzero);
         let mut rng = ChaCha8Rng::seed_from_u64(1);
         let mixed: Vec<Value> = (0..10).map(|_| mixed_property_value(&mut rng)).collect();

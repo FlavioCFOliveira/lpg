@@ -42,8 +42,9 @@
 //!   quantified step (whose own edges the executor keeps distinct).
 //! * Element predicates become conjuncts: label tests, property
 //!   specifications (`=`), element `WHERE` clauses (a reference to another
-//!   element of the pattern is G041; inside a quantified primary, also in
-//!   a property specification), and the graph pattern's `WHERE`.
+//!   element of the pattern, also from a subquery, is G041; inside a
+//!   quantified primary, also in a property specification, and one that
+//!   reads an element of a selective path pattern matched later), and the graph pattern's `WHERE`.
 
 use std::collections::BTreeMap;
 
@@ -655,16 +656,44 @@ impl Binder<'_> {
             self.scope.push((name.clone(), *slot));
         }
         // Element predicates.
-        self.finish_build(&mut main, start_slot)?;
+        // The patterns are matched in this order, so a property
+        // specification cannot read an element of a later one.
+        let mut later: Vec<Vec<Slot>> = vec![Vec::new()];
+        for s in searches.iter().rev() {
+            let mut slots = s.0.slots();
+            slots.push(s.3);
+            slots.extend(later[later.len() - 1].iter().copied());
+            later.push(slots);
+        }
+        let mut own = main.slots();
+        let mut unbound = later.pop().unwrap_or_default();
+        unbound.retain(|s| !own.contains(s));
+        self.finish_build(&mut main, start_slot, &unbound)?;
         for s in &mut searches {
-            self.finish_build(&mut s.0, start_slot)?;
+            own.extend(s.0.slots());
+            let mut unbound = later.pop().unwrap_or_default();
+            unbound.retain(|s| !own.contains(s));
+            self.finish_build(&mut s.0, start_slot, &unbound)?;
+        }
+        // A node bound before may be NULL, which no pattern matches (rmp
+        // #482). An edge pattern fails on it; a node alone has no operator.
+        for b in std::iter::once(&mut main).chain(searches.iter_mut().map(|s| &mut s.0)) {
+            for (i, n) in b.nodes.iter().enumerate() {
+                if n.slot < start_slot && !b.edges.iter().any(|e| e.src == i || e.dst == i) {
+                    b.predicates
+                        .push(Expr::IsNull(Box::new(Expr::Slot(n.slot)), true));
+                }
+            }
         }
         // The graph pattern's `WHERE`: a conjunct that reads an element
         // inside a selective path pattern, other than its end nodes, or
         // its path, is evaluated after the selection; any other is a
         // predicate of the last pattern among those that bind its slots,
         // which the selection of a selective one commutes with: it is
-        // constant over each partition of its paths by end nodes.
+        // constant over each partition of its paths by end nodes. The
+        // slots a subquery reads are not listed (`Expr::slots`), so beside
+        // a selective pattern a conjunct with one waits until every slot
+        // is bound (rmp #472).
         let main_slots = main.slots();
         let internal: Vec<Vec<Slot>> = searches
             .iter()
@@ -690,7 +719,9 @@ impl Binder<'_> {
             let e = self.at(w.1, |b| b.bind_condition(w))?;
             for c in e.conjuncts() {
                 let slots = c.slots();
-                if slots.iter().any(|s| internal.iter().any(|i| i.contains(s))) {
+                if (!searches.is_empty() && c.has_subquery())
+                    || slots.iter().any(|s| internal.iter().any(|i| i.contains(s)))
+                {
                     post.push(c);
                     continue;
                 }
@@ -713,6 +744,15 @@ impl Binder<'_> {
                     edge_slots.push((e.slot, e.rep.is_some(), k));
                 }
             }
+        }
+        // The pairs grow with the square of the edges: a statement with too
+        // many is refused before they are written.
+        let n = edge_slots.len();
+        self.edge_pairs = self
+            .edge_pairs
+            .saturating_add(n.saturating_mul(n.saturating_sub(1)) / 2);
+        if self.edge_pairs > crate::query::plan::MAX_EDGE_PAIRS {
+            return Err(crate::query::plan::too_complex());
         }
         for (i, &(a, aw, ka)) in edge_slots.iter().enumerate() {
             for &(b, bw, kb) in &edge_slots[i + 1..] {
@@ -1091,10 +1131,16 @@ impl Binder<'_> {
     }
 
     /// Binds the element predicates of `b` and of its quantified steps'
-    /// bodies, and attaches each body to its step.
-    fn finish_build(&mut self, b: &mut Build<'_>, start_slot: Slot) -> Result<(), Error> {
+    /// bodies, and attaches each body to its step. `unbound` holds the slots
+    /// of the path patterns matched after `b`.
+    fn finish_build(
+        &mut self,
+        b: &mut Build<'_>,
+        start_slot: Slot,
+        unbound: &[Slot],
+    ) -> Result<(), Error> {
         let pending = std::mem::take(&mut b.pending);
-        let preds = self.element_predicates(pending, &mut b.edges, start_slot, false)?;
+        let preds = self.element_predicates(pending, &mut b.edges, start_slot, Some(unbound))?;
         b.predicates.extend(preds);
         for (idx, mut body) in std::mem::take(&mut b.bodies) {
             // The body's names shadow the group variables of the same
@@ -1102,7 +1148,7 @@ impl Binder<'_> {
             let depth = self.scope.len();
             self.scope.extend(body.names.iter().cloned());
             let pending = std::mem::take(&mut body.build.pending);
-            let r = self.element_predicates(pending, &mut body.build.edges, start_slot, true);
+            let r = self.element_predicates(pending, &mut body.build.edges, start_slot, None);
             self.scope.truncate(depth);
             body.build.predicates.extend(r?);
             // The edges of one iteration are distinct (ID086).
@@ -1131,18 +1177,19 @@ impl Binder<'_> {
     /// Binds element predicates: label tests (an edge's single edge type
     /// goes to its edge), property specifications (`=`) and element
     /// `WHERE` clauses. A predicate that reads another element of the
-    /// graph pattern is G041: for a `WHERE` clause, and inside a
-    /// quantified path primary (`body`) also for a property specification,
-    /// whose iteration cannot read the elements around it.
+    /// graph pattern, itself or in a subquery, is G041: for a `WHERE`
+    /// clause; for a property specification that reads one of `unbound`,
+    /// the elements matched later; and inside a quantified path primary
+    /// (`unbound` is `None`) for any property specification, whose
+    /// iteration cannot read the elements around it.
     fn element_predicates(
         &mut self,
         pending: Vec<(Slot, VarKind, &ast::ElementPatternFiller)>,
         edges: &mut [PEdge],
         start_slot: Slot,
-        body: bool,
+        unbound: Option<&[Slot]>,
     ) -> Result<Vec<Expr>, Error> {
         let mut predicates = Vec::new();
-        let foreign = |e: &Expr, own: Slot| e.slots().iter().any(|s| *s != own && *s >= start_slot);
         for (slot, kind, f) in pending {
             let edge = kind == VarKind::Edge;
             if let Some(Spanned(l, span)) = &f.label {
@@ -1161,8 +1208,12 @@ impl Binder<'_> {
                 Some(Spanned(ast::ElementPatternPredicate::Property(pairs), _)) => {
                     for Spanned(kv, span) in pairs {
                         let key = self.tok(crate::catalog::TokenKind::PropertyKey, &kv.name.0);
-                        let v = self.at(*span, |b| b.bind_value(&kv.value))?;
-                        if body && foreign(&v, slot) {
+                        let (v, foreign) =
+                            self.at(*span, |b| b.element_value(slot, start_slot, &kv.value))?;
+                        if foreign
+                            .iter()
+                            .any(|s| unbound.is_none_or(|u| u.contains(s)))
+                        {
                             return Err(self.locate(unsupported("G041"), *span));
                         }
                         predicates.push(Expr::Cmp(
@@ -1173,8 +1224,8 @@ impl Binder<'_> {
                     }
                 }
                 Some(Spanned(ast::ElementPatternPredicate::Where(w), span)) => {
-                    let e = self.at(*span, |b| b.bind_value(w))?;
-                    if foreign(&e, slot) {
+                    let (e, foreign) = self.at(*span, |b| b.element_value(slot, start_slot, w))?;
+                    if !foreign.is_empty() {
                         return Err(self.locate(unsupported("G041"), *span));
                     }
                     predicates.extend(e.conjuncts());
@@ -1262,6 +1313,13 @@ impl Binder<'_> {
         let mut new_names: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(p, pspan) in patterns {
             let mut prev = self.at(p.start.1, |b| {
+                // A path of one node inserts it: a bound variable there
+                // would insert nothing (rmp #447).
+                if let (true, Some(Spanned(name, _))) = (p.steps.is_empty(), &p.start.0.variable)
+                    && (b.lookup(name).is_some() || local.iter().any(|(n, _)| n == name))
+                {
+                    return Err(rule(&format!("the variable '{name}' is already bound")));
+                }
                 b.insert_node(&p.start.0, graph, &mut out, &mut local, &mut new_names)
             })?;
             for (Spanned(e, espan), Spanned(n, nspan)) in &p.steps {
@@ -1288,7 +1346,9 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    fn insert_props(
+    /// The properties given to an element by `INSERT` or `SET v = {…}`; 22G0M
+    /// for a key given twice.
+    pub(super) fn insert_props(
         &mut self,
         props: Option<&Vec<Spanned<ast::PropertyKeyValuePair>>>,
     ) -> Result<Vec<(Name, Expr)>, Error> {
@@ -1310,6 +1370,17 @@ impl Binder<'_> {
             let v = self.at(*span, |b| b.bind_value(&kv.value))?;
             out.push((key, v));
         }
+        Ok(out)
+    }
+
+    /// The properties of an element that `INSERT` creates; a value with a
+    /// subquery is computed before the statement writes.
+    fn new_props(
+        &mut self,
+        props: Option<&Vec<Spanned<ast::PropertyKeyValuePair>>>,
+    ) -> Result<Vec<(Name, Expr)>, Error> {
+        let mut out = self.insert_props(props)?;
+        self.before_writing(out.iter_mut().map(|(_, e)| e).filter(|e| e.has_subquery()));
         Ok(out)
     }
 
@@ -1349,6 +1420,10 @@ impl Binder<'_> {
                 local.push((name.clone(), out.nodes.len() - 1));
                 return Ok(out.nodes.len() - 1);
             }
+            // Not in `local`, so an edge of this INSERT.
+            if new_names.iter().any(|(n, _)| n == name) {
+                return Err(rule(&format!("'{name}' is not a node variable")));
+            }
         }
         let labels: Vec<Name> = n
             .labels
@@ -1356,7 +1431,7 @@ impl Binder<'_> {
             .flat_map(|Spanned(ls, _)| ls.iter())
             .map(|Spanned(l, _)| self.label(l, false))
             .collect();
-        let props = self.insert_props(n.properties.as_ref())?;
+        let props = self.new_props(n.properties.as_ref())?;
         let slot = match &n.variable {
             Some(Spanned(name, _)) => {
                 let s = self.slot(name, VarKind::Node, Ty::Node, Some(graph));
@@ -1403,7 +1478,7 @@ impl Binder<'_> {
                 ));
             }
         };
-        let props = self.insert_props(e.properties.as_ref())?;
+        let props = self.new_props(e.properties.as_ref())?;
         let slot = match &e.variable {
             Some(Spanned(name, _)) => {
                 if self.lookup(name).is_some() || new_names.iter().any(|(n, _)| n == name) {

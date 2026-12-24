@@ -283,7 +283,7 @@ fn bad(kind: InvalidKind, file: &str, record: serde_json::Value) -> InvalidRecor
 }
 
 fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out: &mut ImportFiles) {
-    use crate::ops::bulk::csv::{field, header_field, kind_of, labels_field};
+    use crate::ops::bulk::csv::{field, header_field, kind_of, labels_field, labels_header};
     let a = analysis(g);
     let columns = |m: &std::collections::BTreeMap<String, crate::ops::bulk::export::Seen>| {
         m.iter()
@@ -309,7 +309,7 @@ fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out:
             .from_writer(Vec::new())
     };
     let mut w = writer();
-    let mut head = vec![":ID".to_owned(), ":LABEL".to_owned()];
+    let mut head = vec![":ID".to_owned(), labels_header(&a).to_owned()];
     head.extend(node_cols.iter().map(|(_, _, h)| h.clone()));
     w.write_record(&head).expect("write to memory");
     for e in nodes {
@@ -318,7 +318,7 @@ fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out:
         let rec: Vec<String> = match *e {
             Entry::Valid(i) | Entry::Bad(InvalidKind::DuplicateId, _, i) => {
                 let n = &g.0[i];
-                let mut r = vec![node_id(i).to_string(), labels_field(&n.labels)];
+                let mut r = vec![node_id(i).to_string(), labels_field(&n.labels, &a)];
                 r.extend(props(&n.props, &node_cols));
                 r
             }

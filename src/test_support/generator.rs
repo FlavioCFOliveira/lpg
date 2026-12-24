@@ -33,7 +33,7 @@ pub(crate) struct GenEdge {
 }
 
 /// Labels of generated graphs: plain, and holding the `:`, `;` and `\`
-/// that CSV and GraphML escape (rmp #54).
+/// that CSV and GraphML treat apart (rmp #54, #456).
 pub(crate) const LABELS: [&str; 4] = ["A", "B", "C:D", "E;F\\"];
 /// Edge types of generated graphs.
 pub(crate) const EDGE_TYPES_NAMED: [&str; 3] = ["R", "S:T", "U;V"];
@@ -732,6 +732,12 @@ pub(crate) fn write_oracle(dir: &std::path::Path, g: &OracleGraph) {
             let _ = write!(nodes, ",{cell}");
         }
         nodes.push('\n');
+    }
+    for (k, _) in g.edges.iter().flat_map(|e| &e.props) {
+        assert!(
+            EDGE_COLUMNS.contains(&k.as_str()),
+            "the file has no column for the edge property {k}"
+        );
     }
     let columns: Vec<&str> = EDGE_COLUMNS
         .into_iter()

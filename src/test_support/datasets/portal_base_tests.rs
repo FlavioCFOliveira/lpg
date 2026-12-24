@@ -786,3 +786,54 @@ lpg_test! {
         portal_base(ctx, Set::Full);
     }
 }
+
+/// Writes every figure of the oracle for the files of `LPG_PORTAL_FILES`
+/// (paths separated by `:`) as JSON to `LPG_PORTAL_FIGURES`, for
+/// `tools/expected-values/portal_base.py`, which recomputes them from the
+/// same files (rmp #470). The files need not be those of the catalogue:
+/// the publisher replaces them.
+#[test]
+#[ignore = "run by hand: see tools/expected-values/portal_base.py"]
+fn write_the_figures_of_the_oracle() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let files: Vec<PathBuf> = var("LPG_PORTAL_FILES")
+        .split(':')
+        .map(PathBuf::from)
+        .collect();
+    let f = oracle::compute(&files).unwrap_or_else(|e| panic!("the oracle: {e}"));
+    let co = &f.coaward;
+    let nodes: BTreeMap<&str, serde_json::Value> = co
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let row = serde_json::json!([co.nodes[co.wcc[i]], co.degree[i], co.pagerank[i]]);
+            (k.as_str(), row)
+        })
+        .collect();
+    let divisions: BTreeMap<&str, serde_json::Value> = f
+        .divisions
+        .iter()
+        .map(|(k, d)| {
+            let row = serde_json::json!([d.edges, d.contracts, d.sum.text()]);
+            (k.as_str(), row)
+        })
+        .collect();
+    let json = serde_json::json!({
+        "contracts": [f.contracts.contracts, f.contracts.sum.text()],
+        "labels": f.labels,
+        "types": f.types,
+        "contracting": money(&f.contracting),
+        "awardees": money(&f.awardees),
+        "divisions": divisions,
+        "nuts": money(&f.nuts),
+        "procedure_years": f
+            .procedure_years
+            .iter()
+            .map(|((kind, year), n)| serde_json::json!([kind, year, n]))
+            .collect::<Vec<_>>(),
+        "awardee_degrees": f.awardee_degrees,
+        "coaward": { "edges": co.edges, "nodes": nodes },
+    });
+    std::fs::write(var("LPG_PORTAL_FIGURES"), json.to_string()).expect("write the figures");
+}

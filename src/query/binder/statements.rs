@@ -119,6 +119,23 @@ impl Binder<'_> {
         self.bind_block(p, true)
     }
 
+    /// The nested query specification of `what`, which holds only query
+    /// statements (ISO/IEC 39075 `<nested query specification>`): the parser
+    /// accepts any procedure there, so one that modifies data, at any depth,
+    /// fails with 42000 here (rmp #440).
+    pub(super) fn bind_query_body(&mut self, p: &ast::Procedure, what: &str) -> Result<(), Error> {
+        let outer = std::mem::replace(&mut self.writes, false);
+        let r = self.bind_nested(p);
+        let wrote = std::mem::replace(&mut self.writes, outer);
+        r?;
+        if wrote {
+            return Err(rule(&format!(
+                "{what} may not modify data: its nested query is a query"
+            )));
+        }
+        Ok(())
+    }
+
     /// A statement block (`GQL.g4` `statementBlock: statement
     /// nextStatement*`; GQ20, rmp #203): the statements continue one
     /// pipeline over one frame, as linear composition does. After each
@@ -284,15 +301,16 @@ impl Binder<'_> {
 
     /// `LET x = e, …` (GQ09, rmp #204): each definition binds a new value
     /// variable to its expression, evaluated per row over the variables
-    /// visible before it (the earlier definitions of the same statement
-    /// included), and keeps every visible variable. Each binds to a
-    /// [`Part::Project`] that adds its one slot and keeps the row, so
-    /// later definitions and statements read it. A variable already bound
+    /// visible before the statement, and keeps every visible variable. A
+    /// definition does not see the others of its statement (rmp #448).
+    /// Each binds to a [`Part::Project`] that adds its one slot and keeps
+    /// the row, so later statements read it. A variable already bound
     /// fails with 42000, an aggregate with 42000 (`bind_value`). The
     /// written form `VALUE x = e` is the same; `VALUE x :: type = e`,
     /// which needs a value type check, is not supported.
     fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
         gate("GQ09")?;
+        let mut new: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(d, span) in defs {
             self.at(*span, |b| {
                 let (var, value): (&Spanned<ast::Ident>, &Spanned<ast::Expr>) = match d {
@@ -313,7 +331,7 @@ impl Binder<'_> {
                 };
                 let e = b.bind_value(value)?;
                 let name = &var.0;
-                if b.lookup(name).is_some() {
+                if b.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
                     return Err(b.locate(
                         rule(&format!("the variable '{name}' is already bound")),
                         var.1,
@@ -324,7 +342,7 @@ impl Binder<'_> {
                     _ => (VarKind::Value, Ty::Any, None),
                 };
                 let slot = b.slot(name, kind, ty, graph);
-                b.scope.push((name.clone(), slot));
+                new.push((name.clone(), slot));
                 b.parts.push(Part::Project(Project {
                     items: vec![(slot, e)],
                     aggregates: Vec::new(),
@@ -336,6 +354,7 @@ impl Binder<'_> {
                 Ok(())
             })?;
         }
+        self.scope.extend(new);
         Ok(())
     }
 
@@ -615,6 +634,10 @@ impl Binder<'_> {
                 for Spanned(item, span) in items {
                     out.push(self.at(*span, |b| b.bind_set_item(item))?);
                 }
+                // As an SQL `UPDATE`, every item of every row reads the
+                // graph as it was before the `SET` (TS-20 "Values of a
+                // `SET`"; rmp #497).
+                self.before_writing(out.iter_mut().flat_map(SetItem::values_mut));
                 self.parts.push(Part::Set { graph, items: out });
             }
             ast::DataModifyingStatement::Remove(items) => {
@@ -668,6 +691,9 @@ impl Binder<'_> {
                     }
                     out.push(x);
                 }
+                // An item other than a variable may read an element that an
+                // earlier row deletes.
+                self.before_writing(&mut out);
                 // NODETACH is the default (ISO 13.5; Neo4j: "functionally
                 // the same as using simple DELETE").
                 self.parts.push(Part::Delete {
@@ -678,6 +704,36 @@ impl Binder<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Computes `values` for every row before the statement being bound
+    /// writes, in one projection, and leaves in their place the slots that
+    /// hold them. A write operator reads all its input first, so no value
+    /// sees what the statement wrote, in its own row or in another one (rmp
+    /// #486, #497). A variable, a literal and a parameter need no
+    /// projection. DuckDB binds the expressions of an `UPDATE` to one
+    /// projection in the same way (@ `767d6279`
+    /// `src/planner/binder/statement/bind_update.cpp:88-104`).
+    pub(super) fn before_writing<'e>(&mut self, values: impl IntoIterator<Item = &'e mut Expr>) {
+        let mut items = Vec::new();
+        for e in values {
+            if !matches!(e, Expr::Slot(_) | Expr::Lit(_) | Expr::Param(_)) {
+                let slot = self.hidden(VarKind::Value, None);
+                items.push((slot, std::mem::replace(e, Expr::Slot(slot))));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let output = items.iter().map(|(s, _)| *s).collect();
+        self.parts.push(Part::Project(Project {
+            items,
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: None,
+            output,
+        }));
     }
 
     /// The slot of the visible element variable `name`.
@@ -706,13 +762,7 @@ impl Binder<'_> {
                 properties,
             } => {
                 let s = self.element(&variable.0)?;
-                let mut props = Vec::new();
-                for Spanned(kv, span) in properties {
-                    let key = self.prop_key(&kv.name.0);
-                    let v = self.at(*span, |b| b.bind_value(&kv.value))?;
-                    props.push((key, v));
-                }
-                Ok(SetItem::All(s, props))
+                Ok(SetItem::All(s, self.insert_props(Some(properties))?))
             }
             ast::SetItem::Label { variable, label } => {
                 let (s, l) = self.label_item(&variable.0, &label.0)?;
@@ -846,8 +896,11 @@ impl Binder<'_> {
             None => None,
             Some(h) => {
                 let mut ctx = ExprCtx::aggregating(&mut aggs);
-                let e = self.at(h.1, |b| b.bind_expr(&h.0, &mut ctx))?;
-                Some(e)
+                Some(self.at(h.1, |b| {
+                    let e = b.bind_expr(&h.0, &mut ctx)?;
+                    b.boolean(&e, "HAVING")?;
+                    Ok(e)
+                })?)
             }
         };
         let grouped = !aggs.is_empty() || having.is_some();
@@ -965,7 +1018,9 @@ impl Binder<'_> {
                             Ok(())
                         })?;
                     }
-                    self.at(query.1, |b| b.bind_nested(&query.0))?;
+                    self.at(query.1, |b| {
+                        b.bind_query_body(&query.0, "a SELECT statement")
+                    })?;
                 }
             }
             if let Some(w) = &body.where_clause {
@@ -1088,6 +1143,24 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
                 })
                 .collect();
             Expr::Case(ws, b(e, f))
+        }
+        Expr::NullIf(x, y) => {
+            let x = b(x, f);
+            Expr::NullIf(x, b(y, f))
+        }
+        Expr::Switch(x, ws, e) => {
+            let x = b(x, f);
+            let ws = ws
+                .into_iter()
+                .map(|(tests, r)| {
+                    let tests = tests
+                        .into_iter()
+                        .map(|t| t.map(|x| map_slots(x, f)))
+                        .collect();
+                    (tests, map_slots(r, f))
+                })
+                .collect();
+            Expr::Switch(x, ws, b(e, f))
         }
         Expr::Record(fs) => {
             Expr::Record(fs.into_iter().map(|(n, x)| (n, map_slots(x, f))).collect())

@@ -20,7 +20,11 @@ pub(crate) mod generator;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;
+#[cfg(test)]
+mod oracle;
 pub(crate) mod random;
+#[cfg(test)]
+pub(crate) mod record;
 pub(crate) mod runner;
 pub(crate) mod storage;
 pub(crate) mod workload;
@@ -128,6 +132,39 @@ fn snapshot_into(dir: &Path, prefix: &OsString, out: &mut Vec<(OsString, Vec<u8>
         let n = file.read_at(&mut bytes, 0).expect("read file");
         assert_eq!(n, bytes.len());
         out.push((shown, bytes));
+    }
+}
+
+/// Copies the files of directory `from`, subdirectories included, into the
+/// existing directory `to`, as they are in the file system: each keeps its
+/// length and bytes, but blocks of zeros become holes, so that a copy of a
+/// database takes the space of its data and not of its reserved pages.
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let mut buf = vec![0u8; 64 << 10];
+    for entry in std::fs::read_dir(from).expect("list directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            std::fs::create_dir(&target).expect("create directory");
+            copy_dir(&entry.path(), &target);
+            continue;
+        }
+        let mut src = std::fs::File::open(entry.path()).expect("open file");
+        let mut dst = std::fs::File::create(&target).expect("create file");
+        let mut len = 0;
+        loop {
+            let n = src.read(&mut buf).expect("read file");
+            if n == 0 {
+                break;
+            }
+            if buf[..n].iter().any(|&b| b != 0) {
+                dst.seek(SeekFrom::Start(len)).expect("seek");
+                dst.write_all(&buf[..n]).expect("write file");
+            }
+            len += n as u64;
+        }
+        dst.set_len(len).expect("set the length");
     }
 }
 
@@ -382,7 +419,7 @@ pub(crate) fn install_generated(
         &mut dyn crate::storage::btree::bulk::SortedEntries,
     )>,
 ) {
-    let _latch = e.core().backup_or_load();
+    let _latch = e.backup_or_load().unwrap();
     let mut built = Vec::new();
     for (tree, keys, src) in targets {
         built.push((e.bulk_build_pages_into(src, tree.id(), keys).unwrap(), tree));

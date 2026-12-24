@@ -2,6 +2,8 @@
 //! (FR-API-007, FR-API-008, FR-API-009, FR-LIM-001, FR-LIM-002,
 //! FR-LIM-003, FR-LIM-005, FR-LIM-007, FR-OBS-003, FR-OBS-004).
 
+mod bounds;
+
 use std::time::{Duration, Instant};
 
 use super::api::wait_for;
@@ -215,8 +217,9 @@ fn a_cancel_stops_expansion_sort_and_aggregation_within_k_iterations() {
 /// FR-LIM-001, FR-LIM-003: a statement over the transaction's memory
 /// limit fails with 51N73 and aborts its transaction, whose earlier writes
 /// are not visible; the accountant never exceeds the cap. FR-LIM-007,
-/// FR-LIM-008 (rmp #89): a sort over the limit spills instead and returns
-/// every row; a write operator, which cannot spill yet, still fails.
+/// FR-LIM-008 (rmp #89, #455): a sort and a write over the limit spill
+/// instead and process every row; a list that one group collects, which
+/// cannot spill, still fails.
 #[test]
 fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
     both(|| async {
@@ -258,16 +261,32 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
         assert_eq!(n, 300 * 300);
         drop(st);
         tx.rollback().await.unwrap();
-        // A write operator holds its whole input and fails at the limit.
+        // So does a write of 90 000 nodes, which its transaction then sees.
+        let tx = limited().await;
+        tx.execute("MATCH (a:M), (b:M) INSERT (:W {v: a.v})", Parameters::new())
+            .await
+            .unwrap();
+        let mut st = tx
+            .execute("MATCH (n:W) RETURN n.v AS v", Parameters::new())
+            .await
+            .unwrap();
+        let mut n = 0usize;
+        while st.next().await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 300 * 300);
+        drop(st);
+        tx.rollback().await.unwrap();
+        // One list is held whole and fails at the limit.
         let tx = limited().await;
         tx.execute("INSERT (:Early), (:Early)", Parameters::new())
             .await
             .unwrap();
-        // A write statement runs when it is executed.
-        let e = tx
-            .execute("MATCH (a:M), (b:M) INSERT (:W {v: a.v})", Parameters::new())
-            .await
-            .unwrap_err();
+        let list = "MATCH (a:M), (b:M) RETURN COLLECT_LIST(a.v) AS l";
+        let e = match tx.execute(list, Parameters::new()).await {
+            Err(e) => e,
+            Ok(mut st) => st.next().await.unwrap_err(),
+        };
         assert_eq!(e.code(), "51N73", "{e}");
         assert_eq!(
             tx.execute("RETURN 1 AS x", Parameters::new())
@@ -527,7 +546,7 @@ fn a_principal_sees_its_own_transactions_and_others_with_consent() {
         assert_eq!(p1_row[0], string(&format!("transaction-{}", t1.id())));
         assert!(matches!(p1_row[3], Value::ZonedDateTime(_)));
         assert_eq!(p1_row[4], string("Running"));
-        assert!(matches!(p1_row[5], Value::DayToSecond(_)));
+        assert!(matches!(p1_row[5], Value::Duration(_)));
         assert_eq!(
             p1_row[6],
             Value::Record(vec![(Arc::from("app"), string("a1"))].into())
@@ -596,6 +615,110 @@ fn a_terminated_transactions_statement_fails_and_its_writes_vanish() {
             p1.terminate_transaction(9999).await.unwrap_err().code(),
             "22N11"
         );
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #402: a statement that needs a new extent of the data file and is
+/// refused it by a quota (`EDQUOT`) fails with a GQLSTATUS error; reads
+/// go on and a later write succeeds on the same handle. A reservation that
+/// a signal interrupts once (`EINTR`) is made again and nobody sees it.
+/// Before the fix each made the database unusable.
+#[test]
+fn a_quota_or_an_interrupted_reservation_does_not_close_the_database() {
+    use crate::storage::fault::{Call, Fault, FaultStorage, Kind};
+    current(async {
+        for fault in [Fault::Quota, Fault::Interrupted] {
+            let d = graph_dir();
+            let auth = TestAuth::new();
+            let db = create(d.path(), &auth).await;
+            let s = session(&db, OWNER).await;
+            rows(&s, "INSERT (:Q {v: 1})").await;
+            drop(s);
+            db.close().await.unwrap();
+            // Leave the data file without a reserved page to spare: the
+            // first statement that takes a page extends it.
+            let path = d.path().join("data-1");
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut page = vec![0u8; crate::storage::page::PAGE_SIZE];
+            std::os::unix::fs::FileExt::read_exact_at(&f, &mut page, 0).unwrap();
+            let used = crate::storage::datafile::Header::decode(&page)
+                .unwrap()
+                .page_count;
+            f.set_len((used + 8) * crate::storage::page::PAGE_BYTES)
+                .unwrap();
+            drop(f);
+            let storage = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+            storage.skip_device_sync();
+            let sink = Arc::new(RecordingSink::default());
+            let db = Database::open(d.path(), storage.clone(), CAP, options(&auth, &sink))
+                .await
+                .unwrap();
+            let s = session(&db, OWNER).await;
+            let n = storage.count(Kind::Reserve) + 1;
+            let calls = storage.calls().len();
+            storage.fail_nth(Kind::Reserve, n, fault);
+            let big = param("s", string(&"x".repeat(400_000)));
+            let write = "INSERT (:Q {v: 2, s: $s})";
+            let r = rows_with(&s, write, big.clone()).await;
+            let reserves = storage.calls()[calls..]
+                .iter()
+                .filter(|c| matches!(c, Call::Reserve { path: p, .. } if *p == path))
+                .count();
+            if fault == Fault::Quota {
+                let e = r.unwrap_err();
+                assert_eq!(e.status().code(), "50N00", "{e}");
+                assert_eq!(reserves, 1);
+                assert_eq!(int(&s, "MATCH (n:Q) RETURN count(*) AS c").await, 1);
+                rows_with(&s, write, big).await.unwrap();
+            } else {
+                r.unwrap();
+                assert_eq!(reserves, 2, "the interrupted call and its repetition");
+            }
+            assert_eq!(int(&s, "MATCH (n:Q) RETURN count(*) AS c").await, 2);
+            db.check_integrity().await.unwrap();
+            drop(s);
+            db.close().await.unwrap();
+        }
+    });
+}
+
+/// rmp #382, #386: long statements run on the request threads, whose stack
+/// holds the deepest plan: a script of 2 000 `INSERT` clauses writes its
+/// nodes, and a pattern of 800 variables returns its first rows or fails for
+/// memory, never for the size of its plan.
+#[test]
+fn long_statements_run_on_the_request_threads() {
+    both(|| async {
+        let d = graph_dir();
+        let db = create(d.path(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        let script: Vec<String> = (0..2_000)
+            .map(|i| format!("INSERT (:Y {{i: {i}}})"))
+            .collect();
+        rows(&s, &script.join(" ")).await;
+        let r = rows(&s, "MATCH (y:Y) RETURN COUNT(*) AS c, SUM(y.i) AS t").await;
+        assert_eq!(r, [[Value::Int(2_000), Value::Int(1_999_000)]]);
+        rows(&s, "INSERT (:Z), (:Z)").await;
+        let vars: Vec<String> = (0..800).map(|i| format!("(n{i}:Z)")).collect();
+        let tx = s
+            .begin(TransactionOptions {
+                limits: Some(Limits {
+                    memory: Some(16 << 20),
+                    rows: Some(1_000),
+                    ..Limits::default()
+                }),
+                ..TransactionOptions::default()
+            })
+            .await
+            .unwrap();
+        let e = error(&s, &format!("MATCH {} RETURN 1 AS x", vars.join(", "))).await;
+        assert!(["51N66", "51N72", "51N73"].contains(&e.code()), "{e}");
+        tx.rollback().await.unwrap();
         db.close().await.unwrap();
     });
 }
