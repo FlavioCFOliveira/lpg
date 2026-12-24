@@ -18,7 +18,7 @@ pub mod auth;
 #[doc(hidden)]
 pub mod bench;
 #[cfg(feature = "bolt")]
-pub(crate) mod bolt;
+pub mod bolt;
 pub(crate) mod catalog;
 mod error;
 #[cfg(fuzzing)]

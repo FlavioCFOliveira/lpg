@@ -76,7 +76,7 @@ rayon-core = "1.13.0"
 # `bolt` (TS-22): the Bolt protocol. It adds no dependency.
 [features]
 bench = []
-bolt = []
+bolt = ["tokio/io-util"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -86,7 +86,7 @@ tempfile = "3.27.0"
 allocation-counter = "0.8.1"
 # The API tests run on both runtime flavours (rmp #47 acceptance): the
 # `multi_thread` runtime needs `rt-multi-thread`, a test-only feature.
-tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time", "io-util", "net"] }
 # The Portal BASE dataset suite (rmp #109) streams each yearly JSON array
 # one record at a time (a `serde::de::Visitor` over the top-level array)
 # and keeps the exact decimal text of money values (`RawValue`, feature
