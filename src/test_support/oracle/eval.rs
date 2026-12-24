@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 
 use rand::SeedableRng;
 use rand::rngs::ChaCha8Rng;
@@ -48,6 +49,57 @@ pub(crate) struct Graph {
 
 /// The variables in scope.
 pub(crate) type Env = BTreeMap<String, Value>;
+
+/// The GQLSTATUS codes with which something may fail: the operands of one
+/// row have no order of evaluation, so any code of the row is right.
+pub(crate) type Codes = BTreeSet<&'static str>;
+
+/// A row of the statement, or the codes of the row that fails in its place.
+/// A clause passes a failing row on, so that a page after it can stop
+/// before it (rmp #523, #524).
+type Row<T> = Result<T, Codes>;
+
+/// The entry of an [`Env`] that says that a predicate of the pattern failed
+/// for this match: positions in [`CODES`]. No variable has this name.
+const TAINT: &str = "\u{0}";
+
+/// Every code the reference gives.
+const CODES: [&str; 15] = [
+    "22000", "22003", "22008", "22011", "22012", "22015", "22G03", "22G05", "22G07", "22G0C",
+    "22G0M", "22G0Z", "22G11", "22G14", "G1001",
+];
+
+/// Marks the match `env` with the codes of a predicate that failed.
+fn taint(env: &mut Env, codes: &Codes) {
+    let mut all: Vec<Value> = match env.remove(TAINT) {
+        Some(Value::List(l)) => l.to_vec(),
+        _ => vec![],
+    };
+    for c in codes {
+        let at = CODES.iter().position(|x| x == c);
+        all.push(Value::Int(at.expect("a code of CODES") as i64));
+    }
+    env.insert(TAINT.to_owned(), Value::List(all.into()));
+}
+
+/// The codes of [`taint`], none for a match whose predicates all hold.
+fn tainted(env: &Env) -> Codes {
+    let Some(Value::List(l)) = env.get(TAINT) else {
+        return Codes::new();
+    };
+    l.iter()
+        .map(|v| match v {
+            Value::Int(i) => CODES[*i as usize],
+            _ => unreachable!("a taint is a position"),
+        })
+        .collect()
+}
+
+/// Every code of the failing rows of `rows`.
+fn all_codes<T>(rows: &[Row<T>]) -> Codes {
+    let failing = rows.iter().filter_map(|r| r.as_ref().err());
+    failing.flatten().copied().collect()
+}
 
 /// What the result must be at one place.
 #[derive(Debug, Clone)]
@@ -142,15 +194,383 @@ pub(crate) struct Answer {
     pub(crate) keys: Vec<(usize, bool)>,
     pub(crate) offset: usize,
     pub(crate) limit: Option<usize>,
+    /// The rows that fail.
+    pub(crate) faults: Vec<Bad>,
+    /// Whether the statement defines the place of each row without the final
+    /// `ORDER BY`: `FOR` gives the elements of a list in order, `ORDER BY`
+    /// without different rows that tie defines the order, and the other
+    /// clauses keep it (TS-20). The rows of a pattern have none.
+    pub(crate) ordered: bool,
+    /// Codes that an engine may give although no row that the answer needs
+    /// fails: see [`Reference::hidden`].
+    pub(crate) hidden: Codes,
 }
 
+/// A row that fails.
+#[derive(Debug, Clone)]
+pub(crate) struct Bad {
+    /// The number of good rows before it: only when the rows are `ordered`.
+    before: usize,
+    codes: Codes,
+    /// `None` when there is no such row: a clause before the result, an
+    /// aggregate, the key of a sort or a `DISTINCT` fails, and every page that counts the row
+    /// needs it. Otherwise only the values of the result fail, and the
+    /// statement needs them only when the row is on its page: the columns
+    /// that the sort reads, the others NULL.
+    keys: Option<Vec<Value>>,
+}
+
+/// What an engine returned.
+pub(crate) enum Got<'a> {
+    Rows(&'a [Vec<Value>]),
+    /// An error: its code when it is a GQLSTATUS, and the rows before it
+    /// when the engine gives them.
+    Error(Option<&'a str>, Option<&'a [Vec<Value>]>),
+}
+
+/// What [`Answer::judge`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ruling {
+    /// The rows are right.
+    Right,
+    /// The error is that of a row that the answer needs, after the right
+    /// rows.
+    Failed,
+    /// An error on a row that the answer may not need; why that is right.
+    Free(&'static str),
+    /// The class of the difference and its text.
+    Wrong(String, String),
+}
+
+/// The freedom of an engine to choose the rows of a page.
+pub(crate) const NO_ORDER: &str = "the page may hold the failing row: the rows have no order";
+/// The freedom of an engine to evaluate more than the reference.
+pub(crate) const EARLY: &str = "a predicate or an operand is evaluated earlier";
+/// The freedom of an engine to order rows with the same sort keys.
+pub(crate) const TIED: &str = "the page may hold the failing row: it ties with another";
+
+/// Codes of each row and the columns to sort it by.
+type Placed<'a> = (Vec<&'a Value>, Option<&'a Codes>);
+
 impl Answer {
+    /// The answer of a statement that fails before its first row.
+    fn failed(codes: Codes) -> Answer {
+        Answer {
+            faults: vec![Bad {
+                before: 0,
+                codes,
+                keys: None,
+            }],
+            ordered: true,
+            ..Answer::default()
+        }
+    }
+
+    /// Whether the statement fails without a row, as a write does.
+    pub(crate) fn fails(&self) -> bool {
+        self.rows.is_empty() && !self.faults.is_empty()
+    }
+
+    /// The page: its first place and its number of rows, failing ones
+    /// included.
+    fn window(&self) -> (usize, usize) {
+        let all = self.rows.len() + self.faults.len();
+        let from = self.offset.min(all);
+        let left = all - from;
+        (from, self.limit.map_or(left, |l| l.min(left)))
+    }
+
+    /// The rows in order, the failing ones in their places.
+    fn stream(&self) -> Vec<Result<&Vec<Cell>, &Bad>> {
+        let mut out = Vec::new();
+        let mut faults = self.faults.iter().peekable();
+        for (i, row) in self.rows.iter().enumerate() {
+            while let Some(bad) = faults.next_if(|bad| bad.before <= i) {
+                out.push(Err(bad));
+            }
+            out.push(Ok(row));
+        }
+        out.extend(faults.map(Err));
+        out
+    }
+
+    /// The codes of the rows that a clause before the result fails.
+    fn unmade(&self) -> Codes {
+        let bad = self.faults.iter().filter(|b| b.keys.is_none());
+        bad.flat_map(|b| b.codes.iter().copied()).collect()
+    }
+
+    /// The rows in the order of the sort keys, with the codes of those whose
+    /// values fail. No row may be unmade.
+    fn sorted(&self) -> Vec<Placed<'_>> {
+        let good = self
+            .rows
+            .iter()
+            .map(|r| (r.iter().map(Cell::key).collect(), None));
+        let bad = self.faults.iter().map(|b| {
+            let keys = b.keys.as_ref().expect("a made row");
+            (keys.iter().collect(), Some(&b.codes))
+        });
+        let mut all: Vec<Placed> = good.chain(bad).collect();
+        all.sort_by(|a, b| by_keys(&self.keys, |i| a.0[i], |i| b.0[i]));
+        all
+    }
+
+    /// Whether each of `got` is another one of the rows.
+    fn holds_all(&self, got: &[Vec<Value>], slack: f64) -> Option<String> {
+        let mut left: Vec<&Vec<Cell>> = self.rows.iter().collect();
+        for row in got {
+            match left.iter().position(|want| accepts(want, row, slack)) {
+                Some(at) => {
+                    left.swap_remove(at);
+                }
+                None => return Some(format!("the row {row:?} is not expected")),
+            }
+        }
+        None
+    }
+
+    /// Judges what an engine returned. `extra` holds the codes it may give
+    /// for a predicate that it evaluates on more rows; `writes` says that
+    /// the statement writes, so that lpg reads past the page.
+    pub(crate) fn judge(&self, got: &Got, slack: f64, extra: &Codes, writes: bool) -> Ruling {
+        let n = self.window().1;
+        let sorted = !self.keys.is_empty();
+        let placed = self.ordered && !sorted;
+        let stream = self.stream();
+        let wrong = |class: &str, text: String| {
+            let want: Vec<String> = (stream.iter())
+                .map(|r| match r {
+                    Ok(row) => format!("{row:?}"),
+                    Err(b) if b.keys.is_none() => format!("no row: {:?}", b.codes),
+                    Err(b) => format!("no value: {:?}", b.codes),
+                })
+                .collect();
+            let got = match got {
+                Got::Rows(rows) => format!("{rows:?}"),
+                Got::Error(code, before) => format!("{before:?}, then {code:?}"),
+            };
+            let page = format!("offset {}, limit {:?}", self.offset, self.limit);
+            Ruling::Wrong(
+                class.to_owned(),
+                format!("{text}\n  got:  {got}\n  want: {want:?}, {page}"),
+            )
+        };
+        match got {
+            Got::Rows(rows) if self.faults.is_empty() => match self.wrong(rows, slack) {
+                None => Ruling::Right,
+                Some(why) => wrong("rows", why),
+            },
+            _ => {
+                let before = match got {
+                    Got::Rows(rows) => Some(*rows),
+                    Got::Error(_, before) => *before,
+                };
+                let need = if placed {
+                    self.need_in_order(&stream, writes)
+                } else if sorted {
+                    self.need_in_sort(before.map(<[_]>::len), writes)
+                } else {
+                    self.need_in_any_order(writes)
+                };
+                match got {
+                    Got::Rows(_) if need.certain => {
+                        let codes = &need.codes;
+                        wrong("no error", format!("no error, but one of {codes:?}"))
+                    }
+                    Got::Rows(rows) if rows.len() != n => {
+                        wrong("rows", format!("{} rows instead of {n}", rows.len()))
+                    }
+                    Got::Rows(rows) => match self.begins(&stream, rows, slack) {
+                        None => Ruling::Right,
+                        Some(why) => wrong("rows", why),
+                    },
+                    Got::Error(code, _) => {
+                        let has =
+                            |codes: &Codes| code.map_or(!codes.is_empty(), |c| codes.contains(c));
+                        let rows = before.unwrap_or_default();
+                        let every: Codes = (self.faults.iter())
+                            .flat_map(|b| b.codes.iter().copied())
+                            .collect();
+                        let ruling = if has(&need.codes) {
+                            let at = &need.before;
+                            if before.is_some() && !at.contains(&rows.len()) {
+                                let text =
+                                    format!("{} rows before the error, not {at:?}", rows.len());
+                                wrong("rows before the error", text)
+                            } else if let Some(why) = self.begins(&stream, rows, slack) {
+                                wrong("rows before the error", why)
+                            } else if need.certain {
+                                Ruling::Failed
+                            } else {
+                                Ruling::Free(if sorted { TIED } else { NO_ORDER })
+                            }
+                        } else if self.faults.is_empty() {
+                            wrong("an error", "an error, but no row fails".to_owned())
+                        } else if has(&every) && need.codes.is_empty() {
+                            let text = "an error of a row or a value that is not needed";
+                            wrong("a needless error", text.to_owned())
+                        } else {
+                            let text = format!("the error is none of {:?}", need.codes);
+                            wrong("another error", text)
+                        };
+                        match ruling {
+                            Ruling::Wrong(..) if has(&self.hidden) || has(extra) => {
+                                match self.holds_all(rows, slack) {
+                                    None => Ruling::Free(EARLY),
+                                    Some(_) => ruling,
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `limit` needs no row at all. A write reads its whole input,
+    /// whatever the page, as Neo4j does (its operator `ExhaustiveLimit`).
+    fn idle(&self, writes: bool) -> bool {
+        self.limit == Some(0) && !writes
+    }
+
+    /// The error of rows whose places are defined: that of the first one
+    /// that the page needs.
+    fn need_in_order(&self, stream: &[Result<&Vec<Cell>, &Bad>], writes: bool) -> Need {
+        let (from, n) = self.window();
+        let first = stream.iter().enumerate().find_map(|(p, row)| {
+            let bad = row.as_ref().err()?;
+            let needed = match bad.keys {
+                None => !self.idle(writes) && (writes || p < from + n),
+                Some(_) => (from..from + n).contains(&p),
+            };
+            needed.then_some((p, *bad))
+        });
+        match first {
+            None => Need::default(),
+            Some((p, bad)) => {
+                let before = p.saturating_sub(from).min(n);
+                Need {
+                    certain: true,
+                    codes: bad.codes.clone(),
+                    before: before..=before,
+                }
+            }
+        }
+    }
+
+    /// The error of rows in no order.
+    fn need_in_any_order(&self, writes: bool) -> Need {
+        let (from, n) = self.window();
+        let (good, unmade) = (self.rows.len(), self.unmade());
+        if self.idle(writes) {
+            return Need::default();
+        }
+        let missing = self.faults.iter().filter(|b| b.keys.is_none()).count();
+        let made = good + self.faults.len() - missing;
+        let mut codes = unmade;
+        if n > 0 {
+            codes.extend(self.faults.iter().flat_map(|b| b.codes.iter().copied()));
+        }
+        Need {
+            // No order gives a page of good rows before it reads a row that
+            // cannot be made.
+            certain: (writes && missing > 0) || from + n > made || n > good,
+            codes,
+            // An error after the last row of the page is not needed.
+            before: 0..=if writes { n } else { n.saturating_sub(1) },
+        }
+    }
+
+    /// The error of sorted rows: a row that cannot be made fails the sort
+    /// before its first row; a value fails where the sort puts its row.
+    /// `before` is the number of rows before the error, when it is known.
+    fn need_in_sort(&self, before: Option<usize>, writes: bool) -> Need {
+        let (from, n) = self.window();
+        let unmade = self.unmade();
+        if !unmade.is_empty() {
+            return if self.idle(writes) {
+                Need::default()
+            } else {
+                Need {
+                    certain: true,
+                    codes: unmade,
+                    before: 0..=0,
+                }
+            };
+        }
+        let all = self.sorted();
+        let mut need = Need::default();
+        let (mut start, mut matched) = (0, false);
+        for tied in all.chunk_by(|a, b| by_keys(&self.keys, |i| a.0[i], |i| b.0[i]).is_eq()) {
+            let end = start + tied.len();
+            let (lo, hi) = (start.max(from), end.min(from + n));
+            start = end;
+            let bad = tied.iter().filter(|r| r.1.is_some()).count();
+            if lo >= hi || bad == 0 {
+                continue;
+            }
+            // The good rows of the tie may come before the error.
+            let last = (hi - 1).min(lo + tied.len() - bad) - from;
+            let range = lo - from..=last;
+            let here = before.is_none_or(|b| range.contains(&b));
+            let codes = tied.iter().filter_map(|r| r.1).flatten().copied();
+            if need.codes.is_empty() || (here && !matched) {
+                (need.codes, need.before) = (codes.collect(), range);
+                matched = here;
+            } else if before.is_none() {
+                need.codes.extend(codes);
+            }
+            if hi - lo > tied.len() - bad {
+                // No row after this one is reached.
+                need.certain = true;
+                break;
+            }
+        }
+        need
+    }
+
+    /// What is wrong with `got` as the first rows of the page.
+    fn begins(
+        &self,
+        stream: &[Result<&Vec<Cell>, &Bad>],
+        got: &[Vec<Value>],
+        slack: f64,
+    ) -> Option<String> {
+        let from = self.window().0;
+        if self.keys.is_empty() {
+            return if self.ordered {
+                misplaced(&stream[from..], got, slack)
+            } else {
+                self.holds_all(got, slack)
+            };
+        }
+        if self.unmade().is_empty() {
+            let all = self.sorted();
+            for (i, (row, want)) in got.iter().zip(&all[from..]).enumerate() {
+                if by_keys(&self.keys, |c| &row[c], |c| want.0[c]).is_ne() {
+                    return Some(format!("row {i} is {row:?}, but its keys are {want:?}"));
+                }
+            }
+        }
+        self.holds_all(got, slack)
+    }
+
     /// What is wrong with `got`, `None` when it is a right answer.
     pub(crate) fn wrong(&self, got: &[Vec<Value>], slack: f64) -> Option<String> {
         let all = self.rows.len().saturating_sub(self.offset);
         let want = self.limit.map_or(all, |l| l.min(all));
         if got.len() != want {
             return Some(format!("{} rows instead of {want}", got.len()));
+        }
+        if self.ordered && self.keys.is_empty() {
+            let from = self.offset.min(self.rows.len());
+            let page: Vec<_> = self.rows[from..from + want]
+                .iter()
+                .map(Ok::<_, ()>)
+                .collect();
+            return misplaced(&page, got, slack);
         }
         // The keys at each place are fixed even when the rows are not.
         for (i, row) in got.iter().enumerate() {
@@ -162,20 +582,47 @@ impl Answer {
             }
         }
         // Every row is one of the expected ones, each used once.
-        let mut left: Vec<&Vec<Cell>> = self.rows.iter().collect();
-        for row in got {
-            let at = left.iter().position(|want| {
-                want.len() == row.len() && want.iter().zip(row).all(|(c, v)| c.accepts(v, slack))
-            });
-            match at {
-                Some(at) => {
-                    left.swap_remove(at);
-                }
-                None => return Some(format!("the row {row:?} is not expected")),
-            }
-        }
-        None
+        self.holds_all(got, slack)
     }
+}
+
+/// The error that a page needs.
+#[derive(Debug, Clone)]
+struct Need {
+    /// Whether every order of the rows that the statement allows gives it.
+    certain: bool,
+    /// Its codes: none when the page needs no row that fails.
+    codes: Codes,
+    /// The number of rows before it.
+    before: RangeInclusive<usize>,
+}
+
+impl Default for Need {
+    fn default() -> Need {
+        Need {
+            certain: false,
+            codes: Codes::new(),
+            before: 0..=0,
+        }
+    }
+}
+
+/// Whether `row` is right where `want` is expected.
+fn accepts(want: &[Cell], row: &[Value], slack: f64) -> bool {
+    want.len() == row.len() && want.iter().zip(row).all(|(c, v)| c.accepts(v, slack))
+}
+
+/// The first of `got` that is not the row at its place in `want`.
+fn misplaced<E: std::fmt::Debug>(
+    want: &[Result<&Vec<Cell>, E>],
+    got: &[Vec<Value>],
+    slack: f64,
+) -> Option<String> {
+    let at = want
+        .iter()
+        .zip(got)
+        .position(|(want, row)| !want.as_ref().is_ok_and(|want| accepts(want, row, slack)))?;
+    Some(format!("row {at} is {:?}, not {:?}", got[at], want[at]))
 }
 
 /// A statement with a variable that nothing binds: only a shrunk one.
@@ -213,6 +660,15 @@ pub(crate) struct Reference {
     dead: BTreeSet<(bool, u64)>,
     /// The aggregates of the group an expression is evaluated for.
     group: Option<Vec<Env>>,
+    /// The codes of errors that the reference met and did not need, where an
+    /// engine may need them: the left operand of an `AND` that is FALSE or an
+    /// `OR` that is TRUE by its right one (the standard's order of evaluation
+    /// is open, and lpg goes from left to right); a failing row of an
+    /// `EXISTS` whose rows have no order; an aggregate of a group that
+    /// `HAVING` drops (an engine computes the aggregates of a group first).
+    pub(crate) hidden: Codes,
+    /// More codes of the error that is being returned.
+    met: Codes,
 }
 
 type Used = BTreeSet<u64>;
@@ -233,7 +689,52 @@ impl Reference {
             next: 1 << 40,
             dead: BTreeSet::new(),
             group: None,
+            hidden: Codes::new(),
+            met: Codes::new(),
         }
+    }
+
+    /// The outcome of `f`, which computes one row: an error is that row's,
+    /// with the codes of every other part of `parts` that fails for `env`,
+    /// since the parts of a row have no order. Only a [`Fault::Skip`] ends
+    /// the evaluation.
+    fn row<T>(
+        &mut self,
+        parts: &[&Expr],
+        env: &Env,
+        f: impl FnOnce(&mut Self) -> Eval<T>,
+    ) -> Eval<Row<T>> {
+        let outer = std::mem::take(&mut self.met);
+        let r = f(self);
+        let mut codes = std::mem::replace(&mut self.met, outer);
+        match r {
+            Ok(v) => Ok(Ok(v)),
+            Err(Fault::Code(c)) => {
+                codes.insert(c);
+                codes.extend(self.others(parts, env));
+                Ok(Err(codes))
+            }
+            Err(skip) => Err(skip),
+        }
+    }
+
+    /// The codes of every subexpression of `parts` that fails for `env`.
+    fn others(&mut self, parts: &[&Expr], env: &Env) -> Codes {
+        let (hidden, met) = (self.hidden.clone(), std::mem::take(&mut self.met));
+        let mut codes = Codes::new();
+        let mut left: Vec<&Expr> = parts.to_vec();
+        while let Some(e) = left.pop() {
+            left.extend(e.children());
+            if e.aggregates() && self.group.is_none() {
+                continue;
+            }
+            if let Err(Fault::Code(c)) = self.expr(e, env) {
+                codes.insert(c);
+            }
+        }
+        codes.append(&mut self.met);
+        (self.hidden, self.met) = (hidden, met);
+        codes
     }
 
     /// The values that each of the `SET` items assigns.
@@ -254,124 +755,182 @@ impl Reference {
         Ok(())
     }
 
-    /// Runs `q` and returns its answer; writes change `self.graph`.
+    /// Runs `q` and returns its answer; writes change `self.graph`. An error
+    /// is only a [`Fault::Skip`]: a statement that fails has an answer whose
+    /// rows fail.
     pub(crate) fn run(&mut self, q: &Query) -> Eval<Answer> {
-        self.query(q, Env::new())
+        let mut answer = match self.query(q, Env::new()) {
+            Err(Fault::Code(c)) => {
+                let mut codes = std::mem::take(&mut self.met);
+                codes.insert(c);
+                Answer::failed(codes)
+            }
+            answer => answer?,
+        };
+        answer.hidden = self.hidden.clone();
+        Ok(answer)
     }
 
     fn query(&mut self, q: &Query, outer: Env) -> Eval<Answer> {
-        let mut rows = vec![outer.clone()];
+        let mut rows: Vec<Row<Env>> = vec![Ok(outer.clone())];
+        // Whether the place of each row is defined ([`Answer::ordered`]).
+        let mut ordered = true;
         let mut answer = Answer::default();
         for (i, c) in q.clauses.iter().enumerate() {
+            let mut out: Vec<Row<Env>> = Vec::new();
             match c {
                 Clause::Match {
                     optional,
                     paths,
                     cond,
                 } => {
-                    let mut out = Vec::new();
-                    for env in rows {
+                    for row in rows {
+                        let mut env = match row {
+                            Ok(env) => env,
+                            failing => {
+                                out.push(failing);
+                                continue;
+                            }
+                        };
                         let found = self.matches(paths, cond.as_ref(), &env)?;
                         if found.is_empty() && *optional {
-                            let mut env = env;
-                            // Neo4j gives a path of one bound node also
-                            // when its pattern fails (observed: another
-                            // variable of the pattern is NULL then), also
-                            // when only quantified paths of two or more
-                            // edges follow the node.
-                            let short = |p: &&Path| {
-                                (p.steps.iter()).all(
-                                    |s| matches!(s, Step::Group(_, inner, _, _) if inner.len() > 1),
-                                )
-                            };
-                            for p in paths.iter().filter(|p| neo4j() && short(p)) {
-                                if let (Some(v), Some(n)) = (&p.var, &p.start.var)
-                                    && let Some(Value::Node(id)) = env.get(n)
-                                {
-                                    let path = Value::Path(vec![*id].into());
-                                    env.insert(v.clone(), path);
-                                }
-                            }
-                            for v in pattern_variables(paths) {
-                                env.entry(v).or_insert(Value::Null);
-                            }
-                            out.push(env);
+                            unmatched(paths, &mut env);
+                            out.push(Ok(env));
                         } else {
                             out.extend(found);
                         }
                     }
-                    rows = out;
+                    ordered = false;
                 }
                 Clause::Let(defs) => {
-                    for env in &mut rows {
-                        let mut new = Vec::new();
-                        for (v, e) in defs {
-                            new.push((v.clone(), self.expr(e, env)?));
-                        }
-                        env.extend(new);
+                    let parts: Vec<&Expr> = defs.iter().map(|(_, e)| e).collect();
+                    for row in rows {
+                        out.push(match row {
+                            Ok(env) => self.row(&parts, &env, |me| {
+                                let mut new = env.clone();
+                                for (v, e) in defs {
+                                    new.insert(v.clone(), me.expr(e, &env)?);
+                                }
+                                Ok(new)
+                            })?,
+                            failing => failing,
+                        });
                     }
                 }
                 Clause::Filter(e) => {
-                    let mut out = Vec::new();
-                    for env in rows {
-                        if self.holds(e, &env)? {
-                            out.push(env);
+                    for row in rows {
+                        match row {
+                            Ok(env) => match self.row(&[e], &env, |me| me.holds(e, &env))? {
+                                Ok(true) => out.push(Ok(env)),
+                                Ok(false) => {}
+                                Err(codes) => out.push(Err(codes)),
+                            },
+                            failing => out.push(failing),
                         }
                     }
-                    rows = out;
                 }
                 Clause::For(v, e) => {
-                    let mut out = Vec::new();
-                    for env in rows {
-                        match self.expr(e, &env)? {
-                            Value::Null => {}
-                            Value::List(l) => {
-                                for x in l.iter() {
+                    for row in rows {
+                        let env = match row {
+                            Ok(env) => env,
+                            failing => {
+                                out.push(failing);
+                                continue;
+                            }
+                        };
+                        let source = self.row(&[e], &env, |me| match me.expr(e, &env)? {
+                            Value::Null => Ok(vec![]),
+                            Value::List(l) => Ok(l.to_vec()),
+                            _ => Err(TYPE),
+                        })?;
+                        match source {
+                            Ok(l) => {
+                                for x in l {
                                     self.burn()?;
                                     let mut env = env.clone();
-                                    env.insert(v.clone(), x.clone());
-                                    out.push(env);
+                                    env.insert(v.clone(), x);
+                                    out.push(Ok(env));
                                 }
                             }
-                            _ => return Err(TYPE),
+                            Err(codes) => out.push(Err(codes)),
                         }
                     }
-                    rows = out;
                 }
-                Clause::Order(p) => rows = page(rows, p)?,
+                Clause::Order(p) => (out, ordered) = page(rows, p, ordered)?,
                 Clause::Return(r) => {
-                    answer = self.result(r, rows)?;
-                    rows = Vec::new();
+                    answer = self.result(r, rows, ordered)?;
                     if i + 1 < q.clauses.len() {
-                        rows = settled(&answer)?
-                            .into_iter()
-                            .map(|row| {
+                        let settled = settled(&answer)?;
+                        ordered = settled.1;
+                        out.extend(settled.0.into_iter().map(|row| {
+                            row.map(|row| {
                                 let mut env = outer.clone();
                                 env.extend(answer.columns.iter().cloned().zip(row));
                                 env
                             })
-                            .collect();
+                        }));
                     }
                 }
-                Clause::Next(None) => {}
+                Clause::Next(None) => out = rows,
                 Clause::Next(Some(names)) => {
-                    for env in &mut rows {
-                        let mut new = outer.clone();
-                        for (n, a) in names {
-                            new.insert(a.clone(), get(env, n)?);
-                        }
-                        *env = new;
+                    for row in rows {
+                        out.push(match row {
+                            Ok(env) => {
+                                let mut new = outer.clone();
+                                for (n, a) in names {
+                                    new.insert(a.clone(), get(&env, n)?);
+                                }
+                                Ok(new)
+                            }
+                            failing => failing,
+                        });
                     }
                 }
                 Clause::Insert(..) | Clause::Set(_) | Clause::Remove(_) | Clause::Delete(..) => {
-                    self.write(c, &rows)?;
+                    out = self.written(c, rows)?;
                 }
             }
+            rows = out;
+            ordered |= rows.len() < 2;
             if rows.len() > 20_000 {
                 return Err(Fault::Skip("too large"));
             }
         }
+        // A statement without a result reads all of its rows.
+        if !matches!(q.clauses.last(), Some(Clause::Return(_))) && rows.iter().any(Result::is_err) {
+            return Ok(Answer::failed(all_codes(&rows)));
+        }
         Ok(answer)
+    }
+
+    /// The rows after the write `c`, which reads all of them before it writes
+    /// (TS-20): the statement fails when one of them fails, whatever its page.
+    fn written(&mut self, c: &Clause, rows: Vec<Row<Env>>) -> Eval<Vec<Row<Env>>> {
+        let mut codes = all_codes(&rows);
+        let envs: Vec<Env> = rows.into_iter().flatten().collect();
+        if codes.is_empty() {
+            match self.row(&[], &Env::new(), |me| me.write(c, &envs))? {
+                Ok(()) => return Ok(envs.into_iter().map(Ok).collect()),
+                Err(own) => codes = own,
+            }
+        }
+        // It fails: which of its errors comes first is open.
+        let mut c = c.clone();
+        let parts: Vec<Expr> = c.exprs_mut().into_iter().map(|e| e.clone()).collect();
+        for env in &envs {
+            codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env));
+        }
+        match c {
+            Clause::Set(_) => codes.extend(["22G0M"]),
+            Clause::Delete(detach, _) => {
+                codes.extend(["22G11"]);
+                if !detach {
+                    codes.insert("G1001");
+                }
+            }
+            _ => {}
+        }
+        Err(self.fault(codes))
     }
 
     /// Whether every conjunct of `e` is TRUE. The conjuncts have no order
@@ -385,6 +944,10 @@ impl Reference {
             }
             return match (a, self.holds(b, env)) {
                 (_, Ok(false)) => Ok(false),
+                (Err(Fault::Code(f)), Err(Fault::Code(g))) => {
+                    self.met.insert(g);
+                    Err(Fault::Code(f))
+                }
                 (Err(f), _) | (_, Err(f)) => Err(f),
                 _ => Ok(true),
             };
@@ -398,7 +961,9 @@ impl Reference {
 
     // Patterns.
 
-    fn matches(&mut self, paths: &[Path], cond: Option<&Expr>, env: &Env) -> Eval<Vec<Env>> {
+    /// The matches of a graph pattern. A match for which a predicate fails,
+    /// and that every other part of the pattern accepts, is a failing row.
+    fn matches(&mut self, paths: &[Path], cond: Option<&Expr>, env: &Env) -> Eval<Vec<Row<Env>>> {
         let mut found: Vec<(Env, Used)> = vec![(env.clone(), Used::new())];
         for p in paths {
             let mut out = Vec::new();
@@ -407,7 +972,12 @@ impl Reference {
                     // The selection sees its own path pattern alone; an
                     // edge of another one is refused after it.
                     Some(s) => {
-                        let mut walks = select(self.path(p, env, Used::new())?, s);
+                        // A walk whose predicate fails fails the selection.
+                        let (good, failing): (Vec<Partial>, Vec<Partial>) =
+                            (self.path(p, env, Used::new())?.into_iter())
+                                .partition(|(env, ..)| tainted(env).is_empty());
+                        let mut walks = select(good, s);
+                        walks.extend(failing);
                         walks.retain(|(_, own, _)| own.is_disjoint(&used));
                         for (_, own, _) in &mut walks {
                             own.extend(&used);
@@ -427,13 +997,19 @@ impl Reference {
         }
         let mut out = Vec::new();
         for (env, _) in found {
-            let keep = match cond {
-                Some(c) => self.holds(c, &env)?,
-                None => true,
-            };
-            if keep {
-                out.push(env);
+            let mut codes = tainted(&env);
+            if let Some(c) = cond {
+                match self.row(&[c], &env, |me| me.holds(c, &env))? {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(more) => codes.extend(more),
+                }
             }
+            out.push(if codes.is_empty() {
+                Ok(env)
+            } else {
+                Err(codes)
+            });
         }
         Ok(out)
     }
@@ -489,22 +1065,26 @@ impl Reference {
                 _ => env.insert(name.clone(), v.clone()),
             };
         }
-        let mut fault = None;
+        // The predicates have no order: one that is not TRUE drops the match
+        // even when another one fails.
+        let mut codes = Codes::new();
         for (k, x) in &e.props {
             let is = self.property(&v, k)?;
-            match self.expr(x, &env) {
+            match self.row(&[x], &env, |me| me.expr(x, &env))? {
                 Ok(want) if equal(&is, &want) != Some(true) => return Ok(None),
                 Ok(_) => {}
-                Err(f) => fault = Some(f),
+                Err(more) => codes.extend(more),
             }
         }
-        if let Some(f) = fault {
-            return Err(f);
+        if let Some(c) = &e.cond {
+            match self.row(&[c], &env, |me| me.holds(c, &env))? {
+                Ok(false) => return Ok(None),
+                Ok(true) => {}
+                Err(more) => codes.extend(more),
+            }
         }
-        if let Some(c) = &e.cond
-            && !self.holds(c, &env)?
-        {
-            return Ok(None);
+        if !codes.is_empty() {
+            taint(&mut env, &codes);
         }
         Ok(Some(env))
     }
@@ -557,13 +1137,16 @@ impl Reference {
                 vars.push(v.clone());
             }
         }
-        // (rows of group values, edges used, walk)
-        let mut level = vec![(Vec::<Vec<Value>>::new(), used, walk)];
+        // (rows of group values, edges used, walk, what failed so far)
+        let mut level = vec![(Vec::<Vec<Value>>::new(), used, walk, tainted(&outer))];
         let mut depth = 0;
         loop {
             if depth >= q.min {
-                for (lists, used, walk) in &level {
+                for (lists, used, walk, codes) in &level {
                     let mut env = outer.clone();
+                    if !codes.is_empty() {
+                        taint(&mut env, codes);
+                    }
                     for (i, v) in vars.iter().enumerate() {
                         env.insert(
                             v.clone(),
@@ -579,7 +1162,7 @@ impl Reference {
                 return Ok(());
             }
             let mut next = Vec::new();
-            for (lists, used, walk) in level {
+            for (lists, used, walk, codes) in level {
                 let Some(env) = self.node(first, walk[walk.len() - 1], &outer)? else {
                     continue;
                 };
@@ -598,7 +1181,8 @@ impl Reference {
                 for (env, used, walk) in found {
                     let mut lists = lists.clone();
                     lists.push(vars.iter().map(|v| env[v].clone()).collect());
-                    next.push((lists, used, walk));
+                    let codes = &codes | &tainted(&env);
+                    next.push((lists, used, walk, codes));
                 }
             }
             level = next;
@@ -642,22 +1226,24 @@ impl Reference {
                 truth(b?.map(|b| !b))
             }
             Expr::And(a, b) => {
-                let (a, b) = (self.boolean(a, env), self.boolean(b, env));
-                match (a, b) {
-                    (Ok(Some(false)), _) | (_, Ok(Some(false))) => Value::Bool(false),
-                    (Err(f), _) | (_, Err(f)) => return Err(f),
-                    (Ok(Some(_)), Ok(Some(_))) => Value::Bool(true),
-                    _ => Value::Null,
-                }
+                let (a, b) = match self.operands(a, b, false, env)? {
+                    Some(both) => both,
+                    None => return Ok(Value::Bool(false)),
+                };
+                truth(match (a, b) {
+                    (Some(_), Some(_)) => Some(true),
+                    _ => None,
+                })
             }
             Expr::Or(a, b) => {
-                let (a, b) = (self.boolean(a, env), self.boolean(b, env));
-                match (a, b) {
-                    (Ok(Some(true)), _) | (_, Ok(Some(true))) => Value::Bool(true),
-                    (Err(f), _) | (_, Err(f)) => return Err(f),
-                    (Ok(Some(_)), Ok(Some(_))) => Value::Bool(false),
-                    _ => Value::Null,
-                }
+                let (a, b) = match self.operands(a, b, true, env)? {
+                    Some(both) => both,
+                    None => return Ok(Value::Bool(true)),
+                };
+                truth(match (a, b) {
+                    (Some(_), Some(_)) => Some(false),
+                    _ => None,
+                })
             }
             Expr::IsTruth(x, not, t) => {
                 // Cypher writes `IS FALSE` with a `NOT`.
@@ -764,19 +1350,29 @@ impl Reference {
             }
             Expr::Exists(q) => {
                 let group = self.group.take();
-                let rows = self.query(&closed(q), env.clone());
+                let mut env = env.clone();
+                env.remove(TAINT);
+                let answer = self.query(&closed(q), env);
                 self.group = group;
-                Value::Bool(!rows?.rows.is_empty())
+                self.exists(&answer?)?
             }
             Expr::Scalar(q) => {
                 let group = self.group.take();
-                let answer = self.query(q, env.clone());
+                let mut env = env.clone();
+                env.remove(TAINT);
+                let answer = self.query(q, env);
                 self.group = group;
-                let mut rows = settled(&answer?)?;
+                let mut rows = settled(&answer?)?.0;
+                let mut codes = all_codes(&rows);
                 if rows.len() > 1 {
-                    return Err(Fault::Code("22000"));
+                    codes.insert("22000");
                 }
-                rows.pop().map_or(Value::Null, |mut r| r.remove(0))
+                if !codes.is_empty() {
+                    return Err(self.fault(codes));
+                }
+                rows.pop()
+                    .and_then(Result::ok)
+                    .map_or(Value::Null, |mut r| r.remove(0))
             }
             Expr::PathOf(vars) => {
                 let mut walk = Vec::new();
@@ -794,6 +1390,96 @@ impl Reference {
                 _ => return Err(Fault::Skip("an open aggregate inside an expression")),
             },
         })
+    }
+
+    /// An error with any of `codes`.
+    fn fault(&mut self, codes: Codes) -> Fault {
+        let first = *codes.first().expect("a code");
+        self.met.extend(codes);
+        Fault::Code(first)
+    }
+
+    /// Whether a subquery has a row. It stops at the first: a failing row
+    /// counts where it comes first, or where no row is good.
+    fn exists(&mut self, a: &Answer) -> Eval<Value> {
+        let (from, n) = a.window();
+        if a.limit == Some(0) || a.faults.is_empty() {
+            return Ok(Value::Bool(n > 0));
+        }
+        let unmade = a.unmade();
+        let every: Codes = (a.faults.iter())
+            .flat_map(|b| b.codes.iter().copied())
+            .collect();
+        if !a.keys.is_empty() {
+            // A sort reads every row before it gives one.
+            if !unmade.is_empty() {
+                return Err(self.fault(unmade));
+            }
+            let all = a.sorted();
+            let Some(first) = all.get(from) else {
+                return Ok(Value::Bool(false));
+            };
+            let tied = |r: &&Placed| by_keys(&a.keys, |i| r.0[i], |i| first.0[i]).is_eq();
+            let tied: Vec<_> = all.iter().filter(tied).collect();
+            let codes: Codes = tied.iter().filter_map(|r| r.1).flatten().copied().collect();
+            return match tied.iter().filter(|r| r.1.is_some()).count() {
+                0 => Ok(Value::Bool(true)),
+                bad if bad == tied.len() => Err(self.fault(codes)),
+                _ => Err(Fault::Skip(TIED)),
+            };
+        }
+        if a.ordered {
+            let stream = a.stream();
+            for (p, row) in stream.iter().enumerate().take(from + 1) {
+                if let Err(bad) = row
+                    && (bad.keys.is_none() || p == from)
+                {
+                    return Err(self.fault(bad.codes.clone()));
+                }
+            }
+            return Ok(Value::Bool(n > 0));
+        }
+        if n == 0 {
+            return match unmade.is_empty() {
+                true => Ok(Value::Bool(false)),
+                false => Err(self.fault(unmade)),
+            };
+        }
+        if a.rows.is_empty() {
+            return Err(self.fault(every));
+        }
+        if from > 0 {
+            return Err(Fault::Skip(NO_ORDER));
+        }
+        self.hidden.extend(every);
+        Ok(Value::Bool(true))
+    }
+
+    /// The operands of an `AND` or an `OR`; `None` when one of them is
+    /// `decides`, which decides the result whatever the other one is. The
+    /// right one is not evaluated after a left one that decides, as in lpg.
+    #[allow(clippy::type_complexity)]
+    fn operands(
+        &mut self,
+        a: &Expr,
+        b: &Expr,
+        decides: bool,
+        env: &Env,
+    ) -> Eval<Option<(Option<bool>, Option<bool>)>> {
+        let a = match self.boolean(a, env) {
+            Ok(a) if a == Some(decides) => return Ok(None),
+            Err(skip @ Fault::Skip(_)) => return Err(skip),
+            a => a,
+        };
+        match (a, self.boolean(b, env)) {
+            (Err(Fault::Code(c)), Ok(b)) if b == Some(decides) => {
+                self.hidden.insert(c);
+                Ok(None)
+            }
+            (_, Ok(b)) if b == Some(decides) => Ok(None),
+            (Err(f), _) | (_, Err(f)) => Err(f),
+            (Ok(a), Ok(b)) => Ok(Some((a, b))),
+        }
     }
 
     fn boolean(&mut self, e: &Expr, env: &Env) -> Eval<Option<bool>> {
@@ -874,21 +1560,44 @@ impl Reference {
 
     // Results.
 
-    fn result(&mut self, r: &Return, rows: Vec<Env>) -> Eval<Answer> {
+    fn result(&mut self, r: &Return, rows: Vec<Row<Env>>, mut ordered: bool) -> Eval<Answer> {
         let grouped = r.items.iter().any(|(e, _)| e.aggregates())
             || r.having.as_ref().is_some_and(Expr::aggregates);
-        let mut out: Vec<Vec<Cell>> = Vec::new();
+        let parts: Vec<&Expr> = (r.items.iter().map(|(e, _)| e)).chain(&r.having).collect();
+        let columns: Vec<String> = r.items.iter().map(|(_, a)| a.clone()).collect();
+        let sort: Vec<(usize, bool)> = r
+            .page
+            .keys
+            .iter()
+            .map(|(v, d)| Ok((columns.iter().position(|c| c == v).ok_or(UNBOUND)?, *d)))
+            .collect::<Eval<_>>()?;
+        let unmade = |codes| Bad {
+            before: 0,
+            codes,
+            keys: None,
+        };
+        let mut out: Vec<Result<Vec<Cell>, Bad>> = Vec::new();
         if grouped {
             // The items without an aggregate are the grouping keys.
             let keys: Vec<usize> = (0..r.items.len())
                 .filter(|i| !r.items[*i].0.aggregates())
                 .collect();
             let mut groups: Vec<(Vec<Vec<Value>>, Vec<Env>)> = Vec::new();
-            for env in rows {
-                let mut key = Vec::new();
-                for k in &keys {
-                    key.push(self.expr(&r.items[*k].0, &env)?);
-                }
+            // The groups need every row: one that fails fails them all.
+            let mut codes = all_codes(&rows);
+            for env in rows.into_iter().flatten() {
+                let key = self.row(&parts, &env, |me| {
+                    keys.iter()
+                        .map(|k| me.expr(&r.items[*k].0, &env))
+                        .collect::<Eval<Vec<Value>>>()
+                })?;
+                let key = match key {
+                    Ok(key) => key,
+                    Err(more) => {
+                        codes.extend(more);
+                        continue;
+                    }
+                };
                 match groups
                     .iter_mut()
                     .find(|(g, _)| not_distinct(g.iter().map(|a| &a[0]).zip(&key)))
@@ -910,79 +1619,145 @@ impl Reference {
             for (key, members) in groups {
                 let env = members.first().cloned().unwrap_or_default();
                 let outer = self.group.replace(members);
-                let row = self.grouped_row(r, key, &env);
+                let row = self.made(r, &env, Some(key), &sort);
                 self.group = outer;
                 out.extend(row?);
             }
+            if !codes.is_empty() {
+                let all = out.iter().filter_map(|r| r.as_ref().err());
+                codes.extend(all.flat_map(|b| b.codes.iter().copied()));
+                out = vec![Err(unmade(codes))];
+            }
+            // The groups have no order of their own.
+            ordered = false;
         } else {
-            for env in rows {
-                let mut row = Vec::new();
-                for (e, _) in &r.items {
-                    row.push(Cell::Exact(self.expr(e, &env)?));
+            for row in rows {
+                match row {
+                    Ok(env) => out.extend(self.made(r, &env, None, &sort)?),
+                    Err(codes) => out.push(Err(unmade(codes))),
                 }
-                if let Some(h) = &r.having
-                    && !self.holds(h, &env)?
-                {
-                    continue;
-                }
-                out.push(row);
             }
         }
         if r.distinct {
+            // It compares every value of a row.
             out = distinct(out)?;
+            for bad in out.iter_mut().filter_map(|r| r.as_mut().err()) {
+                bad.keys = None;
+            }
         }
-        let columns: Vec<String> = r.items.iter().map(|(_, a)| a.clone()).collect();
-        let keys: Vec<(usize, bool)> = r
-            .page
-            .keys
-            .iter()
-            .map(|(v, d)| Ok((columns.iter().position(|c| c == v).ok_or(UNBOUND)?, *d)))
-            .collect::<Eval<_>>()?;
+        ordered |= out.len() < 2;
+        let keys = sort;
+        let (mut rows, mut faults) = (Vec::new(), Vec::new());
+        for row in out {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(bad) => faults.push(Bad {
+                    before: rows.len(),
+                    ..bad
+                }),
+            }
+        }
         for (k, _) in &keys {
-            if out
+            if rows
                 .iter()
                 .any(|row| !matches!(row[*k], Cell::Exact(_) | Cell::OneOf(_)))
             {
                 return Err(Fault::Skip("an order by an open aggregate"));
             }
         }
-        out.sort_by(|a, b| by_keys(&keys, |i| a[i].key(), |i| b[i].key()));
+        rows.sort_by(|a, b| by_keys(&keys, |i| a[i].key(), |i| b[i].key()));
         Ok(Answer {
             columns,
-            rows: out,
+            rows,
             keys,
             offset: r.page.offset.unwrap_or(0) as usize,
             limit: r.page.limit.map(|l| l as usize),
+            faults,
+            ordered,
+            hidden: Codes::new(),
         })
     }
 
-    /// The row of a group, `None` when `HAVING` drops it.
-    fn grouped_row(
+    /// The row of the result for `env`, or for the group whose keys are
+    /// `group`; `None` when `HAVING` drops it.
+    fn made(
         &mut self,
         r: &Return,
-        key: Vec<Vec<Value>>,
         env: &Env,
-    ) -> Eval<Option<Vec<Cell>>> {
-        if let Some(h) = &r.having
-            && !self.holds(h, env)?
-        {
-            return Ok(None);
+        group: Option<Vec<Vec<Value>>>,
+        sort: &[(usize, bool)],
+    ) -> Eval<Option<Result<Vec<Cell>, Bad>>> {
+        let items: Vec<&Expr> = r.items.iter().map(|(e, _)| e).collect();
+        if let Some(h) = &r.having {
+            match self.row(&[h], env, |me| me.holds(h, env))? {
+                Ok(true) => {}
+                Ok(false) => {
+                    let codes = self.others(&items, env);
+                    self.hidden.extend(codes);
+                    return Ok(None);
+                }
+                Err(mut codes) => {
+                    codes.extend(self.others(&items, env));
+                    return Ok(Some(Err(Bad {
+                        before: 0,
+                        codes,
+                        keys: None,
+                    })));
+                }
+            }
         }
-        let mut key = key.into_iter();
-        let mut row = Vec::new();
-        for (e, _) in &r.items {
-            row.push(if e.aggregates() {
-                self.cell(e, env)?
-            } else {
-                let mut v = key.next().expect("a key");
-                if v.len() == 1 {
+        let grouped = group.is_some();
+        let mut group = group.into_iter().flatten();
+        let mut cells: Vec<Row<Cell>> = Vec::new();
+        for e in items {
+            cells.push(if e.aggregates() {
+                self.row(&[e], env, |me| me.cell(e, env))?
+            } else if grouped {
+                let mut v = group.next().expect("a key");
+                Ok(if v.len() == 1 {
                     Cell::Exact(v.remove(0))
                 } else {
                     Cell::OneOf(v)
-                }
+                })
+            } else {
+                self.row(&[e], env, |me| me.expr(e, env).map(Cell::Exact))?
             });
         }
-        Ok(Some(row))
+        if cells.iter().all(Result::is_ok) {
+            return Ok(Some(Ok(cells.into_iter().flatten().collect())));
+        }
+        let codes = all_codes(&cells);
+        let mut keys = Some(Vec::new());
+        // The aggregates of every group are computed before the first group
+        // is given; what an item computes from them is a value of the row.
+        let mut left: Vec<&Expr> = r.items.iter().map(|(e, _)| e).collect();
+        while let Some(e) = left.pop() {
+            if !matches!(e, Expr::Agg(..)) {
+                left.extend(e.children());
+            } else if self.row(&[], env, |me| me.cell(e, env))?.is_err() {
+                keys = None;
+            }
+        }
+        for (i, cell) in cells.iter().enumerate() {
+            let read = sort.iter().any(|(k, _)| *k == i);
+            match cell {
+                Err(_) if read => keys = None,
+                Ok(Cell::Exact(_) | Cell::OneOf(_)) if read => {}
+                Ok(_) if read => return Err(Fault::Skip("an order by an open aggregate")),
+                _ => {}
+            }
+            if let Some(keys) = &mut keys {
+                keys.push(match cell {
+                    Ok(cell) if read => cell.key().clone(),
+                    _ => Value::Null,
+                });
+            }
+        }
+        Ok(Some(Err(Bad {
+            before: 0,
+            codes,
+            keys,
+        })))
     }
 
     // Writes. The input is read whole before the first change (TS-20).
@@ -1333,9 +2108,9 @@ pub(crate) fn holds_element(v: &Value) -> bool {
 /// the same tie across one of its ends: which of them it holds is open.
 fn cuts<R>(
     rows: &[R],
-    from: usize,
-    to: usize,
+    (from, to): (usize, usize),
     by_elements: bool,
+    ordered: bool,
     order: impl Fn(&R, &R) -> Ordering,
     same: impl Fn(&R, &R) -> bool,
 ) -> Eval<()> {
@@ -1345,6 +2120,9 @@ fn cuts<R>(
         }
         if neo4j() && by_elements {
             return Err(Fault::Skip("a page in the order of the elements"));
+        }
+        if ordered {
+            continue;
         }
         let tied = |r: &&R| order(r, &rows[cut]).is_eq();
         if order(&rows[cut - 1], &rows[cut]).is_eq()
@@ -1356,54 +2134,139 @@ fn cuts<R>(
     Ok(())
 }
 
+/// The page `offset`, `limit` of `rows`, sorted first by `order` when
+/// `sorted`, and whether the place of each row of it is defined: `ordered`
+/// says so for `rows`. Refuses a page that the statement does not define.
+fn paged<R>(
+    mut rows: Vec<Row<R>>,
+    (offset, limit): (usize, Option<usize>),
+    (sorted, by_elements, ordered): (bool, bool, bool),
+    order: impl Fn(&R, &R) -> Ordering,
+    same: impl Fn(&R, &R) -> bool,
+) -> Eval<(Vec<Row<R>>, bool)> {
+    if limit == Some(0) {
+        return Ok((vec![], true));
+    }
+    let from = offset.min(rows.len());
+    let to = limit.map_or(rows.len(), |l| (from + l).min(rows.len()));
+    if rows.iter().any(Result::is_err) {
+        if sorted {
+            // A sort reads every row before it gives one.
+            return Ok((vec![Err(all_codes(&rows))], true));
+        }
+        if from == 0 && to == rows.len() {
+            return Ok((rows, ordered));
+        }
+        if !ordered {
+            return Err(Fault::Skip(NO_ORDER));
+        }
+        // The page counts the rows before it, so that it needs them.
+        if let Some(Err(codes)) = rows[..from].iter().find(|r| r.is_err()) {
+            return Ok((vec![Err(codes.clone())], true));
+        }
+        return Ok((rows.drain(from..to).collect(), true));
+    }
+    let mut good: Vec<R> = rows.into_iter().flatten().collect();
+    if sorted {
+        good.sort_by(&order);
+    }
+    cuts(&good, (from, to), by_elements, ordered, &order, &same)?;
+    let page: Vec<R> = good.drain(from..to).collect();
+    let apart = |w: &[R]| order(&w[0], &w[1]).is_ne() || same(&w[0], &w[1]);
+    let ordered = (ordered || page.windows(2).all(apart)) && !(neo4j() && by_elements);
+    Ok((page.into_iter().map(Ok).collect(), ordered))
+}
+
 /// The rows after an `ORDER BY` and page statement.
-fn page(mut rows: Vec<Env>, p: &Page) -> Eval<Vec<Env>> {
+fn page(rows: Vec<Row<Env>>, p: &Page, ordered: bool) -> Eval<(Vec<Row<Env>>, bool)> {
     let keys: Vec<(usize, bool)> = p.keys.iter().enumerate().map(|(i, k)| (i, k.1)).collect();
-    if let Some(env) = rows.first() {
+    if let Some(env) = rows.iter().flatten().next() {
         for (v, _) in &p.keys {
             get(env, v)?;
         }
     }
-    let order = |a: &Env, b: &Env| by_keys(&keys, |i| &a[&p.keys[i].0], |i| &b[&p.keys[i].0]);
-    rows.sort_by(order);
-    let from = (p.offset.unwrap_or(0) as usize).min(rows.len());
-    let to = p
-        .limit
-        .map_or(rows.len(), |l| (from + l as usize).min(rows.len()));
-    let by_elements = (rows.iter()).any(|r| p.keys.iter().any(|(k, _)| holds_element(&r[k])));
-    cuts(&rows, from, to, by_elements, order, |a, b| {
-        a.iter().zip(b).all(|(a, b)| same(a.1, b.1))
-    })?;
-    Ok(rows.drain(from..to).collect())
+    let by_elements =
+        (rows.iter().flatten()).any(|r| p.keys.iter().any(|(k, _)| holds_element(&r[k])));
+    paged(
+        rows,
+        (p.offset.unwrap_or(0) as usize, p.limit.map(|l| l as usize)),
+        (!keys.is_empty(), by_elements, ordered),
+        |a, b| by_keys(&keys, |i| &a[&p.keys[i].0], |i| &b[&p.keys[i].0]),
+        |a, b| a.iter().zip(b).all(|(a, b)| same(a.1, b.1)),
+    )
 }
 
-/// The rows of an answer that another clause reads: only when they are
-/// determined.
-fn settled(a: &Answer) -> Eval<Vec<Vec<Value>>> {
-    let a_keys = a.keys.clone();
-    let mut out = Vec::new();
-    for row in &a.rows {
-        let row: Option<Vec<Value>> = row.iter().map(|c| c.exact().cloned()).collect();
-        out.push(row.ok_or(Fault::Skip("an open value inside a statement"))?);
+/// The rows of an answer that another clause reads, and whether their places
+/// are defined: only when the rows are determined.
+fn settled(a: &Answer) -> Eval<(Vec<Row<Vec<Value>>>, bool)> {
+    // A row whose values fail has its place on the page like the others.
+    type Made = (Vec<Value>, Row<Vec<Value>>);
+    let mut rows: Vec<Row<Made>> = Vec::new();
+    for row in a.stream() {
+        rows.push(match row {
+            Ok(row) => {
+                let row: Option<Vec<Value>> = row.iter().map(|c| c.exact().cloned()).collect();
+                let row = row.ok_or(Fault::Skip("an open value inside a statement"))?;
+                Ok((row.clone(), Ok(row)))
+            }
+            Err(bad) => match &bad.keys {
+                Some(keys) => Ok((keys.clone(), Err(bad.codes.clone()))),
+                None => Err(bad.codes.clone()),
+            },
+        });
     }
-    let from = a.offset.min(out.len());
-    let to = a.limit.map_or(out.len(), |l| (from + l).min(out.len()));
-    let order = |a: &Vec<Value>, b: &Vec<Value>| by_keys(&a_keys, |i| &a[i], |i| &b[i]);
-    let by_elements = (out.iter()).any(|r| a_keys.iter().any(|(k, _)| holds_element(&r[*k])));
-    cuts(&out, from, to, by_elements, order, |a, b| {
-        a.iter().zip(b).all(|(x, y)| same(x, y))
-    })?;
-    Ok(out.drain(from..to).collect())
+    let by_elements =
+        (rows.iter().flatten()).any(|r| a.keys.iter().any(|(k, _)| holds_element(&r.0[*k])));
+    let (rows, ordered) = paged(
+        rows,
+        (a.offset, a.limit),
+        (!a.keys.is_empty(), by_elements, a.ordered),
+        |x, y| by_keys(&a.keys, |i| &x.0[i], |i| &y.0[i]),
+        |x, y| match (&x.1, &y.1) {
+            (Ok(x), Ok(y)) => x.iter().zip(y).all(|(x, y)| same(x, y)),
+            _ => false,
+        },
+    )?;
+    let rows = rows.into_iter().map(|r| r.and_then(|r| r.1)).collect();
+    Ok((rows, ordered))
 }
 
-/// One row of each set of equal rows.
-fn distinct(rows: Vec<Vec<Cell>>) -> Eval<Vec<Vec<Cell>>> {
-    let mut out: Vec<Vec<Vec<Value>>> = Vec::new();
-    let single = rows.len() < 2;
-    if single {
+/// Binds the variables of an `OPTIONAL MATCH` that found nothing for `env`.
+fn unmatched(paths: &[Path], env: &mut Env) {
+    // Neo4j gives a path of one bound node also when its pattern fails
+    // (observed: another variable of the pattern is NULL then), also when
+    // only quantified paths of two or more edges follow the node.
+    let short = |p: &&Path| {
+        (p.steps.iter()).all(|s| matches!(s, Step::Group(_, inner, _, _) if inner.len() > 1))
+    };
+    for p in paths.iter().filter(|p| neo4j() && short(p)) {
+        if let (Some(v), Some(n)) = (&p.var, &p.start.var)
+            && let Some(Value::Node(id)) = env.get(n)
+        {
+            let path = Value::Path(vec![*id].into());
+            env.insert(v.clone(), path);
+        }
+    }
+    for v in pattern_variables(paths) {
+        env.entry(v).or_insert(Value::Null);
+    }
+}
+
+/// One row of each set of equal rows, where the first of them is; the
+/// failing rows stay.
+fn distinct<E>(rows: Vec<Result<Vec<Cell>, E>>) -> Eval<Vec<Result<Vec<Cell>, E>>> {
+    if rows.len() < 2 {
         return Ok(rows);
     }
+    let mut out: Vec<Result<Vec<Vec<Value>>, E>> = Vec::new();
     for row in rows {
+        let row = match row {
+            Ok(row) => row,
+            Err(codes) => {
+                out.push(Err(codes));
+                continue;
+            }
+        };
         let mut alternatives = Vec::new();
         for c in row {
             alternatives.push(match c {
@@ -1414,6 +2277,7 @@ fn distinct(rows: Vec<Vec<Cell>>) -> Eval<Vec<Vec<Cell>>> {
         }
         match out
             .iter_mut()
+            .flatten()
             .find(|r| not_distinct(r.iter().zip(&alternatives).map(|(a, b)| (&a[0], &b[0]))))
         {
             Some(r) => {
@@ -1425,22 +2289,19 @@ fn distinct(rows: Vec<Vec<Cell>>) -> Eval<Vec<Vec<Cell>>> {
                     }
                 }
             }
-            None => out.push(alternatives),
+            None => out.push(Ok(alternatives)),
         }
     }
+    let cell = |mut a: Vec<Value>| {
+        if a.len() == 1 {
+            Cell::Exact(a.remove(0))
+        } else {
+            Cell::OneOf(a)
+        }
+    };
     Ok(out
         .into_iter()
-        .map(|r| {
-            r.into_iter()
-                .map(|mut a| {
-                    if a.len() == 1 {
-                        Cell::Exact(a.remove(0))
-                    } else {
-                        Cell::OneOf(a)
-                    }
-                })
-                .collect()
-        })
+        .map(|r| r.map(|r| r.into_iter().map(cell).collect()))
         .collect())
 }
 
@@ -1590,44 +2451,94 @@ fn durations(kind: Agg, all: &[Value]) -> Eval<Cell> {
     }
 }
 
-/// Whether `q` can only fail with one of these codes: what the statement
-/// computes with, whether or not a row gets there (an engine may evaluate a
-/// predicate on rows that another one drops).
-pub(crate) fn risks(q: &Query) -> BTreeSet<&'static str> {
-    let mut out = BTreeSet::new();
-    let mut numeric = |codes: &[&'static str]| out.extend(codes.iter().copied());
-    q.walk(&mut |e| match e {
-        Expr::Arith(op, ..) => {
-            numeric(&["22003", "22015", "22008", "22G03"]);
-            if *op == super::ast::Op::Div {
-                numeric(&["22012"]);
+/// The codes with which the expression `e` can fail, whatever its values.
+fn risks(e: &Expr, out: &mut Codes) {
+    e.walk(&mut |e| {
+        let codes: &[&'static str] = match e {
+            Expr::Arith(super::ast::Op::Div, ..) => &["22003", "22015", "22008", "22G03", "22012"],
+            Expr::Arith(..) => &["22003", "22015", "22008", "22G03"],
+            Expr::Neg(_)
+            | Expr::Agg(Agg::Sum | Agg::Avg | Agg::StddevSamp | Agg::StddevPop, ..) => {
+                &["22003", "22015", "22G03"]
             }
-        }
-        Expr::Neg(_) => numeric(&["22003", "22015", "22G03"]),
-        Expr::Agg(Agg::Sum | Agg::Avg | Agg::StddevSamp | Agg::StddevPop, ..) => {
-            numeric(&["22003", "22015", "22G03"]);
-        }
-        Expr::Call(Fun::Left | Fun::Right, _) => numeric(&["22011"]),
-        Expr::Call(Fun::TrimList, _) => numeric(&["22G0C"]),
-        Expr::Call(Fun::AbsDuration, _) => numeric(&["22015"]),
-        Expr::Call(Fun::Between | Fun::BetweenMonths | Fun::BetweenSeconds, _) => {
-            numeric(&["22G14", "22008"])
-        }
-        Expr::Scalar(_) => numeric(&["22000"]),
-        Expr::Concat(..) => numeric(&["22G0Z"]),
-        _ => {}
+            Expr::Call(Fun::Left | Fun::Right, _) => &["22011"],
+            Expr::Call(Fun::TrimList, _) => &["22G0C"],
+            Expr::Call(Fun::AbsDuration, _) => &["22015"],
+            Expr::Call(Fun::Between | Fun::BetweenMonths | Fun::BetweenSeconds, _) => {
+                &["22G14", "22008"]
+            }
+            Expr::Scalar(_) => &["22000"],
+            Expr::Concat(..) => &["22G0Z"],
+            _ => &[],
+        };
+        out.extend(codes.iter().copied());
     });
-    if q.clauses
-        .iter()
-        .any(|c| matches!(c, Clause::Delete(false, _)))
-    {
-        out.insert("G1001");
+}
+
+/// The conjuncts of a predicate.
+fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::And(a, b) = e {
+        conjuncts(a, out);
+        conjuncts(b, out);
+    } else {
+        out.push(e);
     }
-    if q.clauses.iter().any(|c| matches!(c, Clause::Set(_))) {
-        out.insert("22G0M");
+}
+
+/// The codes of the predicates that an engine may evaluate on a row that
+/// another predicate or the pattern drops, and the reference therefore never
+/// sees: a planner may order the predicates of a pattern as it likes (TS-20,
+/// "Rule rewrites"). A conjunct is not among them when it is the only one
+/// that reads the variables of the last `FOR`: it then sees exactly the rows
+/// of that `FOR`, and an error on a row that a page does not need is a
+/// defect (rmp #523).
+pub(crate) fn pushed(q: &Query) -> Codes {
+    let mut out = Codes::new();
+    // One part of the statement: up to a result.
+    let mut late: BTreeSet<&str> = BTreeSet::new();
+    let mut filters: Vec<&Expr> = Vec::new();
+    let mut owned: Vec<Expr> = Vec::new();
+    let close = |filters: &mut Vec<&Expr>, late: &mut BTreeSet<&str>, out: &mut Codes| {
+        let reads = |e: &Expr| {
+            let mut found = false;
+            e.walk(&mut |e| found |= matches!(e, Expr::Var(v) if late.contains(v.as_str())));
+            found
+        };
+        let (own, others): (Vec<&Expr>, Vec<&Expr>) = filters.drain(..).partition(|e| reads(e));
+        let alone = own.len() == 1;
+        for e in others.iter().chain(own.iter().filter(|_| !alone)) {
+            risks(e, out);
+        }
+        late.clear();
+    };
+    for c in &q.clauses {
+        match c {
+            Clause::Match { .. } => {
+                // What a pattern joins may be read before it.
+                late.clear();
+                owned.extend(c.clone().exprs_mut().into_iter().map(|e| e.clone()));
+            }
+            Clause::For(v, _) => {
+                late.clear();
+                late.insert(v);
+            }
+            Clause::Let(defs) if !late.is_empty() => {
+                late.extend(defs.iter().map(|(v, _)| v.as_str()));
+            }
+            Clause::Filter(e) => conjuncts(e, &mut filters),
+            Clause::Return(_) => close(&mut filters, &mut late, &mut out),
+            _ => {}
+        }
     }
-    if q.clauses.iter().any(|c| matches!(c, Clause::Delete(..))) {
-        out.insert("22G11");
+    close(&mut filters, &mut late, &mut out);
+    for e in &owned {
+        risks(e, &mut out);
     }
+    // The predicates of the subqueries.
+    q.walk(&mut |e| {
+        if let Expr::Exists(q) | Expr::Scalar(q) = e {
+            out.extend(pushed(q));
+        }
+    });
     out
 }

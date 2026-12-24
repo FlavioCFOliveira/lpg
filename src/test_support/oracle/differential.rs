@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 
 use super::ast::{Clause, Dialect, Expr, Query, print};
-use super::eval::{Answer, Cell, Fault, Graph, holds_element};
+use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
-use super::run::{Lpg, Outcome, Verdict, check, describe, expected, graph_difference, writes};
+use super::run::{
+    Lpg, Outcome, Verdict, check, describe, expected, extra, graph_difference, writes,
+};
 use super::shrink::shrink;
 use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
 use super::value::as_neo4j;
@@ -66,61 +68,53 @@ fn loosened(a: &Answer) -> Answer {
 }
 
 /// Compares Neo4j's answer with the reference's.
-fn compare(s: &Statement, want: &Result<Answer, Fault>, got: &Outcome) -> Finding {
-    let want = match want {
-        Err(Fault::Skip(why)) => return Finding::Known(why),
-        Ok(a) => Ok(loosened(a)),
-        Err(f) => Err(f.clone()),
-    };
-    match (&want, got) {
-        (Ok(answer), Ok(rows)) => match answer.wrong(rows, SLACK) {
-            None => Finding::Agree,
-            Some(why) => Finding::Differs(
-                "rows".to_owned(),
-                format!(
-                    "{why}\n  Neo4j:     {rows:?}\n  reference: {:?}",
-                    answer.rows
-                ),
-            ),
-        },
+fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
+    let want = loosened(want);
+    let (what, text) = match got {
+        Ok(rows) => (Got::Rows(rows), String::new()),
         // The planner may start where the walks are many.
-        (_, Err((code, text)))
-            if code.starts_with("Neo.ClientError.Transaction.TransactionTimedOut")
-                || code == "client" && text.contains("too large") =>
+        Err(e)
+            if e.code
+                .starts_with("Neo.ClientError.Transaction.TransactionTimedOut")
+                || e.code == "client" && e.text.contains("too large") =>
         {
-            Finding::Known("Neo4j needs too much time or memory")
+            return Finding::Known("Neo4j needs too much time or memory");
         }
-        (Err(_), Err(_)) => Finding::Agree,
         // A defect of Neo4j, not an answer.
-        (_, Err((code, _))) if code.starts_with("Neo.DatabaseError") => {
-            Finding::Known("an internal error of Neo4j")
+        Err(e) if e.code.starts_with("Neo.DatabaseError") => {
+            return Finding::Known("an internal error of Neo4j");
         }
-        (Ok(_), Err(_)) if s.risky => Finding::Known("Neo4j fails earlier"),
         // Before it runs: an element of `[n.w] || [n.w]` is a Boolean to
         // Neo4j's type check, which so refuses `x + 1` for it (observed).
-        (Ok(_), Err((code, text)))
-            if code == "Neo.ClientError.Statement.SyntaxError"
-                && text.starts_with("Type mismatch")
-                && text.contains("but was Boolean")
+        Err(e)
+            if e.code == "Neo.ClientError.Statement.SyntaxError"
+                && e.text.starts_with("Type mismatch")
+                && e.text.contains("but was Boolean")
                 && s.query.features().contains("concatenation") =>
         {
-            Finding::Known("Neo4j's type check of a list concatenation")
+            return Finding::Known("Neo4j's type check of a list concatenation");
         }
-        (Ok(a), Err((code, text))) => Finding::Differs(
-            format!(
-                "error {}",
-                text.split([' ', '\'', '`'])
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ),
-            format!("Neo4j: {code} {text}\n  reference: {:?}", a.rows),
-        ),
-        (Err(Fault::Code(code)), Ok(rows)) => Finding::Differs(
-            format!("no error {code}"),
-            format!("Neo4j: {rows:?}\n  reference: {code}"),
-        ),
-        (Err(Fault::Skip(why)), _) => Finding::Known(why),
+        // A text that Neo4j does not accept confirms no failure of a row.
+        Err(e) if e.code == "Neo.ClientError.Statement.SyntaxError" => {
+            return Finding::Differs(
+                "refused text".to_owned(),
+                format!("Neo4j refuses the text: {}", e.text),
+            );
+        }
+        // Neo4j's codes are not GQLSTATUS codes, and its Query API gives no
+        // row before an error.
+        Err(e) => (Got::Error(None, None), format!("{} {}", e.code, e.text)),
+    };
+    match want.judge(&what, SLACK, &extra(s), writes(s)) {
+        Ruling::Right | Ruling::Failed => Finding::Agree,
+        Ruling::Free(why) => Finding::Known(why),
+        Ruling::Wrong(class, why) => {
+            let message: Vec<&str> = text.split([' ', '\'', '`']).take(6).collect();
+            Finding::Differs(
+                format!("{class} {}", message.join(" ")),
+                format!("Neo4j: {text}\n  {why}"),
+            )
+        }
     }
 }
 
@@ -140,14 +134,20 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         }
         Ok((got, after))
     };
-    let verdict =
-        |want: Result<(Answer, Graph), Fault>, (got, after): &(Outcome, _)| match (after, want) {
-            (Some(after), Ok((answer, must))) => match graph_difference(after, &must) {
-                None => compare(s, &Ok(answer), got),
-                Some(why) => Finding::Differs("graph".to_owned(), format!("Neo4j: {why}")),
-            },
-            (_, want) => compare(s, &want.map(|w| w.0), got),
+    let verdict = |want: Result<(Answer, Graph), Fault>, (got, after): &(Outcome, _)| {
+        let (answer, must) = match want {
+            Ok(want) => want,
+            Err(Fault::Skip(why)) => return Finding::Known(why),
+            Err(e) => unreachable!("an error of a row outside its row: {e:?}"),
         };
+        if let Some(after) = after
+            && !answer.fails()
+            && let Some(why) = graph_difference(after, &must)
+        {
+            return Finding::Differs("graph".to_owned(), format!("Neo4j: {why}"));
+        }
+        compare(s, &answer, got)
+    };
     let got = match ask("") {
         Ok(got) => got,
         Err(why) => return Finding::Known(why),
@@ -193,17 +193,59 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         if writes(s) {
             neo.load(g);
         } else if let Ok(got) = got
-            && matches!(compare(&every, &want.map(|w| w.0), &got), Finding::Agree)
+            && let Ok((want, _)) = want
+            && matches!(compare(&every, &want, &got), Finding::Agree)
         {
             return Finding::Plans;
         }
     }
-    // An operand that lpg evaluates and Neo4j skips, as under LIMIT 0: only
-    // a statement drawn to fail somewhere.
-    if s.risky && matches!((want, &got.0), (Err(Fault::Code(_)), Ok(_))) {
-        return Finding::Known("Neo4j does not evaluate what fails");
+    // Neo4j does not evaluate a definition that nothing reads: its answer
+    // must be that of the statement without it.
+    let read = Statement {
+        query: without_unread(&s.query),
+        risky: s.risky,
+    };
+    if got.0.is_ok()
+        && read.query != s.query
+        && matches!(verdict(expected(g, &read), &got), Finding::Agree)
+    {
+        return Finding::Known("Neo4j does not evaluate a definition that nothing reads");
     }
     found
+}
+
+/// `q` without the `LET` definitions and the columns of an inner result that
+/// no later clause names. A column stays when its result needs it: under
+/// `DISTINCT`, in a group, or as the only one.
+fn without_unread(q: &Query) -> Query {
+    let mut q = q.clone();
+    loop {
+        let before = q.clone();
+        for i in 0..q.clauses.len() {
+            let after = format!("{:?}", &q.clauses[i + 1..]);
+            let named = |v: &str| after.contains(&format!("{v:?}"));
+            let last = i + 1 == q.clauses.len();
+            match &mut q.clauses[i] {
+                Clause::Let(defs) => defs.retain(|(v, _)| named(v)),
+                Clause::Return(r) if !last && !r.distinct => {
+                    let grouped = r.items.iter().any(|(e, _)| e.aggregates());
+                    let keys: Vec<String> = r.page.keys.iter().map(|k| k.0.clone()).collect();
+                    let mut left = r.items.len();
+                    r.items.retain(|(_, v)| {
+                        let keep = grouped || left == 1 || named(v) || keys.contains(v);
+                        left -= usize::from(!keep);
+                        keep
+                    });
+                }
+                _ => {}
+            }
+        }
+        q.clauses
+            .retain(|c| !matches!(c, Clause::Let(defs) if defs.is_empty()));
+        if q == before {
+            return q;
+        }
+    }
 }
 
 /// Whether an `OPTIONAL MATCH` has more than one path pattern.
@@ -289,6 +331,8 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
             let s = loop {
                 let s = if i % 5 == 4 {
                     Gen::write(ctx.rng())
+                } else if i % 5 == 3 {
+                    Gen::failing(ctx.rng())
                 } else {
                     Gen::read(ctx.rng())
                 };
@@ -304,7 +348,7 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
                     "Neo4j agrees with the reference, lpg does not".to_owned()
                 }
                 (Verdict::Wrong(..), _) => "lpg differs".to_owned(),
-                (Verdict::Failed | Verdict::Early, Finding::Agree) => {
+                (Verdict::Failed | Verdict::Early(_), Finding::Agree) => {
                     "three agree on a failure".to_owned()
                 }
                 (_, Finding::Agree) => format!("three agree on {what}"),

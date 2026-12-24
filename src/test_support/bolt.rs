@@ -562,11 +562,25 @@ impl Peer {
         params: &Parameters,
         extra: Value,
     ) -> Result<Outcome, Reply> {
+        match self.query_to_end(gql, params, extra).await {
+            (rows, Reply::Success(summary)) => Ok(Outcome { rows, summary }),
+            (_, r) => Err(r),
+        }
+    }
+
+    /// As [`Peer::query`]: the rows, those before a failure too, and the last
+    /// message.
+    pub(crate) async fn query_to_end(
+        &mut self,
+        gql: &str,
+        params: &Parameters,
+        extra: Value,
+    ) -> (Vec<Vec<Data>>, Reply) {
+        let mut rows = Vec::new();
         match self.run(gql, params, extra).await {
             Reply::Success(_) => {}
-            r => return Err(r),
+            r => return (rows, r),
         }
-        let mut rows = Vec::new();
         loop {
             let n = if self.rng.random_bool(0.5) {
                 -1
@@ -577,8 +591,7 @@ impl Peer {
             rows.extend(some);
             match last {
                 Reply::Success(m) if at(&m, "has_more") == Some(&Value::Bool(true)) => {}
-                Reply::Success(summary) => return Ok(Outcome { rows, summary }),
-                r => return Err(r),
+                r => return (rows, r),
             }
         }
     }
@@ -605,6 +618,13 @@ pub(crate) fn plain(d: Data) -> Value {
         Data::Map(m) => Value::Record(m.into_iter().map(|(k, d)| (k, plain(d))).collect()),
         Data::Node(n) => Value::Node(id(n.id)),
         Data::Edge(e) => Value::Edge(id(e.id)),
+        Data::Path(p) => {
+            let mut ids = vec![id(p.nodes[0].id)];
+            for s in &p.steps {
+                ids.extend([id(p.edges[s.edge].id), id(p.nodes[s.node].id)]);
+            }
+            Value::Path(ids.into())
+        }
         d => panic!("the workloads return no {d:?}"),
     }
 }
@@ -638,22 +658,36 @@ impl Remote {
         gql: &str,
         params: &Parameters,
     ) -> Result<Vec<Vec<Value>>, Error> {
+        let (rows, end) = self.rows_to_end(gql, params).await;
+        end.map(|()| rows)
+    }
+
+    /// As [`Remote::rows`], with the rows that came before the error.
+    pub(crate) async fn rows_to_end(
+        &self,
+        gql: &str,
+        params: &Parameters,
+    ) -> (Vec<Vec<Value>>, Result<(), Error>) {
         let mut p = self.peer();
-        let r = p.query(gql, params, map(&[])).await;
-        let r = match r {
-            Ok(o) => Ok(o
-                .rows
-                .into_iter()
-                .map(|r| r.into_iter().map(plain).collect())
-                .collect()),
-            Err(r) => {
+        let (rows, last) = p.query_to_end(gql, params, map(&[])).await;
+        let end = match last {
+            Reply::Success(_) => Ok(()),
+            r => {
                 let e = error(&r.failure());
                 p.reset().await;
                 Err(e)
             }
         };
         *self.0.borrow_mut() = Some(p);
-        r
+        let rows = rows.into_iter();
+        let rows = rows.map(|r| r.into_iter().map(plain).collect()).collect();
+        (rows, end)
+    }
+
+    /// Whether a request was dropped before its end: the connection is then
+    /// lost.
+    pub(crate) fn lost(&self) -> bool {
+        self.0.borrow().is_none()
     }
 
     /// `BEGIN`, `COMMIT` or `ROLLBACK`.

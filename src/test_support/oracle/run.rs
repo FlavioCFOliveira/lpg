@@ -5,17 +5,38 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 
-use super::ast::{Clause, Dialect, Expr, Query, print, quote_plain};
-use super::eval::{Answer, Edge, Fault, Graph, Node, Reference, risks};
+use super::ast::{Clause, Dialect, Query, print, quote_plain};
+use super::eval::{Answer, Codes, Edge, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
 use super::value::Eval;
-use crate::api::{Database, Parameters, Session};
+use crate::api::{Database, Parameters, Session, Transaction};
 use crate::test_support::OWNER;
+#[cfg(feature = "bolt")]
+use crate::test_support::bolt::Remote;
 use crate::types::Value;
 
 pub(crate) type Rows = Vec<Vec<Value>>;
-/// Rows, or the GQLSTATUS and the text of an error.
-pub(crate) type Outcome = Result<Rows, (String, String)>;
+/// The error of a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Failure {
+    /// The GQLSTATUS, or Neo4j's own code.
+    pub(crate) code: String,
+    pub(crate) text: String,
+    /// The rows that the engine gave before the error.
+    pub(crate) before: Rows,
+}
+
+impl Failure {
+    pub(crate) fn new(code: impl Into<String>, text: impl Into<String>) -> Failure {
+        Failure {
+            code: code.into(),
+            text: text.into(),
+            before: Rows::new(),
+        }
+    }
+}
+
+pub(crate) type Outcome = Result<Rows, Failure>;
 
 /// lpg with one graph: the elements of a result are given the numbers of
 /// the model, by their property `uid`.
@@ -25,6 +46,10 @@ pub(crate) struct Lpg {
     ids: HashMap<(bool, u64), u64>,
     /// The end nodes of every edge.
     ends: Vec<(u64, u64)>,
+    /// The connection that the judged statements go through, instead of
+    /// `session`.
+    #[cfg(feature = "bolt")]
+    remote: Option<Remote>,
 }
 
 /// The code of a statement that lpg did not finish in [`PATIENCE`] on a
@@ -100,15 +125,22 @@ pub(crate) fn insert(g: &Graph) -> (String, Parameters) {
 }
 
 pub(crate) async fn execute(s: &Session, text: &str, params: Parameters) -> Outcome {
+    let mut rows = Rows::new();
     let run = async {
         let mut stream = s.execute(text, params).await?;
-        let mut rows = Vec::new();
         while let Some(row) = stream.next().await? {
             rows.push(row);
         }
-        Ok::<_, crate::Error>(rows)
+        Ok::<_, crate::Error>(())
     };
-    run.await.map_err(|e| (e.code().to_string(), e.to_string()))
+    match run.await {
+        Ok(()) => Ok(rows),
+        Err(e) => Err(Failure {
+            code: e.code().to_string(),
+            text: e.to_string(),
+            before: rows,
+        }),
+    }
 }
 
 impl Lpg {
@@ -119,6 +151,8 @@ impl Lpg {
             session,
             ids: HashMap::new(),
             ends: Vec::new(),
+            #[cfg(feature = "bolt")]
+            remote: None,
         };
         lpg.load(rt, g);
         lpg
@@ -132,9 +166,71 @@ impl Lpg {
             session,
             ids: HashMap::new(),
             ends: Vec::new(),
+            #[cfg(feature = "bolt")]
+            remote: None,
         };
         rt.block_on(lpg.number());
         lpg
+    }
+
+    /// Sends the judged statements through Bolt from now on.
+    #[cfg(feature = "bolt")]
+    pub(crate) fn over_bolt(mut self, rt: &Runtime, rng: &mut rand::rngs::ChaCha8Rng) -> Lpg {
+        self.remote = Some(rt.block_on(Remote::to(&self.db, rng)));
+        self
+    }
+
+    /// Closes the connection of [`Lpg::over_bolt`].
+    pub(crate) fn hang_up(&mut self, rt: &Runtime) {
+        #[cfg(feature = "bolt")]
+        if let Some(r) = self.remote.take() {
+            rt.block_on(r.leave());
+        }
+        #[cfg(not(feature = "bolt"))]
+        let _ = (rt, &self.session);
+    }
+
+    /// Runs a judged statement, through Bolt or through the Rust API.
+    async fn send(&self, text: &str, params: Parameters) -> Outcome {
+        #[cfg(feature = "bolt")]
+        if let Some(r) = &self.remote {
+            let (rows, end) = r.rows_to_end(text, &params).await;
+            return match end {
+                Ok(()) => Ok(rows),
+                Err(e) => Err(Failure {
+                    code: e.code().to_string(),
+                    text: e.to_string(),
+                    before: rows,
+                }),
+            };
+        }
+        execute(&self.session, text, params).await
+    }
+
+    /// Starts the transaction that a judged write is rolled back in.
+    pub(crate) fn begin(&self, rt: &Runtime) -> Option<Transaction> {
+        #[cfg(feature = "bolt")]
+        if let Some(r) = &self.remote {
+            rt.block_on(r.control(crate::bolt::tag::BEGIN)).unwrap();
+            return None;
+        }
+        Some(rt.block_on(self.session.begin(Default::default())).unwrap())
+    }
+
+    /// Ends `tx`; `failed` says that its statement failed, after which Bolt
+    /// has rolled it back already.
+    pub(crate) fn roll_back(&self, rt: &Runtime, tx: Option<Transaction>, failed: bool) {
+        if let Some(tx) = tx {
+            rt.block_on(tx.rollback()).unwrap();
+        }
+        #[cfg(feature = "bolt")]
+        if let Some(r) = &self.remote
+            && !failed
+        {
+            rt.block_on(r.control(crate::bolt::tag::ROLLBACK)).unwrap();
+        }
+        #[cfg(not(feature = "bolt"))]
+        let _ = failed;
     }
 
     /// Replaces the graph.
@@ -204,7 +300,7 @@ impl Lpg {
         let (text, params) = print(q, Dialect::Gql).unwrap();
         let shown = format!("{text}\n  with {params:?}");
         let before = resident();
-        let run = execute(&self.session, &text, params);
+        let run = self.send(&text, params);
         let ended = rt.block_on(async {
             tokio::pin!(run);
             let start = Instant::now();
@@ -235,31 +331,36 @@ impl Lpg {
                 "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
                 self.ends
             );
+            #[cfg(feature = "bolt")]
+            assert!(
+                !self.remote.as_ref().is_some_and(Remote::lost),
+                "too many walks for a statement through Bolt: {shown}"
+            );
             // The session is busy until the dropped statement has stopped.
             rt.block_on(async {
-                while let Err((code, _)) =
-                    execute(&self.session, "RETURN 1 AS a", Parameters::new()).await
-                    && code == "25N03"
+                while let Err(e) = execute(&self.session, "RETURN 1 AS a", Parameters::new()).await
+                    && e.code == "25N03"
                 {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             });
-            return Err((UNFINISHED.to_owned(), TOO_MANY_WALKS.to_owned()));
+            return Err(Failure::new(UNFINISHED, TOO_MANY_WALKS));
         };
-        let rows = rows?;
-        Ok(rows
-            .into_iter()
-            .map(|r| r.into_iter().map(|v| self.numbered(v)).collect())
-            .collect())
+        let numbered = |rows: Rows| -> Rows {
+            rows.into_iter()
+                .map(|r| r.into_iter().map(|v| self.numbered(v)).collect())
+                .collect()
+        };
+        rows.map(numbered).map_err(|e| Failure {
+            before: numbered(e.before),
+            ..e
+        })
     }
 
     /// The graph as lpg stores it now, by lpg's identifiers.
     pub(crate) fn graph(&self, rt: &Runtime) -> Graph {
         let mut g = Graph::default();
-        let read = |text: &str| {
-            rt.block_on(execute(&self.session, text, Parameters::new()))
-                .unwrap()
-        };
+        let read = |text: &str| rt.block_on(self.send(text, Parameters::new())).unwrap();
         let names: Vec<&str> = super::r#gen::PROPS
             .iter()
             .map(|p| p.0)
@@ -372,11 +473,10 @@ pub(crate) fn content(g: &Graph) -> Vec<String> {
 pub(crate) enum Verdict {
     /// The rows are right.
     Rows,
-    /// Both fail, as they must.
+    /// lpg fails on a row that the answer needs, after the right rows.
     Failed,
-    /// A risky statement failed where the reference, which evaluates less,
-    /// did not; the code is one the statement predicts.
-    Early,
+    /// lpg fails, and the reference says why it may ([`Ruling::Free`]).
+    Early(&'static str),
     /// The reference does not decide.
     Skipped(&'static str),
     /// The class of the difference, which a shrunk statement must keep, and
@@ -384,62 +484,36 @@ pub(crate) enum Verdict {
     Wrong(String, String),
 }
 
-/// Whether an engine may answer without evaluating an expression that
-/// fails: a page or `EXISTS` stops early.
-fn lazy(q: &Query) -> bool {
-    let mut lazy = q.clauses.iter().any(|c| match c {
-        Clause::Return(r) => r.page.limit.is_some(),
-        Clause::Order(p) => p.limit.is_some(),
-        _ => false,
-    });
-    q.walk(&mut |e| lazy |= matches!(e, Expr::Exists(_) | Expr::Scalar(_)));
-    lazy
+/// The codes that an engine may give for `s` although the reference meets
+/// none: only for a statement drawn to fail somewhere.
+pub(crate) fn extra(s: &Statement) -> Codes {
+    if s.risky {
+        pushed(&s.query)
+    } else {
+        Codes::new()
+    }
 }
 
-/// Judges what an engine returned for `s` against the reference's answer.
-/// `slack` is 1 for lpg, whose float aggregates the bounds describe.
-pub(crate) fn judge(
-    s: &Statement,
-    want: &Result<Answer, Fault>,
-    got: &Outcome,
-    slack: f64,
-) -> Verdict {
-    match (want, got) {
-        (Err(Fault::Skip(why)), _) => Verdict::Skipped(why),
-        (_, Err((code, _))) if code == UNFINISHED => Verdict::Skipped(TOO_MANY_WALKS),
-        (Ok(answer), Ok(rows)) => match answer.wrong(rows, slack) {
-            None => Verdict::Rows,
-            Some(why) => Verdict::Wrong(
-                "rows".to_owned(),
-                format!("{why}\n  got:  {rows:?}\n  want: {:?}", answer.rows),
-            ),
-        },
-        // Both fail for one reason, also in a statement that was not drawn
-        // to fail: a value left its range.
-        (Err(Fault::Code(want)), Err((code, _))) if want == code => Verdict::Failed,
-        (want, Err((code, text))) => {
-            if !s.risky || !risks(&s.query).contains(code.as_str()) {
-                // The message without the place and the names.
-                let class = text
-                    .split([' ', '\''])
-                    .take(5)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                return Verdict::Wrong(
-                    format!("error {class}"),
-                    format!("{text}\n  want: {want:?}"),
-                );
-            }
-            match want {
-                Ok(_) => Verdict::Early,
-                Err(_) => Verdict::Failed,
-            }
+/// Judges what lpg returned for `s` against the reference's answer.
+pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
+    let (what, text) = match got {
+        Err(e) if e.code == UNFINISHED => return Verdict::Skipped(TOO_MANY_WALKS),
+        Err(e) => (Got::Error(Some(&e.code), Some(&e.before)), e.text.as_str()),
+        Ok(rows) => (Got::Rows(rows), ""),
+    };
+    match want.judge(&what, 1.0, &extra(s), writes(s)) {
+        Ruling::Right => Verdict::Rows,
+        Ruling::Failed => Verdict::Failed,
+        Ruling::Free(why) => Verdict::Early(why),
+        Ruling::Wrong(class, why) if text.is_empty() => Verdict::Wrong(class, why),
+        Ruling::Wrong(class, why) => {
+            // The message without the place and the names.
+            let message: Vec<&str> = text.split([' ', '\'']).take(5).collect();
+            Verdict::Wrong(
+                format!("{class}: {}", message.join(" ")),
+                format!("{text}\n  {why}"),
+            )
         }
-        (Err(Fault::Code(_)), Ok(_)) if lazy(&s.query) => Verdict::Skipped("a lazy error"),
-        (Err(Fault::Code(code)), Ok(rows)) => Verdict::Wrong(
-            format!("no error {code}"),
-            format!("no error, but {code} was expected\n  got: {rows:?}"),
-        ),
     }
 }
 
@@ -457,10 +531,7 @@ const SHUFFLES: usize = 40;
 /// The answer to `s` and the graph it leaves, by the reference evaluator.
 pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
     let mut reference = Reference::new(g.clone());
-    let want = reference.run(&s.query);
-    if matches!(want, Err(Fault::Skip(_))) {
-        return want.map(|a| (a, Graph::default()));
-    }
+    let want = reference.run(&s.query)?;
     // A row that another one overwrites: with every row the last one once,
     // once with the rows reversed, and in random orders: a row that reads
     // what others write may need several of them in place.
@@ -475,24 +546,24 @@ pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
         } else {
             other.shuffled = Some(i as u64);
         }
-        let answer = other.run(&s.query);
-        let rows = |a: &Eval<Answer>| {
-            let mut rows: Vec<String> = a
-                .iter()
-                .flat_map(|a| &a.rows)
-                .map(|r| format!("{r:?}"))
-                .collect();
+        let answer = other.run(&s.query)?;
+        let rows = |a: &Answer| {
+            let mut rows: Vec<String> = a.rows.iter().map(|r| format!("{r:?}")).collect();
             rows.sort();
-            rows
+            (rows, a.faults.len())
         };
-        if answer.is_err() != want.is_err()
-            || rows(&answer) != rows(&want)
-            || content(&other.graph) != content(&reference.graph)
-        {
+        // A statement that fails leaves no graph, and which of its rows
+        // fails first is open.
+        let same = if want.fails() && answer.fails() {
+            true
+        } else {
+            rows(&answer) == rows(&want) && content(&other.graph) == content(&reference.graph)
+        };
+        if !same {
             return Err(Fault::Skip("a write that depends on the order of the rows"));
         }
     }
-    want.map(|a| (a, reference.graph))
+    Ok((want, reference.graph))
 }
 
 /// The elements of `is` that `must` does not hold, and the reverse.
@@ -517,24 +588,43 @@ pub(crate) fn graph_difference(is: &Graph, must: &Graph) -> Option<String> {
 /// graph it leaves, which is rolled back.
 pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
     let (want, after) = match expected(g, s) {
-        Ok((answer, after)) => (Ok(answer), after),
+        Ok(want) => want,
         Err(Fault::Skip(why)) => return Verdict::Skipped(why),
-        Err(e) => (Err(e), Graph::default()),
+        Err(e) => unreachable!("an error of a row outside its row: {e:?}"),
     };
     if !writes(s) {
-        return judge(s, &want, &lpg.run(rt, &s.query), 1.0);
+        return judge(s, &want, &lpg.run(rt, &s.query));
     }
-    let tx = rt.block_on(lpg.session.begin(Default::default())).unwrap();
+    let tx = lpg.begin(rt);
     let got = lpg.run(rt, &s.query);
-    let verdict = match (&want, &got) {
-        (Ok(_), Ok(_)) => match graph_difference(&lpg.graph(rt), &after) {
-            None => judge(s, &want, &got, 1.0),
-            Some(why) => Verdict::Wrong("graph".to_owned(), why),
+    let verdict = written(rt, lpg, s, (&want, &after), &got);
+    lpg.roll_back(rt, tx, got.is_err());
+    match verdict {
+        // Nothing that a failing statement wrote is stored.
+        Verdict::Failed | Verdict::Early(_) => match graph_difference(&lpg.graph(rt), g) {
+            None => verdict,
+            Some(why) => Verdict::Wrong("a failed write is stored".to_owned(), why),
         },
-        _ => judge(s, &want, &got, 1.0),
-    };
-    rt.block_on(tx.rollback()).unwrap();
-    verdict
+        verdict => verdict,
+    }
+}
+
+/// Judges the rows of the write `s` and the graph that lpg now holds, when
+/// the statement succeeded and had to.
+pub(crate) fn written(
+    rt: &Runtime,
+    lpg: &Lpg,
+    s: &Statement,
+    (want, after): (&Answer, &Graph),
+    got: &Outcome,
+) -> Verdict {
+    if got.is_ok()
+        && !want.fails()
+        && let Some(why) = graph_difference(&lpg.graph(rt), after)
+    {
+        return Verdict::Wrong("graph".to_owned(), why);
+    }
+    judge(s, want, got)
 }
 
 /// The text of a statement and a graph, as a person can run them.

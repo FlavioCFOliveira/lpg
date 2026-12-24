@@ -201,11 +201,14 @@ type Got = Result<Rows, Verdict>;
 impl Case<'_> {
     fn run(&self, clauses: Vec<Clause>) -> Got {
         let q = Query { clauses };
-        self.lpg.run(self.rt, &q).map_err(|(code, text)| {
-            if code == UNFINISHED {
+        self.lpg.run(self.rt, &q).map_err(|e| {
+            if e.code == UNFINISHED {
                 return Verdict::Skipped(TOO_MANY_WALKS);
             }
-            wrong(&format!("error {code}"), format!("{text}\n  in: {q:?}"))
+            wrong(
+                &format!("error {}", e.code),
+                format!("{}\n  in: {q:?}", e.text),
+            )
         })
     }
 
@@ -371,6 +374,9 @@ impl Case<'_> {
                     clauses: vec![self.pattern.clone(), result(items.clone())],
                 };
                 let rows = match Reference::new(g.clone()).run(&every) {
+                    Ok(a) if !a.faults.is_empty() => {
+                        return Err(wrong("the pattern fails", format!("{:?}", a.faults)));
+                    }
                     Ok(a) => a.rows,
                     Err(Fault::Skip(why)) => return Ok(Verdict::Skipped(why)),
                     Err(e) => return Err(wrong("the pattern fails", format!("{e:?}"))),
