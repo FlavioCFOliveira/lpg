@@ -1,0 +1,32 @@
+/*
+ * LDBC SNB Business Intelligence query 6 (BI6: Most authoritative users on a
+ * given topic) in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-6.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference counts the distinct LIKES edges of the messages of every
+ *   person2 who likes a message of person1. A LIKES edge belongs to one
+ *   message, and a message has one creator, so that count is the sum, over
+ *   the distinct persons2, of the likes that each receives. The sum needs no
+ *   set of edges per person1.
+ * * The first statement keeps a person1 whose messages have no like (person2
+ *   is null); its popularity is 0.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Tag {name: $tag})<-[:HAS_TAG]-(message1:Message)-[:HAS_CREATOR]->(person1:Person)
+OPTIONAL MATCH (message1)<-[:LIKES]-(person2:Person)
+RETURN DISTINCT person1, person2
+NEXT
+LET popularity = VALUE {
+      MATCH (person2)<-[:HAS_CREATOR]-(:Message)<-[likes:LIKES]-(:Person)
+      RETURN COUNT(likes) AS n }
+RETURN person1.id AS person1Id, SUM(popularity) AS authorityScore
+ORDER BY authorityScore DESC, person1Id ASC
+LIMIT 100

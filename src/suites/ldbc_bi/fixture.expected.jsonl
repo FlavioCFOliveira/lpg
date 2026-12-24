@@ -1,0 +1,54 @@
+{"phase": "initial", "variant": "1", "row": 0, "params": ["2011-06-01T00:00:00.000+00:00"], "rows": [[2011, false, 0, 1, 34.0, 34, 0.09090909090909091], [2011, false, 1, 1, 45.0, 45, 0.09090909090909091], [2011, false, 2, 1, 85.0, 85, 0.09090909090909091], [2011, true, 0, 6, 12.0, 72, 0.5454545454545454], [2011, true, 3, 1, 170.0, 170, 0.09090909090909091]]}
+{"phase": "initial", "variant": "1", "row": 1, "params": ["2013-01-01T00:00:00.000+00:00"], "rows": [[2011, false, 0, 1, 34.0, 34, 0.09090909090909091], [2011, false, 1, 1, 45.0, 45, 0.09090909090909091], [2011, false, 2, 1, 85.0, 85, 0.09090909090909091], [2011, true, 0, 6, 12.0, 72, 0.5454545454545454], [2011, true, 3, 1, 170.0, 170, 0.09090909090909091]]}
+{"phase": "initial", "variant": "2a", "row": 0, "params": ["2011-01-01", "Music"], "rows": [["Jazz", 4, 0, 4], ["Rock", 3, 1, 2]]}
+{"phase": "initial", "variant": "2a", "row": 1, "params": ["2012-06-01", "Music"], "rows": [["Jazz", 0, 0, 0], ["Rock", 0, 0, 0]]}
+{"phase": "initial", "variant": "3", "row": 0, "params": ["Music", "Alpha"], "rows": [[61, "Wall of Ann Ames", "2010-02-01T00:00:00.000Z", 1, 4], [62, "Group for Jazz in Beta", "2010-03-01T00:00:00.000Z", 2, 3]]}
+{"phase": "initial", "variant": "4", "row": 0, "params": ["2010-01-15"], "rows": [[1, "Ann", "Ames", "2010-01-01T00:00:00.000Z", 3], [4, "Dee", "Dunn", "2010-01-04T00:00:00.000Z", 3], [2, "Bob", "Birch", "2010-01-02T00:00:00.000Z", 2], [3, "Cid", "Cole", "2010-01-03T00:00:00.000Z", 2], [5, "Eve", "East", "2010-01-05T00:00:00.000Z", 1]]}
+{"phase": "initial", "variant": "5", "row": 0, "params": ["Jazz"], "rows": [[1, 1, 3, 1, 33], [3, 2, 2, 1, 25], [4, 1, 1, 1, 13], [2, 0, 1, 1, 11]]}
+{"phase": "initial", "variant": "6", "row": 0, "params": ["Jazz"], "rows": [[3, 4], [1, 3], [4, 3], [2, 0]]}
+{"phase": "initial", "variant": "7", "row": 0, "params": ["Jazz"], "rows": [["Rock", 1]]}
+{"phase": "initial", "variant": "8a", "row": 0, "params": ["Jazz", "2010-12-31", "2011-01-06"], "rows": [[1, 101, 101], [2, 100, 102], [3, 1, 201], [5, 100, 0]]}
+{"phase": "initial", "variant": "8a", "row": 1, "params": ["Jazz", "2011-01-04", "2012-12-31"], "rows": [[1, 100, 103], [3, 1, 202], [2, 101, 101], [4, 1, 201], [5, 100, 1]]}
+{"phase": "initial", "variant": "9", "row": 0, "params": ["2011-01-01", "2012-12-31"], "rows": [[1, "Ann", "Ames", 2, 6], [3, "Cid", "Cole", 1, 4], [2, "Bob", "Birch", 1, 1]]}
+{"phase": "initial", "variant": "10a", "row": 0, "params": ["2", "Beta", "Music", "2", "3"], "rows": [[4, "Jazz", 1], [4, "Rock", 1]]}
+{"phase": "initial", "variant": "10a", "row": 1, "params": ["2", "Beta", "Music", "1", "2"], "rows": [[4, "Jazz", 1], [4, "Rock", 1]]}
+{"phase": "initial", "variant": "11", "row": 0, "params": ["Alpha", "2010-01-01", "2012-12-31"], "rows": [[1]]}
+{"phase": "initial", "variant": "12", "row": 0, "params": ["2010-07-01", "50", "en;pt"], "rows": [[2, 3], [1, 2], [0, 1]]}
+{"phase": "initial", "variant": "13", "row": 0, "params": ["Alpha", "2013-01-01"], "rows": [[1, 3, 3, 1.0], [3, 1, 2, 0.5], [2, 0, 1, 0.0], [6, 0, 0, 0.0]]}
+{"phase": "initial", "variant": "14a", "row": 0, "params": ["Alpha", "Beta"], "rows": [[1, 4, "Arden", 15], [3, 4, "Avon", 2]]}
+{"phase": "initial", "variant": "14a", "row": 1, "params": ["Beta", "Alpha"], "rows": [[4, 3, "Bree", 14]]}
+{"phase": "initial", "variant": "16a", "row": 0, "params": ["Jazz", "2011-01-01", "Rock", "2011-01-10", "4"], "rows": [[1, 1, 1]]}
+{"phase": "initial", "variant": "16a", "row": 1, "params": ["Jazz", "2011-01-05", "Rock", "2011-01-05", "0"], "rows": [[3, 1, 1]]}
+{"phase": "initial", "variant": "16a", "row": 2, "params": ["Jazz", "2012-11-29", "Rock", "2012-11-29", "1"], "rows": []}
+{"phase": "initial", "variant": "17", "row": 0, "params": ["Jazz", "8"], "rows": [[1, 1]]}
+{"phase": "initial", "variant": "18", "row": 0, "params": ["Jazz"], "rows": [[1, 5, 1], [5, 1, 1]]}
+{"phase": "initial", "variant": "19a", "row": 0, "params": ["11", "21"], "rows": [[1, 4, 38]]}
+{"phase": "initial", "variant": "19a", "row": 1, "params": ["12", "21"], "rows": [[3, 4, 39]]}
+{"phase": "initial", "variant": "20a", "row": 0, "params": ["Acme", "1"], "rows": [[2, 4], [5, 4]]}
+{"phase": "batch", "variant": "1", "row": 0, "params": ["2011-06-01T00:00:00.000+00:00"], "rows": [[2011, false, 1, 1, 45.0, 45, 0.25], [2011, false, 2, 1, 85.0, 85, 0.25], [2011, true, 0, 2, 7.5, 15, 0.5]]}
+{"phase": "batch", "variant": "1", "row": 1, "params": ["2013-01-01T00:00:00.000+00:00"], "rows": [[2012, false, 0, 1, 31.0, 31, 0.1111111111111111], [2012, true, 0, 3, 14.666666666666666, 44, 0.3333333333333333], [2011, false, 1, 1, 45.0, 45, 0.1111111111111111], [2011, false, 2, 1, 85.0, 85, 0.1111111111111111], [2011, true, 0, 2, 7.5, 15, 0.2222222222222222]]}
+{"phase": "batch", "variant": "2a", "row": 0, "params": ["2011-01-01", "Music"], "rows": [["Jazz", 1, 0, 1], ["Rock", 2, 1, 1]]}
+{"phase": "batch", "variant": "2a", "row": 1, "params": ["2012-06-01", "Music"], "rows": [["Jazz", 0, 2, 2], ["Rock", 0, 2, 2]]}
+{"phase": "batch", "variant": "3", "row": 0, "params": ["Music", "Alpha"], "rows": [[61, "Wall of Ann Ames", "2010-02-01T00:00:00.000Z", 1, 4], [64, "Group for Rock in Alpha", "2012-11-29T00:00:00.000Z", 3, 3]]}
+{"phase": "batch", "variant": "4", "row": 0, "params": ["2010-01-15"], "rows": [[1, "Ann", "Ames", "2010-01-01T00:00:00.000Z", 2], [3, "Cid", "Cole", "2010-01-03T00:00:00.000Z", 2], [7, "Gus", "Gray", "2012-11-29T00:00:00.000Z", 2], [2, "Bob", "Birch", "2010-01-02T00:00:00.000Z", 1]]}
+{"phase": "batch", "variant": "5", "row": 0, "params": ["Jazz"], "rows": [[1, 1, 2, 1, 23], [7, 2, 1, 1, 15], [5, 1, 0, 1, 3]]}
+{"phase": "batch", "variant": "6", "row": 0, "params": ["Jazz"], "rows": [[1, 2], [5, 0], [7, 0]]}
+{"phase": "batch", "variant": "7", "row": 0, "params": ["Jazz"], "rows": [["Rock", 2]]}
+{"phase": "batch", "variant": "8a", "row": 0, "params": ["Jazz", "2010-12-31", "2011-01-06"], "rows": [[2, 100, 201], [7, 100, 200], [1, 101, 100], [5, 100, 100]]}
+{"phase": "batch", "variant": "8a", "row": 1, "params": ["Jazz", "2011-01-04", "2012-12-31"], "rows": [[7, 101, 201], [2, 100, 201], [5, 101, 101], [1, 100, 100]]}
+{"phase": "batch", "variant": "9", "row": 0, "params": ["2011-01-01", "2012-12-31"], "rows": [[1, "Ann", "Ames", 2, 4], [7, "Gus", "Gray", 1, 4], [3, "Cid", "Cole", 1, 1]]}
+{"phase": "batch", "variant": "10a", "row": 0, "params": ["2", "Beta", "Music", "2", "3"], "rows": [[5, "Jazz", 1], [4, "Rock", 1]]}
+{"phase": "batch", "variant": "10a", "row": 1, "params": ["2", "Beta", "Music", "1", "2"], "rows": [[5, "Jazz", 1], [4, "Rock", 1]]}
+{"phase": "batch", "variant": "11", "row": 0, "params": ["Alpha", "2010-01-01", "2012-12-31"], "rows": [[0]]}
+{"phase": "batch", "variant": "12", "row": 0, "params": ["2010-07-01", "50", "en;pt"], "rows": [[1, 5], [2, 1]]}
+{"phase": "batch", "variant": "13", "row": 0, "params": ["Alpha", "2013-01-01"], "rows": [[1, 2, 2, 1.0], [7, 1, 2, 0.5], [2, 0, 0, 0.0], [3, 0, 0, 0.0]]}
+{"phase": "batch", "variant": "14a", "row": 0, "params": ["Alpha", "Beta"], "rows": [[7, 5, "Avon", 6], [1, 4, "Arden", 1]]}
+{"phase": "batch", "variant": "14a", "row": 1, "params": ["Beta", "Alpha"], "rows": [[5, 7, "Bree", 15]]}
+{"phase": "batch", "variant": "16a", "row": 0, "params": ["Jazz", "2011-01-01", "Rock", "2011-01-10", "4"], "rows": [[1, 1, 1]]}
+{"phase": "batch", "variant": "16a", "row": 1, "params": ["Jazz", "2011-01-05", "Rock", "2011-01-05", "0"], "rows": []}
+{"phase": "batch", "variant": "16a", "row": 2, "params": ["Jazz", "2012-11-29", "Rock", "2012-11-29", "1"], "rows": [[7, 1, 2]]}
+{"phase": "batch", "variant": "17", "row": 0, "params": ["Jazz", "8"], "rows": []}
+{"phase": "batch", "variant": "18", "row": 0, "params": ["Jazz"], "rows": [[1, 5, 1], [1, 7, 1], [2, 5, 1], [5, 1, 1], [5, 2, 1], [7, 1, 1]]}
+{"phase": "batch", "variant": "19a", "row": 0, "params": ["11", "21"], "rows": [[1, 4, 39]]}
+{"phase": "batch", "variant": "19a", "row": 1, "params": ["12", "21"], "rows": [[7, 5, 39]]}
+{"phase": "batch", "variant": "20a", "row": 0, "params": ["Acme", "1"], "rows": [[2, 4], [5, 4]]}

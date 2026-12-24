@@ -1,0 +1,35 @@
+/*
+ * LDBC SNB Business Intelligence query 2 (BI2: Tag evolution) in lpg GQL (rmp
+ * #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-2.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * Each window is a counting value subquery (GQ18), which gives 0 for a tag
+ *   without a message in the window, as `count` over the `OPTIONAL MATCH`
+ *   does.
+ * * `abs(a - b)` is a CASE: ABS on numbers is GF01, which is not supported.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (tag:Tag)-[:HAS_TYPE]->(:TagClass {name: $tagClass})
+LET countWindow1 = VALUE {
+      MATCH (message1:Message)-[:HAS_TAG]->(tag)
+      WHERE $date <= message1.creationDate
+        AND message1.creationDate < $date + DURATION({days: 100})
+      RETURN COUNT(message1) AS n },
+    countWindow2 = VALUE {
+      MATCH (message2:Message)-[:HAS_TAG]->(tag)
+      WHERE $date + DURATION({days: 100}) <= message2.creationDate
+        AND message2.creationDate < $date + DURATION({days: 200})
+      RETURN COUNT(message2) AS n }
+RETURN tag.name AS tagName, countWindow1, countWindow2,
+       CASE WHEN countWindow1 >= countWindow2 THEN countWindow1 - countWindow2
+            ELSE countWindow2 - countWindow1 END AS diff
+ORDER BY diff DESC, tagName ASC
+LIMIT 100

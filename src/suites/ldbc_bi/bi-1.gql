@@ -1,0 +1,44 @@
+/*
+ * LDBC SNB Business Intelligence query 1 (BI1: Posting summary) in lpg GQL
+ * (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-1.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * The total count is a first statement handed on by NEXT (GQ20). The
+ *   reference says that it should be a subquery.
+ * * `message:Comment AS isComment` is an EXISTS over the label, because `IS
+ *   LABELED` is G111, which is not supported.
+ * * `toFloat(x)` is `x * 1.0E0`: CAST is GA05, which is not supported. The
+ *   two divisions are therefore divisions of FLOAT64 values, as in the
+ *   reference.
+ * * The last NEXT removes the column of the total, which the grouping needs.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (message:Message)
+WHERE message.creationDate < $datetime
+RETURN COUNT(message) AS totalMessageCount
+NEXT
+MATCH (message:Message)
+WHERE message.creationDate < $datetime
+  AND message.content IS NOT NULL
+LET messageYear = message.creationDate.`year`,
+    isComment = EXISTS { (message:Comment) },
+    lengthCategory = CASE WHEN message.length < 40 THEN 0
+                          WHEN message.length < 80 THEN 1
+                          WHEN message.length < 160 THEN 2
+                          ELSE 3 END
+RETURN totalMessageCount, messageYear, isComment, lengthCategory,
+       COUNT(message) AS messageCount, SUM(message.length) AS sumMessageLength
+NEXT
+RETURN messageYear AS `year`, isComment, lengthCategory, messageCount,
+       sumMessageLength * 1.0E0 / messageCount AS averageMessageLength,
+       sumMessageLength,
+       messageCount * 1.0E0 / totalMessageCount AS percentageOfMessages
+ORDER BY `year` DESC, isComment ASC, lengthCategory ASC

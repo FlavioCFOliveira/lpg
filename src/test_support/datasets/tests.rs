@@ -1068,14 +1068,15 @@ lpg_test! {
 /// sprint 9 DECISION 99 and 103: Portal BASE (contracts, announcements and
 /// modifications of 2012 to 2026, entities; SHA-1, `other-pd`), LDBC SNB
 /// SF0.1 with the validation parameters and SF1, and Graphalytics' 14
-/// small graphs, wiki-Talk, kgs and dota-league (SHA-256).
+/// small graphs, wiki-Talk, kgs and dota-league (SHA-256). rmp #515 adds
+/// LDBC SNB Business Intelligence SF1 and its parameters.
 #[test]
 fn the_catalogue_is_valid_and_lists_the_datasets_of_decisions_99_and_103() {
     let c = Catalogue::load();
     let datasets: BTreeSet<&str> = c.files.iter().map(|e| e.dataset.as_str()).collect();
     assert_eq!(
         datasets,
-        BTreeSet::from(["graphalytics", "portal-base", "snb"])
+        BTreeSet::from(["graphalytics", "portal-base", "snb", "snb-bi"])
     );
     let names = |ds: &str, tier: Tier| -> Vec<&str> {
         c.files
@@ -1127,6 +1128,13 @@ fn the_catalogue_is_valid_and_lists_the_datasets_of_decisions_99_and_103() {
     assert_eq!(
         names("snb", Tier::Monster),
         ["social_network-sf1-CsvComposite-LongDateFormatter.tar.zst"]
+    );
+    assert_eq!(
+        names("snb-bi", Tier::Monster),
+        [
+            "bi-sf1-composite-projected-fk-with-quotes-without-headers.tar.zst",
+            "ldbc-snb-bi-parameters-sf1-to-sf30000.zip"
+        ]
     );
     for e in &c.files {
         match e.dataset.as_str() {

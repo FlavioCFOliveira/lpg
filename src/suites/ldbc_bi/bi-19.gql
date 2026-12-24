@@ -1,0 +1,46 @@
+/*
+ * LDBC SNB Business Intelligence query 19 (BI19: Interaction path between
+ * cities) in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-19.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference projects a weighted graph once per batch
+ *   (`bi-19-create-graph.cypher`) and calls Dijkstra on it. This is the
+ *   precomputed form of the query. The one-statement form
+ *   (`bi-19-without-precomputation.cypher`) is not used.
+ * * lpg cannot make the call: its argument needs a record constructor (GV45,
+ *   not supported). The weights are positive integers, so the precomputation
+ *   (`precompute.tasks`, categories PRE19_*) stores an edge of weight w as a
+ *   path of w edges BI19_STEP. The cheapest path is then a path with the
+ *   fewest edges, which ANY SHORTEST finds (G018), and its weight is
+ *   PATH_LENGTH.
+ * * `results[0].totalWeight` is the smallest weight: one group per weight,
+ *   sorted, LIMIT 1. Each pair of ids is a two-element list, read back with
+ *   FOR over TRIM (GV50).
+ * * The two cities must differ, as in the specification: a pair of one person
+ *   with itself would be lost.
+ * * The weight is an INT64 here and a FLOAT64 of the same value in the
+ *   reference.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (person1:Person)-[:IS_LOCATED_IN]->(:City {id: $city1Id}),
+      (person2:Person)-[:IS_LOCATED_IN]->(:City {id: $city2Id})
+MATCH weightedPath = ANY SHORTEST (person1)-[:BI19_STEP]->{1,}(person2)
+RETURN PATH_LENGTH(weightedPath) AS totalWeight,
+       COLLECT_LIST([person1.id, person2.id]) AS pairs
+ORDER BY totalWeight ASC
+LIMIT 1
+NEXT
+FOR idPair IN pairs
+FOR person1Id IN TRIM(idPair, 1)
+FOR person2Id IN idPair
+FILTER person2Id <> person1Id
+RETURN person1Id, person2Id, totalWeight
+ORDER BY person1Id ASC, person2Id ASC

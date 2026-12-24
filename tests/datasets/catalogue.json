@@ -726,6 +726,28 @@
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/graphalytics/datasets/",
       "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch (no published digest; the multipart ETag was not reproduced); zstd -t clean (rmp #111)"
+    },
+    {
+      "name": "bi-sf1-composite-projected-fk-with-quotes-without-headers.tar.zst",
+      "dataset": "snb-bi",
+      "tier": "monster",
+      "url": "https://datasets.ldbcouncil.org/bi-pre-audit/bi-sf1-composite-projected-fk-with-quotes-without-headers.tar.zst",
+      "checksum": "sha256:pending",
+      "size": 489628357,
+      "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
+      "source": "https://github.com/ldbc/ldbc_snb_bi/blob/main/snb-bi-pre-generated-data-sets.md",
+      "verified": "2026-12-24: size from the HTTP Content-Length; not fetched yet, so the SHA-256 is pending (rmp #515)"
+    },
+    {
+      "name": "ldbc-snb-bi-parameters-sf1-to-sf30000.zip",
+      "dataset": "snb-bi",
+      "tier": "monster",
+      "url": "https://datasets.ldbcouncil.org/snb-bi/ldbc-snb-bi-parameters-sf1-to-sf30000.zip",
+      "checksum": "sha256:pending",
+      "size": 786466,
+      "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
+      "source": "https://github.com/ldbc/ldbc_snb_bi/blob/main/snb-bi-pre-generated-data-sets.md",
+      "verified": "2026-12-24: size from the HTTP Content-Length; not fetched yet, so the SHA-256 is pending (rmp #515)"
     }
   ]
 }

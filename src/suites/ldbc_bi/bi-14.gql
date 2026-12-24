@@ -1,0 +1,49 @@
+/*
+ * LDBC SNB Business Intelligence query 14 (BI14: International dialog) in lpg
+ * GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-14.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * Each of the four cases is an EXISTS: the reference keeps one row per pair
+ *   whatever the number of matches.
+ * * `collect({…})[0]` after a sort is the first row per city. GQL has no list
+ *   subscript, and a record constructor is GV45, which is not supported. Here
+ *   a value subquery per city sorts its pairs and returns the first one
+ *   (LIMIT 1) as the list `[person1 id, person2 id, -1 - score]`.
+ * * The list is read back with FOR over TRIM (GV50), without a subscript: ids
+ *   are not negative and the third element always is, and the two ids differ
+ *   because a person does not know itself.
+ * * The two cities differ, because one MATCH of the reference does not use an
+ *   IS_PART_OF edge twice. It only matters if both parameters name one
+ *   country.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Country {name: $country1})<-[:IS_PART_OF]-(city1:City)
+LET best = VALUE {
+      MATCH (city1)<-[:IS_LOCATED_IN]-(person1:Person)-[:KNOWS]-(person2:Person)-[:IS_LOCATED_IN]->(city2:City)-[:IS_PART_OF]->(:Country {name: $country2})
+      WHERE city1 <> city2
+      LET id1 = person1.id, id2 = person2.id,
+          pairScore =
+            CASE WHEN EXISTS { (person1)<-[:HAS_CREATOR]-(:Comment)-[:REPLY_OF]->(:Message)-[:HAS_CREATOR]->(person2) } THEN 4 ELSE 0 END
+            + CASE WHEN EXISTS { (person1)<-[:HAS_CREATOR]-(:Message)<-[:REPLY_OF]-(:Comment)-[:HAS_CREATOR]->(person2) } THEN 1 ELSE 0 END
+            + CASE WHEN EXISTS { (person1)-[:LIKES]->(:Message)-[:HAS_CREATOR]->(person2) } THEN 10 ELSE 0 END
+            + CASE WHEN EXISTS { (person1)<-[:HAS_CREATOR]-(:Message)<-[:LIKES]-(person2) } THEN 1 ELSE 0 END
+      ORDER BY pairScore DESC, id1 ASC, id2 ASC
+      LIMIT 1
+      RETURN [id1, id2, -1 - pairScore] AS bestPair }
+FILTER best IS NOT NULL
+FOR person1Id IN TRIM(best, 2)
+FOR person2Id IN TRIM(best, 1)
+FILTER person2Id <> person1Id
+FOR negatedScore IN best
+FILTER negatedScore < 0
+RETURN person1Id, person2Id, city1.name AS city1Name, -1 - negatedScore AS score
+ORDER BY score DESC, person1Id ASC, person2Id ASC
+LIMIT 100
