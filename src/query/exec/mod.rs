@@ -1547,7 +1547,7 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
 ///
 /// # Errors
 ///
-/// 42002 for a parameter not given.
+/// 42002, with the cause 42N81, for a parameter not given.
 fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
     let mut values = Vec::with_capacity(names.len());
     for name in names {
@@ -1557,7 +1557,11 @@ fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error
                 return Err(Error::new(
                     codes::C42002,
                     format!("invalid reference: the parameter ${name} is not given"),
-                ));
+                )
+                .caused_by(Error::new(
+                    codes::C42N81,
+                    format!("expected the parameter ${name}"),
+                )));
             }
         }
     }

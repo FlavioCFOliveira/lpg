@@ -237,6 +237,7 @@ impl Fault {
 /// it (rmp #514), and else the one whose description fits.
 pub(super) fn neo4j_code(e: &Error) -> &'static str {
     let timed_out = || *e == Error::from(StorageError::Stopped(Reason::TimedOut));
+    let caused_by = |code| e.cause().is_some_and(|c| c.code() == code);
     match e.code() {
         "08N03" => "Neo.ClientError.Statement.AccessMode",
         "08N09" => "Neo.TransientError.General.DatabaseUnavailable",
@@ -253,6 +254,7 @@ pub(super) fn neo4j_code(e: &Error) -> &'static str {
             "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration"
         }
         "25N14" => "Neo.ClientError.Transaction.Terminated",
+        "42002" if caused_by("42N81") => "Neo.ClientError.Statement.ParameterMissing",
         "42N02" => "Neo.ClientError.Statement.AccessMode",
         "42N08" => "Neo.ClientError.Procedure.ProcedureNotFound",
         "42NFF" => "Neo.ClientError.Security.Forbidden",

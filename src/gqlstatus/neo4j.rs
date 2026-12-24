@@ -9,7 +9,7 @@
 //! directory). The documentation of each constant links the Neo4j Status
 //! Codes page of its code, checked on 2026-10-08 (22N27 and 42N25 on
 //! 2026-10-11). 08N03, 08N06, 08N10 to 08N13, 22N00, 22N01, 22N03, 22N04,
-//! 22N54, 22N56, 22N57 and 42N00, of the Bolt protocol, were read at
+//! 22N54, 22N56, 22N57, 42N00 and 42N81, of the Bolt protocol, were read at
 //! `60ecacb` on 2026-12-24. The class categories 50 and 51 are not in the ISO
 //! insert; Neo4j classifies both as exceptions.
 
@@ -75,13 +75,14 @@ neo4j_table! {
     30 C42N11 "42N11" "syntax error or access rule violation" "graph reference already exists" 2150;
     31 C42N25 "42N25" "syntax error or access rule violation" "missing YIELD" 2224;
     32 C42N48 "42N48" "syntax error or access rule violation" "no such function" 2341;
-    33 C42NFF "42NFF" "syntax error or access rule violation" "permission/access denied" 2797;
-    34 C50N00 "50N00" "general processing exception" "internal error" 2812;
-    35 C50N05 "50N05" "general processing exception" "deadlock detected" 2833;
-    36 C51N26 "51N26" "system configuration or operation exception" "not supported in this version" 3118;
-    37 C51N40 "51N40" "system configuration or operation exception" "unable to start database" 3196;
-    38 C51N41 "51N41" "system configuration or operation exception" "admin operation failed" 3201;
-    39 C51N66 "51N66" "system configuration or operation exception" "resource exhaustion" 3347;
-    40 C51N72 "51N72" "system configuration or operation exception" "memory pool out of memory" 3380;
-    41 C51N73 "51N73" "system configuration or operation exception" "transaction memory limit reached" 3387;
+    33 C42N81 "42N81" "syntax error or access rule violation" "missing request parameter" 2613;
+    34 C42NFF "42NFF" "syntax error or access rule violation" "permission/access denied" 2797;
+    35 C50N00 "50N00" "general processing exception" "internal error" 2812;
+    36 C50N05 "50N05" "general processing exception" "deadlock detected" 2833;
+    37 C51N26 "51N26" "system configuration or operation exception" "not supported in this version" 3118;
+    38 C51N40 "51N40" "system configuration or operation exception" "unable to start database" 3196;
+    39 C51N41 "51N41" "system configuration or operation exception" "admin operation failed" 3201;
+    40 C51N66 "51N66" "system configuration or operation exception" "resource exhaustion" 3347;
+    41 C51N72 "51N72" "system configuration or operation exception" "memory pool out of memory" 3380;
+    42 C51N73 "51N73" "system configuration or operation exception" "transaction memory limit reached" 3387;
 }
