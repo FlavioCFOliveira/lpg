@@ -48,7 +48,7 @@ pub use ops::bulk::{
 };
 pub use query::exec::profile::ProfileStats;
 pub use query::plan::Description as PlanDescription;
-pub use tx::Isolation;
+pub use tx::{AccessMode, Isolation};
 pub use types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 #[cfg(test)]

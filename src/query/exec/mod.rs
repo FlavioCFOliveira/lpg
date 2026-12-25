@@ -103,13 +103,13 @@ use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::query::ast::EndTransaction;
 use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
-use crate::tx::Transaction;
+use crate::tx::{AccessMode, Transaction};
 use crate::types::Value;
 use crate::types::limits::{self, Refused};
 use charge::{Charges, Ledger};
@@ -311,6 +311,8 @@ pub(crate) struct State {
     pub(crate) type_checks: u64,
     /// The write counters.
     pub(crate) counters: Counters,
+    /// The first warning the statement raised ([`State::warn`]).
+    pub(crate) warning: Option<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
     /// (the request's `peak_memory_bytes` event field, rmp #51).
     pub(crate) peak_memory: u64,
@@ -324,6 +326,14 @@ pub(crate) struct State {
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
+}
+
+impl State {
+    /// Raises the warning `status` (class 01): the statement goes on, and
+    /// its summary has the first warning it raised as its status.
+    pub(crate) fn warn(&mut self, status: GqlStatus) {
+        self.warning.get_or_insert(status);
+    }
 }
 
 /// The decoded record of an element, or its absence from every graph of
@@ -1162,6 +1172,14 @@ impl Env for Cx<'_> {
         self.st.now
     }
 
+    fn zone(&self) -> Option<&jiff::tz::TimeZone> {
+        Some(&self.st.session.zone)
+    }
+
+    fn warn(&mut self, status: GqlStatus) {
+        self.st.warn(status);
+    }
+
     fn charge(&mut self, bytes: u64) -> Result<(), Error> {
         self.build(bytes)
     }
@@ -1281,7 +1299,7 @@ pub(crate) type Params = BTreeMap<String, Value>;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Control {
     pub(crate) session: Vec<SessionCmd>,
-    pub(crate) start: bool,
+    pub(crate) start: Option<AccessMode>,
     pub(crate) end: Option<EndTransaction>,
     pub(crate) close: bool,
 }
@@ -1380,6 +1398,11 @@ impl Cursor {
     /// The graphs the statement names.
     pub(crate) fn graphs(&self) -> &[Graph] {
         &self.st.graphs
+    }
+
+    /// The statement's first warning, if it raised one.
+    pub(crate) fn warning(&self) -> Option<GqlStatus> {
+        self.st.warning
     }
 
     /// The statement's write counters.
@@ -1654,7 +1677,7 @@ fn prepare_cached(
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>, bool)> {
+) -> Option<(Option<AccessMode>, Option<EndTransaction>, bool)> {
     engine.core().plans.any(text).map(|e| {
         let c = &e.compiled.control;
         (c.start, c.end, c.close || !c.session.is_empty())
@@ -1846,6 +1869,7 @@ fn start_prepared(
         scan_rows: 0,
         type_checks: 0,
         counters: Counters::default(),
+        warning: None,
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
@@ -2005,7 +2029,7 @@ pub(crate) fn run_nested(
             ),
         ));
     }
-    if p.control.start {
+    if p.control.start.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",

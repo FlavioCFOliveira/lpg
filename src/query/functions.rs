@@ -99,8 +99,31 @@ pub(crate) struct FnRow {
     pub(crate) deterministic: bool,
     /// What its result may take.
     pub(crate) builds: Builds,
-    /// The kernel: arguments and the statement clock to the result.
-    pub(crate) kernel: fn(Func, &[Value], Timestamp) -> Result<Value, Error>,
+    /// The kernel: arguments and the statement's clock to the result.
+    pub(crate) kernel: fn(Func, &[Value], &Clock<'_>) -> Result<Value, Error>,
+}
+
+/// The clock of a statement: the instant and the time zone its functions
+/// read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock<'a> {
+    /// The instant every current-time function of the statement reads.
+    pub(crate) now: Timestamp,
+    /// The session's time zone ([`Env::zone`]).
+    pub(crate) zone: Option<&'a TimeZone>,
+}
+
+impl Clock<'_> {
+    /// The session's time zone.
+    ///
+    /// # Errors
+    ///
+    /// 50N00 when a constant is folded, which has no session: the
+    /// expression is then evaluated when the statement runs.
+    fn zone(&self) -> Result<&TimeZone, Error> {
+        self.zone
+            .ok_or_else(|| super::expr::internal("a time zone read without a session"))
+    }
 }
 
 macro_rules! rows {
@@ -168,17 +191,17 @@ pub(crate) fn deterministic(f: Func, args: &[Expr]) -> bool {
         && (f != Func::ZonedTime || matches!(args, [Expr::Lit(Value::String(_) | Value::Null)]))
 }
 
-/// Calls `f` on `args` at the statement clock `now`.
+/// Calls `f` on `args` at the statement's `clock`.
 ///
 /// # Errors
 ///
 /// The data exceptions of the kernel.
-pub(crate) fn call(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Error> {
+pub(crate) fn call(f: Func, args: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
     let r = row(f);
     if r.arity > 0 && args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    (r.kernel)(f, args, now)
+    (r.kernel)(f, args, clock)
 }
 
 /// What the result of a function may take beyond the 24 bytes of a value
@@ -248,7 +271,11 @@ pub(crate) fn call_in(f: Func, args: &[Value], env: &mut dyn Env) -> Result<Valu
     // nothing of its size.
     env.walk(args.iter().map(shallow_bytes).sum())?;
     env.charge(asked)?;
-    let v = call(f, args, env.now())?;
+    let clock = Clock {
+        now: env.now(),
+        zone: env.zone(),
+    };
+    let v = call(f, args, &clock)?;
     if asked > 0 {
         env.uncharge(asked.saturating_sub(shallow_bytes(&v)));
     }
@@ -269,7 +296,7 @@ fn string_of(f: Func, v: &Value) -> Result<&str, Error> {
     }
 }
 
-fn string_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn string_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let s = string_of(f, &args[0])?;
     Ok(match f {
         Func::CharLength => Value::Int(s.chars().count() as i64),
@@ -288,7 +315,7 @@ fn string_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> 
 
 /// `LEFT(s, n)`, `RIGHT(s, n)`: the first or last `n` characters; a
 /// negative `n` raises 22011 "substring error".
-fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let s = string_of(f, &args[0])?;
     let n = match args[1] {
         Value::Int(n) => n,
@@ -329,7 +356,7 @@ fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
 ///
 /// A value that is not a list (and, for `TRIM`, a count that is not an
 /// `INT64`) raises 22G03.
-fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     if f == Func::List {
         return Ok(Value::List(args.to_vec().into()));
     }
@@ -376,7 +403,7 @@ fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
 /// `ABS` of a duration (GV41): the duration, every component negated when
 /// its average length is below zero. `ABS` of a number is feature GF01,
 /// which is not supported.
-fn abs_kernel(_: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn abs_kernel(_: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     match &args[0] {
         Value::Duration(d) => duration(d.checked_abs()),
         Value::Int(_) | Value::Float(_) => Err(super::features::unsupported("GF01")),
@@ -398,24 +425,27 @@ fn datetime_overflow() -> Error {
     Error::new(codes::C22008, "datetime field overflow")
 }
 
-/// The session's time zone displacement: UTC (ID048).
-fn session_zone() -> TimeZone {
-    TimeZone::fixed(Offset::UTC)
+/// The zoned date-time of `z`: with the name of its zone if that is a named
+/// one, else with its offset alone.
+fn zoned_value(z: Zoned) -> Value {
+    Value::ZonedDateTime(Box::new(if z.time_zone().iana_name().is_some() {
+        ZonedDateTime::new(z)
+    } else {
+        ZonedDateTime::with_offset(z.timestamp(), z.offset())
+    }))
 }
 
 /// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCAL_TIME`,
-/// `LOCAL_TIMESTAMP`: the statement clock in the session's zone, UTC.
-fn now_kernel(f: Func, _: &[Value], now: Timestamp) -> Result<Value, Error> {
-    let z = now.to_zoned(session_zone());
+/// `LOCAL_TIMESTAMP`: the statement clock in the session's zone.
+fn now_kernel(f: Func, _: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
+    let z = clock.now.to_zoned(clock.zone()?.clone());
     Ok(match f {
         Func::CurrentDate => Value::Date(z.date()),
         Func::CurrentTime => Value::ZonedTime(ZonedTime {
             time: z.time(),
-            offset: 0,
+            offset: z.offset().seconds(),
         }),
-        Func::CurrentTimestamp => {
-            Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(now, Offset::UTC)))
-        }
+        Func::CurrentTimestamp => zoned_value(z),
         Func::CurrentLocalTime => Value::LocalTime(z.time()),
         Func::CurrentLocalTimestamp => Value::LocalDateTime(z.datetime()),
         _ => return Err(super::expr::internal("a clock kernel for another function")),
@@ -441,8 +471,9 @@ fn like(f: Func) -> Value {
 
 /// `DATE`, `ZONED_TIME`, `LOCAL_TIME`, `ZONED_DATETIME`, `LOCAL_DATETIME`,
 /// `DURATION` of a string (the lexical forms of TS-21) or of a record of
-/// fields.
-fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Error> {
+/// fields. A zoned value whose text or record states no zone is in the
+/// session's.
+fn temporal_kernel(f: Func, args: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
     match &args[0] {
         Value::String(s) => {
             if f == Func::Duration {
@@ -453,15 +484,24 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
                     )
                 });
             }
-            temporal::parse(&like(f), s).ok_or_else(|| {
-                Error::new(
+            if let Some(v) = temporal::parse(&like(f), s) {
+                return Ok(v);
+            }
+            let local = match f {
+                Func::ZonedTime => temporal::parse_time(s),
+                Func::ZonedDatetime => temporal::parse_datetime(s),
+                _ => None,
+            };
+            match local {
+                Some(v) => in_session_zone(v, clock),
+                None => Err(Error::new(
                     codes::C22007,
                     format!(
                         "invalid date, time, or datetime format: the text is not one of {}",
                         row(f).name
                     ),
-                )
-            })
+                )),
+            }
         }
         Value::Record(fields) => {
             let fields: Vec<(String, Value)> = fields
@@ -479,7 +519,7 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
             if f == Func::Duration {
                 duration_record(&fields)
             } else {
-                temporal_record(f, &fields, now)
+                temporal_record(f, &fields, clock)
             }
         }
         other => Err(invalid_type(&format!(
@@ -487,6 +527,25 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
             row(f).name,
             type_name(other)
         ))),
+    }
+}
+
+/// The zoned value of the local time or date-time `v` in the session's zone:
+/// a time takes the offset the zone has at the statement clock, and a
+/// date-time that the zone skips or repeats is read as
+/// [`temporal::parse_datetime`] reads it.
+fn in_session_zone(v: Value, clock: &Clock<'_>) -> Result<Value, Error> {
+    let zone = clock.zone()?;
+    match v {
+        Value::LocalTime(time) => Ok(Value::ZonedTime(ZonedTime {
+            time,
+            offset: zone.to_offset(clock.now).seconds(),
+        })),
+        Value::LocalDateTime(dt) => dt
+            .to_zoned(zone.clone())
+            .map(zoned_value)
+            .map_err(|_| datetime_overflow()),
+        _ => Err(super::expr::internal("a local value expected")),
     }
 }
 
@@ -533,22 +592,13 @@ fn narrow<T: TryFrom<i64>>(v: i64, name: &str) -> Result<T, Error> {
     T::try_from(v).map_err(|_| invalid_value(&format!("the field '{name}' is out of range")))
 }
 
-/// The zone of a `timezone` field: an IANA name or an offset
-/// ([`temporal::parse_offset`]).
-fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Error> {
+/// The zone of a `timezone` field ([`temporal::zone_of`]).
+fn zone_field(fields: &[(String, Value)]) -> Result<Option<TimeZone>, Error> {
     match fields.iter().find(|(n, _)| n == "timezone") {
         None => Ok(None),
-        Some((_, Value::String(s))) => {
-            if let Some(tz) = temporal::zone(s) {
-                return Ok(Some((tz, true)));
-            }
-            match temporal::parse_offset(s) {
-                Some(o) => Ok(Some((TimeZone::fixed(o), false))),
-                None => Err(invalid_value(
-                    "the field 'timezone' is neither a zone name nor an offset",
-                )),
-            }
-        }
+        Some((_, Value::String(s))) => temporal::zone_of(s).map(Some).ok_or_else(|| {
+            invalid_value("the field 'timezone' is neither a zone name nor an offset")
+        }),
         Some((_, v)) => Err(invalid_value(&format!(
             "the field 'timezone' is {}",
             type_name(v)
@@ -564,13 +614,14 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
 /// it then takes its lowest value. 22G06 for a gap, as Neo4j refuses it,
 /// because the record does not say what the missing part is (rmp #442). A
 /// named zone gives a time, which has no date, the offset the zone has at
-/// `now`, the statement clock, as in Neo4j (rmp #444).
-fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Result<Value, Error> {
+/// the statement clock, as in Neo4j (rmp #444). Without a `timezone` field a
+/// zoned value is in the session's zone.
+fn temporal_record(f: Func, fields: &[(String, Value)], clock: &Clock<'_>) -> Result<Value, Error> {
     if fields
         .iter()
         .any(|(n, _)| n == "epochmillis" || n == "epochseconds")
     {
-        return epoch_record(f, fields);
+        return epoch_record(f, fields, clock);
     }
     let date_part = matches!(f, Func::Date | Func::LocalDatetime | Func::ZonedDatetime);
     let time_part = !matches!(f, Func::Date);
@@ -637,26 +688,23 @@ fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Resul
         Func::LocalTime => Value::LocalTime(time),
         Func::LocalDatetime => Value::LocalDateTime(date.to_datetime(time)),
         Func::ZonedTime => {
-            let offset = match zone {
-                None => 0,
-                Some((tz, _)) => tz.to_offset(now).seconds(),
-            };
+            let offset = match &zone {
+                None => clock.zone()?,
+                Some(tz) => tz,
+            }
+            .to_offset(clock.now)
+            .seconds();
             Value::ZonedTime(ZonedTime { time, offset })
         }
         _ => {
-            let (tz, named) = zone.unwrap_or((session_zone(), false));
-            let z = date
-                .to_datetime(time)
+            let tz = match zone {
+                None => clock.zone()?.clone(),
+                Some(tz) => tz,
+            };
+            date.to_datetime(time)
                 .to_zoned(tz)
-                .map_err(|e| invalid_value(&e.to_string()))?;
-            if named {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::new(z)))
-            } else {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(
-                    z.timestamp(),
-                    z.offset(),
-                )))
-            }
+                .map(zoned_value)
+                .map_err(|e| invalid_value(&e.to_string()))?
         }
     })
 }
@@ -667,12 +715,11 @@ fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Resul
 /// nanosecond: n})`, Cypher Manual, "Temporal functions", orientation
 /// only): `epochMillis` milliseconds, or `epochSeconds` seconds with an
 /// optional `nanosecond`. A zoned date-time is at that instant in its
-/// `timezone`, else in UTC as an offset-only value; a local date-time and
-/// a date are the civil date-time and date of the instant in UTC. Any
+/// `timezone`, else in the session's zone; a local date-time and a date are the civil date-time and date of the instant in UTC. Any
 /// other field, or both epoch fields, raises 22G05; a value that is not an
 /// `INT64` raises 22G06; an instant outside the supported range raises
 /// 22008.
-fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
+fn epoch_record(f: Func, fields: &[(String, Value)], clock: &Clock<'_>) -> Result<Value, Error> {
     let has = |name: &str| fields.iter().any(|(n, _)| n == name);
     if has("epochmillis") && has("epochseconds") {
         return Err(invalid_field("epochMillis with epochSeconds", false));
@@ -706,17 +753,14 @@ fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
         Timestamp::new(int_field(fields, "epochseconds", 0)?, nanos)
     }
     .map_err(|_| datetime_overflow())?;
-    let utc = ts.to_zoned(session_zone());
+    let utc = ts.to_zoned(TimeZone::fixed(Offset::UTC));
     Ok(match f {
         Func::Date => Value::Date(utc.date()),
         Func::LocalDatetime => Value::LocalDateTime(utc.datetime()),
-        _ => match zone_field(fields)? {
-            Some((tz, true)) => Value::ZonedDateTime(Box::new(ZonedDateTime::new(ts.to_zoned(tz)))),
-            Some((tz, false)) => {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, tz.to_offset(ts))))
-            }
-            None => Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, Offset::UTC))),
-        },
+        _ => zoned_value(ts.to_zoned(match zone_field(fields)? {
+            Some(tz) => tz,
+            None => clock.zone()?.clone(),
+        })),
     })
 }
 
@@ -943,7 +987,7 @@ fn point_of(v: &Value) -> Option<Point> {
 /// clocks of the zone of `a`. Two times have only seconds. A local value
 /// and a zoned one, or a time and a date, in either order, raise 22G14:
 /// one of them lacks what the other states (rmp #446).
-fn between_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn between_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let (a, b) = (&args[0], &args[1]);
     let incompatible = || {
         Error::new(

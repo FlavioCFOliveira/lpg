@@ -40,6 +40,8 @@ mod statements;
 #[cfg(test)]
 mod tests;
 
+use jiff::tz::{Offset, TimeZone};
+
 use super::ast;
 use super::bound::{
     Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
@@ -51,7 +53,7 @@ use super::span::{Span, Spanned};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
-use crate::tx::Transaction;
+use crate::tx::{AccessMode, Transaction};
 
 /// What a statement runs against: the session's principal and its home
 /// and current schema and graph (ID001, ID002, `interfaces.md`).
@@ -67,6 +69,9 @@ pub(crate) struct SessionCtx {
     pub(crate) current_schema: u64,
     /// The current graph's object identifier.
     pub(crate) current_graph: u64,
+    /// The session's time zone. No plan depends on it: the plan cache does
+    /// not tell sessions of different zones apart ([`super::cache::Scope`]).
+    pub(crate) zone: TimeZone,
     /// The database handle's procedures and functions, and the API host
     /// (rmp #50).
     pub(crate) procs: crate::proc::Procs,
@@ -83,9 +88,25 @@ impl SessionCtx {
             home_graph: DEFAULT_GRAPH_ID,
             current_schema: DEFAULT_SCHEMA_ID,
             current_graph: DEFAULT_GRAPH_ID,
+            zone: TimeZone::fixed(Offset::UTC),
             procs: crate::proc::Procs::builtins(),
         }
     }
+}
+
+/// The time zone `text` of a session: an offset or an IANA zone name.
+///
+/// # Errors
+///
+/// 22007 for any other text.
+pub(crate) fn session_zone(text: &str) -> Result<TimeZone, Error> {
+    crate::types::temporal::zone_of(text).ok_or_else(|| {
+        Error::new(
+            codes::C22007,
+            "invalid date, time, or datetime format: the text is neither an offset nor the name \
+             of a time zone",
+        )
+    })
 }
 
 /// Binds the parsed program `p` of `text` in `tx` for `session`.
@@ -124,7 +145,7 @@ pub(crate) fn bind(
     let mut b = Binder::new(text, tx, session);
     let mut out = Program {
         session: Vec::new(),
-        start: false,
+        start: None,
         body: None,
         end: None,
         close: p.session_close,
@@ -135,28 +156,20 @@ pub(crate) fn bind(
             for Spanned(set, span) in &s.set {
                 out.session.push(b.at(*span, |b| b.bind_session_set(set))?);
             }
-            if let Some(Spanned(r, span)) = s.reset.first() {
-                let code = match &r.0 {
-                    None => "GS04",
-                    Some(Spanned(a, _)) => match a {
-                        ast::SessionResetArgs::Characteristics => "GS04",
-                        ast::SessionResetArgs::Schema => "GS05",
-                        ast::SessionResetArgs::Graph => "GS06",
-                        ast::SessionResetArgs::TimeZone => "GS07",
-                        ast::SessionResetArgs::Parameters => "GS08",
-                        ast::SessionResetArgs::Parameter(_) => "GS16",
-                    },
-                };
-                return Err(b.locate(unsupported(code), *span));
+            for Spanned(reset, span) in &s.reset {
+                b.at(*span, |b| b.bind_session_reset(reset, &mut out.session))?;
             }
         }
         Some(Spanned(ast::ProgramActivity::Transaction(t), _)) => {
             if let Some(Spanned(start, span)) = &t.start {
                 b.at(*span, |_| gate("GT01"))?;
                 if !start.0.is_empty() {
-                    return Err(b.locate(unsupported("GT02"), *span));
+                    b.at(*span, |_| gate("GT02"))?;
                 }
-                out.start = true;
+                let mode = access_mode(start).ok_or_else(|| {
+                    statements::rule("READ ONLY and READ WRITE in one START TRANSACTION")
+                });
+                out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
                 out.body = Some(b.at(*span, |b| b.bind_procedure(proc_))?);
@@ -168,6 +181,23 @@ pub(crate) fn bind(
         }
     }
     Ok(out)
+}
+
+/// The access mode that `start` asks for: read write unless it says
+/// otherwise (ID006); `None` if it names both modes. An access mode of our
+/// own (IE002) does not exist.
+pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
+    let mut mode = None;
+    for Spanned(m, _) in &start.0 {
+        let m = match m {
+            ast::TransactionMode::ReadOnly => AccessMode::ReadOnly,
+            ast::TransactionMode::ReadWrite => AccessMode::ReadWrite,
+        };
+        if *mode.get_or_insert(m) != m {
+            return None;
+        }
+    }
+    Some(mode.unwrap_or_default())
 }
 
 /// The binder's state for one program.
@@ -356,13 +386,55 @@ impl<'a> Binder<'a> {
                 self.current_graph = id;
                 Ok(SessionCmd::Graph(id))
             }
-            ast::SessionSet::TimeZone(_) => Err(unsupported("GS15")),
+            ast::SessionSet::TimeZone(Spanned(text, span)) => {
+                gate("GS15")?;
+                let zone = self.at(*span, |_| session_zone(&text.value))?;
+                Ok(SessionCmd::TimeZone(zone))
+            }
             ast::SessionSet::Parameter(p) => Err(unsupported(match &p.0.kind {
                 ast::SessionSetParameterKind::Graph(_) => "GS01",
                 ast::SessionSetParameterKind::BindingTable(_) => "GS02",
                 ast::SessionSetParameterKind::Value(_) => "GS03",
             })),
         }
+    }
+
+    /// Adds the commands of a `SESSION RESET` to `out`: each names what a new
+    /// session has.
+    ///
+    // Ported from tamnd/zu @ a821319 crates/zu/src/session.rs `reset`
+    // (Apache-2.0).
+    fn bind_session_reset(
+        &mut self,
+        reset: &ast::SessionReset,
+        out: &mut Vec<SessionCmd>,
+    ) -> Result<(), Error> {
+        let schema = SessionCmd::Schema(self.session.home_schema);
+        let graph = SessionCmd::Graph(self.session.home_graph);
+        let zone = SessionCmd::TimeZone(TimeZone::fixed(Offset::UTC));
+        match reset.0.as_ref().map(|Spanned(a, _)| a) {
+            // Every characteristic. The session parameters (#583) join them
+            // here once a session has some.
+            None | Some(ast::SessionResetArgs::Characteristics) => {
+                gate("GS04")?;
+                out.extend([schema, graph, zone]);
+            }
+            Some(ast::SessionResetArgs::Schema) => {
+                gate("GS05")?;
+                out.push(schema);
+            }
+            Some(ast::SessionResetArgs::Graph) => {
+                gate("GS06")?;
+                out.push(graph);
+            }
+            Some(ast::SessionResetArgs::TimeZone) => {
+                gate("GS07")?;
+                out.push(zone);
+            }
+            Some(ast::SessionResetArgs::Parameters) => return Err(unsupported("GS08")),
+            Some(ast::SessionResetArgs::Parameter(_)) => return Err(unsupported("GS16")),
+        }
+        Ok(())
     }
 
     fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {

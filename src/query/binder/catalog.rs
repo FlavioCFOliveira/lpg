@@ -15,7 +15,7 @@ use crate::catalog::Kind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
-use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource};
+use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
 use crate::query::features::{gate, unsupported};
 use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
 use crate::query::span::Spanned;
@@ -141,23 +141,30 @@ impl Binder<'_> {
             }
             C::CreateSchema(s) => {
                 gate("GC01")?;
-                if s.if_not_exists {
-                    return Err(unsupported("GC02"));
-                }
-                Ok(CatalogOp::CreateSchema(absolute(&s.path.0)))
+                let existing = if s.if_not_exists {
+                    gate("GC02")?;
+                    OnExisting::Keep
+                } else {
+                    OnExisting::Fail
+                };
+                Ok(CatalogOp::CreateSchema {
+                    path: absolute(&s.path.0),
+                    existing,
+                })
             }
             C::DropSchema(s) => {
                 gate("GC01")?;
                 if s.if_exists {
-                    return Err(unsupported("GC02"));
+                    gate("GC02")?;
                 }
-                Ok(CatalogOp::DropSchema(absolute(&s.path.0)))
+                Ok(CatalogOp::DropSchema {
+                    path: absolute(&s.path.0),
+                    if_exists: s.if_exists,
+                })
             }
             C::CreateGraph(g) => {
                 gate("GC04")?;
-                if g.kind.0 == ast::CreateKind::CreateIfNotExists {
-                    return Err(self.locate(unsupported("GC05"), g.kind.1));
-                }
+                let existing = self.at(g.kind.1, |_| on_existing(g.kind.0, "GC05"))?;
                 if let Some(Spanned(_, span)) = &g.source {
                     return Err(self.locate(unsupported("GG05"), *span));
                 }
@@ -185,24 +192,23 @@ impl Binder<'_> {
                 };
                 Ok(CatalogOp::CreateGraph {
                     path,
-                    replace: g.kind.0 == ast::CreateKind::CreateOrReplace,
+                    existing,
                     graph_type,
                 })
             }
             C::DropGraph(d) => {
                 gate("GC04")?;
                 if d.if_exists {
-                    return Err(unsupported("GC05"));
+                    gate("GC05")?;
                 }
-                Ok(CatalogOp::DropGraph(
-                    self.at(d.path.1, |b| b.object_path(&d.path.0))?,
-                ))
+                Ok(CatalogOp::DropGraph {
+                    path: self.at(d.path.1, |b| b.object_path(&d.path.0))?,
+                    if_exists: d.if_exists,
+                })
             }
             C::CreateGraphType(t) => {
                 gate("GC01")?;
-                if t.kind.0 == ast::CreateKind::CreateIfNotExists {
-                    return Err(self.locate(unsupported("GC03"), t.kind.1));
-                }
+                let existing = self.at(t.kind.1, |_| on_existing(t.kind.0, "GC03"))?;
                 let path = self.at(t.path.1, |b| b.object_path(&t.path.0))?;
                 let source = match &t.source.0 {
                     ast::GraphTypeSource::Copy(Spanned(r, span)) => match r {
@@ -219,18 +225,19 @@ impl Binder<'_> {
                 };
                 Ok(CatalogOp::CreateGraphType {
                     path,
-                    replace: t.kind.0 == ast::CreateKind::CreateOrReplace,
+                    existing,
                     source,
                 })
             }
             C::DropGraphType(d) => {
                 gate("GC01")?;
                 if d.if_exists {
-                    return Err(unsupported("GC03"));
+                    gate("GC03")?;
                 }
-                Ok(CatalogOp::DropGraphType(
-                    self.at(d.path.1, |b| b.object_path(&d.path.0))?,
-                ))
+                Ok(CatalogOp::DropGraphType {
+                    path: self.at(d.path.1, |b| b.object_path(&d.path.0))?,
+                    if_exists: d.if_exists,
+                })
             }
         }
     }
@@ -263,6 +270,19 @@ impl Binder<'_> {
         }
         Ok(g)
     }
+}
+
+/// What a statement of `kind` does with an existing object; `code` is the
+/// feature of its `IF NOT EXISTS`.
+fn on_existing(kind: ast::CreateKind, code: &str) -> Result<OnExisting, Error> {
+    Ok(match kind {
+        ast::CreateKind::Create => OnExisting::Fail,
+        ast::CreateKind::CreateOrReplace => OnExisting::Replace,
+        ast::CreateKind::CreateIfNotExists => {
+            gate(code)?;
+            OnExisting::Keep
+        }
+    })
 }
 
 /// The names of an absolute schema path.

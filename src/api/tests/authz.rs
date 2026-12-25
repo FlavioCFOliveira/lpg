@@ -1503,7 +1503,15 @@ fn no_function_error_holds_a_parameter_value() {
             (Func::Date, field(), "22G05"),
             (Func::Duration, field(), "22G07"),
         ] {
-            let e = functions::call(f, &[v], jiff::Timestamp::UNIX_EPOCH).unwrap_err();
+            let e = functions::call(
+                f,
+                &[v],
+                &functions::Clock {
+                    now: jiff::Timestamp::UNIX_EPOCH,
+                    zone: None,
+                },
+            )
+            .unwrap_err();
             assert_eq!(e.code(), code, "{f:?}: {e}");
             assert!(!format!("{e} {e:?}").contains(MARK), "{f:?}: {e:?}");
         }
