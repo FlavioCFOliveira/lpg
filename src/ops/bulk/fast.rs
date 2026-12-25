@@ -105,7 +105,8 @@ use crate::storage::sort::{MIN_MEMORY, Records, Sorted, Sorter};
 use crate::sync::Arc;
 use crate::tx::Isolation;
 use crate::tx::lock::{Mode, Resource};
-use crate::types::record;
+use crate::types::cast::is_data_exception;
+use crate::types::{Value, record};
 
 /// The memory of each sort of a load: a sixteenth of the cap, as an index
 /// build's sort and Q_op (TS-08 Quotas), between 64 KiB and 16 MiB. A load
@@ -549,6 +550,26 @@ impl UniqueSorts {
     }
 }
 
+/// The record of `props` that were adjusted to declared types, with the
+/// memory `held` of the new values; `None` if none could change.
+///
+/// # Errors
+///
+/// 22N11 for a record too large to store.
+fn encoded(
+    held: Option<Charge>,
+    labels: &[u64],
+    props: &[(u64, Value)],
+) -> Result<Option<(Charge, Vec<u8>)>, Error> {
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let mut b = Vec::new();
+    record::encode(labels, props, &mut b)
+        .map_err(|_| super::invalid_argument("a record too large to store"))?;
+    Ok(Some((held, b)))
+}
+
 /// Loads `source` into the empty graph `graph` (module documentation) on
 /// `workers` threads, reporting invalid records to `report`. Returns the
 /// nodes and edges loaded.
@@ -611,7 +632,7 @@ pub(crate) fn load(
         files: Vec::new(),
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
-        types: TypeCheck::of(&mut tx, engine, graph)?,
+        types: TypeCheck::of(&mut tx, engine, graph, source.stored())?,
         charge: Charge::new(engine),
         rejected: HashSet::new(),
         memory: sort_memory(engine),
@@ -739,12 +760,20 @@ pub(crate) fn load(
                 continue;
             }
             let (labels, props) = record::decode(rec).expect("encoded above");
-            let el = Element {
+            let mut el = Element {
                 tokens: labels,
                 props,
             };
-            let checked = l.constraints.check(Entity::Node, &el);
-            let node_type = match checked.and_then(|()| l.types.node(&el)) {
+            let fitted = match l.types.fit_node(&mut el) {
+                Err(e) if !is_data_exception(&e) => return Err(e),
+                r => r,
+            };
+            let checked = fitted.and_then(|held| {
+                let new = encoded(held, &el.tokens, &el.props)?;
+                l.constraints.check(Entity::Node, &el)?;
+                Ok((l.types.node(&el)?, new))
+            });
+            let (node_type, new) = match checked {
                 Ok(t) => t,
                 Err(e) => {
                     if has_id {
@@ -762,6 +791,7 @@ pub(crate) fn load(
                     u.add(id, &m, &keys)?;
                 }
             }
+            let rec = new.as_ref().map_or(rec, |(_, b)| b);
             nodes_by_id.push(&id.to_be_bytes(), rec)?;
             if has_id {
                 end.clear();
@@ -883,15 +913,28 @@ pub(crate) fn load(
             let (ty, directed) = (word & !UNDIRECTED, word & UNDIRECTED == 0);
             let rec = f.rest();
             let (_, props) = record::decode(rec).expect("encoded above");
-            let el = Element {
+            let mut el = Element {
                 tokens: vec![ty],
                 props,
             };
-            let checked = l.constraints.check(Entity::Edge, &el);
-            if let Err(e) = checked.and_then(|()| l.types.edge(&el, directed, start, end)) {
-                l.invalid(&m, e)?;
-                continue;
-            }
+            let fitted = match l.types.fit_edge(&mut el, directed, start, end) {
+                Err(e) if !is_data_exception(&e) => return Err(e),
+                r => r,
+            };
+            let checked = fitted.and_then(|held| {
+                let new = encoded(held, &[], &el.props)?;
+                l.constraints.check(Entity::Edge, &el)?;
+                l.types.edge(&el, directed, start, end)?;
+                Ok(new)
+            });
+            let new = match checked {
+                Ok(new) => new,
+                Err(e) => {
+                    l.invalid(&m, e)?;
+                    continue;
+                }
+            };
+            let rec = new.as_ref().map_or(rec, |(_, b)| b);
             let id = core.ids.element()?;
             if let Some(u) = unique.as_mut() {
                 let keys = l.constraints.unique_keys(Entity::Edge, id, &el);

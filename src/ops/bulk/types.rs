@@ -4,6 +4,13 @@
 //! [`GraphType::edge_matches`]), so an import stores exactly the elements
 //! that `INSERT` accepts.
 //!
+//! **Adjusted values.** Before the check, the values of a record are assigned
+//! to the declared types as those of `INSERT` are
+//! ([`crate::query::graph_type::fit_props`]): a string or byte string is cut
+//! of padding or padded, an exact number takes the scale and a float the
+//! precision. The values of a native dump are what a graph stored: they are
+//! checked and not changed ([`super::model::Source::stored`]).
+//!
 //! The type is read once, in the import's transaction, and its names become
 //! tokens once, so that a record is compared by its tokens. A graph of an
 //! open type costs a test of an `Option` per record.
@@ -29,11 +36,13 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::index::Element;
 use crate::query::exec::graph_type_of;
-use crate::query::graph_type::{GraphType, edge_violation, node_violation};
+use crate::query::graph_type::{GraphType, adjusts, edge_violation, fit_props, node_violation};
 use crate::storage::engine::Engine;
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Transaction;
-use crate::types::value_type::ValueType;
+use crate::types::Value;
+use crate::types::cast::Site;
+use crate::types::value_type::{Elements, ValueType};
 
 /// Memory of an element type by tokens besides its labels and properties:
 /// its entry and the node of its label set.
@@ -76,6 +85,8 @@ pub(super) struct TypeCheck {
     engine: Engine,
     /// The type by tokens; `None` for an open graph.
     closed: Option<GraphType<u64>>,
+    /// Whether the values of nodes, and those of edges, are adjusted to it.
+    adjusts: (bool, bool),
     /// The label sets that a node type does not name.
     sets: Mutex<Sets>,
 }
@@ -88,8 +99,39 @@ struct Sets {
     charge: Charge,
 }
 
+/// Where the values of an import's records are assigned to declared types: it
+/// holds the memory of the adjusted ones.
+struct Record(Charge);
+
+/// The types of properties hold no element.
+impl Elements for Record {
+    fn has_labels(&mut self, _: &Value, _: &BTreeSet<String>) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn property_named(&mut self, _: &Value, _: &str) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+    fn ends(&mut self, _: &Value) -> Result<Option<(u64, u64, bool)>, Error> {
+        Ok(None)
+    }
+}
+
+impl Site for Record {
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        self.0.add(bytes)
+    }
+    fn truncated(&mut self) {}
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+    fn zone(&self) -> Result<jiff::tz::TimeZone, Error> {
+        Err(crate::api::internal("a time zone read by an import"))
+    }
+}
+
 impl TypeCheck {
-    /// The check for graph `graph` as transaction `tx` sees it. The names of
+    /// The check for graph `graph` as transaction `tx` sees it, for values
+    /// that a graph stored if `stored` holds. The names of
     /// a closed type that are not tokens yet become tokens, as those of the
     /// records do.
     ///
@@ -100,6 +142,7 @@ impl TypeCheck {
         tx: &mut Transaction,
         engine: &Engine,
         graph: u64,
+        stored: bool,
     ) -> Result<TypeCheck, Error> {
         // Without the request's status: a token's commit is not the
         // import's (`Tokens`).
@@ -113,7 +156,14 @@ impl TypeCheck {
             }
             None => None,
         };
+        let adjusts = closed.as_ref().filter(|_| !stored).map(|t| {
+            (
+                t.nodes.iter().any(|n| adjusts(&n.props)),
+                t.edges.iter().any(|e| adjusts(&e.props)),
+            )
+        });
         Ok(TypeCheck {
+            adjusts: adjusts.unwrap_or_default(),
             engine,
             closed,
             sets: Mutex::new(Sets {
@@ -122,6 +172,60 @@ impl TypeCheck {
                 charge,
             }),
         })
+    }
+
+    /// Adjusts the properties of the node `el` to the types declared for it.
+    /// Returns the memory of the new values, to be held while they are in
+    /// use; `None` if no type can change one.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::types::cast::fit`]: one of the record if
+    /// [`crate::types::cast::is_data_exception`] holds, else one that ends
+    /// the import.
+    pub(super) fn fit_node(&self, el: &mut Element) -> Result<Option<Charge>, Error> {
+        let Some(t) = self.closed.as_ref().filter(|_| self.adjusts.0) else {
+            return Ok(None);
+        };
+        let of = t.nodes.iter().filter(|n| n.takes(&el.tokens));
+        let declared: Vec<&[(u64, ValueType)]> = of.map(|n| n.props.as_slice()).collect();
+        self.fit(&declared, el)
+    }
+
+    /// As [`TypeCheck::fit_node`], for the edge `el`, `directed` from `src` to
+    /// `dst` or between them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TypeCheck::fit_node`].
+    pub(super) fn fit_edge(
+        &self,
+        el: &mut Element,
+        directed: bool,
+        src: End,
+        dst: End,
+    ) -> Result<Option<Charge>, Error> {
+        let Some(t) = self.closed.as_ref().filter(|_| self.adjusts.1) else {
+            return Ok(None);
+        };
+        let (src, dst) = (self.labels_of(t, src), self.labels_of(t, dst));
+        let ty = el.tokens[0];
+        let declared: Vec<&[(u64, ValueType)]> = t
+            .edges_between(&ty, &src, &dst)
+            .filter(|e| e.directed == directed)
+            .map(|e| e.props.as_slice())
+            .collect();
+        self.fit(&declared, el)
+    }
+
+    fn fit(
+        &self,
+        declared: &[&[(u64, ValueType)]],
+        el: &mut Element,
+    ) -> Result<Option<Charge>, Error> {
+        let mut site = Record(Charge::new(&self.engine));
+        fit_props(declared, &mut el.props, &mut site)?;
+        Ok(Some(site.0))
     }
 
     /// Checks the node `el`; its label set, for [`End::node_type`].

@@ -51,6 +51,7 @@ use crate::storage::spill::{Budget, OP_KIND, RUN_KEY, SpillMap};
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx::{Isolation, Transaction};
+use crate::types::cast::is_data_exception;
 
 use super::model::Source;
 use super::types::{End, TypeCheck};
@@ -628,7 +629,7 @@ pub(crate) fn transactional(
         report,
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
-        types: TypeCheck::of(tx, engine, graph)?,
+        types: TypeCheck::of(tx, engine, graph, source.stored())?,
         map: ImportMap::new(engine),
         skipped: ImportMap::new(engine),
         unique: ImportMap::new(engine),
@@ -685,7 +686,13 @@ pub(crate) fn transactional(
             Err((e, true)) => return Err(e),
             Err((e, false)) => return fail(&mut st, tx, e),
         };
-        let el = r.element();
+        let mut el = r.element();
+        // Held until the values are in the transaction.
+        let _held = match st.types.fit_node(&mut el) {
+            Ok(held) => held,
+            Err(e) if is_data_exception(&e) => return fail(&mut st, tx, e),
+            Err(e) => return Err(e),
+        };
         if let Err(e) = st.constraints.check(Entity::Node, &el) {
             return fail(&mut st, tx, e);
         }
@@ -702,7 +709,7 @@ pub(crate) fn transactional(
                     .into(),
             );
         }
-        let id = match tx.create_node(&g, &r.tokens, &r.props) {
+        let id = match tx.create_node(&g, &r.tokens, &el.props) {
             Ok(id) => id,
             Err(e @ StorageError::ConstraintViolation(_)) => return fail(&mut st, tx, e.into()),
             Err(e) => return Err(e.into()),
@@ -766,7 +773,12 @@ pub(crate) fn transactional(
             Err((err, true)) => return Err(err),
             Err((err, false)) => return invalid(&mut st, err),
         };
-        let el = r.element();
+        let mut el = r.element();
+        let _held = match st.types.fit_edge(&mut el, e.directed, ends[0], ends[1]) {
+            Ok(held) => held,
+            Err(err) if is_data_exception(&err) => return invalid(&mut st, err),
+            Err(err) => return Err(err),
+        };
         if let Err(err) = st.constraints.check(Entity::Edge, &el) {
             return invalid(&mut st, err);
         }
@@ -782,7 +794,7 @@ pub(crate) fn transactional(
             );
         }
         let between = EdgeEnds::new(ends[0].id, ends[1].id, r.tokens[0], e.directed);
-        match tx.insert_edge(&g, between, &r.props) {
+        match tx.insert_edge(&g, between, &el.props) {
             Ok(_) => {}
             Err(err @ StorageError::ConstraintViolation(_)) => {
                 return invalid(&mut st, err.into());

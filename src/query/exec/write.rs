@@ -79,14 +79,14 @@ use crate::query::bound::{
 use crate::query::expr::typed::InGraph;
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{
-    GraphType, edge_violation, node_violation, props_match, unnamed_violation,
+    GraphType, adjusts, edge_violation, node_violation, unnamed_violation,
 };
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
+use crate::types::Value;
 use crate::types::record::encode_row;
 use crate::types::value_type::ValueType;
-use crate::types::{Value, cast};
 
 /// What a write operator writes.
 enum Kind_ {
@@ -243,14 +243,14 @@ enum Owner<'a> {
     Edge(u64, u64, u64, bool),
 }
 
-/// Cuts and pads the strings of `props`, those of `owner`, to the lengths
-/// that the closed type of graph `graph` of the statement declares
-/// ([`cast::fit`]). A value or an element of another type is left to the
-/// check at the end of the statement.
+/// Adjusts the properties `props` of `owner` to the types that the closed type
+/// of graph `graph` of the statement declares
+/// ([`crate::query::graph_type::fit_props`]). A value or an element of another
+/// type is left to the check at the end of the statement.
 ///
 /// # Errors
 ///
-/// Those of [`cast::fit`]; storage errors.
+/// Those of [`crate::types::cast::fit`]; storage errors.
 fn fit_props(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -261,12 +261,11 @@ fn fit_props(
     let Some(gt) = &cx.st.graph_types[graph] else {
         return Ok(());
     };
-    let bounded = |ps: &[(String, ValueType)]| ps.iter().any(|(_, t)| cast::adjusts(t));
     // The types the element may be of. Those that share labels (GG24) may
     // declare different lengths.
     let declared: Vec<Vec<(String, ValueType)>> = match *owner {
         Owner::Node(labels) => {
-            if !gt.nodes.iter().any(|t| bounded(&t.props)) {
+            if !gt.nodes.iter().any(|t| adjusts(&t.props)) {
                 return Ok(());
             }
             let labels = names(cx, labels);
@@ -277,7 +276,7 @@ fn fit_props(
                 .collect()
         }
         Owner::Edge(ty, src, dst, directed) => {
-            if !gt.edges.iter().any(|t| bounded(&t.props)) {
+            if !gt.edges.iter().any(|t| adjusts(&t.props)) {
                 return Ok(());
             }
             let Some((_, label)) = cx.tx.engine().token_name(ty) else {
@@ -297,54 +296,17 @@ fn fit_props(
                 .collect()
         }
     };
-    if let [one] = declared.as_slice() {
-        return if bounded(one) {
-            fit_to(cx, one, props)
-        } else {
-            Ok(())
-        };
-    }
-    // The first type that takes the properties as they are, else the first
-    // that takes them once they are cut and padded.
-    let named = |cx: &Cx<'_>, ps: &[(u64, Value)]| named_props(cx, ps.to_vec());
-    let given = named(cx, props);
-    if let Some(d) = declared.iter().find(|d| props_match(d, &given)) {
-        return if d.iter().any(|(_, t)| cast::rescales(t)) {
-            fit_to(cx, d, props)
-        } else {
-            Ok(())
-        };
-    }
-    for d in declared.iter().filter(|d| bounded(d)) {
-        let mut fitted = props.to_vec();
-        if fit_to(cx, d, &mut fitted).is_ok() && props_match(d, &named(cx, &fitted)) {
-            props.clone_from_slice(&fitted);
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-/// Cuts and pads the strings of `props` to the lengths that `declared`, the
-/// properties of an element type, gives them.
-///
-/// # Errors
-///
-/// Those of [`cast::fit`].
-fn fit_to(
-    cx: &mut Cx<'_>,
-    declared: &[(String, ValueType)],
-    props: &mut [(u64, Value)],
-) -> Result<(), Error> {
-    for (key, v) in props {
-        let Some((_, name)) = cx.tx.engine().token_name(*key) else {
-            continue;
-        };
-        if let Some((_, t)) = declared.iter().find(|(n, _)| *n == name)
-            && (cast::rescales(t) || !t.accepts(v))
-        {
-            *v = cast::fit(std::mem::replace(v, Value::Null), t, &mut InGraph(cx))?;
-        }
+    let declared: Vec<&[(String, ValueType)]> = declared.iter().map(Vec::as_slice).collect();
+    let mut named: Vec<(String, Value)> = props
+        .iter()
+        .map(|(k, v)| {
+            let name = cx.tx.engine().token_name(*k).map(|(_, n)| n);
+            (name.unwrap_or_default(), v.clone())
+        })
+        .collect();
+    crate::query::graph_type::fit_props(&declared, &mut named, &mut InGraph(cx))?;
+    for ((_, v), (_, fitted)) in props.iter_mut().zip(named) {
+        *v = fitted;
     }
     Ok(())
 }

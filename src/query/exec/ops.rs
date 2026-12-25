@@ -391,6 +391,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
         Op::Define(items) => Box::new(Define {
             child: child(),
             items: items.clone(),
+            done: false,
         }),
         Op::Table(t) => super::combine::table(*t),
         Op::Combine {
@@ -3031,20 +3032,29 @@ impl Operator for Unwind {
 }
 
 /// The binding variable definitions of a procedure body (GP17): evaluates them
-/// in order when the body starts, for the row it runs for, and returns that
-/// row. Every other operator of the body gets its rows from this one, so none
+/// in order when the body starts and returns its rows. They read a row only in
+/// a body that runs for one row; one that runs for many, or for none, has its
+/// definitions all the same. Every other operator of the body gets its rows from this one, so none
 /// reads a definition before it has its value.
 struct Define {
     child: Box<dyn Operator>,
     items: Vec<(Slot, Expr)>,
+    /// Whether this run of the body has evaluated them.
+    done: bool,
 }
 
 impl Operator for Define {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        let Some(b) = cx.pull(&mut *self.child)? else {
-            return Ok(None);
-        };
-        for row in b.rows() {
+        let b = cx.pull(&mut *self.child)?;
+        if !std::mem::replace(&mut self.done, true) {
+            let none;
+            let row = match &b {
+                Some(b) if !b.is_empty() => b.row(0),
+                _ => {
+                    none = vec![Value::Null; cx.st.width];
+                    &none
+                }
+            };
             for (slot, e) in &self.items {
                 cx.st.constants.retain(|c| c.0 != *slot);
                 let mark = cx.mark();
@@ -3059,10 +3069,11 @@ impl Operator for Define {
                 cx.st.constants.push((*slot, v, charge));
             }
         }
-        Ok(Some(b))
+        Ok(b)
     }
 
     fn reset(&mut self) {
+        self.done = false;
         self.child.reset();
     }
 

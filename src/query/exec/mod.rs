@@ -2093,6 +2093,30 @@ fn authorise(p: &Prepared, tx: &mut Transaction, session: &SessionCtx) -> Result
     h.authorise(who, &reqs, tx.engine().status())
 }
 
+/// Asks for the graphs that the prepared statement `p` gives to a routine
+/// what each call asks when it runs ([`may_read`]). A graph that was dropped is
+/// left out: the call fails with 22G11 for it.
+///
+/// # Errors
+///
+/// 42NFF for a refused request; storage errors of the catalog reads.
+fn authorise_arguments(
+    p: &Prepared,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+) -> Result<(), Error> {
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let mut reqs = Vec::new();
+    for id in crate::auth::graph_arguments(&p.plan, &p.params) {
+        if tx.object(id)?.is_some_and(|o| o.kind == Kind::Graph) {
+            reqs.push(crate::auth::on_graph(tx, crate::auth::Action::Read, id)?);
+        }
+    }
+    h.authorise(&session.principal, &reqs, tx.engine().status())
+}
+
 /// Asks whether the statement's principal may read graph `id`, which the
 /// statement gives to a routine (GP15).
 ///
@@ -2141,7 +2165,7 @@ pub(crate) fn explain(
         Ok(p) => p,
         Err(e) => return Err(fail(tx, e)),
     };
-    match authorise(&p, tx, session) {
+    match authorise(&p, tx, session).and_then(|()| authorise_arguments(&p, tx, session)) {
         Ok(()) => Ok(p.plan.describe()),
         Err(e) => Err(fail(tx, e)),
     }

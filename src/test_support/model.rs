@@ -704,7 +704,7 @@ impl DbState {
                     d.id,
                     ModelDef {
                         graph: d.graph.clone(),
-                        kind: kind_name(d.kind.clone()).to_owned(),
+                        kind: kind_name(&d.kind).to_owned(),
                         entity: d.entity,
                         label: d.label.clone(),
                         props: d.props.clone(),
@@ -718,7 +718,7 @@ impl DbState {
 
 /// The model's name of a schema kind.
 #[must_use]
-pub(crate) fn kind_name(k: SchemaKind) -> &'static str {
+pub(crate) fn kind_name(k: &SchemaKind) -> &'static str {
     match k {
         SchemaKind::Lookup => "Lookup",
         SchemaKind::Range => "Range",
