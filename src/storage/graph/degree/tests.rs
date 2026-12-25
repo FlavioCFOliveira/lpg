@@ -12,7 +12,7 @@ use crate::catalog::stats::StatKey;
 use crate::catalog::{DEFAULT_DEGREE_TREE, DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, TokenKind};
 use crate::storage::btree::Write;
 use crate::storage::engine::Engine;
-use crate::storage::graph::{IN, OUT};
+use crate::storage::graph::{IN, OUT, UND};
 use crate::sync::Arc;
 use crate::test_support::OWNER;
 use crate::tx::Isolation;
@@ -143,6 +143,81 @@ fn a_node_crossing_the_threshold_gets_exact_degree_entries() {
     drop(e);
     let e = reopen(d.path());
     assert_eq!(entries_of(&e, hub2), want, "after a crash");
+    intact(&e, "reopened");
+    exact(&e, "reopened");
+}
+
+/// rmp #577: an undirected edge counts once at each end, in the direction
+/// `UND`, and an undirected self-loop once; directed and undirected edges
+/// together bring a node to the threshold. A label change moves the counts of
+/// all three directions, a crash replays them, and both the recount and the
+/// integrity check agree at each step.
+#[test]
+fn undirected_edges_count_in_their_own_direction() {
+    let (d, e) = db();
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let a = e.token(TokenKind::EdgeType, "A").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    // Lower and higher than the leaves: the hub is each end of the record.
+    let low = tx.create_node(&g, &[], &[]).unwrap();
+    let leaves: Vec<u64> = (0..T)
+        .map(|_| tx.create_node(&g, &[], &[]).unwrap())
+        .collect();
+    let high = tx.create_node(&g, &[], &[]).unwrap();
+    let mut und = 0;
+    // One entry short of the threshold.
+    for (i, &n) in leaves.iter().enumerate().skip(1) {
+        for hub in [low, high] {
+            if i % 4 == 0 {
+                tx.create_edge(&g, hub, n, a, &[]).unwrap();
+            } else {
+                tx.create_undirected_edge(&g, hub, n, a, &[]).unwrap();
+                und += u64::from(hub == low);
+            }
+        }
+    }
+    tx.commit().unwrap();
+    assert!(entries_of(&e, low).is_empty() && entries_of(&e, high).is_empty());
+    intact(&e, "below the threshold");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let loops = [low, high].map(|n| tx.create_undirected_edge(&g, n, n, a, &[]).unwrap());
+    let ts = tx.commit().unwrap().unwrap();
+    let out = T - 1 - und;
+    for hub in [low, high] {
+        let want = BTreeMap::from([((OUT, a), (out, ts)), ((UND, a), (und + 1, ts))]);
+        assert_eq!(entries_of(&e, hub), want, "at the threshold");
+    }
+    intact(&e, "at the threshold");
+    exact(&e, "at the threshold");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    tx.add_label(&g, high, l).unwrap();
+    tx.commit().unwrap();
+    let counts = |e: &Engine| {
+        [OUT, IN, UND].map(|dir| {
+            e.core().catalog.stats().get(&StatKey::Edges {
+                graph: DEFAULT_GRAPH_ID,
+                label: l,
+                ty: a,
+                dir,
+            })
+        })
+    };
+    assert_eq!(counts(&e), [out, 0, und + 1], "the label's edges");
+    exact(&e, "after the label");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert!(tx.delete_edge(&g, loops[1]).unwrap());
+    let ts = tx.commit().unwrap().unwrap();
+    assert_eq!(entries_of(&e, high)[&(UND, a)], (und, ts));
+    let want = [low, high].map(|n| entries_of(&e, n));
+    drop(e);
+    let e = reopen(d.path());
+    assert_eq!(
+        [low, high].map(|n| entries_of(&e, n)),
+        want,
+        "after a crash"
+    );
+    assert_eq!(counts(&e), [out, 0, und]);
     intact(&e, "reopened");
     exact(&e, "reopened");
 }

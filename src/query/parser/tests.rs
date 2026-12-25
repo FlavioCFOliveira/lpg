@@ -189,10 +189,6 @@ fn deep_texts(n: usize) -> Vec<(&'static str, String)> {
             format!("MATCH {}(a){} RETURN a", "(".repeat(n), ")".repeat(n)),
         ),
         (
-            "UNION chain",
-            format!("RETURN 1{}", " UNION RETURN 1".repeat(n)),
-        ),
-        (
             "list",
             format!("RETURN {}1{}", "[".repeat(n), "]".repeat(n)),
         ),
@@ -314,6 +310,8 @@ fn texts_within_the_limits_parse() {
         format!("MATCH (a){} RETURN a", "-(a)".repeat(10_000)),
         format!("RETURN [{}1]", "1, ".repeat(10_000)),
         format!("RETURN 1{}", " NEXT RETURN 1".repeat(10_000)),
+        // The binder bounds a chain of set operators (rmp #552).
+        format!("RETURN 1{}", " UNION RETURN 1".repeat(100_000)),
     ];
     for text in flat {
         parse_program(&text).expect("a flat repetition is not nesting");

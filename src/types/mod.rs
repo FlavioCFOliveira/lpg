@@ -31,6 +31,8 @@ pub(crate) mod wide_float;
 pub(crate) mod zone_links;
 
 #[cfg(test)]
+mod numeric_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use std::cmp::Ordering;

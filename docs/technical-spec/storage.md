@@ -1,7 +1,7 @@
 ---
 title: Storage
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-25
 related:
   - architecture.md
   - transactions-and-recovery.md
@@ -190,8 +190,8 @@ Graphs far larger than memory are a primary target. Efficiency is judged with th
 - **Decision**:
   - Each graph has three B+trees:
     - **Node tree**, keyed by `node_id`: label tokens and properties ([TS-21](values-and-types.md#ts-21-values-and-types)).
-    - **Edge tree**, keyed by `edge_id`: source, target, type and properties.
-    - **Adjacency tree**, keyed `(node_id, direction, edge_type, neighbour_id, edge_id)`, with two entries per edge (OUT at the source, IN at the target).
+    - **Edge tree**, keyed by `edge_id`: source, target, type and properties. An undirected edge has its two ends in ascending order of identifier and bit 63 of the type field set (`UNDIRECTED`, `src/storage/graph.rs`); a type token never has that bit.
+    - **Adjacency tree**, keyed `(node_id, direction, edge_type, neighbour_id, edge_id)`, with two entries per directed edge (OUT, 0, at the source and IN, 1, at the target). An undirected edge (format version 5; rmp #577) has one entry UND, 2, at each end, and one alone when both ends are one node. The entries of a node sort as OUT, IN, UND, so an expansion in one direction reads one key range. A flag per edge follows GQL, which gives the direction to each edge and not to its type.
   - **Stamps** ([TS-14](transactions-and-recovery.md#ts-14-mvcc)): two optional commit timestamps per entry, `created_ts` and `deleted_ts`.
 
     | Trees | Entry | `created_ts` field | `deleted_ts` |

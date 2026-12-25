@@ -221,7 +221,9 @@ impl Fault {
 /// where Neo4j has the GQLSTATUS too, the one it was measured to send with
 /// it (rmp #514), and else the one whose description fits.
 pub(super) fn neo4j_code(e: &Error) -> &'static str {
-    let timed_out = || *e == Error::from(StorageError::Stopped(Reason::TimedOut));
+    // By the message: the error also says where its request ran (GA08).
+    let timed_out =
+        || e.message() == Error::from(StorageError::Stopped(Reason::TimedOut)).message();
     let caused_by = |code| e.cause().is_some_and(|c| c.code() == code);
     match e.code() {
         // The transaction may be stored (TS-16 Unknown outcome): never a

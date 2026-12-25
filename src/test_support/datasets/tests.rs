@@ -171,6 +171,8 @@ fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
         }
         for mut e in es {
             set(&mut e.props, "eid", edges.len());
+            // The datasets hold directed edges only.
+            e.directed = true;
             e.src += offset;
             e.dst += offset;
             edges.push(e);
@@ -189,6 +191,7 @@ fn generate_giant(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
     let (mut nodes, mut edges) = property_graph(rng.random(), n, m, rng.random_bool(0.5));
     for i in 1..n {
         edges.push(GenEdge {
+            directed: true,
             src: rng.random_range(0..i),
             dst: i,
             ty: EDGE_TYPES_NAMED[rng.random_range(0..EDGE_TYPES_NAMED.len())].to_owned(),
@@ -199,6 +202,7 @@ fn generate_giant(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
         set(&mut node.props, "uid", i);
     }
     for (i, e) in edges.iter_mut().enumerate() {
+        e.directed = true;
         set(&mut e.props, "eid", i);
     }
     (nodes, edges)
