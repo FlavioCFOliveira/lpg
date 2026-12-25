@@ -277,8 +277,14 @@ fn quantifier_errors() {
         "42000"
     );
     assert_eq!(
-        error(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r.k AS v").code(),
+        error(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r = 1 AS v").code(),
         "22G13"
+    );
+    // A property of a group variable is the list of its values (GQ17,
+    // rmp #569).
+    assert_eq!(
+        rows(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r.k AS v"),
+        [[Value::List(vec![Value::Null].into())]]
     );
 }
 
@@ -580,18 +586,40 @@ fn a_subquery_reads_the_elements_of_a_selective_pattern() {
             .collect();
         assert_eq!(rows(&e, text), want, "{text}");
     }
-    for text in [
-        "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) RETURN a",
-        "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a",
-        "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x",
-        "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a",
-        "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) RETURN a",
-        "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) })-[]->(b) \
-         RETURN a",
-    ] {
-        let e = error(&e, text);
-        assert_eq!(e.code(), "42001", "{text}");
-        assert!(e.to_string().contains("G041"), "{text}: {e}");
+    // Predicates of an element that read another one (G041, rmp #571). The
+    // rows are worked out by hand; the two edges of a graph pattern differ.
+    let nonlocal: [(&str, &[i64]); 6] = [
+        (
+            "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) \
+             RETURN a.uid AS a ORDER BY a",
+            &[0, 0],
+        ),
+        (
+            "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a.uid AS a ORDER BY a",
+            &[0, 0, 1],
+        ),
+        (
+            "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x.uid AS a ORDER BY a",
+            &[0, 1, 2],
+        ),
+        (
+            "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a.uid AS a ORDER BY a",
+            &[0, 1],
+        ),
+        (
+            "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) \
+             RETURN a.uid AS a ORDER BY a",
+            &[0, 1],
+        ),
+        (
+            "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) }) \
+             -[]->(b) RETURN a.uid AS a",
+            &[],
+        ),
+    ];
+    for (text, want) in nonlocal {
+        let want: Vec<Vec<Value>> = want.iter().map(|i| vec![Value::Int(*i)]).collect();
+        assert_eq!(rows(&e, text), want, "{text}");
     }
     // An element matched before may be read, as may the element itself.
     assert_eq!(
@@ -687,7 +715,12 @@ fn path_values_and_functions() {
             "MATCH p = (a:P {k: 1})-[:KNOWS]->(b) MATCH q = (c:P {k: 1})-[:KNOWS]->(d) \
              MATCH r = (b)-[:KNOWS]->(z) RETURN p = q AS eq, p = r AS other, p < r AS lt"
         ),
-        vec![vec![Value::Bool(true), Value::Bool(false), Value::Null]]
+        // Paths are ordered by their elements (GA09, rmp #589).
+        vec![vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
     );
     assert_eq!(
         rows(
@@ -997,9 +1030,10 @@ fn large_frames_come_back_from_a_spill() {
                 .unwrap();
                 tx.commit().unwrap();
                 rows(&e, "MATCH (a:Z {i: 0}), (b:Z {i: 2}) INSERT (a)-[:K]->(b)");
-                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) \
-                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, \
-                            SUM(CARDINALITY(r)) AS g";
+                // The LET makes the group variable a list, which an
+                // aggregate reads as one value (rmp #569).
+                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) LET n = CARDINALITY(r) \
+                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, SUM(n) AS g";
                 let name = format!("frames of {n} iterations");
                 let (r, spilled) = spilled_within(&e, &sink, &name, text, &Params::new());
                 if n > 30_000 {

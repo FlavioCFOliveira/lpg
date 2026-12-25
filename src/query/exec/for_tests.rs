@@ -138,32 +138,22 @@ fn for_combines_with_match_and_insert() {
     assert!(n.iter().any(|x| x == "Unwind"), "{n:?}");
 }
 
-/// rmp #172: the refusals: a source that is not a list (22G03), `WITH
-/// ORDINALITY` (GQ11) and `WITH OFFSET` (GQ24), an alias already bound
-/// (42000).
+/// rmp #172: the refusals: a source that is not a list (22G03), an alias
+/// already bound (42000), also by the position (rmp #548).
 #[test]
 fn for_refusals() {
     let (_d, e) = db();
     let err = run_with(&e, "FOR x IN $l RETURN x", &[("l", Value::Int(5))]).unwrap_err();
     assert_eq!(err.code(), "22G03", "{err}");
-    for (text, code) in [
-        ("FOR x IN $l WITH ORDINALITY i RETURN x", "GQ11"),
-        ("FOR x IN $l WITH OFFSET i RETURN x", "GQ24"),
+    for text in [
+        "MATCH (x) FOR x IN $l RETURN x",
+        "FOR x IN $l WITH ORDINALITY x RETURN x",
+        "FOR x IN $l WITH OFFSET x RETURN x",
+        "MATCH (i) FOR x IN $l WITH OFFSET i RETURN x",
     ] {
         let err = run_with(&e, text, &[("l", list(Vec::new()))]).unwrap_err();
-        assert_eq!(err.code(), "42001", "{text}: {err}");
-        assert!(
-            err.cause().is_some_and(|c| c.message().contains(code)),
-            "{text}: {err}"
-        );
+        assert_eq!(err.code(), "42000", "{text}: {err}");
     }
-    let err = run_with(
-        &e,
-        "MATCH (x) FOR x IN $l RETURN x",
-        &[("l", list(Vec::new()))],
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "42000", "{err}");
 }
 
 /// rmp #172: a property reference on a record reads the field (ISO BNF

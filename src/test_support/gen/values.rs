@@ -21,7 +21,7 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use crate::sync::Arc;
-use crate::types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
+use crate::types::{Decimal, IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 /// A zoned date-time with the named zone of `text`.
 pub(crate) fn zoned(text: &str) -> Value {
@@ -72,6 +72,60 @@ fn float(rng: &mut ChaCha8Rng) -> f64 {
         6 => small(rng) as f64 * 1e-300,
         7 => [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 1e16, 1.25e-7, 0.1][rng.random_range(0..6)],
         _ => rng.random::<f64>() * 1e10 - 5e9,
+    }
+}
+
+/// A decimal, often equal to an integer or to a decimal of another scale.
+fn decimal(rng: &mut ChaCha8Rng) -> Value {
+    let (n, scale) = match rng.random_range(0..4) {
+        0 => (i128::from(small(rng)) * 10, 1),
+        1 => (i128::from(int(rng)), rng.random_range(0..=19)),
+        2 => (
+            10i128.pow(38) - rng.random_range(1i128..3),
+            rng.random_range(0..=38),
+        ),
+        _ => (i128::from(small(rng)) * 125, 3),
+    };
+    let n = if rng.random() { -n } else { n };
+    Value::from(Decimal::new(n, scale).unwrap())
+}
+
+/// An integer outside INT64, or a float outside FLOAT64, and their
+/// neighbours, which may be inside.
+fn wide(rng: &mut ChaCha8Rng) -> Value {
+    if rng.random() {
+        let edges = [63u32, 64, 65, 126, 127];
+        let n = 1i128.checked_shl(edges[rng.random_range(0..5)]).unwrap();
+        let n = n.wrapping_add(i128::from(small(rng)));
+        return Value::from(if rng.random() { n } else { n.wrapping_neg() });
+    }
+    let text = [
+        "0.1",
+        "9007199254740993.5",
+        "9223372036854775807.5",
+        "1E400",
+        "1E-400",
+        "1E5000",
+        "1E-5000",
+        "3.3621031431120935062626778173217526E-4932",
+    ][rng.random_range(0..8)];
+    let sign = if rng.random() { "-" } else { "" };
+    let text = format!("{sign}{text}");
+    let read = if rng.random() {
+        Value::float128(&text)
+    } else {
+        Value::float256(&text)
+    };
+    read.or_else(|| Value::float256(&text)).unwrap()
+}
+
+/// A number of any type.
+pub(crate) fn number(rng: &mut ChaCha8Rng) -> Value {
+    match rng.random_range(0..4) {
+        0 => Value::Int(int(rng)),
+        1 => Value::Float(float(rng)),
+        2 => decimal(rng),
+        _ => wide(rng),
     }
 }
 
