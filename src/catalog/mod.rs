@@ -102,7 +102,7 @@ use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
-use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use crate::tx::Transaction;
 use crate::tx::commit::Ids;
 use crate::tx::lock::{Mode, Resource};
@@ -532,7 +532,7 @@ fn token_entries(kind: TokenKind, name: &str, id: u64) -> [(Vec<u8>, Vec<u8>); 2
 #[derive(Debug, Default)]
 struct TokenMaps {
     ids: HashMap<(TokenKind, String), u64>,
-    names: HashMap<u64, (TokenKind, String)>,
+    names: HashMap<u64, (TokenKind, Arc<str>)>,
 }
 
 /// The committed tokens of a database and the latch that creates them
@@ -572,13 +572,24 @@ impl Tokens {
             .unwrap_or_else(PoisonError::into_inner)
             .names
             .get(&id)
-            .cloned()
+            .map(|(k, n)| (*k, n.to_string()))
+    }
+
+    /// The name of token `id`, if it exists, without a copy: what reads one
+    /// name per property of each row shares it (rmp #518).
+    pub(crate) fn shared(&self, id: u64) -> Option<Arc<str>> {
+        self.maps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .names
+            .get(&id)
+            .map(|(_, n)| n.clone())
     }
 
     fn insert(&self, kind: TokenKind, name: &str, id: u64) {
         let mut m = self.maps.write().unwrap_or_else(PoisonError::into_inner);
         m.ids.insert((kind, name.to_owned()), id);
-        m.names.insert(id, (kind, name.to_owned()));
+        m.names.insert(id, (kind, Arc::from(name)));
     }
 
     /// The identifier of `(kind, name)`, created if missing: under the
@@ -656,7 +667,7 @@ impl Tokens {
         let mut v: Vec<_> = m
             .names
             .iter()
-            .map(|(id, (k, n))| (*id, *k, n.clone()))
+            .map(|(id, (k, n))| (*id, *k, n.to_string()))
             .collect();
         v.sort();
         v
@@ -1634,6 +1645,11 @@ impl Engine {
     /// The kind and name of token `id`, if it exists.
     pub(crate) fn token_name(&self, id: u64) -> Option<(TokenKind, String)> {
         self.core().catalog.tokens.name(id)
+    }
+
+    /// The name of token `id`, if it exists, shared with the catalog.
+    pub(crate) fn shared_name(&self, id: u64) -> Option<Arc<str>> {
+        self.core().catalog.tokens.shared(id)
     }
 }
 
