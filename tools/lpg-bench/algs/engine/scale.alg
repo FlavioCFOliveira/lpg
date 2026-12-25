@@ -27,8 +27,10 @@
 # every figure before drawing a conclusion from it.
 
 graph.source=synthetic
-synthetic.nodes=n:1000000:10000000
-synthetic.edges=e:10000000:100000000
+# Round 0 only draws the start nodes: a sequence measures the draw, a scan of
+# every node, in its first round (rmp #22). Read rounds 1 and 2.
+synthetic.nodes=n:1000000:1000000:10000000
+synthetic.edges=e:10000000:10000000:100000000
 synthetic.types=4
 synthetic.skew=1.0
 batch.size=1000
@@ -51,7 +53,7 @@ task.max.depth.log=1
     CloseSession
     CloseDatabase
     NewRound
-} : 2
+} : 3
 
 RepSumByNameRound
 RepSumByName

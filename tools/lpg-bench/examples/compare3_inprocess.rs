@@ -633,6 +633,19 @@ fn emit(v: &J) {
 
 const GRAPH: &str = "/public/lpg";
 
+/// The longest wait for one index build.
+const INDEX_LIMIT: Duration = Duration::from_secs(600);
+
+/// Whether every index is online.
+async fn online(session: &Session) -> Result<bool, Failure> {
+    let (columns, rows) = read(session, "CALL show_indexes()", Parameters::new()).await?;
+    let state = columns
+        .iter()
+        .position(|c| c == "state")
+        .ok_or_else(|| format!("show_indexes has no column state but {columns:?}"))?;
+    Ok(rows.iter().all(|r| r[state] == Value::string("ONLINE")))
+}
+
 /// Loads `{"dir", "integer_ids", "nodes": [[file, [label]]], "edges": [[file,
 /// type]], "indexes": [[label, property]]}` into a new database, and prints
 /// the time of each part.
@@ -682,24 +695,22 @@ async fn load(args: &[String]) -> Result<(), Failure> {
     let start = Instant::now();
     session.import(request).await?;
     let imported = start.elapsed();
+    // Indexes are built online, here one after the other: with a small cache
+    // the memory of 16 builds at once passes the cap, and a build that fails
+    // leaves its index POPULATING until the next open (rmp #537).
     for v in list(&load, "indexes")? {
         let (label, property) = pair(v)?;
         let property = property.as_str().ok_or("a property is not a string")?;
         session
             .create_index(GRAPH, IndexKind::Range, Entity::Node, &label, &[property])
             .await?;
-    }
-    // Indexes are built online: wait until every one is.
-    loop {
-        let (columns, rows) = read(&session, "CALL show_indexes()", Parameters::new()).await?;
-        let state = columns
-            .iter()
-            .position(|c| c == "state")
-            .ok_or_else(|| format!("show_indexes has no column state but {columns:?}"))?;
-        if rows.iter().all(|r| r[state] == Value::string("ONLINE")) {
-            break;
+        let created = Instant::now();
+        while !online(&session).await? {
+            if created.elapsed() > INDEX_LIMIT {
+                return Err(format!("the index on {label}.{property} is not online").into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let indexed = start.elapsed();
     drop(session);

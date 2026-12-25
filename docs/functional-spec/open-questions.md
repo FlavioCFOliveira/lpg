@@ -17,7 +17,7 @@ Each item under "Open" is undecided. When the user decides an item, the decision
 
 ### OQ-001
 
-Performance targets ([NFR-PERF-001](non-functional-requirements.md#performance)). The workloads and the comparison are decided ([NFR-PERF-002](non-functional-requirements.md#performance)). The metrics and the numeric targets are open, to be set from the measured baseline. No absolute graph size is set; efficiency is judged on the reference hardware with the cache holding 1% to 10% of the data ([NFR-PERF-005](non-functional-requirements.md#performance), [NFR-PERF-006](non-functional-requirements.md#performance)).
+Performance targets ([NFR-PERF-001](non-functional-requirements.md#performance)). The workloads and the comparison are decided ([NFR-PERF-002](non-functional-requirements.md#performance)). The baseline is measured: [performance baseline](../evidence/baseline/README.md), 2026-12-25. **The metrics and the numeric targets are open: the user chooses them from that report.** No absolute graph size is set; efficiency is judged on the reference hardware with the cache holding 1% to 10% of the data ([NFR-PERF-005](non-functional-requirements.md#performance), [NFR-PERF-006](non-functional-requirements.md#performance)).
 
 ### OQ-005
 

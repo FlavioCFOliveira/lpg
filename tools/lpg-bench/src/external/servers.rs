@@ -786,7 +786,14 @@ impl Settings {
                     (dirs.scratch.join("logs"), "/logs"),
                     (dirs.scratch.join("import"), "/import:ro"),
                 ];
-                let mut words = self.contained(false, &mounts, &[]);
+                // The importer needs more memory than a server with a small
+                // cache gets: 1 GiB is too little for SF1. `commands` of the
+                // report states the limit.
+                let importer = Settings {
+                    memory: self.memory.max(4 << 30),
+                    ..self.clone()
+                };
+                let mut words = importer.contained(false, &mounts, &[]);
                 words.push(self.neo4j_image.clone());
                 words.extend(neo4j_import(source, &tables));
                 // Removed even when docker itself fails half way.

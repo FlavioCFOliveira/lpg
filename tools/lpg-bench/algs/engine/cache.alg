@@ -10,7 +10,8 @@
 # reads per context), studied in rmp #192.
 #
 # Load (round 1, cap 256M): the synthetic graph, the Range index on
-# (:N {id}), then close. Rounds 1-3: memory.cap at 1 %, 10 % and 100 % of the
+# (:N {id}), then close. Round 0 is discarded; rounds 1-3: memory.cap at
+# 1 %, 10 % and 100 % of the
 # database files' size, set by SetProp after the load (a percentage needs
 # the files). Per round: EvictOsCache on the closed files, OpenDatabase at
 # the round's cap (an empty pool), then "ScanCold", "ExpandCold",
@@ -85,7 +86,9 @@ CreateDatabase
 BulkImport
 CreateIndex(range, node, N, id)
 CloseDatabase
-SetProp(memory.cap, cap:1%:10%:100%)
+# Round 0 only draws the start nodes: a sequence measures the draw, a scan of
+# every node, in its first round (rmp #22). Read rounds 1 to 3.
+SetProp(memory.cap, cap:100%:1%:10%:100%)
 
 { "CapRounds"
     EvictOsCache
@@ -103,7 +106,7 @@ SetProp(memory.cap, cap:1%:10%:100%)
     CloseSession
     CloseDatabase
     NewRound
-} : 3
+} : 4
 
 CacheSweep(ScanCold)
 CacheSweep(ExpandCold_20000)
