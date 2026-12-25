@@ -2629,6 +2629,7 @@ lpg_test! {
             }
             let edges: Vec<GenEdge> = (0..6)
                 .map(|i| GenEdge {
+directed: true,
                     src: i,
                     dst: 0,
                     ty: word(&PARTS),
@@ -2760,10 +2761,10 @@ fn graphml(graph: &str, body: &str) -> String {
     )
 }
 
-/// rmp #458: an undirected edge is an invalid record, by its own attribute
-/// or by its graph's; a directed one is read in either graph.
+/// rmp #580: a GraphML edge is directed or not by its own attribute, else by
+/// its graph's; another text than a boolean is an invalid record.
 #[test]
-fn an_undirected_graphml_edge_is_an_invalid_record() {
+fn a_graphml_edge_takes_its_direction_from_itself_or_its_graph() {
     const UNDIRECTED: &str = " edgedefault=\"undirected\"";
     const DIRECTED: &str = " edgedefault=\"directed\"";
     let edge = |a: &str| {
@@ -2773,25 +2774,31 @@ fn an_undirected_graphml_edge_is_an_invalid_record() {
         )
     };
     let with = |g: &str, a: &str| edge(a).replacen("<graph>", &format!("<graph{g}>"), 1);
-    for (g, a) in [
-        (DIRECTED, " directed=\"false\""),
-        (UNDIRECTED, ""),
-        (UNDIRECTED, " directed=\"false\""),
-        (UNDIRECTED, " directed=\"0\""),
-        ("", " directed=\"false\""),
-        (DIRECTED, " directed=\"no\""),
-    ] {
-        // The record is the element's ordinal: the node is the first.
-        refused_at(Format::GraphMl, &with(g, a), "22N05", 2);
-    }
-    for (g, a) in [
-        (DIRECTED, ""),
-        (DIRECTED, " directed=\"true\""),
-        (UNDIRECTED, " directed=\"true\""),
-        ("", ""),
+    // The record is the element's ordinal: the node is the first.
+    refused_at(
+        Format::GraphMl,
+        &with(DIRECTED, " directed=\"no\""),
+        "22N05",
+        2,
+    );
+    for (g, a, directed) in [
+        (DIRECTED, "", true),
+        (DIRECTED, " directed=\"true\"", true),
+        (UNDIRECTED, " directed=\"true\"", true),
+        ("", "", true),
+        (DIRECTED, " directed=\"false\"", false),
+        (UNDIRECTED, "", false),
+        (UNDIRECTED, " directed=\"false\"", false),
+        (UNDIRECTED, " directed=\"0\"", false),
+        ("", " directed=\"false\"", false),
     ] {
         imports(Format::GraphMl, &with(g, a), |e, what| {
             assert_eq!(size(e), (1, 1), "{what}");
+            for (pattern, held) in [("-[e]->", directed), ("~[e]~", !directed)] {
+                let gql = format!("MATCH (){pattern}() RETURN COUNT(*) AS c");
+                let got = crate::query::exec::tests::support::rows(e, &gql);
+                assert_eq!(got, [[Value::Int(i64::from(held))]], "{what} {pattern}");
+            }
         });
     }
 }
@@ -3278,6 +3285,7 @@ lpg_test! {
                 .collect();
             let edges: Vec<GenEdge> = (0..6)
                 .map(|i| GenEdge {
+directed: true,
                     src: i,
                     dst: 0,
                     ty: "R\n\"".into(),
@@ -3549,7 +3557,7 @@ fn a_prefixed_graphml_attribute_is_not_read() {
         "source=\"1\" target=\"2\" y:target=\"3\"",
         "y:target=\"3\" source=\"1\" target=\"2\"",
         "source=\"1\" y:source=\"3\" target=\"2\"",
-        "source=\"1\" target=\"2\" y:directed=\"false\"",
+        "source=\"1\" target=\"2\" y:directed=\"no\"",
     ] {
         let text = y("", &format!("{two}<edge {edge}>{R}</edge>"));
         graphml_gives(&text, &["", "", ""], &["1-R-2"]);
@@ -4354,20 +4362,21 @@ struct DrawnNode {
     u: Option<u64>,
 }
 
-/// A drawn edge: its ends as (part, identifier), and whether it is valid
-/// but for them.
+/// A drawn edge: its ends as (part, identifier), whether it is valid but for
+/// them, and whether it is directed.
 #[derive(Debug, Clone)]
 struct DrawnEdge {
     eid: i64,
     ends: [(usize, u64); 2],
     valid: bool,
+    directed: bool,
 }
 
 /// What TS-26 says of the drawn records, with skip: the `uid`s of the nodes
-/// stored, the edges stored by `eid` and the `uid`s of their ends, and the
-/// number of invalid records; `None` if two graphs share an identifier.
+/// stored, the edges stored by `eid`, the `uid`s of their ends ([`ends`]) and
+/// their direction, and the number of invalid records; `None` if two graphs share an identifier.
 /// `space` gives the id space of a part.
-type Stored466 = (Vec<i64>, Vec<(i64, i64, i64)>, u64);
+type Stored466 = (Vec<i64>, Vec<(i64, i64, i64, bool)>, u64);
 fn expected(
     nodes: &[DrawnNode],
     edges: &[DrawnEdge],
@@ -4403,7 +4412,10 @@ fn expected(
             .ends
             .map(|(part, id)| owners.get(&(space(part), id)).and_then(|o| o.1));
         match (a, b) {
-            (Some(a), Some(b)) if e.valid => linked.push((e.eid, a, b)),
+            (Some(a), Some(b)) if e.valid => {
+                let (a, b) = super::ends(a, b, e.directed);
+                linked.push((e.eid, a, b, e.directed));
+            }
             _ => invalid += 1,
         }
     }
@@ -4460,12 +4472,14 @@ fn drawn_csv(
         for to in 0..3 {
             let name = format!("e{part}{to}");
             let (from, end) = (of(spaces[part]), of(spaces[to]));
-            let mut text = format!(":START_ID{from},:END_ID{end},:TYPE,eid:int\n");
+            let mut text =
+                format!(":START_ID{from},:END_ID{end},:TYPE,eid:int,:DIRECTED:lpg:BOOLEAN\n");
             for e in edges {
                 if [e.ends[0].0, e.ends[1].0] == [part, to] {
                     let [a, b] = [0, 1].map(|i| id(e.ends[i].1, e.eid + i as i64));
                     let more = if e.valid { "" } else { ",more" };
-                    text.push_str(&format!("{a},{b},R,{}{more}\n", e.eid));
+                    let directed = if e.directed { "" } else { "FALSE" };
+                    text.push_str(&format!("{a},{b},R,{},{directed}{more}\n", e.eid));
                 }
             }
             std::fs::write(dir.join(&name), text).unwrap();
@@ -4505,6 +4519,10 @@ fn drawn_json(nodes: &[DrawnNode], edges: &[DrawnEdge]) -> String {
         } else {
             ",\"more\":1,\"more\":1"
         };
+        let more = match e.directed {
+            true => more.to_owned(),
+            false => format!(",\"directed\":false{more}"),
+        };
         let line = format!(
             "{{\"type\":\"relationship\",\"id\":\"{b}\",\"label\":\"R\",\
              \"start\":{{\"id\":\"{a}\"}},\"end\":{{\"id\":\"{b}\"}},\
@@ -4527,7 +4545,11 @@ fn drawn_graphml(nodes: &[DrawnNode], edges: &[DrawnEdge]) -> String {
     for part in 0..3 {
         text.push_str("<graph>");
         for e in edges.iter().filter(|e| e.ends[0].0 == part) {
-            let more = if e.valid { "" } else { " directed=\"false\"" };
+            let more = match (e.valid, e.directed) {
+                (false, _) => " directed=\"no\"",
+                (true, false) => " directed=\"false\"",
+                (true, true) => "",
+            };
             text.push_str(&format!(
                 "<edge source=\"{}\" target=\"{}\"{more}><data key=\"label\">R</data>\
                  <data key=\"eid\">{}</data></edge>",
@@ -4566,7 +4588,7 @@ lpg_test! {
         let dir = files_dir(&d, "x");
         let label = e.token(TokenKind::Label, "U").unwrap();
         let key = e.token(TokenKind::PropertyKey, "u").unwrap();
-        let (mut refused, mut stored) = (0, 0);
+        let (mut refused, mut stored) = (0, [0, 0]);
         for round in 0..60 {
             let rng = ctx.rng();
             let format = TEXT_FORMATS[round % 3];
@@ -4596,8 +4618,8 @@ lpg_test! {
                 .collect();
             // One round of each outcome holds for every seed, added after its
             // draws: round 2, GraphML, repeats an identifier in two graphs;
-            // round 0, CSV, has an edge between two valid nodes of
-            // identifiers that no other node draws.
+            // round 0, CSV, has a directed and an undirected edge between two
+            // valid nodes of identifiers that no other node draws.
             let fixed: &[(usize, u64)] = match round {
                 0 => &[(0, 1000), (0, 1001)],
                 2 => &[(0, 1), (1, 1)],
@@ -4620,14 +4642,18 @@ lpg_test! {
                         (part, base + rng.random_range(1..=pool))
                     }),
                     valid: rng.random_bool(0.9),
+                    directed: rng.random_bool(0.6),
                 })
                 .collect();
             if round == 0 {
-                edges.push(DrawnEdge {
-                    eid: 40,
-                    ends: [(0, 1000), (0, 1001)],
-                    valid: true,
-                });
+                for (eid, directed) in [(40, true), (41, false)] {
+                    edges.push(DrawnEdge {
+                        eid,
+                        ends: [(0, 1001), (0, 1000)],
+                        valid: true,
+                        directed,
+                    });
+                }
             }
             let spaces = pick(rng, &[["", "", ""], ["P", "C", "P"], ["", "P", "C"]]);
             let ids = pick(rng, &[IdType::String, IdType::Integer]);
@@ -4638,7 +4664,7 @@ lpg_test! {
             let want = expected(&nodes, &edges, place, format == Format::GraphMl);
             match &want {
                 None => refused += 1,
-                Some(w) => stored += w.1.len(),
+                Some(w) => w.1.iter().for_each(|e| stored[usize::from(e.3)] += 1),
             }
             for (i, mode) in MODES.into_iter().enumerate() {
                 let name = format!("g{round}m{i}");
@@ -4671,15 +4697,18 @@ lpg_test! {
                 };
                 let s = got.unwrap_or_else(|err| panic!("{err}: {what}"));
                 let c_nodes: Vec<i64> = c.nodes.iter().map(|n| n.0).collect();
-                let c_edges: Vec<(i64, i64, i64)> =
-                    c.edges.iter().map(|e| (e.0, e.1, e.2)).collect();
+                let c_edges: Vec<(i64, i64, i64, bool)> =
+                    c.edges.iter().map(|e| (e.0, e.1, e.2, e.5)).collect();
                 assert_eq!((&c_nodes, &c_edges), (want_nodes, want_edges), "{what}");
                 assert_eq!(s.invalid, *invalid, "{what}");
                 let lines = report_lines(&dir, &format!("{name}.report"));
                 assert_eq!(lines.len() as u64, *invalid, "{what}");
             }
         }
-        // The rounds held both outcomes, and edges.
-        assert!(refused > 0 && stored > 0, "{refused} refused, {stored} edges");
+        // The rounds held both outcomes, and edges of both kinds.
+        assert!(
+            refused > 0 && stored[0] > 0 && stored[1] > 0,
+            "{refused} refused, {stored:?} undirected and directed edges"
+        );
     }
 }

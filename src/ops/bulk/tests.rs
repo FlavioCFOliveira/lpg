@@ -74,15 +74,19 @@ pub(crate) fn load_generated(e: &Engine, graph: u64, nodes: &[GenNode], edges: &
         .collect();
     for ed in edges {
         let ty = e.token(TokenKind::EdgeType, &ed.ty).unwrap();
-        tx.create_edge(&g, ids[ed.src], ids[ed.dst], ty, &props(&ed.props))
-            .unwrap();
+        let (a, b, props) = (ids[ed.src], ids[ed.dst], props(&ed.props));
+        if ed.directed {
+            tx.create_edge(&g, a, b, ty, &props).unwrap();
+        } else {
+            tx.create_undirected_edge(&g, a, b, ty, &props).unwrap();
+        }
     }
     tx.commit().unwrap();
 }
 
 /// A graph's content, independent of its identifiers: each node by its
 /// `uid` with its sorted labels and properties; each edge by its `eid`
-/// with the `uid`s of its endpoints, its type and properties.
+/// with the `uid`s of its endpoints, its type, properties and direction.
 #[derive(Debug)]
 pub(crate) struct Content {
     pub(crate) nodes: Vec<NodeContent>,
@@ -92,8 +96,19 @@ pub(crate) struct Content {
 
 /// A node's `uid`, sorted labels and sorted properties.
 pub(crate) type NodeContent = (i64, Vec<String>, Vec<(String, Value)>);
-/// An edge's `eid`, its endpoints' `uid`s, type and sorted properties.
-pub(crate) type EdgeContent = (i64, i64, i64, String, Vec<(String, Value)>);
+/// An edge's `eid`, its endpoints' `uid`s ([`ends`]), type, sorted properties,
+/// and whether it is directed.
+pub(crate) type EdgeContent = (i64, i64, i64, String, Vec<(String, Value)>, bool);
+
+/// The endpoints `a` and `b` of an edge as [`EdgeContent`] holds them: those of
+/// an undirected edge have no order, so the lower is first.
+pub(crate) fn ends(a: i64, b: i64, directed: bool) -> (i64, i64) {
+    if directed {
+        (a, b)
+    } else {
+        (a.min(b), a.max(b))
+    }
+}
 
 fn uid(props: &[(String, Value)], key: &str) -> i64 {
     match props.iter().find(|(k, _)| k == key) {
@@ -125,13 +140,8 @@ pub(crate) fn content(e: &Engine, graph: u64) -> Content {
         ids.push(ed.id);
         let mut props = ed.props;
         props.sort_by(|a, b| a.0.cmp(&b.0));
-        edges.push((
-            uid(&props, "eid"),
-            by_id[&ed.src],
-            by_id[&ed.dst],
-            ed.ty,
-            props,
-        ));
+        let (a, b) = ends(by_id[&ed.src], by_id[&ed.dst], ed.directed);
+        edges.push((uid(&props, "eid"), a, b, ed.ty, props, ed.directed));
         Ok(())
     })
     .unwrap();
@@ -171,7 +181,11 @@ pub(crate) fn assert_same_in(a: &Content, b: &Content, what: &str, same_db: bool
         );
     }
     for (x, y) in a.edges.iter().zip(&b.edges) {
-        assert_eq!((x.0, x.1, x.2, &x.3), (y.0, y.1, y.2, &y.3), "{what}: edge");
+        assert_eq!(
+            (x.0, x.1, x.2, &x.3, x.5),
+            (y.0, y.1, y.2, &y.3, y.5),
+            "{what}: edge"
+        );
         assert!(
             same_props(&x.4, &y.4),
             "{what}: edge {} props {:?} != {:?}",

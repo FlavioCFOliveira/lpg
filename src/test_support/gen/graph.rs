@@ -9,7 +9,7 @@
 //! purpose, not left to chance: self-loops, parallel edges (same
 //! endpoints, direction and type as an earlier edge) and anti-parallel
 //! edges (an earlier edge reversed), each with probability 1/10 per edge.
-//! lpg stores only directed edges (TS-06), so these are its orientations.
+//! With [`GraphSpec::undirected`], three edges of ten are undirected (rmp #577).
 
 use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
@@ -42,6 +42,9 @@ pub(crate) struct GraphSpec {
     /// Generated names ([`names::name`]) added to the labels
     /// ([`LABELS`]) and to the edge types ([`EDGE_TYPES_NAMED`]).
     pub(crate) names: usize,
+    /// Whether some edges are undirected. A user whose oracle knows only
+    /// directed edges leaves it out.
+    pub(crate) undirected: bool,
 }
 
 impl GraphSpec {
@@ -64,6 +67,7 @@ impl GraphSpec {
             },
             mixed: rng.random_bool(0.5),
             names: rng.random_range(0..=2),
+            undirected: false,
         }
     }
 }
@@ -151,6 +155,7 @@ pub(crate) fn graph(rng: &mut ChaCha8Rng, spec: &GraphSpec) -> Graph {
             _ => (pick(rng), pick(rng), rng.random_range(0..types.len())),
         };
         edges.push(GenEdge {
+            directed: !spec.undirected || rng.random_bool(0.7),
             src,
             dst,
             ty: types[ty].clone(),

@@ -535,6 +535,12 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Whether the bytes are of a row, which alone may hold [`GRAPH`] and
+    /// [`TABLE`]: in a node or edge record they are malformed.
+    fn rows(&self) -> bool {
+        self.max_depth == ROW_DEPTH
+    }
+
     fn byte(&mut self) -> Option<u8> {
         let v = *self.b.get(self.at)?;
         self.at += 1;
@@ -704,8 +710,10 @@ impl Reader<'_> {
             }
             NODE => Value::Node(self.uint(class)?),
             EDGE => Value::Edge(self.uint(class)?),
-            GRAPH => Value::Graph(self.uint(class)?),
-            TABLE => Value::Table(super::table::Table::by_number(self.uint(class)?)?),
+            GRAPH if self.rows() => Value::Graph(self.uint(class)?),
+            TABLE if self.rows() => {
+                Value::Table(super::table::Table::by_number(self.uint(class)?)?)
+            }
             DATE if class == 0 => Value::Date(self.date()?),
             LOCAL_TIME if class == 0 => Value::LocalTime(self.time()?),
             LOCAL_DATE_TIME if class == 0 => {
@@ -785,11 +793,11 @@ impl Reader<'_> {
         match tag {
             NULL if class == 0 => {}
             BOOL if class <= 1 => {}
-            INT | NODE | EDGE | GRAPH => {
+            INT | NODE | EDGE => {
                 self.uint(class)?;
             }
-            // `payload` accepts the number of a table that is held now.
-            TABLE if !check => {
+            // Without `check`, a table was found when the row was accepted.
+            GRAPH | TABLE if self.rows() && !check => {
                 self.uint(class)?;
             }
             FLOAT if class == 3 => {

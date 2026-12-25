@@ -17,11 +17,12 @@
 use jiff::Zoned;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
+use num_bigint::BigInt;
 use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use crate::sync::Arc;
-use crate::types::{Decimal, IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
+use crate::types::{Decimal, IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime, numeric};
 
 /// A zoned date-time with the named zone of `text`.
 pub(crate) fn zoned(text: &str) -> Value {
@@ -72,6 +73,57 @@ fn float(rng: &mut ChaCha8Rng) -> f64 {
         6 => small(rng) as f64 * 1e-300,
         7 => [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 1e16, 1.25e-7, 0.1][rng.random_range(0..6)],
         _ => rng.random::<f64>() * 1e10 - 5e9,
+    }
+}
+
+/// A number of a type beside INT64 and FLOAT64: integers around the powers of
+/// two up to 256 bits, decimals (many equal to a small integer or a float, and
+/// some equal to each other at two scales), and floats of FLOAT128 and
+/// FLOAT256, near a FLOAT64 or beyond its range.
+pub(crate) fn wide_number(rng: &mut ChaCha8Rng) -> Value {
+    let sign = if rng.random() { "-" } else { "" };
+    let decimal = |n: i128, scale: u16| Value::from(Decimal::new(n, scale).unwrap());
+    match rng.random_range(0..7) {
+        0 | 1 => {
+            let n = (BigInt::from(1) << rng.random_range(63..=255u32)) + small(rng);
+            numeric::int(if sign == "-" { -n } else { n }).unwrap_or(Value::Int(i64::MIN))
+        }
+        2 => {
+            let scale = rng.random_range(0..3u16);
+            let unit = 10i128.pow(u32::from(scale));
+            decimal(
+                i128::from(small(rng)) * unit / [1, 2][rng.random_range(0..2)],
+                scale,
+            )
+        }
+        3 => {
+            let most = 10i128.pow(38) - 1;
+            let n =
+                [most, -most, most - 1, 1, -1, rng.random::<i128>() % most][rng.random_range(0..6)];
+            decimal(n, rng.random_range(0..=38))
+        }
+        // Near the integers and floats of the other generators.
+        4 => decimal((1i128 << 53) * 10 + i128::from(small(rng)), 1),
+        k => {
+            let text = [
+                "0.1",
+                "0.3",
+                "1E16",
+                "1.5E400",
+                "1E-400",
+                "1.25E4000",
+                "9007199254740993.5",
+                "9223372036854775807.5",
+                "1E-4960",
+            ][rng.random_range(0..9)];
+            let text = format!("{sign}{text}");
+            if k == 5 {
+                Value::float128(&text)
+            } else {
+                Value::float256(&text)
+            }
+            .unwrap()
+        }
     }
 }
 
@@ -238,7 +290,7 @@ fn point_value(rng: &mut ChaCha8Rng) -> Value {
 /// that equal and adjacent values are frequent; lists and records nest
 /// below `depth` 2.
 pub(crate) fn random_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
-    let pick = rng.random_range(0..if depth > 1 { 17 } else { 20 });
+    let pick = rng.random_range(0..if depth > 1 { 18 } else { 21 });
     match pick {
         0 => Value::Null,
         1 => Value::Bool(rng.random()),
@@ -265,7 +317,8 @@ pub(crate) fn random_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
             ][rng.random_range(0..5)],
         )),
         16 => point_value(rng),
-        17 | 18 => {
+        17 => wide_number(rng),
+        18 | 19 => {
             let n = rng.random_range(0..3);
             Value::List(
                 (0..n)
@@ -289,14 +342,19 @@ pub(crate) fn random_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
 }
 
 /// The kinds of property value (IV011) [`property_value`] makes: the
-/// thirteen scalar types, a list of one scalar type, and the empty list.
-pub(crate) const PROPERTY_KINDS: usize = 15;
+/// thirteen scalar types, a list of one scalar type, the empty list, and the
+/// numbers of the other types, a list of decimals included.
+pub(crate) const PROPERTY_KINDS: usize = 16;
+
+/// The kinds below it are the ones that Bolt carries.
+#[cfg(feature = "bolt")]
+pub(crate) const BOLT_KINDS: usize = PROPERTY_KINDS - 1;
 
 /// A property value (IV011) of kind `kind` (below [`PROPERTY_KINDS`]): a
 /// boolean, integer, float, string, byte string, the five temporal
 /// instants, both durations, a point, a non-empty list of one scalar kind
 /// (the kind drawn per value, so lists of one property may differ in
-/// element type), or the empty list.
+/// element type), the empty list, or a wide number.
 pub(crate) fn property_value(rng: &mut ChaCha8Rng, kind: usize) -> Value {
     match kind {
         0 => Value::Bool(rng.random()),
@@ -322,7 +380,14 @@ pub(crate) fn property_value(rng: &mut ChaCha8Rng, kind: usize) -> Value {
                     .into(),
             )
         }
-        _ => Value::List(Arc::from(Vec::new())),
+        14 => Value::List(Arc::from(Vec::new())),
+        _ if rng.random_range(0..4) == 0 => Value::List(
+            (0..rng.random_range(1..4))
+                .map(|_| Decimal::new(rng.random_range(-500..500), 2).unwrap().into())
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        _ => wide_number(rng),
     }
 }
 
@@ -374,7 +439,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(kinds.len(), 18, "{kinds:?}");
+        assert_eq!(kinds.len(), 21, "{kinds:?}");
         assert!(nan && inf && ninf && nzero);
         let mut rng = ChaCha8Rng::seed_from_u64(1);
         let mixed: Vec<Value> = (0..10).map(|_| mixed_property_value(&mut rng)).collect();
