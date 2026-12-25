@@ -1,7 +1,7 @@
 ---
 title: Dependencies
 status: draft
-last-reviewed: 2026-10-12
+last-reviewed: 2026-12-25
 related:
   - quality-and-testing.md
   - README.md
@@ -15,7 +15,7 @@ related:
 - **Licence allow-list** for `cargo-deny` (user decision 2026-10-02): MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, BSL-1.0, CC0-1.0, Unicode-3.0. Copyleft licences are excluded. A crate whose licence expression offers alternatives passes when one of them is listed (D-DENY). `deny.toml` allows the listed licences that occur in the resolved tree: Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT and, from Sprint 5, Zlib, which `foldhash` 0.1.5 needs (below).
 - **Satisfies**: NFR-DEP-001, NFR-DEP-002, NFR-SIMP-001.
 
-crates.io data as of 2026-10-02, as of 2026-10-07 for `jiff` and `shuttle`, as of 2026-10-11 for `tokio`, `tracing` and `serde_json`, and as of 2026-12-20 for `rayon-core` and `rustix` (downloads: total / last 90 days).
+crates.io data as of 2026-10-02, as of 2026-10-07 for `jiff` and `shuttle`, as of 2026-10-11 for `tokio`, `tracing` and `serde_json`, as of 2026-12-20 for `rayon-core` and `rustix`, and as of 2026-12-25 for `num-bigint` (downloads: total / last 90 days).
 
 | Crate | Version | Licence | Downloads | Last release | Kind | Used by |
 |---|---|---|---|---|---|---|
@@ -24,6 +24,7 @@ crates.io data as of 2026-10-02, as of 2026-10-07 for `jiff` and `shuttle`, as o
 | tracing | 0.1.44 | MIT | 920.3 M / 216.9 M | 2025-12-18 | runtime, feature `std` only (no `attributes` proc-macro crate); brings `tracing-core` 0.1.36, `once_cell`, `pin-project-lite` | [TS-24](interfaces.md#ts-24-procedures-functions-metrics-and-events) |
 | crc32c | 0.6.8 | Apache-2.0/MIT | 85.9 M / 16.5 M | 2024-06-09 | runtime | [TS-12](storage.md#ts-12-checksums-corruption-and-integrity-check) |
 | jiff | 0.2.38 | Unlicense OR MIT | 216.0 M / 79.1 M | 2026-10-06 | runtime | [TS-21](values-and-types.md#ts-21-values-and-types) |
+| num-bigint | 0.4.8 | MIT OR Apache-2.0 | 914.8 M / 306.9 M | 2026-07-05 | runtime, default features. Integers of 128 and 256 bits, the coefficients of decimals and the significands of `FLOAT128` and `FLOAT256`: one type for all three, so that each result is exact before its one rounding (rmp #560, #564). The latest version is 0.5.1. Rejected: `ethnum` | [TS-21](values-and-types.md#ts-21-values-and-types) |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | 533.5 M / 114.7 M | 2025-09-30 | runtime, default features (`std`, `graphmap`, `stable_graph`, `matrix_graph`; `Cargo.toml` `[features]`); not `rayon` | [TS-25](algorithms.md#ts-25-graph-algorithms) |
 | nalgebra | 0.35.0 | Apache-2.0 | 92.7 M / 16.1 M | 2026-05-24 | runtime, `default-features = false, features = ["std"]`: the default feature `macros` brings `nalgebra-macros`, `proc-macro2`, `quote`, `syn` and `unicode-ident` ((MIT OR Apache-2.0) AND Unicode-3.0), and no decision uses its macros (`Cargo.toml` `[features]`) | [TS-25](algorithms.md#ts-25-graph-algorithms) |
 | rand | 0.10.3 | MIT OR Apache-2.0 | 1 815.9 M / 475.0 M | 2026-09-20 | runtime, default features plus `chacha`, which alone exports `ChaCha8Rng` (`src/rngs/mod.rs:115-116`) | [TS-25](algorithms.md#ts-25-graph-algorithms), database UUID ([TS-05](storage.md#ts-05-files-and-pages)), test framework ([TS-30](quality-and-testing.md#ts-30-testing-and-conformance)) |
@@ -61,9 +62,9 @@ crates.io data as of 2026-10-02, as of 2026-10-07 for `jiff` and `shuttle`, as o
 | matrixmultiply | 0.3.11 | MIT/Apache-2.0 | nalgebra |
 | rawpointer | 0.2.1 | MIT/Apache-2.0 | matrixmultiply |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 | nalgebra, simba |
-| num-integer | 0.1.47 | MIT OR Apache-2.0 | num-rational |
+| num-integer | 0.1.47 | MIT OR Apache-2.0 | num-rational, num-bigint |
 | num-rational | 0.4.2 | MIT OR Apache-2.0 | nalgebra |
-| num-traits | 0.2.19 | MIT OR Apache-2.0 | nalgebra and its dependencies |
+| num-traits | 0.2.19 | MIT OR Apache-2.0 | nalgebra and its dependencies, num-bigint |
 | simba | 0.10.2 | Apache-2.0 | nalgebra |
 | wide | 1.7.1 | Zlib OR Apache-2.0 OR MIT | simba |
 | safe_arch | 1.2.0 | Zlib OR Apache-2.0 OR MIT | wide |
