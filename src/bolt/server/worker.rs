@@ -955,6 +955,10 @@ fn described(code: &str) -> &'static str {
     match code {
         "00001" => "note: successful completion - omitted result",
         "02000" => "note: no data",
+        "01004" => "warn: string data, right truncation",
+        "01G03" => "warn: graph does not exist",
+        "01G04" => "warn: graph type does not exist",
+        "01G11" => "warn: null value eliminated in set function",
         _ => "note: successful completion",
     }
 }

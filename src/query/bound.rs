@@ -23,6 +23,7 @@ use super::aggregate::AggKind;
 use super::ast::{EndTransaction, PathMode};
 use super::expr::{Expr, Slot};
 use crate::storage::graph::{IN, OUT, UND};
+use crate::tx::AccessMode;
 
 /// The kind of a variable (TS-20 Binder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +76,11 @@ pub(crate) struct SlotInfo {
 /// A bound program (`gqlProgram`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Program {
-    /// `SESSION SET SCHEMA` and `SESSION SET GRAPH` commands, resolved to
-    /// catalog object identifiers.
+    /// The `SESSION SET` and `SESSION RESET` commands, with their names
+    /// resolved to catalog object identifiers.
     pub(crate) session: Vec<SessionCmd>,
-    /// `START TRANSACTION` (GT01).
-    pub(crate) start: bool,
+    /// `START TRANSACTION` (GT01) and its access mode (GT02).
+    pub(crate) start: Option<AccessMode>,
     /// The procedure body.
     pub(crate) body: Option<Body>,
     /// `COMMIT` or `ROLLBACK` (GT01).
@@ -88,13 +89,16 @@ pub(crate) struct Program {
     pub(crate) close: bool,
 }
 
-/// A session command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A session command. A `SESSION RESET` is the command that sets the
+/// session's home schema, home graph or UTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionCmd {
     /// The session's current schema becomes this schema.
     Schema(u64),
     /// The session's current graph becomes this graph.
     Graph(u64),
+    /// The session's time zone becomes this zone.
+    TimeZone(jiff::tz::TimeZone),
 }
 
 /// A statement.
@@ -121,8 +125,12 @@ pub(crate) struct Query {
     pub(crate) slots: Vec<SlotInfo>,
     /// The parameter names, in order of first use.
     pub(crate) params: Vec<Box<str>>,
+    /// The parameters, by index, whose values the bound form depends on.
+    pub(crate) fixed: Vec<usize>,
     /// The graphs used, as catalog object identifiers.
     pub(crate) graphs: Vec<u64>,
+    /// Whether it has a graph or a binding table expression.
+    pub(crate) references: bool,
     /// The pipeline.
     pub(crate) parts: Vec<Part>,
     /// The result columns: name and slot; empty for `FINISH` and for a
@@ -151,8 +159,34 @@ pub(crate) enum Part {
     /// `ORDER BY`: keys and whether each is descending.
     Sort(Vec<(Expr, bool)>),
     /// `FOR alias IN source` (GQ10, rmp #172): one row per element of the
-    /// list `source`, with the element in `alias`.
-    For { alias: Slot, source: Expr },
+    /// list `source`, with the element in `alias`, and its position in the
+    /// slot `position.0`, counted from `position.1` (GQ11, GQ24).
+    For {
+        alias: Slot,
+        source: Expr,
+        position: Option<(Slot, i64)>,
+    },
+    /// The rows that `parts` gives for each row, run with that row as its
+    /// argument: `CALL { … }` (GP01) and `OPTIONAL` of a call or of several
+    /// `MATCH` statements (GQ21). `optional`: a row for which it gives none
+    /// is kept, with `nulls` set to NULL.
+    Nested {
+        optional: bool,
+        parts: Vec<Part>,
+        nulls: Vec<Slot>,
+    },
+    /// A composite query (GQ02 to GQ07, rmp #552): the rows of `left` and
+    /// `right`, each over the whole incoming table, combined by `op`.
+    Combine {
+        op: Combination,
+        /// Whether equal rows are kept once; [`Combination::Except`] and
+        /// [`Combination::Intersect`] hold it themselves.
+        distinct: bool,
+        left: Vec<Part>,
+        right: Vec<Part>,
+        /// Per result column, its slot and those of the operands' columns.
+        columns: Vec<(Slot, Slot, Slot)>,
+    },
     /// `OFFSET` and `LIMIT` (GQ12, GQ13): each an INT64 literal or a
     /// parameter, checked when the statement runs.
     Page {
@@ -187,6 +221,24 @@ pub(crate) enum Part {
         yields: Vec<(usize, Slot)>,
         graph: usize,
     },
+}
+
+/// How a composite query combines the rows of its operands. Rows are equal
+/// when no column distinguishes them, as for `DISTINCT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Combination {
+    /// The rows of the left operand, then those of the right one.
+    Union,
+    /// The rows of the left operand, or those of the right one when it has
+    /// none.
+    Otherwise,
+    /// The rows of the left operand that the right one lacks: with `true`
+    /// (`ALL`) a row that occurs `m` and `n` times is kept `max(0, m − n)`
+    /// times, else once when `n` is 0.
+    Except(bool),
+    /// The rows both operands have: with `true` (`ALL`) `min(m, n)` times,
+    /// else once.
+    Intersect(bool),
 }
 
 /// A projection. Without aggregates, every item is computed per row.
@@ -613,27 +665,55 @@ pub(crate) enum RemoveItem {
 /// statement of the same list created.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CatalogOp {
-    /// `CREATE SCHEMA`: the directories and the schema's name.
-    CreateSchema(Vec<Box<str>>),
-    /// `DROP SCHEMA`.
-    DropSchema(Vec<Box<str>>),
-    /// `CREATE [OR REPLACE] GRAPH`: the schema path and graph name, and its
-    /// type.
+    /// `CREATE SCHEMA [IF NOT EXISTS]`: the directories and the schema's
+    /// name.
+    CreateSchema {
+        path: Vec<Box<str>>,
+        existing: OnExisting,
+    },
+    /// `DROP SCHEMA [IF EXISTS]`.
+    DropSchema {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+    /// `CREATE [OR REPLACE] GRAPH [IF NOT EXISTS]`: the schema path and
+    /// graph name, and its type.
     CreateGraph {
         path: Vec<Box<str>>,
-        replace: bool,
+        existing: OnExisting,
         graph_type: GraphTypeOf,
+        /// `AS COPY OF`: the path of the graph whose elements it takes
+        /// (GG05).
+        copy: Option<Vec<Box<str>>>,
     },
-    /// `DROP GRAPH`.
-    DropGraph(Vec<Box<str>>),
-    /// `CREATE [OR REPLACE] GRAPH TYPE`.
+    /// `DROP GRAPH [IF EXISTS]`.
+    DropGraph {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+    /// `CREATE [OR REPLACE] GRAPH TYPE [IF NOT EXISTS]`.
     CreateGraphType {
         path: Vec<Box<str>>,
-        replace: bool,
+        existing: OnExisting,
         source: GraphTypeSource,
     },
-    /// `DROP GRAPH TYPE`.
-    DropGraphType(Vec<Box<str>>),
+    /// `DROP GRAPH TYPE [IF EXISTS]`.
+    DropGraphType {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+}
+
+/// What a `CREATE` does when an object of its kind has the name. One of
+/// another kind makes it fail with 42N11 whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnExisting {
+    /// Fails with 42N11.
+    Fail,
+    /// `IF NOT EXISTS`: nothing (GC02, GC03, GC05).
+    Keep,
+    /// `OR REPLACE`: drops it first.
+    Replace,
 }
 
 /// The error of a catalog-modifying statement that fails with 42N11 (the
@@ -670,6 +750,8 @@ pub(crate) enum GraphTypeOf {
     Named(Vec<Box<str>>),
     /// An inline specification (GG02, GG03).
     Inline(super::graph_type::GraphType),
+    /// `LIKE` a graph (GG04): its path. The type of that graph.
+    Like(Vec<Box<str>>),
 }
 
 /// The source of a graph type being created.
@@ -677,6 +759,11 @@ pub(crate) enum GraphTypeOf {
 pub(crate) enum GraphTypeSource {
     /// `AS COPY OF` a named graph type: its path.
     Copy(Vec<Box<str>>),
+    /// `AS COPY OF` an external object reference (GH01): a URI, whose graph
+    /// type the application gives ([`crate::api::GraphTypeResolver`]).
+    External(Box<str>),
     /// An inline specification (GG03).
     Inline(super::graph_type::GraphType),
+    /// `LIKE` a graph (GG04): its path. Fails if that graph is open.
+    Like(Vec<Box<str>>),
 }

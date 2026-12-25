@@ -700,7 +700,9 @@ impl Contents for Row<'_> {
     }
 
     fn edge(&self, id: u64) -> Option<EdgeContent<'_>> {
-        let (kind, start, end, properties) = Row::edge(self, id)?;
+        // Bolt has no undirected relationship (module documentation of
+        // [`crate::bolt`]).
+        let (kind, start, end, _, properties) = Row::edge(self, id)?;
         Some(EdgeContent {
             kind,
             start: *start,

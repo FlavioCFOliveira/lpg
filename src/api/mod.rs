@@ -66,6 +66,7 @@
 )]
 pub(crate) mod contents;
 mod database;
+mod external;
 mod session;
 mod stream;
 #[cfg(test)]
@@ -73,6 +74,7 @@ mod tests;
 mod threads;
 
 pub use database::{DEFAULT_CLOSE_TIMEOUT, Database, IntegrityReport, Options};
+pub use external::GraphTypeResolver;
 pub use session::{
     ConstraintKind, Entity, IndexKind, Limits, Session, Transaction, TransactionInfo,
     TransactionOptions, TypeSpec,

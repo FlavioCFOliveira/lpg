@@ -37,19 +37,21 @@
 //! [TS-21]: ../../../docs/technical-spec/values-and-types.md
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+
+use jiff::tz::TimeZone;
 
 pub(crate) mod graph;
+pub(crate) mod typed;
 
 use self::graph::GraphOp;
+use self::typed::{Conversion, convert, typed};
 use super::ast::NormalForm;
 use super::functions::{self, Func};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
-use crate::types::record::value_size;
-use crate::types::value_type::{Elements, ValueType};
+use crate::types::value_type::ValueType;
 use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
@@ -197,6 +199,9 @@ pub(crate) enum Expr {
     IsNormalized(Box<Expr>, bool, NormalForm),
     /// `IS [NOT] TYPED type` (GA06): never NULL.
     IsTyped(Box<Expr>, bool, Arc<ValueType>),
+    /// The value converted to a declared type: `CAST` (GA05), or an
+    /// assignment.
+    Convert(Box<Expr>, Conversion, Arc<ValueType>),
     /// A comparison.
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     /// An arithmetic operation.
@@ -205,7 +210,7 @@ pub(crate) enum Expr {
     Neg(Box<Expr>),
     /// Unary plus: the operand, which must be a number or a duration.
     Pos(Box<Expr>),
-    /// `||` of character strings or of lists.
+    /// `||` of character strings, of byte strings, of lists or of paths.
     Concat(Box<Expr>, Box<Expr>),
     /// A function of the function table.
     Call(Func, Vec<Expr>),
@@ -219,14 +224,20 @@ pub(crate) enum Expr {
     Switch(Box<Expr>, Vec<(Vec<When>, Expr)>, Box<Expr>),
     /// `COALESCE`.
     Coalesce(Vec<Expr>),
-    /// A record constructor, only as the argument of a temporal function
-    /// (`recordConstructor` inside GV39–GV41).
+    /// A record constructor (GV45); its fields have distinct names.
     Record(Vec<(Arc<str>, Expr)>),
+    /// `LET … IN … END` (GE03): the value of the last expression over the row
+    /// with each slot set to the value of its definition. No definition sees
+    /// another one, and no slot is read outside.
+    Let(Vec<(Slot, Expr)>, Box<Expr>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
     /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
     /// statement, whose one result column is slot `.1` of its rows.
     ValueQuery(usize, Slot),
+    /// `TABLE { … }` (GE02): the binding table of the rows of a subquery, by
+    /// index, with the names and the slots of its columns.
+    TableQuery(usize, crate::query::exec::table::Columns),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
 }
@@ -310,9 +321,41 @@ pub(crate) trait Env {
     /// 22000 if the subquery has more than one row; the subquery's
     /// errors.
     fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error>;
+    /// The binding table of the rows of subquery `sub` for `row`.
+    ///
+    /// # Errors
+    ///
+    /// The subquery's errors; those of the memory and of the spill file.
+    fn table_query(
+        &mut self,
+        sub: usize,
+        columns: &crate::query::exec::table::Columns,
+        row: &[Value],
+    ) -> Result<Value, Error> {
+        let _ = (sub, columns, row);
+        Err(internal("a subquery without a graph"))
+    }
+    /// The closed type of graph `id`; `None` for an open graph.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn graph_type(&mut self, id: u64) -> Result<Option<super::graph_type::GraphType>, Error> {
+        let _ = id;
+        Err(internal("a graph's type read without a catalog"))
+    }
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
+    /// The session's time zone; `None` where no session runs the
+    /// expression, which then must not depend on it.
+    fn zone(&self) -> Option<&TimeZone> {
+        None
+    }
+    /// Raises the warning `status` (class 01) for the statement's summary.
+    fn warn(&mut self, status: GqlStatus) {
+        let _ = status;
+    }
     /// The session's principal (ID061).
     fn principal(&self) -> &str;
     /// The token of `name` of `kind`, if the token table holds it.
@@ -401,9 +444,19 @@ pub(crate) fn admit(v: Value, env: &dyn Env) -> Result<Value, Error> {
 
 /// An environment without graph, parameters or subqueries: evaluation of
 /// constant expressions (folding) and of the expression tests.
+#[derive(Default)]
 pub(crate) struct NoEnv {
     pub(crate) now: jiff::Timestamp,
+    /// The session's zone; `None` when folding: a plan is kept for sessions
+    /// of any zone, so a value that needs it is not a constant.
+    pub(crate) zone: Option<TimeZone>,
+    /// Whether the evaluation raised a warning. Such an expression is not
+    /// folded, or later runs of the plan would not raise it.
+    pub(crate) warned: bool,
 }
+
+/// The most bytes a constant expression charges at once to be folded.
+const MAX_FOLDED: u64 = 16 << 20;
 
 impl Env for NoEnv {
     fn param(&self, _: usize) -> Value {
@@ -423,6 +476,21 @@ impl Env for NoEnv {
     }
     fn now(&self) -> jiff::Timestamp {
         self.now
+    }
+    /// Refuses a constant much larger than the text that states it, such as
+    /// `CAST('a' AS CHAR(4000000000))`: the statement builds it, and is
+    /// charged for it, when a row needs it.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        if bytes > MAX_FOLDED {
+            return Err(internal("a constant too large to fold"));
+        }
+        Ok(())
+    }
+    fn zone(&self) -> Option<&TimeZone> {
+        self.zone.as_ref()
+    }
+    fn warn(&mut self, _: GqlStatus) {
+        self.warned = true;
     }
     fn principal(&self) -> &str {
         ""
@@ -477,6 +545,8 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Record(_) => "RECORD",
         Value::Path(_) => "PATH",
         Value::Point(_) => "POINT",
+        Value::Graph(_) => "GRAPH",
+        Value::Table(_) => "BINDING TABLE",
     }
 }
 
@@ -623,7 +693,10 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
             first_order(x.iter().zip(&y).map(|(p, q)| (&p.1, &q.1)), Ordering::Equal)
         }
         // References have no order in a comparison (rmp #201).
-        (Value::Node(_) | Value::Edge(_) | Value::Path(_), _) => None,
+        (
+            Value::Node(_) | Value::Edge(_) | Value::Path(_) | Value::Graph(_) | Value::Table(_),
+            _,
+        ) => None,
         _ => Some(total_cmp(a, b)),
     }
 }
@@ -776,6 +849,16 @@ pub(crate) fn concat(a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, E
             env.uncharge(bytes);
             Ok(v)
         }
+        (Value::Bytes(x), Value::Bytes(y)) => {
+            if x.len() + y.len() > u32::MAX as usize {
+                return Err(Error::new(
+                    codes::C22001,
+                    "string data, right truncation: a concatenation longer than 4 294 967 295 bytes",
+                ));
+            }
+            env.charge(16 + (x.len() + y.len()) as u64)?;
+            Ok(Value::Bytes(x.iter().chain(y.iter()).copied().collect()))
+        }
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -847,46 +930,6 @@ fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Resu
             type_name(other)
         ))),
     }
-}
-
-/// The elements an environment reads, for the test of a reference type.
-struct InGraph<'a>(&'a mut dyn Env);
-
-impl Elements for InGraph<'_> {
-    fn has_labels(&mut self, el: &Value, labels: &BTreeSet<String>) -> Result<bool, Error> {
-        if labels.is_empty() {
-            return Ok(true);
-        }
-        let kind = match el {
-            Value::Edge(_) => TokenKind::EdgeType,
-            _ => TokenKind::Label,
-        };
-        let tokens = self.0.tokens(el)?;
-        Ok(labels.iter().all(|l| {
-            self.0
-                .token(kind, l)
-                .is_some_and(|token| tokens.contains(&token))
-        }))
-    }
-    fn property_named(&mut self, el: &Value, name: &str) -> Result<Value, Error> {
-        match self.0.token(TokenKind::PropertyKey, name) {
-            Some(k) => self.0.property(el, k),
-            None => Ok(Value::Null),
-        }
-    }
-    fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64, bool)>, Error> {
-        let directed = self.0.is_directed(edge)?;
-        Ok(self.0.endpoints(edge)?.map(|(a, b)| (a, b, directed)))
-    }
-}
-
-/// `v IS [NOT] TYPED t`. A test of a value that is not a scalar walks it,
-/// which the statement's status check counts.
-fn typed(v: &Value, not: bool, t: &ValueType, env: &mut dyn Env) -> Result<Value, Error> {
-    if let Value::List(_) | Value::Record(_) | Value::String(_) = v {
-        env.walk(value_size(v))?;
-    }
-    Ok(Value::Bool(t.contains(v, &mut InGraph(env))? != not))
 }
 
 /// Whether the element `el` satisfies `test`; NULL for NULL.
@@ -1028,6 +1071,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             normalized(&v, *not, *form, env)?
         }
         Expr::IsTyped(x, not, t) => typed(&eval(x, row, env)?, *not, t, env)?,
+        Expr::Convert(x, how, t) => convert(eval(x, row, env)?, *how, t, env)?,
         Expr::Cmp(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
             compare_in(*op, &l, &r, env)?
@@ -1098,11 +1142,40 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             }
             admit(Value::Record(Arc::from(out)), env)?
         }
+        Expr::Let(defs, x) => let_in(defs, x, row, env)?,
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
+        Expr::TableQuery(i, columns) => env.table_query(*i, columns, row)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
+
+/// The value of `x` over `row` with the slots of `defs` set
+/// ([`Expr::Let`]).
+#[inline(never)]
+fn let_in(
+    defs: &[(Slot, Expr)],
+    x: &Expr,
+    row: &[Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let bytes = size_of_val(row) as u64;
+    if bytes >= LARGE_ROW {
+        env.charge(bytes)?;
+    }
+    let mut over = row.to_vec();
+    for (s, d) in defs {
+        let v = eval(d, row, env)?;
+        match over.get_mut(*s) {
+            Some(at) => *at = v,
+            None => return Err(internal("a LET variable past the row")),
+        }
+    }
+    eval(x, &over, env)
+}
+
+/// The size of a row whose copy is charged.
+const LARGE_ROW: u64 = 64 << 10;
 
 impl Value {
     /// Whether the value is NULL.
@@ -1121,6 +1194,7 @@ impl Expr {
             | Expr::Slot(_)
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
+            | Expr::TableQuery(..)
             | Expr::SessionUser => {}
             Expr::Prop(x, _)
             | Expr::Labels(x, _)
@@ -1129,6 +1203,7 @@ impl Expr {
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, _, _)
             | Expr::IsTyped(x, _, _)
+            | Expr::Convert(x, _, _)
             | Expr::Neg(x)
             | Expr::Pos(x) => x.walk(f),
             Expr::And(a, b)
@@ -1164,15 +1239,32 @@ impl Expr {
                 e.walk(f);
             }
             Expr::Record(fs) => fs.iter().for_each(|(_, x)| x.walk(f)),
+            Expr::Let(defs, x) => {
+                defs.iter().for_each(|(_, d)| d.walk(f));
+                x.walk(f);
+            }
         }
     }
 
-    /// The slots the expression reads.
+    /// The slots that a `LET` in the expression sets.
+    pub(crate) fn lets(&self) -> Vec<Slot> {
+        let mut out = Vec::new();
+        self.walk(&mut |e| {
+            if let Expr::Let(defs, _) = e {
+                out.extend(defs.iter().map(|(s, _)| *s));
+            }
+        });
+        out
+    }
+
+    /// The slots the expression reads, those it sets itself aside.
     pub(crate) fn slots(&self) -> Vec<Slot> {
+        let own = self.lets();
         let mut out = Vec::new();
         self.walk(&mut |e| {
             if let Expr::Slot(s) = e
                 && !out.contains(s)
+                && !own.contains(s)
             {
                 out.push(*s);
             }
@@ -1183,7 +1275,12 @@ impl Expr {
     /// Whether the expression reads an `EXISTS` or value query subquery.
     pub(crate) fn has_subquery(&self) -> bool {
         let mut found = false;
-        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_) | Expr::ValueQuery(..)));
+        self.walk(&mut |e| {
+            found |= matches!(
+                e,
+                Expr::Exists(_) | Expr::ValueQuery(..) | Expr::TableQuery(..)
+            )
+        });
         found
     }
 
@@ -1196,6 +1293,7 @@ impl Expr {
             | Expr::Slot(_)
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
+            | Expr::TableQuery(..)
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Graph(..)
@@ -1220,14 +1318,15 @@ impl Expr {
 
     /// Folds constant sub-expressions into literals (rmp #44 "constant
     /// folding"). A sub-expression whose evaluation fails is kept, so the
-    /// error is raised when, and only if, a row evaluates it.
+    /// error is raised when, and only if, a row evaluates it. So is one
+    /// that needs the session's time zone ([`NoEnv::zone`]).
     #[must_use]
     pub(crate) fn fold(self) -> Expr {
         if !matches!(self, Expr::Lit(_)) && self.is_constant() {
-            let mut env = NoEnv {
-                now: jiff::Timestamp::UNIX_EPOCH,
-            };
-            if let Ok(v) = eval(&self, &[], &mut env) {
+            let mut env = NoEnv::default();
+            if let Ok(v) = eval(&self, &[], &mut env)
+                && !env.warned
+            {
                 return Expr::Lit(v);
             }
             return self;
@@ -1245,6 +1344,7 @@ impl Expr {
             Expr::IsNull(x, n) => Expr::IsNull(b(x), n),
             Expr::IsNormalized(x, n, f) => Expr::IsNormalized(b(x), n, f),
             Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x), n, t),
+            Expr::Convert(x, how, t) => Expr::Convert(b(x), how, t),
             Expr::Cmp(o, x, y) => Expr::Cmp(o, b(x), b(y)),
             Expr::Arith(o, x, y) => Expr::Arith(o, b(x), b(y)),
             Expr::Neg(x) => Expr::Neg(b(x)),
@@ -1267,6 +1367,9 @@ impl Expr {
                     .collect(),
                 b(e),
             ),
+            Expr::Let(defs, x) => {
+                Expr::Let(defs.into_iter().map(|(s, d)| (s, d.fold())).collect(), b(x))
+            }
             Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, x.fold())).collect()),
             e => e,
         }

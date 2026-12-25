@@ -95,6 +95,17 @@ pub enum Isolation {
     Snapshot,
 }
 
+/// The access mode of a transaction (GT02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessMode {
+    /// Reads and writes: the default (ID006).
+    #[default]
+    ReadWrite,
+    /// Reads only: a statement that modifies data or the catalog fails with
+    /// 25G03 and aborts the transaction.
+    ReadOnly,
+}
+
 /// Bytes a derived batch entry or a tree drop is charged with beyond its
 /// key and value (TS-16 Batch).
 const WRITE_OVERHEAD: u64 = 64;

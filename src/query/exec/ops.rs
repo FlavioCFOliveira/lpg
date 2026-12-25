@@ -40,7 +40,7 @@ use super::write;
 use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::aggregate::{Accumulator, AggKind};
+use crate::query::aggregate::{Accumulator, AggKind, varying_percentile};
 use crate::query::bound::Dirs;
 use crate::query::expr::{Env, Expr, Slot, admit, condition, eval};
 use crate::query::plan::{Node, Op, Seek};
@@ -387,6 +387,14 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
                 done: false,
             })
         }
+        Op::Eager => super::combine::eager(child()),
+        Op::Table(t) => super::combine::table(*t),
+        Op::Combine { op, columns, table } => {
+            let left = child();
+            let right = child();
+            let input = table.map(|t| (t, child()));
+            super::combine::combine(*op, columns.clone(), left, right, input)
+        }
         Op::Project(items) => Box::new(Project {
             child: child(),
             items: items.clone(),
@@ -444,15 +452,21 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             ws: Workspace::default(),
             out: TopOut::Start,
         }),
-        Op::Unwind { slot, source } => Box::new(Unwind {
+        Op::Unwind {
+            slot,
+            source,
+            position,
+        } => Box::new(Unwind {
             child: child(),
             slot: *slot,
             source: source.clone(),
+            position: *position,
             input: None,
             row: 0,
             list: None,
             kept: None,
             pos: 0,
+            table: None,
             done: false,
             after: Deferred::default(),
         }),
@@ -1434,7 +1448,7 @@ impl Operator for Project {
 
 /// Whether the tests force the sorted mode at input row `seq`.
 #[cfg(test)]
-fn forced(seq: u64) -> bool {
+pub(super) fn forced(seq: u64) -> bool {
     let f = spy::SPILL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n));
     if f {
         spy::FORCED.with(|c| c.set(c.get() + 1));
@@ -1443,12 +1457,12 @@ fn forced(seq: u64) -> bool {
 }
 
 #[cfg(not(test))]
-fn forced(_: u64) -> bool {
+pub(super) fn forced(_: u64) -> bool {
     false
 }
 
 /// Counts an entry into a sorted mode (tests).
-fn entered_sorted_mode() {
+pub(super) fn entered_sorted_mode() {
     #[cfg(test)]
     spy::SORTED_MODES.with(|c| c.set(c.get() + 1));
 }
@@ -1462,7 +1476,7 @@ pub(super) fn fresh(b: &mut Vec<u8>) {
 
 /// Ends a row: frees the large ones of its encoding buffers `bufs`, then ends
 /// the charge of what was built since `mark`.
-fn end_row<const N: usize>(cx: &mut Cx<'_>, mark: u64, bufs: [&mut Vec<u8>; N]) {
+pub(super) fn end_row<const N: usize>(cx: &mut Cx<'_>, mark: u64, bufs: [&mut Vec<u8>; N]) {
     for b in bufs {
         fresh(b);
     }
@@ -1494,7 +1508,7 @@ fn sort_key(
 
 /// The key encoding of `values` ([`key::encode_all`]), with room for `more`
 /// bytes after it, charged first when it is large.
-fn group_key(values: &[Value], more: u64, cx: &mut Cx<'_>) -> Result<Vec<u8>, Error> {
+pub(super) fn group_key(values: &[Value], more: u64, cx: &mut Cx<'_>) -> Result<Vec<u8>, Error> {
     let bytes = key::size(values) + more;
     cx.exact(bytes)?;
     let mut out = Vec::with_capacity(bytes as usize);
@@ -1521,12 +1535,12 @@ pub(super) fn corrupt() -> Error {
 
 /// A new sorter of a statement's operator, with its workspace of half the
 /// operator quota (TS-20 Memory: two sorters alive at once).
-fn half_sorter(cx: &Cx<'_>) -> (Sorter, Workspace) {
+pub(super) fn half_sorter(cx: &Cx<'_>) -> (Sorter, Workspace) {
     (cx.tx.engine().op_sorter(), Workspace::part(2))
 }
 
 /// Ends the input of `s` and returns its records in key order.
-fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted, Error> {
+pub(super) fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted, Error> {
     #[cfg(test)]
     spy::RUNS.with(|c| c.set(c.get() + s.runs() as u64));
     s.finish_in(&mut ws.budget(cx))
@@ -1535,7 +1549,7 @@ fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted,
 /// Decodes the rows of one batch of `sorted`, whose values are rows of the
 /// row codec, into a batch; `None` when it has no record left, or none
 /// before `end`, for records keyed by a row number.
-fn emit_sorted(
+pub(super) fn emit_sorted(
     sorted: &mut Sorted,
     end: Option<u64>,
     cx: &mut Cx<'_>,
@@ -1563,7 +1577,7 @@ fn emit_sorted(
 /// with the next one. It may hold a large value, so `copies` times its bytes
 /// are charged first, in place of all that was built since `mark`: the copy
 /// it replaces, freed before.
-fn keep_key(
+pub(super) fn keep_key(
     last: &mut Option<Vec<u8>>,
     key: &[u8],
     copies: u64,
@@ -1578,7 +1592,7 @@ fn keep_key(
 }
 
 /// Splits `n` bytes off the front of `b`.
-fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
+pub(super) fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
     if b.len() < n {
         return Err(corrupt());
     }
@@ -1616,6 +1630,44 @@ fn key_len(gk: &[u8]) -> Result<[u8; 4], Error> {
     Ok(u32::try_from(gk.len())
         .map_err(|_| too_large(TooLarge::Size))?
         .to_le_bytes())
+}
+
+/// The aggregate of a key of sorter A, whose group key takes `klen` bytes.
+fn rank_of(prefix: &[u8], klen: usize) -> Result<usize, Error> {
+    let (_, rest) = split_off(prefix, klen)?;
+    let (i, _) = split_off(rest, 4)?;
+    Ok(u32::from_be_bytes(i.try_into().map_err(|_| corrupt())?) as usize)
+}
+
+/// Makes `k` the key in sorter B of the input `seq` of the aggregate of the
+/// key `prefix` of sorter A.
+fn rank_key(prefix: &[u8], klen: usize, seq: u64, k: &mut Vec<u8>) -> Result<(), Error> {
+    let i = rank_of(prefix, klen)?;
+    fresh(k);
+    k.reserve_exact(klen + 12);
+    k.extend_from_slice(&prefix[..klen]);
+    put_be32(k, i + 1)?;
+    k.extend_from_slice(&seq.to_be_bytes());
+    Ok(())
+}
+
+/// Writes to sorter B, before the values of a percentile, the percentile and
+/// the number of values: `len` is the length of its part of `prev`, the last
+/// key read of it.
+fn put_count(
+    prev: &[u8],
+    (len, p, n): (usize, [u8; 8], u64),
+    k: &mut Vec<u8>,
+    b: &mut Sorter,
+    wb: &mut Workspace,
+    cx: &mut Cx<'_>,
+) -> Result<(), Error> {
+    rank_key(prev, len.checked_sub(4).ok_or_else(corrupt)?, 0, k)?;
+    let mut v = [0; 16];
+    v[..8].copy_from_slice(&p);
+    v[8..].copy_from_slice(&n.to_le_bytes());
+    b.push_in(k, &v, &mut wb.budget(cx))?;
+    Ok(())
 }
 
 /// Charges a decoded element of `COLLECT_LIST`, of `bytes`, to the workspace
@@ -1674,6 +1726,11 @@ const ROW: u8 = 1;
 /// * at the end of the input, the first record of each `(K, i, vk)` of A
 ///   that is not a marker goes to B keyed `K ‖ BE32(1 + i) ‖ BE64(n)`: the
 ///   first occurrence of each value not seen before the switch;
+/// * the values of a percentile, those before the switch included, go to A
+///   in the same way, `DISTINCT` or not, and from there to B keyed
+///   `K ‖ BE32(1 + i) ‖ BE64(rank)`, ranks from 1; rank 0 holds the
+///   percentile and their number, so that B gives a group's values in order
+///   after how many they are, and none need be kept (rmp #563);
 /// * B is then read group by group (state, rows in input order, then each
 ///   `DISTINCT` aggregate's new values in input order), and each output
 ///   row goes to sorter C keyed by the group's first row number, so groups
@@ -1735,9 +1792,10 @@ impl Aggregate {
             // A collected list is copied out of the group, then into the
             // shared slice the value keeps.
             let copied = a.collected_bytes();
-            cx.build(2 * copied)?;
+            let scratch = 2 * copied + a.ranking_bytes();
+            cx.build(scratch)?;
             let v = a.finish()?;
-            cx.uncharge(2 * copied);
+            cx.uncharge(scratch);
             // Any other value is shared with the group.
             if copied > 0 || !built {
                 cx.build(shallow_bytes(&v))?;
@@ -1957,6 +2015,24 @@ impl Aggregate {
             s.b.push_in(&k, &v, &mut s.wb.budget(cx))?;
             let klen = key_len(&gk)?;
             for (i, acc) in g.accs.iter().enumerate() {
+                if let Some((p, values)) = acc.unranked() {
+                    // Not markers: the sorted mode ranks them with the later
+                    // ones. Their places are before those of later rows.
+                    for (n, x) in (1u64..).zip(values) {
+                        cx.st.tick()?;
+                        k.clear();
+                        k.extend_from_slice(&gk);
+                        put_be32(&mut k, i)?;
+                        key::encode(x, &mut k);
+                        k.extend_from_slice(&n.to_be_bytes());
+                        v.clear();
+                        v.extend_from_slice(&klen);
+                        v.extend_from_slice(&p.to_bits().to_le_bytes());
+                        encode_value(x, &mut v).map_err(too_large)?;
+                        s.a.push_in(&k, &v, &mut s.wa.budget(cx))?;
+                    }
+                    continue;
+                }
                 for vk in acc.distinct_keys() {
                     k.clear();
                     k.extend_from_slice(&gk);
@@ -2001,20 +2077,31 @@ impl Aggregate {
         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
             let mark = cx.mark();
             let v = eval(e, row, cx)?;
-            if kind.dedupes(*d) {
+            if kind.apart(*d) {
                 if v.is_null() {
                     continue;
                 }
-                cx.room(buf, key_bytes + key::size(std::slice::from_ref(&v)) + 12)?;
-                let size = klen.len() as u64 + value_size(&v);
+                let (p, v) = if kind.ranks() {
+                    match kind.ranked(&v)? {
+                        (p, Some(x)) => (Some(p), x),
+                        (_, None) => continue,
+                    }
+                } else {
+                    (None, &v)
+                };
+                cx.room(buf, key_bytes + key::size(std::slice::from_ref(v)) + 12)?;
+                let size = klen.len() as u64 + 8 + value_size(v);
                 cx.build(size)?;
                 buf.extend_from_slice(gk);
                 put_be32(buf, i)?;
-                key::encode(&v, buf);
+                key::encode(v, buf);
                 buf.extend_from_slice(&seq.to_be_bytes());
                 let mut val = Vec::with_capacity(size as usize);
                 val.extend_from_slice(&klen);
-                encode_value(&v, &mut val).map_err(too_large)?;
+                if let Some(p) = p {
+                    val.extend_from_slice(&p.to_bits().to_le_bytes());
+                }
+                encode_value(v, &mut val).map_err(too_large)?;
                 s.a.push_in(buf, &val, &mut s.wa.budget(cx))?;
                 fresh(buf);
                 cx.forget(mark);
@@ -2059,7 +2146,7 @@ impl Aggregate {
         let mut kept = 0i64;
         let mut it = inputs.iter();
         for ((_, kind, d, _), acc) in self.aggs.iter().zip(accs.iter_mut()).skip(from) {
-            if !kind.dedupes(*d) {
+            if !kind.apart(*d) {
                 let v = it.next().ok_or_else(corrupt)?;
                 let g = acc.list_growth(v);
                 if g > 0 {
@@ -2093,29 +2180,53 @@ impl Aggregate {
         let mut sa = finish_sort(a, &mut wa, cx)?;
         let mut prev: Option<Vec<u8>> = None;
         let mut k = Vec::new();
+        // The percentile whose values are being read: the length of its part
+        // of `prev`, its `p` and the values so far.
+        let mut ranks: Option<(usize, [u8; 8], u64)> = None;
         let mark = cx.mark();
         while let Some((key, val)) = sa.next_record()? {
             cx.st.tick()?;
             let (prefix, seq) = split_off(key, key.len().checked_sub(8).ok_or_else(corrupt)?)?;
-            if prev.as_deref() == Some(prefix) {
+            let same = prev.as_deref() == Some(prefix);
+            let (klen, rest) = read_len(val)?;
+            let i = rank_of(prefix, klen)?;
+            let (_, kind, distinct, _) = self.aggs.get(i).ok_or_else(corrupt)?;
+            let ranked = kind.ranks();
+            if same && (*distinct || !ranked) {
                 continue;
             }
-            // Twice: `k` holds the group's part of it again.
-            keep_key(&mut prev, prefix, 2, mark, cx)?;
+            if let (Some(r), Some(old)) = (&ranks, &prev)
+                && old.get(..r.0) != prefix.get(..r.0)
+            {
+                put_count(old, *r, &mut k, &mut b, &mut wb, cx)?;
+                ranks = None;
+            }
+            if !same {
+                // Twice: `k` holds the group's part of it again.
+                keep_key(&mut prev, prefix, 2, mark, cx)?;
+            }
+            if ranked {
+                let (p, v) = split_off(rest, 8)?;
+                let p: [u8; 8] = p.try_into().map_err(|_| corrupt())?;
+                let r = ranks.get_or_insert((klen + 4, p, 0));
+                if r.1 != p {
+                    return Err(varying_percentile());
+                }
+                r.2 += 1;
+                rank_key(prefix, klen, r.2, &mut k)?;
+                b.push_in(&k, v, &mut wb.budget(cx))?;
+                continue;
+            }
             if seq == [0u8; 8] {
                 // A marker: the value was applied before the switch.
                 continue;
             }
-            let (klen, v) = read_len(val)?;
-            let (gk, rest) = split_off(prefix, klen)?;
-            let (i, _) = split_off(rest, 4)?;
-            let i = u32::from_be_bytes(i.try_into().map_err(|_| corrupt())?) as usize;
-            fresh(&mut k);
-            k.reserve_exact(gk.len() + 12);
-            k.extend_from_slice(gk);
-            put_be32(&mut k, i + 1)?;
-            k.extend_from_slice(seq);
-            b.push_in(&k, v, &mut wb.budget(cx))?;
+            let seq = u64::from_be_bytes(seq.try_into().map_err(|_| corrupt())?);
+            rank_key(prefix, klen, seq, &mut k)?;
+            b.push_in(&k, rest, &mut wb.budget(cx))?;
+        }
+        if let (Some(r), Some(old)) = (ranks, &prev) {
+            put_count(old, r, &mut k, &mut b, &mut wb, cx)?;
         }
         drop((prev, k));
         cx.forget(mark);
@@ -2205,6 +2316,23 @@ impl Aggregate {
                 self.apply_row(&mut g.accs, inputs, &mut wg, cx)?;
             } else {
                 let acc = g.accs.get_mut(class - 1).ok_or_else(corrupt)?;
+                if self.aggs.get(class - 1).is_some_and(|a| a.1.ranks()) {
+                    // The count and the percentile, then the values by rank.
+                    match seq.checked_sub(1) {
+                        None => {
+                            let (p, n) = split_off(val, 8)?;
+                            let p = u64::from_le_bytes(p.try_into().map_err(|_| corrupt())?);
+                            let n = u64::from_le_bytes(n.try_into().map_err(|_| corrupt())?);
+                            acc.rank(f64::from_bits(p), n);
+                        }
+                        Some(i) if acc.wants(i) => {
+                            let (v, _) = decode_value(val).ok_or_else(corrupt)?;
+                            acc.feed(i, &v);
+                        }
+                        Some(_) => {}
+                    }
+                    continue;
+                }
                 let before = cx.mark();
                 let built = value_built(val).map(|(s, _)| s);
                 let (v, n) = cx.decode(built, || decode_value(val))?;
@@ -2702,9 +2830,9 @@ impl Operator for Limit {
 /// row per element of the list `source` evaluates to, the element in
 /// `slot`, in list order. A NULL source gives no row, as Cypher's `UNWIND
 /// null` (openCypher 9 "UNWIND"; Neo4j, Memgraph `Unwind`), and an empty
-/// list none; any other value fails with 22G03: the ISO BNF insert makes
-/// `<for item source>` a list value expression (a binding table source is
-/// GQ23), where Neo4j would return a scalar as one row. The operator keeps
+/// list none; a binding table gives a record per row (GQ23); any other value
+/// fails with 22G03: the ISO BNF insert makes `<for item source>` a list or a
+/// binding table expression, where Neo4j would return a scalar as one row. The operator keeps
 /// the input batch, the row it is at and that row's list, and returns at
 /// most one batch per call (PostgreSQL's `unnest` is a set-returning
 /// function evaluated per row in the same way, `ProjectSet`).
@@ -2712,6 +2840,8 @@ struct Unwind {
     child: Box<dyn Operator>,
     slot: Slot,
     source: Expr,
+    /// The slot of the element's position, and the first position.
+    position: Option<(Slot, i64)>,
     input: Option<Batch>,
     row: usize,
     /// The current row's list, and the next element to return.
@@ -2719,6 +2849,9 @@ struct Unwind {
     /// The charge of the list, when the source builds it.
     kept: Option<Arc<Charge>>,
     pos: usize,
+    /// The current row's binding table (GQ23), instead of a list; its rows
+    /// are the elements, each a record.
+    table: Option<super::table::Reader>,
     done: bool,
     after: Deferred,
 }
@@ -2726,7 +2859,6 @@ struct Unwind {
 impl Unwind {
     /// Fills `out`.
     fn fill(&mut self, cx: &mut Cx<'_>, out: &mut Batch) -> Result<(), Error> {
-        let mark = cx.mark();
         if let Some(b) = &self.input {
             out.inherit(b);
         }
@@ -2740,6 +2872,9 @@ impl Unwind {
                 if self.pos < l.len() {
                     let mut r = b.row(self.row).to_vec();
                     r[self.slot] = l[self.pos].clone();
+                    if let Some((s, first)) = self.position {
+                        r[s] = Value::Int(first + self.pos as i64);
+                    }
                     self.pos += 1;
                     out.push_owned(r);
                     cx.st.tick()?;
@@ -2751,6 +2886,22 @@ impl Unwind {
             }
             if self.done || (lists >= cx.batch_values() && !out.is_empty()) {
                 break;
+            }
+            if let (Some(b), Some(t)) = (&self.input, &mut self.table) {
+                if let Some((record, bytes)) = t.record(cx)? {
+                    let mut r = b.row(self.row).to_vec();
+                    r[self.slot] = record;
+                    if let Some((s, first)) = self.position {
+                        r[s] = Value::Int(first + self.pos as i64);
+                    }
+                    self.pos += 1;
+                    lists += bytes;
+                    out.push_owned(r);
+                    cx.st.tick()?;
+                    continue;
+                }
+                self.table = None;
+                self.row += 1;
             }
             let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
             if !have_row {
@@ -2775,6 +2926,8 @@ impl Unwind {
                 }
             }
             let Some(b) = &self.input else { break };
+            // Only what the source builds, not the records of a table.
+            let mark = cx.mark();
             let source = match eval(&self.source, b.row(self.row), cx) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2793,11 +2946,18 @@ impl Unwind {
                     self.kept = built;
                     lists += self.kept.as_ref().map_or(0, |c| out.charges.share(c));
                 }
+                Value::Table(t) => {
+                    // The value query that made it is done: what it built is
+                    // the table, which is charged for itself.
+                    drop(built);
+                    self.table = Some(super::table::Reader::new(t, cx)?);
+                    self.pos = 0;
+                }
                 Value::Null => self.row += 1,
                 _ => {
                     return Err(Error::new(
                         codes::C22G03,
-                        "invalid value type: the source of FOR must be a list",
+                        "invalid value type: the source of FOR must be a list or a binding table",
                     ));
                 }
             }
@@ -2822,6 +2982,7 @@ impl Operator for Unwind {
         self.list = None;
         self.kept = None;
         self.pos = 0;
+        self.table = None;
         self.done = false;
         self.after = Deferred::default();
     }

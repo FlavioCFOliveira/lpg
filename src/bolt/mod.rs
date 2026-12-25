@@ -32,6 +32,10 @@
 //! - **Bookmarks** of another database, or of a commit that does not exist, are
 //!   refused at once. A database restored from a backup is another database
 //!   than its source.
+//! - **An undirected edge** is a `Relationship`, which always has a start and
+//!   an end node: they are its two ends in the order in which lpg stores them,
+//!   and mean no direction. The message does not say that the edge is
+//!   undirected.
 //! - **Vectors and UUIDs** are refused as parameters. Dates end with the year
 //!   9999.
 //! - **Not sent:** notifications.

@@ -51,6 +51,8 @@ pub(crate) mod asserting;
 #[cfg(test)]
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
+mod combine;
+mod copy;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;
@@ -78,6 +80,7 @@ mod spill_tests;
 mod spill_write_tests;
 #[cfg(test)]
 mod statement_tests;
+pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -104,13 +107,13 @@ use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::query::ast::EndTransaction;
 use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
-use crate::tx::Transaction;
+use crate::tx::{AccessMode, Transaction};
 use crate::types::Value;
 use crate::types::limits::{self, Refused};
 use charge::{Charges, Ledger};
@@ -286,6 +289,13 @@ pub(crate) struct State {
     /// Emptied argument rows of `EXISTS` and value queries, for the next
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
+    /// The tables that operands of composite queries read, by index.
+    pub(crate) tables: Vec<Option<combine::Table>>,
+    /// The binding tables that the statement's spilled rows hold.
+    pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
+    /// Whether a value of the statement can be a graph or a binding table,
+    /// which no result column may be.
+    pub(crate) references: bool,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Tree>>,
     /// The plan levels on the stack: those of the statement's plan and, in a
@@ -312,6 +322,11 @@ pub(crate) struct State {
     pub(crate) type_checks: u64,
     /// The write counters.
     pub(crate) counters: Counters,
+    /// The graph types of the statement's external object references, by URI
+    /// ([`Cursor::resolve`]).
+    pub(crate) external: BTreeMap<Box<str>, GraphType>,
+    /// The first warning the statement raised ([`State::warn`]).
+    pub(crate) warning: Option<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
     /// (the request's `peak_memory_bytes` event field, rmp #51).
     pub(crate) peak_memory: u64,
@@ -325,6 +340,14 @@ pub(crate) struct State {
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
+}
+
+impl State {
+    /// Raises the warning `status` (class 01): the statement goes on, and
+    /// its summary has the first warning it raised as its status.
+    pub(crate) fn warn(&mut self, status: GqlStatus) {
+        self.warning.get_or_insert(status);
+    }
 }
 
 /// The decoded record of an element, or its absence from every graph of
@@ -1159,8 +1182,29 @@ impl Env for Cx<'_> {
         Ok(value)
     }
 
+    fn table_query(
+        &mut self,
+        sub: usize,
+        columns: &table::Columns,
+        row: &[Value],
+    ) -> Result<Value, Error> {
+        self.table_of(sub, columns, row)
+    }
+
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        graph_type_of(self.tx, id)
+    }
+
     fn now(&self) -> jiff::Timestamp {
         self.st.now
+    }
+
+    fn zone(&self) -> Option<&jiff::tz::TimeZone> {
+        Some(&self.st.session.zone)
+    }
+
+    fn warn(&mut self, status: GqlStatus) {
+        self.st.warn(status);
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), Error> {
@@ -1288,7 +1332,7 @@ pub(crate) type Params = BTreeMap<String, Value>;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Control {
     pub(crate) session: Vec<SessionCmd>,
-    pub(crate) start: bool,
+    pub(crate) start: Option<AccessMode>,
     pub(crate) end: Option<EndTransaction>,
     pub(crate) close: bool,
 }
@@ -1367,6 +1411,39 @@ impl Cursor {
         )
     }
 
+    /// Asks the application for the graph types that the statement's external
+    /// object references mean (GH01), once each. Call it after every request
+    /// of [`Cursor::requests`] was allowed and before the first batch, when
+    /// the statement holds no lock.
+    ///
+    /// # Errors
+    ///
+    /// 42002 if the application gives none; the error of its resolver; the
+    /// code of what is wrong in the text it gives; 25N14 for a stop.
+    pub(crate) fn resolve(&mut self, tx: &mut Transaction) -> Result<(), Error> {
+        for uri in self.plan.external_types() {
+            if self.st.external.contains_key(uri) {
+                continue;
+            }
+            let session = &self.st.session;
+            let text = match &session.procs.host {
+                Some(h) => h.graph_type(&session.principal, uri, tx.engine().status())?,
+                None => None,
+            };
+            let text = text.ok_or_else(no_external)?;
+            let t = super::binder::bind_external(&text, tx, session).map_err(|e| {
+                Error::new(
+                    e.status(),
+                    "the text that an external object reference means is not a valid graph type \
+                     specification",
+                )
+                .caused_by(e)
+            })?;
+            self.st.external.insert(uri.into(), t);
+        }
+        Ok(())
+    }
+
     /// Whether the statement is catalog-modifying.
     pub(crate) fn is_catalog(&self) -> bool {
         self.catalog
@@ -1387,6 +1464,11 @@ impl Cursor {
     /// The graphs the statement names.
     pub(crate) fn graphs(&self) -> &[Graph] {
         &self.st.graphs
+    }
+
+    /// The statement's first warning, if it raised one.
+    pub(crate) fn warning(&self) -> Option<GqlStatus> {
+        self.st.warning
     }
 
     /// The statement's write counters.
@@ -1427,7 +1509,23 @@ impl Cursor {
             tx,
             st: &mut self.st,
         };
+        let references = cx.st.references;
         match cx.pull(&mut *self.root.0) {
+            Ok(Some(b))
+                if references
+                    && b.rows().any(|r| {
+                        self.columns
+                            .iter()
+                            .any(|(_, s)| table::holds_reference(&r[*s]))
+                    }) =>
+            {
+                self.done = true;
+                let e = super::expr::invalid_type(
+                    "a result column holds a graph or a binding table, which only a statement can \
+                     use",
+                );
+                Err(fail(cx.tx, e))
+            }
             Ok(Some(b)) => {
                 let mut out = Batch::new(self.columns.len());
                 out.inherit(&b);
@@ -1571,19 +1669,22 @@ fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error
     for name in names {
         match params.get(&**name) {
             Some(v) => values.push(v.clone()),
-            None => {
-                return Err(Error::new(
-                    codes::C42002,
-                    format!("invalid reference: the parameter ${name} is not given"),
-                )
-                .caused_by(Error::new(
-                    codes::C42N81,
-                    format!("expected the parameter ${name}"),
-                )));
-            }
+            None => return Err(not_given(name)),
         }
     }
     Ok(values)
+}
+
+/// The error of parameter `name`, which the request does not give.
+pub(crate) fn not_given(name: &str) -> Error {
+    Error::new(
+        codes::C42002,
+        format!("invalid reference: the parameter ${name} is not given"),
+    )
+    .caused_by(Error::new(
+        codes::C42N81,
+        format!("expected the parameter ${name}"),
+    ))
 }
 
 /// [`prepare`] through the database's plan cache (TS-20 Plan cache; rmp
@@ -1661,7 +1762,7 @@ fn prepare_cached(
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>, bool)> {
+) -> Option<(Option<AccessMode>, Option<EndTransaction>, bool)> {
     engine.core().plans.any(text).map(|e| {
         let c = &e.compiled.control;
         (c.start, c.end, c.close || !c.session.is_empty())
@@ -1699,7 +1800,7 @@ fn compile(
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
     let ast = super::parser::parse_program(text)?;
-    let program = bind(text, &ast, tx, session)?;
+    let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),
         start: program.start,
@@ -1838,11 +1939,14 @@ fn start_prepared(
         ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
         width: p.plan.width,
         levels: p.plan.levels,
+        references: p.plan.references || p.params.iter().any(table::holds_reference),
         params: p.params,
         graphs,
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
+        tables: Vec::new(),
+        pins: crate::sync::Arc::default(),
         once: p.plan.once.clone(),
         sub_values: vec![None; p.plan.subs.len()],
         subs,
@@ -1853,6 +1957,8 @@ fn start_prepared(
         scan_rows: 0,
         type_checks: 0,
         counters: Counters::default(),
+        external: BTreeMap::new(),
+        warning: None,
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
@@ -1930,6 +2036,16 @@ pub(crate) fn profile(
     params: &Params,
 ) -> Result<Cursor, Error> {
     entry(text, tx, session, params, true)
+}
+
+/// The error of an external object reference that no graph type is known for
+/// (GH01). The URI is a value of the statement, so the message has not it.
+pub(super) fn no_external() -> Error {
+    Error::new(
+        codes::C42002,
+        "syntax error or access rule violation, invalid reference: an external object reference \
+         that the application gives no graph type for",
+    )
 }
 
 /// Asks every request of `p` ([`crate::auth::requests`]) through the host
@@ -2012,7 +2128,7 @@ pub(crate) fn run_nested(
             ),
         ));
     }
-    if p.control.start {
+    if p.control.start.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
@@ -2038,6 +2154,7 @@ pub(crate) fn run_nested(
     }
     authorise(&p, tx, session)?;
     let mut c = start_prepared(p, tx, session, false)?;
+    c.resolve(tx)?;
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());
     }

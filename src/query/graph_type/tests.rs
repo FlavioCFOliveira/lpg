@@ -252,13 +252,18 @@ fn a_graph_type_integer_of_more_than_64_bits_is_corruption() {
     use crate::query::exec::graph_type_of;
     use crate::query::graph_type::{EdgeType, GraphType, NodeType};
     let node = |l: &str| NodeType {
+        name: None,
+        key: BTreeSet::from([l.into()]),
         labels: BTreeSet::from([l.into()]),
         props: vec![("p".into(), crate::types::value_type::TypeKind::Bool.into())],
     };
     let ty = GraphType {
         nodes: vec![node("A"), node("B")],
         edges: vec![EdgeType {
+            name: None,
             label: "E".into(),
+            implied: BTreeSet::new(),
+            directed: true,
             src: 0,
             dst: 1,
             props: vec![],

@@ -34,19 +34,27 @@
 
 mod automaton;
 mod catalog;
+mod compose;
 mod expr;
 mod graph_ops;
 mod pattern;
+mod projection;
+mod reference;
 mod simplified;
 mod statements;
 #[cfg(test)]
 mod tests;
 mod types;
 
+use std::collections::HashMap;
+
+use jiff::tz::{Offset, TimeZone};
+
 use super::ast;
 use super::bound::{
     Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
+use super::exec::Params;
 use super::expr::{Expr, Slot};
 use super::features::{gate, unsupported};
 use super::span::{Span, Spanned};
@@ -54,7 +62,7 @@ use super::span::{Span, Spanned};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
-use crate::tx::Transaction;
+use crate::tx::{AccessMode, Transaction};
 
 /// What a statement runs against: the session's principal and its home
 /// and current schema and graph (ID001, ID002, `interfaces.md`).
@@ -70,6 +78,9 @@ pub(crate) struct SessionCtx {
     pub(crate) current_schema: u64,
     /// The current graph's object identifier.
     pub(crate) current_graph: u64,
+    /// The session's time zone. No plan depends on it: the plan cache does
+    /// not tell sessions of different zones apart ([`super::cache::Scope`]).
+    pub(crate) zone: TimeZone,
     /// The database handle's procedures and functions, and the API host
     /// (rmp #50).
     pub(crate) procs: crate::proc::Procs,
@@ -86,12 +97,30 @@ impl SessionCtx {
             home_graph: DEFAULT_GRAPH_ID,
             current_schema: DEFAULT_SCHEMA_ID,
             current_graph: DEFAULT_GRAPH_ID,
+            zone: TimeZone::fixed(Offset::UTC),
             procs: crate::proc::Procs::builtins(),
         }
     }
 }
 
-/// Binds the parsed program `p` of `text` in `tx` for `session`.
+/// The time zone `text` of a session: an offset or an IANA zone name.
+///
+/// # Errors
+///
+/// 22007 for any other text.
+pub(crate) fn session_zone(text: &str) -> Result<TimeZone, Error> {
+    crate::types::temporal::zone_of(text).ok_or_else(|| {
+        Error::new(
+            codes::C22007,
+            "invalid date, time, or datetime format: the text is neither an offset nor the name \
+             of a time zone",
+        )
+    })
+}
+
+/// Binds the parsed program `p` of `text` in `tx` for `session` and the
+/// parameters `given`, which it reads only where a plan depends on their
+/// values ([`Query::fixed`]).
 ///
 /// # Errors
 ///
@@ -106,28 +135,13 @@ pub(crate) fn bind(
     p: &ast::Program,
     tx: &mut Transaction,
     session: &SessionCtx,
+    given: &Params,
 ) -> Result<Program, Error> {
-    for code in super::lexer::comment_features(text) {
-        gate(code)?;
-    }
-    if let Some((invalid, span)) = p.invalid.first() {
-        let e = match invalid {
-            ast::Invalid::Escape => Error::new(
-                codes::C42001,
-                "invalid syntax: an escape that names no Unicode scalar value",
-            ),
-            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
-            ast::Invalid::LeadingZero => Error::new(
-                codes::C42001,
-                "invalid syntax: an integer literal with a leading zero",
-            ),
-        };
-        return Err(e.at(Position::of(text, span.start.offset as usize)));
-    }
-    let mut b = Binder::new(text, tx, session);
+    check_text(text, &p.invalid)?;
+    let mut b = Binder::new(text, tx, session, given);
     let mut out = Program {
         session: Vec::new(),
-        start: false,
+        start: None,
         body: None,
         end: None,
         close: p.session_close,
@@ -138,28 +152,20 @@ pub(crate) fn bind(
             for Spanned(set, span) in &s.set {
                 out.session.push(b.at(*span, |b| b.bind_session_set(set))?);
             }
-            if let Some(Spanned(r, span)) = s.reset.first() {
-                let code = match &r.0 {
-                    None => "GS04",
-                    Some(Spanned(a, _)) => match a {
-                        ast::SessionResetArgs::Characteristics => "GS04",
-                        ast::SessionResetArgs::Schema => "GS05",
-                        ast::SessionResetArgs::Graph => "GS06",
-                        ast::SessionResetArgs::TimeZone => "GS07",
-                        ast::SessionResetArgs::Parameters => "GS08",
-                        ast::SessionResetArgs::Parameter(_) => "GS16",
-                    },
-                };
-                return Err(b.locate(unsupported(code), *span));
+            for Spanned(reset, span) in &s.reset {
+                b.at(*span, |b| b.bind_session_reset(reset, &mut out.session))?;
             }
         }
         Some(Spanned(ast::ProgramActivity::Transaction(t), _)) => {
             if let Some(Spanned(start, span)) = &t.start {
                 b.at(*span, |_| gate("GT01"))?;
                 if !start.0.is_empty() {
-                    return Err(b.locate(unsupported("GT02"), *span));
+                    b.at(*span, |_| gate("GT02"))?;
                 }
-                out.start = true;
+                let mode = access_mode(start).ok_or_else(|| {
+                    statements::rule("READ ONLY and READ WRITE in one START TRANSACTION")
+                });
+                out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
                 out.body = Some(b.at(*span, |b| b.bind_procedure(proc_))?);
@@ -173,17 +179,52 @@ pub(crate) fn bind(
     Ok(out)
 }
 
+/// The access mode that `start` asks for: read write unless it says
+/// otherwise (ID006); `None` if it names both modes. An access mode of our
+/// own (IE002) does not exist.
+pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
+    let mut mode = None;
+    for Spanned(m, _) in &start.0 {
+        let m = match m {
+            ast::TransactionMode::ReadOnly => AccessMode::ReadOnly,
+            ast::TransactionMode::ReadWrite => AccessMode::ReadWrite,
+        };
+        if *mode.get_or_insert(m) != m {
+            return None;
+        }
+    }
+    Some(mode.unwrap_or_default())
+}
+
 /// The binder's state for one program.
 pub(crate) struct Binder<'a> {
     text: &'a str,
     tx: &'a mut Transaction,
     session: &'a SessionCtx,
+    /// The request's parameters.
+    given: &'a Params,
+    /// The indexes of those whose values the bound form depends on.
+    fixed: Vec<usize>,
+    /// The slots that hold the same graph in every row.
+    known_graphs: HashMap<Slot, u64>,
+    /// Whether a graph or a binding table expression was bound.
+    references: bool,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
     params: Vec<Box<str>>,
     graphs: Vec<u64>,
     subqueries: Vec<Vec<Part>>,
+    /// Per subquery, the slots declared outside it that it reads.
+    subquery_slots: Vec<Vec<Slot>>,
+    /// The first slot of the subquery being bound: those below it hold the
+    /// row the subquery is evaluated on.
+    outer: Slot,
+    /// Whether the statement bound last returned rows without a column
+    /// (`RETURN NO BINDINGS`), and not no result.
+    unit_result: bool,
+    /// The variables of the `LET` expressions being bound.
+    lets: Vec<Slot>,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
     /// Its result columns.
@@ -215,18 +256,73 @@ struct Watched {
     foreign: std::cell::RefCell<Vec<Slot>>,
 }
 
+/// Refuses a text whose comments need a feature lpg has not, or that has an
+/// invalid literal or name.
+fn check_text(text: &str, invalid: &[(ast::Invalid, Span)]) -> Result<(), Error> {
+    for code in super::lexer::comment_features(text) {
+        gate(code)?;
+    }
+    if let Some((invalid, span)) = invalid.first() {
+        let e = match invalid {
+            ast::Invalid::Escape => Error::new(
+                codes::C42001,
+                "invalid syntax: an escape that names no Unicode scalar value",
+            ),
+            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
+            ast::Invalid::LeadingZero => Error::new(
+                codes::C42001,
+                "invalid syntax: an integer literal with a leading zero",
+            ),
+        };
+        return Err(e.at(Position::of(text, span.start.offset as usize)));
+    }
+    Ok(())
+}
+
+/// The graph type that `text`, the text of an external object reference
+/// (GH01), specifies.
+///
+/// # Errors
+///
+/// The errors of [`super::parser::parse_graph_type`] and of a graph type
+/// specification in a statement. Their position is one of `text`.
+pub(crate) fn bind_external(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+) -> Result<super::graph_type::GraphType, Error> {
+    let (Spanned(spec, span), invalid) = super::parser::parse_graph_type(text)?;
+    check_text(text, &invalid)?;
+    let given = Params::new();
+    let mut b = Binder::new(text, tx, session, &given);
+    b.at(span, |b| b.graph_type(&spec))
+}
+
 impl<'a> Binder<'a> {
-    fn new(text: &'a str, tx: &'a mut Transaction, session: &'a SessionCtx) -> Self {
+    fn new(
+        text: &'a str,
+        tx: &'a mut Transaction,
+        session: &'a SessionCtx,
+        given: &'a Params,
+    ) -> Self {
         Binder {
             text,
             tx,
             session,
+            given,
+            fixed: Vec::new(),
+            known_graphs: HashMap::new(),
+            references: false,
             current_schema: session.current_schema,
             current_graph: session.current_graph,
             slots: Vec::new(),
             params: Vec::new(),
             graphs: Vec::new(),
             subqueries: Vec::new(),
+            subquery_slots: Vec::new(),
+            outer: 0,
+            unit_result: false,
+            lets: Vec::new(),
             parts: Vec::new(),
             columns: Vec::new(),
             scope: Vec::new(),
@@ -322,6 +418,55 @@ impl<'a> Binder<'a> {
         Ok((bound?, foreign.unwrap_or_default()))
     }
 
+    /// Runs `f` and lists the slots declared before it that it reads.
+    fn watching<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, Vec<Slot>), Error> {
+        self.watched.push(Watched {
+            own: Slot::MAX,
+            first: 0,
+            end: self.slots.len(),
+            foreign: std::cell::RefCell::default(),
+        });
+        let r = f(self);
+        let read = self.watched.pop().map(|w| w.foreign.into_inner());
+        let mut read = read.unwrap_or_default();
+        read.sort_unstable();
+        read.dedup();
+        Ok((r?, read))
+    }
+
+    /// Binds a subquery with `f` and gives its parts and result columns; the
+    /// pipeline, the scope and the columns are then those of before. Records
+    /// the slots declared outside it that it reads.
+    fn subquery(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(usize, Vec<(Box<str>, Slot)>), Error> {
+        let scope = self.scope.clone();
+        let parts = std::mem::take(&mut self.parts);
+        let columns = std::mem::take(&mut self.columns);
+        let unit = self.unit_result;
+        let graph = self.current_graph;
+        let first = self.slots.len();
+        let outer = std::mem::replace(&mut self.outer, first);
+        let r = self.watching(f);
+        self.outer = outer;
+        self.current_graph = graph;
+        self.unit_result = unit;
+        let result = std::mem::replace(&mut self.columns, columns);
+        let sub = std::mem::replace(&mut self.parts, parts);
+        self.scope = scope;
+        let ((), read) = r?;
+        self.reads = true;
+        self.subqueries.push(sub);
+        self.subquery_slots
+            .resize(self.subqueries.len() - 1, Vec::new());
+        self.subquery_slots.push(read);
+        Ok((self.subqueries.len() - 1, result))
+    }
+
     /// The index of graph `id` in the statement's graph list.
     fn graph_index(&mut self, id: u64) -> usize {
         match self.graphs.iter().position(|g| *g == id) {
@@ -359,7 +504,11 @@ impl<'a> Binder<'a> {
                 self.current_graph = id;
                 Ok(SessionCmd::Graph(id))
             }
-            ast::SessionSet::TimeZone(_) => Err(unsupported("GS15")),
+            ast::SessionSet::TimeZone(Spanned(text, span)) => {
+                gate("GS15")?;
+                let zone = self.at(*span, |_| session_zone(&text.value))?;
+                Ok(SessionCmd::TimeZone(zone))
+            }
             ast::SessionSet::Parameter(p) => Err(unsupported(match &p.0.kind {
                 ast::SessionSetParameterKind::Graph(_) => "GS01",
                 ast::SessionSetParameterKind::BindingTable(_) => "GS02",
@@ -368,10 +517,49 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
-        if let Some(Spanned(_, span)) = &p.at {
-            return Err(self.locate(unsupported("GP16"), *span));
+    /// Adds the commands of a `SESSION RESET` to `out`: each names what a new
+    /// session has.
+    ///
+    // Ported from tamnd/zu @ a821319 crates/zu/src/session.rs `reset`
+    // (Apache-2.0).
+    fn bind_session_reset(
+        &mut self,
+        reset: &ast::SessionReset,
+        out: &mut Vec<SessionCmd>,
+    ) -> Result<(), Error> {
+        let schema = SessionCmd::Schema(self.session.home_schema);
+        let graph = SessionCmd::Graph(self.session.home_graph);
+        let zone = SessionCmd::TimeZone(TimeZone::fixed(Offset::UTC));
+        match reset.0.as_ref().map(|Spanned(a, _)| a) {
+            // Every characteristic. The session parameters (#583) join them
+            // here once a session has some.
+            None | Some(ast::SessionResetArgs::Characteristics) => {
+                gate("GS04")?;
+                out.extend([schema, graph, zone]);
+            }
+            Some(ast::SessionResetArgs::Schema) => {
+                gate("GS05")?;
+                out.push(schema);
+            }
+            Some(ast::SessionResetArgs::Graph) => {
+                gate("GS06")?;
+                out.push(graph);
+            }
+            Some(ast::SessionResetArgs::TimeZone) => {
+                gate("GS07")?;
+                out.push(zone);
+            }
+            Some(ast::SessionResetArgs::Parameters) => return Err(unsupported("GS08")),
+            Some(ast::SessionResetArgs::Parameter(_)) => return Err(unsupported("GS16")),
         }
+        Ok(())
+    }
+
+    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
+        self.at_schema(p.at.as_ref(), |b| b.bind_procedure_body(p))
+    }
+
+    fn bind_procedure_body(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
         if let Some(Spanned(d, span)) = p.binding_variable_defs.first() {
             let code = match d {
                 ast::BindingVariableDef::Graph(_) => "GP11",
@@ -382,7 +570,7 @@ impl<'a> Binder<'a> {
         }
         if !p.next_statements.is_empty() {
             // A statement block with `NEXT` (GQ20, rmp #203): one query.
-            self.bind_block(p, false)?;
+            self.bind_block(p, false, true)?;
             return Ok(Body::Query(self.finish()));
         }
         let Spanned(st, span) = &p.statement;
@@ -391,24 +579,10 @@ impl<'a> Binder<'a> {
 
     fn bind_statement(&mut self, st: &ast::Statement) -> Result<Body, Error> {
         match st {
-            ast::Statement::Catalog(list)
-                if list.len() == 1
-                    && matches!(list[0].0, ast::CatalogModifyingStatement::Call(_)) =>
-            {
+            ast::Statement::Catalog(list) if statements::only_calls(list) => {
                 // A lone `CALL`, which the oracle parses as a
-                // catalog-modifying statement (TS-19 Ambiguities): its
-                // result is the columns it yields, as Neo4j's standalone
-                // `CALL` returns the procedure's columns.
-                let Spanned(ast::CatalogModifyingStatement::Call(c), span) = &list[0] else {
-                    unreachable!("matched above");
-                };
-                self.at(*span, |b| b.bind_call(c, false))?;
-                if let Some(Part::Call { yields, .. }) = self.parts.last() {
-                    self.columns = yields
-                        .iter()
-                        .map(|(_, s)| (self.slots[*s].name.clone(), *s))
-                        .collect();
-                }
+                // catalog-modifying statement (TS-19 Ambiguities).
+                self.bind_calls(list)?;
                 Ok(Body::Query(self.finish()))
             }
             ast::Statement::Catalog(list) => {
@@ -442,7 +616,9 @@ impl<'a> Binder<'a> {
         Query {
             slots: std::mem::take(&mut self.slots),
             params: std::mem::take(&mut self.params),
+            fixed: std::mem::take(&mut self.fixed),
             graphs: std::mem::take(&mut self.graphs),
+            references: self.references,
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

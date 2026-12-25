@@ -532,6 +532,9 @@ fn connected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
 /// The strongly connected components of the projection, each labelled
 /// by its smallest node index, and the components themselves.
 ///
+/// An undirected edge joins its ends both ways ([`super::projection`],
+/// Undirected edges), so they are in one component.
+///
 /// Ported from petgraph 0.8.3 `TarjanScc::run` and `visit`
 /// (`src/algo/scc/tarjan_scc.rs:54-133`; MIT, licence text in
 /// [`super::projection`]): the same `rindex` values, component numbers

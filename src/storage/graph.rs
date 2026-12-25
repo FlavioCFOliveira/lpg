@@ -338,6 +338,15 @@ impl EdgeEnds {
         }
     }
 
+    /// An edge of type `ty` from `a` to `b` if `directed`, else between them.
+    pub(crate) fn new(a: u64, b: u64, ty: u64, directed: bool) -> EdgeEnds {
+        if directed {
+            EdgeEnds::directed(a, b, ty)
+        } else {
+            EdgeEnds::undirected(a, b, ty)
+        }
+    }
+
     /// The fixed part of the edge's record.
     pub(crate) fn encode(&self) -> [u8; EDGE_ENDS] {
         let ty = if self.directed {

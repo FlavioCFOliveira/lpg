@@ -20,7 +20,15 @@ fn now() -> Timestamp {
 }
 
 fn ev(e: &Expr) -> Result<Value, Error> {
-    eval(e, &[], &mut NoEnv { now: now() })
+    eval(
+        e,
+        &[],
+        &mut NoEnv {
+            now: now(),
+            zone: Some(TimeZone::fixed(Offset::UTC)),
+            ..NoEnv::default()
+        },
+    )
 }
 
 fn tok(kind: TokenKind) -> Tok {

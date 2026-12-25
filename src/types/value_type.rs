@@ -44,7 +44,7 @@ use std::fmt;
 
 use super::{Value, lexical, limits};
 use crate::error::Error;
-use crate::query::graph_type::{GraphType, Reader, string, varint};
+use crate::query::graph_type::{GraphType, NodeType, Reader, string, varint};
 
 /// The deepest nesting of a type, itself included.
 pub(crate) const MAX_DEPTH: usize = limits::MAX_DEPTH;
@@ -254,6 +254,29 @@ pub(crate) trait Elements {
     ///
     /// Storage errors.
     fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64, bool)>, Error>;
+    /// The closed type of the graph `id`; `None` for an open graph.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        let _ = id;
+        Ok(None)
+    }
+    /// Counts `bytes` of the rows of a binding table read to check them, and
+    /// charges them until [`Elements::passed`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the statement's memory and of its status check.
+    fn passing(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+    /// Gives back `bytes` of [`Elements::passing`].
+    fn passed(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
 }
 
 /// No graph: no element conforms to a closed reference type.
@@ -583,6 +606,12 @@ impl ValueType {
                 true
             }
             (K::Node(Some(t)), Value::Node(_)) => t.describes(v, graph)?,
+            (K::Graph(None), Value::Graph(_)) => true,
+            (K::Graph(Some(t)), Value::Graph(id)) => graph.graph_type(*id)?.is_some_and(|g| {
+                ValueType::from(K::Graph(Some(Box::new(g))))
+                    .is_subtype_of(&K::Graph(Some(t.clone())).into())
+            }),
+            (K::Table(fs), Value::Table(t)) => rows_belong(fs, t, graph)?,
             (K::Edge(Some(t)), Value::Edge(_)) => {
                 if !t.edge.describes(v, graph)? {
                     return Ok(false);
@@ -599,6 +628,53 @@ impl ValueType {
             _ => false,
         })
     }
+}
+
+/// Whether `t` has the columns `fs`, and every value of a column has its
+/// type.
+fn rows_belong(
+    fs: &Fields,
+    t: &crate::sync::Arc<super::Table>,
+    graph: &mut dyn Elements,
+) -> Result<bool, Error> {
+    let columns: Option<Vec<&ValueType>> = t.columns().iter().map(|c| field(fs, c)).collect();
+    let Some(columns) = columns.filter(|c| c.len() == fs.len()) else {
+        return Ok(false);
+    };
+    if columns
+        .iter()
+        .all(|t| t.nullable && matches!(t.kind, TypeKind::Any))
+    {
+        return Ok(true);
+    }
+    let mut rows = super::table::Reader::new(t.clone());
+    let mut long = 0;
+    let mut check = |graph: &mut dyn Elements| -> Result<bool, Error> {
+        while let Some(rec) = rows.next(&mut |n| {
+            long += n;
+            graph.passing(n)
+        })? {
+            let built = super::record::row_built(rec).map_or(0, |b| b.bytes + 2 * b.copied);
+            graph.passing(built)?;
+            let row = super::record::decode_row(rec).ok_or_else(|| {
+                crate::storage::error::Error::Corruption(
+                    "a row of a binding table does not decode".into(),
+                )
+            })?;
+            for (v, t) in row.iter().zip(&columns) {
+                if !t.contains(v, graph)? {
+                    graph.passed(built);
+                    return Ok(false);
+                }
+            }
+            drop(row);
+            graph.passed(built);
+        }
+        Ok(true)
+    };
+    let r = check(graph);
+    graph.passed(long);
+    r
 }
 
 /// The type of the field `name` of `fs`.
@@ -770,22 +846,66 @@ fn write_graph(f: &mut fmt::Formatter<'_>, g: &GraphType) -> fmt::Result {
     f.write_str("{")?;
     let mut sep = "";
     for n in &g.nodes {
-        write!(f, "{sep}(")?;
-        write_filler(f, n.labels.iter(), &n.props)?;
+        f.write_str(sep)?;
+        if let Some(name) = &n.name {
+            write!(f, "NODE TYPE {} ", Ident(name))?;
+        }
+        f.write_str("(")?;
+        write_node(f, n, true)?;
         f.write_str(")")?;
         sep = ", ";
     }
     for e in &g.edges {
-        write!(f, "{sep}(")?;
-        write_filler(f, g.nodes[e.src].labels.iter(), &Vec::new())?;
-        f.write_str(")-[")?;
-        write_filler(f, std::iter::once(&e.label), &e.props)?;
-        f.write_str("]->(")?;
-        write_filler(f, g.nodes[e.dst].labels.iter(), &Vec::new())?;
-        f.write_str(")")?;
+        f.write_str(sep)?;
+        if let Some(name) = &e.name {
+            write!(f, "EDGE TYPE {} ", Ident(name))?;
+        }
+        write_end(f, g, e.src)?;
+        f.write_str(if e.directed { "-[" } else { "~[" })?;
+        if e.implied.is_empty() {
+            write_filler(f, std::iter::once(&e.label), &e.props)?;
+        } else {
+            write!(f, ":{} => ", Ident(&e.label))?;
+            write_filler(f, e.implied.iter(), &e.props)?;
+        }
+        f.write_str(if e.directed { "]->" } else { "]~" })?;
+        write_end(f, g, e.dst)?;
         sep = ", ";
     }
     f.write_str("}")
+}
+
+/// The filler of the node type `n`: `:A => :B {x INT}`, or `:A&B {x INT}`
+/// when its key label set is its whole label set.
+fn write_node(f: &mut fmt::Formatter<'_>, n: &NodeType, props: bool) -> fmt::Result {
+    let none = Vec::new();
+    let props = if props { &n.props } else { &none };
+    if n.key == n.labels {
+        return write_filler(f, n.labels.iter(), props);
+    }
+    write_filler(f, n.key.iter(), &none)?;
+    f.write_str(" => ")?;
+    write_filler(f, n.labels.difference(&n.key), props)
+}
+
+/// The end of an edge type of `g` that is its node type `i`: the name of
+/// that type, else its labels, with its properties when another node type
+/// has these labels.
+fn write_end(f: &mut fmt::Formatter<'_>, g: &GraphType, i: usize) -> fmt::Result {
+    let n = &g.nodes[i];
+    f.write_str("(")?;
+    // A name is an alias here, which is a regular identifier.
+    match &n.name {
+        Some(name) if crate::query::lexer::is_regular_identifier(name) => f.write_str(name)?,
+        _ => {
+            let twins = g
+                .nodes
+                .iter()
+                .filter(|o| o.key == n.key && o.labels == n.labels);
+            write_node(f, n, twins.count() > 1)?;
+        }
+    }
+    f.write_str(")")
 }
 
 /// A string type: `names` are those of a variable and of a fixed length.

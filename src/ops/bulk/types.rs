@@ -18,9 +18,11 @@
 //! **Endpoints.** The edges of an input connect nodes of the same input
 //! (FR-IMP-005), so the node type of each endpoint is known when its node
 //! is checked. The identifier maps keep it beside the node's identifier
-//! ([`End`]), and no node is read again.
+//! ([`End`]), and no node is read again. A node type with implied labels
+//! (GG21) does not say which of them the node has: the label set of such a
+//! node gets a number of its own ([`Sets`]), kept in the place of the type.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::model::Charge;
 use crate::catalog::TokenKind;
@@ -29,6 +31,7 @@ use crate::index::Element;
 use crate::query::exec::graph_type_of;
 use crate::query::graph_type::{GraphType, edge_violation, node_violation};
 use crate::storage::engine::Engine;
+use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Transaction;
 use crate::types::value_type::ValueType;
 
@@ -51,7 +54,8 @@ const NO_TOKEN: u64 = u64::MAX;
 pub(super) struct End {
     /// Its element identifier.
     pub(super) id: u64,
-    /// The node type it matched; 0 in a graph of an open type.
+    /// The label set of the node: the node type it matched, or, past the last
+    /// node type, a set of [`Sets`]; 0 in a graph of an open type.
     pub(super) node_type: u32,
 }
 
@@ -72,8 +76,16 @@ pub(super) struct TypeCheck {
     engine: Engine,
     /// The type by tokens; `None` for an open graph.
     closed: Option<GraphType<u64>>,
-    /// The memory of `closed`.
-    _charge: Charge,
+    /// The label sets that a node type does not name.
+    sets: Mutex<Sets>,
+}
+
+/// The label sets of the nodes whose node type has implied labels, each once.
+struct Sets {
+    of: HashMap<Vec<u64>, u32>,
+    sets: Vec<Arc<BTreeSet<u64>>>,
+    /// The memory of the type and of the sets.
+    charge: Charge,
 }
 
 impl TypeCheck {
@@ -104,15 +116,20 @@ impl TypeCheck {
         Ok(TypeCheck {
             engine,
             closed,
-            _charge: charge,
+            sets: Mutex::new(Sets {
+                of: HashMap::new(),
+                sets: Vec::new(),
+                charge,
+            }),
         })
     }
 
-    /// Checks the node `el`; its node type, for [`End::node_type`].
+    /// Checks the node `el`; its label set, for [`End::node_type`].
     ///
     /// # Errors
     ///
-    /// G2000 if no node type describes it.
+    /// G2000 if no node type describes it; 51N72 when the cap cannot hold
+    /// its label set.
     pub(super) fn node(&self, el: &Element) -> Result<u32, Error> {
         let Some(t) = &self.closed else {
             return Ok(0);
@@ -120,7 +137,8 @@ impl TypeCheck {
         match t.node_type(&el.tokens, &el.props) {
             // An encoded node type takes 3 bytes or more, and a definition
             // is far shorter than 12 GiB.
-            Some(i) => Ok(i as u32),
+            Some(i) if t.nodes[i].key.len() == t.nodes[i].labels.len() => Ok(i as u32),
+            Some(_) => self.label_set(t.nodes.len(), &el.tokens),
             None => {
                 let props: Vec<String> = el.props.iter().map(|(k, _)| self.name(*k)).collect();
                 Err(node_violation(
@@ -131,24 +149,58 @@ impl TypeCheck {
         }
     }
 
-    /// Checks the edge `el` from `src` to `dst`.
+    /// The number of the label set `tokens`, sorted, past the `types` node
+    /// types.
+    fn label_set(&self, types: usize, tokens: &[u64]) -> Result<u32, Error> {
+        let mut s = self.sets.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = s.of.get(tokens) {
+            return Ok(*i);
+        }
+        s.charge
+            .add(TYPE_MEMORY + 2 * LABEL_MEMORY * tokens.len() as u64)?;
+        let i = u32::try_from(types + s.sets.len())
+            .map_err(|_| crate::api::internal("too many label sets"))?;
+        s.sets.push(Arc::new(tokens.iter().copied().collect()));
+        s.of.insert(tokens.to_vec(), i);
+        Ok(i)
+    }
+
+    /// The labels of the node of the input `e` in a graph of type `t`.
+    fn labels_of(&self, t: &GraphType<u64>, e: End) -> Arc<BTreeSet<u64>> {
+        let i = e.node_type as usize;
+        match t.nodes.get(i) {
+            Some(n) => Arc::new(n.labels.clone()),
+            None => {
+                let s = self.sets.lock().unwrap_or_else(PoisonError::into_inner);
+                s.sets[i - t.nodes.len()].clone()
+            }
+        }
+    }
+
+    /// Checks the edge `el`, `directed` from `src` to `dst` or between them.
     ///
     /// # Errors
     ///
     /// G2000 if no edge type describes it.
-    pub(super) fn edge(&self, el: &Element, src: End, dst: End) -> Result<(), Error> {
+    pub(super) fn edge(
+        &self,
+        el: &Element,
+        directed: bool,
+        src: End,
+        dst: End,
+    ) -> Result<(), Error> {
         let Some(t) = &self.closed else {
             return Ok(());
         };
-        let labels = |e: End| &t.nodes[e.node_type as usize].labels;
+        let (src, dst) = (self.labels_of(t, src), self.labels_of(t, dst));
         let ty = el.tokens[0];
-        if t.edge_matches(&ty, &el.props, labels(src), labels(dst)) {
+        if t.edge_matches(&ty, &el.props, directed, (&src, &dst)) {
             return Ok(());
         }
         Err(edge_violation(
             &self.name(ty),
-            &self.names(labels(src)),
-            &self.names(labels(dst)),
+            &self.names(&*src),
+            &self.names(&*dst),
         ))
     }
 

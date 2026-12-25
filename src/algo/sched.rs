@@ -1098,6 +1098,7 @@ mod limit_tests {
             args: Vec::new(),
             ledger: Default::default(),
             spare_args: Vec::new(),
+            tables: Vec::new(),
             once: Vec::new(),
             sub_values: Vec::new(),
             subs: Vec::new(),

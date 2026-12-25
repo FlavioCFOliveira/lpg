@@ -460,6 +460,20 @@ pub(crate) trait Host: Send + Sync {
         status: Option<&Arc<Status>>,
     ) -> Result<(), Error>;
 
+    /// The text of the graph type that the external object reference `uri`
+    /// means for `principal` (GH01), blocking the statement's thread until the
+    /// application answers or `status` is stopped; `None` if it means none.
+    ///
+    /// # Errors
+    ///
+    /// The error of the application's resolver; 25N14 for a stop.
+    fn graph_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error>;
+
     /// The `show_transactions` rows `principal` may see (FR-OBS-003); a
     /// stop of `status` ends the wait for the authoriser.
     fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>>;

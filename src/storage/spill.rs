@@ -1938,6 +1938,11 @@ impl RecordReader {
         (k, v)
     }
 
+    /// A reader of the same file from its start, through the same buffer.
+    fn restart(self) -> RecordReader {
+        RecordReader::new(self.file, self.buf)
+    }
+
     /// The read buffer, emptied, for a reader of another file.
     pub(crate) fn take_buf(&mut self) -> Vec<u8> {
         let mut b = std::mem::take(&mut self.buf);
@@ -2134,6 +2139,20 @@ impl RowSpool {
                 Ok(Some(reader.current().0))
             }
             _ => Err(Error::InvalidArgument("a spool read after a failure").into()),
+        }
+    }
+
+    /// Reads the records again from the first one.
+    pub(crate) fn rewind(&mut self) {
+        match std::mem::replace(&mut self.state, Spool::Failed) {
+            Spool::ReadMemory { buf, .. } => self.state = Spool::ReadMemory { buf, at: 0 },
+            Spool::ReadFile { reader, .. } => {
+                self.state = Spool::ReadFile {
+                    reader: reader.restart(),
+                    started: false,
+                };
+            }
+            other => self.state = other,
         }
     }
 

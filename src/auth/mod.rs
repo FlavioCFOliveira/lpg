@@ -68,7 +68,9 @@ use std::pin::Pin;
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, RemoveItem, Selector, SetItem};
+use crate::query::bound::{
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, RemoveItem, Selector, SetItem,
+};
 use crate::query::exec::write::inline_type_name;
 use crate::query::expr::{Expr, Slot, When};
 use crate::query::functions::Func;
@@ -464,6 +466,9 @@ pub(crate) fn requests(
             | Op::Select { .. }
             | Op::Filter(_)
             | Op::Apply { .. }
+            | Op::Eager
+            | Op::Table(_)
+            | Op::Combine { .. }
             | Op::Project(_)
             | Op::Aggregate { .. }
             | Op::Distinct(_)
@@ -506,6 +511,7 @@ pub(crate) fn holds_element(v: &Value) -> bool {
     while let Some(v) = stack.pop() {
         match v {
             Value::Node(_) | Value::Edge(_) | Value::Path(_) => return true,
+            Value::Table(t) if t.has_elements() => return true,
             Value::List(l) => stack.extend(l.iter()),
             Value::Record(r) => stack.extend(r.iter().map(|(_, v)| v)),
             _ => {}
@@ -609,11 +615,17 @@ impl Origins {
                 bound.extend(keys.iter().chain(post).map(|(s, e)| (*s, self.of(e))));
                 bound.extend(aggs.iter().map(|(s, _, _, e)| (*s, self.of(e))));
             }
-            Op::Unwind { slot, source } => bound.push((*slot, self.of(source))),
+            Op::Combine { columns, .. } => bound.extend(columns.iter().map(|(s, a, b)| {
+                let from = |x: &Slot| self.slots.get(*x).into_iter().flatten().copied();
+                (*s, from(a).chain(from(b)).collect())
+            })),
+            Op::Unwind { slot, source, .. } => bound.push((*slot, self.of(source))),
             Op::Argument
             | Op::Select { .. }
             | Op::Filter(_)
             | Op::Apply { .. }
+            | Op::Eager
+            | Op::Table(_)
             | Op::Distinct(_)
             | Op::Sort(_)
             | Op::Top { .. }
@@ -624,6 +636,13 @@ impl Origins {
             | Op::Catalog(_)
             | Op::Produce(_) => {}
         }
+        each_expr(op, &mut |e| {
+            e.walk(&mut |x| {
+                if let Expr::Let(defs, _) = x {
+                    bound.extend(defs.iter().map(|(s, d)| (*s, self.of(d))));
+                }
+            });
+        });
         let mut changed = false;
         for (s, from) in bound {
             changed |= self.add(s, from);
@@ -644,6 +663,11 @@ impl Origins {
             Expr::Slot(s) | Expr::ValueQuery(_, s) => {
                 out.extend(self.slots.get(*s).into_iter().flatten());
             }
+            Expr::TableQuery(_, columns) => {
+                for (_, s) in columns.iter() {
+                    out.extend(self.slots.get(*s).into_iter().flatten());
+                }
+            }
             Expr::Param(i) if self.params.get(*i).copied().unwrap_or(false) => {
                 out.extend(0..self.graphs);
             }
@@ -663,7 +687,9 @@ impl Origins {
                     Expr::Prop(source, _) | Expr::Labels(source, _) => {
                         out.extend(self.of(source));
                     }
-                    Expr::IsTyped(source, _, t) if t.reads_content() => {
+                    Expr::IsTyped(source, _, t) | Expr::Convert(source, _, t)
+                        if t.reads_content() =>
+                    {
                         out.extend(self.of(source));
                     }
                     Expr::Graph(op, args) if op.reads_content() => {
@@ -746,6 +772,9 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
         | Op::Expand { .. }
         | Op::Repeat(_)
         | Op::Apply { .. }
+        | Op::Eager
+        | Op::Table(_)
+        | Op::Combine { .. }
         | Op::Distinct(_)
         | Op::Remove { .. }
         | Op::Catalog(_)
@@ -760,7 +789,9 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
 /// REPLACE` drops an object of its kind that exists, and so asks the drop
 /// of it too, with that object's owner (rmp #394); an object an earlier
 /// statement of the list creates is `principal`'s. The graph type a
-/// statement reads is asked about too ([`type_requests`]).
+/// statement reads is asked about too ([`type_requests`]). `IF EXISTS` and
+/// `IF NOT EXISTS` change no request: a principal that may not create or
+/// drop the object does not learn whether it exists.
 fn catalog_requests(
     tx: &mut Transaction,
     ops: &[CatalogOp],
@@ -770,14 +801,19 @@ fn catalog_requests(
     let mut created: BTreeMap<&[Box<str>], Kind> = BTreeMap::new();
     for op in ops {
         let (path, kind, create, drop) = match op {
-            CatalogOp::CreateSchema(p) => (p, Kind::Schema, true, false),
-            CatalogOp::DropSchema(p) => (p, Kind::Schema, false, true),
-            CatalogOp::CreateGraph { path, replace, .. } => (path, Kind::Graph, true, *replace),
-            CatalogOp::DropGraph(p) => (p, Kind::Graph, false, true),
-            CatalogOp::CreateGraphType { path, replace, .. } => {
-                (path, Kind::GraphType, true, *replace)
+            CatalogOp::CreateSchema { path, .. } => (path, Kind::Schema, true, false),
+            CatalogOp::DropSchema { path, .. } => (path, Kind::Schema, false, true),
+            CatalogOp::CreateGraph { path, existing, .. } => {
+                (path, Kind::Graph, true, *existing == OnExisting::Replace)
             }
-            CatalogOp::DropGraphType(p) => (p, Kind::GraphType, false, true),
+            CatalogOp::DropGraph { path, .. } => (path, Kind::Graph, false, true),
+            CatalogOp::CreateGraphType { path, existing, .. } => (
+                path,
+                Kind::GraphType,
+                true,
+                *existing == OnExisting::Replace,
+            ),
+            CatalogOp::DropGraphType { path, .. } => (path, Kind::GraphType, false, true),
         };
         let (creates, drops) = match kind {
             Kind::Directory => (Action::CreateDirectory, Action::DropDirectory),
@@ -791,6 +827,13 @@ fn catalog_requests(
         if let Some(read) = type_read(op) {
             let mine = created.get(read) == Some(&Kind::GraphType);
             out.extend(type_requests(tx, read, mine.then_some(principal))?);
+        }
+        let (like, copy) = graph_read(op);
+        for (read, typed) in [(like, true), (copy, false)] {
+            if let Some(read) = read {
+                let mine = created.get(read) == Some(&Kind::Graph);
+                out.extend(graph_requests(tx, read, typed, mine.then_some(principal))?);
+            }
         }
         if drop {
             let mine = created.get(path.as_slice()) == Some(&kind);
@@ -822,17 +865,82 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
     match op {
         CatalogOp::CreateGraph { graph_type, .. } => match graph_type {
             GraphTypeOf::Named(p) => Some(p),
-            GraphTypeOf::Open | GraphTypeOf::Inline(_) => None,
+            GraphTypeOf::Open | GraphTypeOf::Inline(_) | GraphTypeOf::Like(_) => None,
         },
         CatalogOp::CreateGraphType { source, .. } => match source {
             GraphTypeSource::Copy(p) => Some(p),
-            GraphTypeSource::Inline(_) => None,
+            GraphTypeSource::Inline(_)
+            | GraphTypeSource::Like(_)
+            | GraphTypeSource::External(_) => None,
         },
-        CatalogOp::CreateSchema(_)
-        | CatalogOp::DropSchema(_)
-        | CatalogOp::DropGraph(_)
-        | CatalogOp::DropGraphType(_) => None,
+        CatalogOp::CreateSchema { .. }
+        | CatalogOp::DropSchema { .. }
+        | CatalogOp::DropGraph { .. }
+        | CatalogOp::DropGraphType { .. } => None,
     }
+}
+
+/// The paths of the graphs that `op` reads: the one whose graph type it takes
+/// (`LIKE`, GG04) and the one whose elements it copies (GG05).
+fn graph_read(op: &CatalogOp) -> (Option<&[Box<str>]>, Option<&[Box<str>]>) {
+    match op {
+        CatalogOp::CreateGraph {
+            graph_type, copy, ..
+        } => {
+            let like = match graph_type {
+                GraphTypeOf::Like(h) => Some(h.as_slice()),
+                GraphTypeOf::Open | GraphTypeOf::Inline(_) | GraphTypeOf::Named(_) => None,
+            };
+            (like, copy.as_deref())
+        }
+        CatalogOp::CreateGraphType {
+            source: GraphTypeSource::Like(h),
+            ..
+        } => (Some(h), None),
+        CatalogOp::CreateGraphType {
+            source:
+                GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_) | GraphTypeSource::External(_),
+            ..
+        }
+        | CatalogOp::CreateSchema { .. }
+        | CatalogOp::DropSchema { .. }
+        | CatalogOp::DropGraph { .. }
+        | CatalogOp::DropGraphType { .. } => (None, None),
+    }
+}
+
+/// The requests of a statement that reads the graph at `path`: `TRAVERSE` and
+/// `READ`, with the graph's owner, or `creator` if an earlier statement of the
+/// list creates it. `typed`: it takes the graph's type, so a graph type of the
+/// catalog that the graph has is asked about too. Nothing is asked for a graph
+/// that does not exist: the statement fails with 42002.
+fn graph_requests(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+    typed: bool,
+    creator: Option<&str>,
+) -> Result<Vec<Request>, Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    let on = |path: &str, owner: &str| {
+        [Action::Traverse, Action::Read]
+            .map(|a| (a, Object::Catalog(path.to_string()), owner.to_string()))
+    };
+    let at = format!("/{}", names.join("/"));
+    if let Some(owner) = creator {
+        return Ok(on(&at, owner).into());
+    }
+    let Some(g) = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::from(on(&at, &g.owner));
+    if let (true, Definition::Graph(d)) = (typed, &g.definition)
+        && d.graph_type != 0
+        && let Some(t) = tx.object(d.graph_type)?
+        && t.name != inline_type_name(&g.name)
+    {
+        out.extend(on(&path_of(tx, t.id)?, &t.owner));
+    }
+    Ok(out)
 }
 
 /// The requests of a statement that takes the content of the graph type at

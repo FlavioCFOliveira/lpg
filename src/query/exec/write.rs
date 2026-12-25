@@ -65,23 +65,28 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::charge::Charge;
+use super::copy::copy_graph;
 use super::ops::{corrupt, too_large};
-use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, take, value_bytes};
+use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, no_external, take, value_bytes};
 use crate::auth::{Action, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
-    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, RemoveItem, SetItem,
+    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, OnExisting, RemoveItem, SetItem,
     catalog_failure,
 };
+use crate::query::expr::typed::InGraph;
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
-use crate::query::graph_type::{GraphType, edge_violation, node_violation, unnamed_violation};
+use crate::query::graph_type::{
+    GraphType, edge_violation, node_violation, props_match, unnamed_violation,
+};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
-use crate::types::Value;
 use crate::types::record::encode_row;
+use crate::types::value_type::ValueType;
+use crate::types::{Value, cast};
 
 /// What a write operator writes.
 enum Kind_ {
@@ -228,6 +233,115 @@ fn eval_props(
     Ok(out)
 }
 
+/// The element whose properties [`fit_props`] prepares.
+enum Owner<'a> {
+    /// A node with these labels.
+    Node(&'a [u64]),
+    /// An edge of this type, from a node to a node.
+    Edge(u64, u64, u64),
+}
+
+/// Cuts and pads the strings of `props`, those of `owner`, to the lengths
+/// that the closed type of graph `graph` of the statement declares
+/// ([`cast::fit`]). A value or an element of another type is left to the
+/// check at the end of the statement.
+///
+/// # Errors
+///
+/// Those of [`cast::fit`]; storage errors.
+fn fit_props(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    graph: usize,
+    owner: &Owner<'_>,
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
+    let Some(gt) = &cx.st.graph_types[graph] else {
+        return Ok(());
+    };
+    let bounded = |ps: &[(String, ValueType)]| ps.iter().any(|(_, t)| cast::adjusts(t));
+    // The types the element may be of. Those that share labels (GG24) may
+    // declare different lengths.
+    let declared: Vec<Vec<(String, ValueType)>> = match *owner {
+        Owner::Node(labels) => {
+            if !gt.nodes.iter().any(|t| bounded(&t.props)) {
+                return Ok(());
+            }
+            let labels = names(cx, labels);
+            gt.nodes
+                .iter()
+                .filter(|t| t.takes(&labels))
+                .map(|t| t.props.clone())
+                .collect()
+        }
+        Owner::Edge(ty, src, dst) => {
+            if !gt.edges.iter().any(|t| bounded(&t.props)) {
+                return Ok(());
+            }
+            let Some((_, label)) = cx.tx.engine().token_name(ty) else {
+                return Ok(());
+            };
+            let mut ends = [src, dst].into_iter().map(|id| -> Result<_, Error> {
+                Ok(cx.tx.node(g, id)?.map_or(Vec::new(), |(labels, _)| labels))
+            });
+            let (src, dst) = match (ends.next(), ends.next()) {
+                (Some(a), Some(b)) => (a?, b?),
+                _ => return Ok(()),
+            };
+            let (src, dst) = (names(cx, &src), names(cx, &dst));
+            gt.edges_between(&label, &src, &dst)
+                .map(|t| t.props.clone())
+                .collect()
+        }
+    };
+    if let [one] = declared.as_slice() {
+        return if bounded(one) {
+            fit_to(cx, one, props)
+        } else {
+            Ok(())
+        };
+    }
+    // The first type that takes the properties as they are, else the first
+    // that takes them once they are cut and padded.
+    let named = |cx: &Cx<'_>, ps: &[(u64, Value)]| named_props(cx, ps.to_vec());
+    let given = named(cx, props);
+    if declared.iter().any(|d| props_match(d, &given)) {
+        return Ok(());
+    }
+    for d in declared.iter().filter(|d| bounded(d)) {
+        let mut fitted = props.to_vec();
+        if fit_to(cx, d, &mut fitted).is_ok() && props_match(d, &named(cx, &fitted)) {
+            props.clone_from_slice(&fitted);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Cuts and pads the strings of `props` to the lengths that `declared`, the
+/// properties of an element type, gives them.
+///
+/// # Errors
+///
+/// Those of [`cast::fit`].
+fn fit_to(
+    cx: &mut Cx<'_>,
+    declared: &[(String, ValueType)],
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
+    for (key, v) in props {
+        let Some((_, name)) = cx.tx.engine().token_name(*key) else {
+            continue;
+        };
+        if let Some((_, t)) = declared.iter().find(|(n, _)| *n == name)
+            && !t.accepts(v)
+        {
+            *v = cast::fit(std::mem::replace(v, Value::Null), t, &mut InGraph(cx))?;
+        }
+    }
+    Ok(())
+}
+
 fn null_element() -> Error {
     Error::new(
         codes::C22004,
@@ -270,7 +384,7 @@ fn create_names(cx: &mut Cx<'_>, kind: &Kind_) -> Result<(), Error> {
 fn apply(
     kind: &Kind_,
     cx: &mut Cx<'_>,
-    g: &Graph,
+    (g, graph): (&Graph, usize),
     mut row: Vec<Value>,
     written: &mut Written,
     nodes: &mut Nodes<'_>,
@@ -297,7 +411,8 @@ fn apply(
                 // The record holds a label once, in any order.
                 labels.sort_unstable();
                 labels.dedup();
-                let props = eval_props(cx, &n.props, &row)?;
+                let mut props = eval_props(cx, &n.props, &row)?;
+                fit_props(cx, g, graph, &Owner::Node(&labels), &mut props)?;
                 let id = cx.tx.create_node(g, &labels, &props)?;
                 cx.st.counters.nodes_created += 1;
                 cx.st.counters.labels_added += labels.len() as u64;
@@ -311,7 +426,9 @@ fn apply(
                     Some(t) => t,
                     None => cx.tx.token(TokenKind::EdgeType, &e.ty.name)?,
                 };
-                let props = eval_props(cx, &e.props, &row)?;
+                let mut props = eval_props(cx, &e.props, &row)?;
+                let owner = Owner::Edge(ty, ids[e.src], ids[e.dst]);
+                fit_props(cx, g, graph, &owner, &mut props)?;
                 let id = cx.tx.create_edge(g, ids[e.src], ids[e.dst], ty, &props)?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
@@ -323,7 +440,7 @@ fn apply(
             // The properties this SET has assigned in this row, by
             // element; `None` stands for all of them (`SET n = {…}`).
             let mut assigned: HashSet<(Element, Option<u64>)> = HashSet::new();
-            let mut changes = Changes::default();
+            let mut changes = Changes::of_graph(graph);
             for item in items {
                 cx.st.tick()?;
                 let (SetItem::Prop(s, ..) | SetItem::All(s, _) | SetItem::Label(s, _)) = item;
@@ -382,7 +499,7 @@ fn apply(
             changes.write(cx, g)?;
         }
         Kind_::Remove(items) => {
-            let mut changes = Changes::default();
+            let mut changes = Changes::of_graph(graph);
             for item in items {
                 cx.st.tick()?;
                 let (RemoveItem::Prop(s, _) | RemoveItem::Label(s, _)) = item;
@@ -512,6 +629,8 @@ fn element(el: &Value) -> Option<Element> {
 /// The record of an element that a `SET` or a `REMOVE` is changing.
 struct Change {
     el: Element,
+    /// The type and the ends of an edge.
+    edge: Option<(u64, u64, u64)>,
     labels: BTreeSet<u64>,
     props: BTreeMap<u64, Value>,
     /// Whether an item changed it.
@@ -527,8 +646,11 @@ struct Change {
 /// each and not once per item: a list of `n` items on one element writes
 /// its record once, not `n` records of up to `n` properties (rmp #417). A
 /// constraint is checked on the record the items leave.
-#[derive(Default)]
-struct Changes(Vec<Change>);
+struct Changes {
+    /// The graph, by its index in the statement.
+    graph: usize,
+    list: Vec<Change>,
+}
 
 /// The most records [`Changes`] holds at once: enough for items that
 /// alternate between the variables of a pattern. Each is charged from its
@@ -536,6 +658,13 @@ struct Changes(Vec<Change>);
 const CHANGES: usize = 8;
 
 impl Changes {
+    fn of_graph(graph: usize) -> Changes {
+        Changes {
+            graph,
+            list: Vec::new(),
+        }
+    }
+
     /// The record of `el`, read when no item has touched it yet. `None`
     /// when there is no element to change: a NULL (a write on an optional
     /// match's NULL) is left alone.
@@ -557,27 +686,32 @@ impl Changes {
         let Some(el) = element(value) else {
             return Err(invalid_type(&format!("a write to {}", type_name(value))));
         };
-        if let Some(i) = self.0.iter().position(|c| c.el == el) {
-            return Ok(self.0.get_mut(i));
+        if let Some(i) = self.list.iter().position(|c| c.el == el) {
+            return Ok(self.list.get_mut(i));
         }
         let record = if el.0 {
-            cx.tx.node(g, el.1)?
+            cx.tx
+                .node(g, el.1)?
+                .map(|(labels, props)| (None, labels, props))
         } else {
-            cx.tx.edge(g, el.1)?.map(|e| (Vec::new(), e.props))
+            cx.tx
+                .edge(g, el.1)?
+                .map(|e| (Some((e.ty, e.src, e.dst)), Vec::new(), e.props))
         };
-        let Some((labels, props)) = record else {
+        let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
             return Ok(None);
         };
-        if self.0.len() == CHANGES {
+        if self.list.len() == CHANGES {
             self.write(cx, g)?;
         }
         let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         let mark = cx.mark();
         cx.build(bytes as u64)?;
         let props: BTreeMap<u64, Value> = props.into_iter().collect();
-        self.0.push(Change {
+        self.list.push(Change {
             el,
+            edge,
             bytes: bytes as u64,
             _charge: cx.claim(mark),
             labels: labels.into_iter().collect(),
@@ -586,7 +720,7 @@ impl Changes {
             props,
             dirty: false,
         });
-        Ok(self.0.last_mut())
+        Ok(self.list.last_mut())
     }
 
     /// As [`Changes::of`], for a change of labels.
@@ -617,7 +751,7 @@ impl Changes {
     /// Errors of [`crate::tx::Transaction::set_node`] and `set_edge`, among
     /// them a uniqueness or node key violation (22N79); the status check's.
     fn write(&mut self, cx: &mut Cx<'_>, g: &Graph) -> Result<(), Error> {
-        for c in self.0.drain(..).filter(|c| c.dirty) {
+        for c in self.list.drain(..).filter(|c| c.dirty) {
             for _ in 0..c.props.len() + c.labels.len() {
                 cx.st.tick()?;
             }
@@ -638,11 +772,15 @@ impl Changes {
             {
                 continue;
             }
-            let props: Vec<(u64, Value)> = c.props.into_iter().collect();
+            let mut props: Vec<(u64, Value)> = c.props.into_iter().collect();
             if c.el.0 {
                 let labels: Vec<u64> = c.labels.into_iter().collect();
+                fit_props(cx, g, self.graph, &Owner::Node(&labels), &mut props)?;
                 cx.tx.set_node(g, c.el.1, &labels, &props)?;
             } else {
+                if let Some(owner) = c.edge.map(|(ty, src, dst)| Owner::Edge(ty, src, dst)) {
+                    fit_props(cx, g, self.graph, &owner, &mut props)?;
+                }
                 cx.tx.set_edge(g, c.el.1, &props)?;
             }
         }
@@ -960,7 +1098,7 @@ fn violation(cx: &mut Cx<'_>, g: &Graph, what: &str, named: Error) -> Error {
 /// # Errors
 ///
 /// G2000 if no node type describes it.
-fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(), Error> {
+pub(super) fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(), Error> {
     let Some((labels, props)) = cx.tx.node(g, id)? else {
         return Ok(());
     };
@@ -980,7 +1118,7 @@ fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(),
 /// # Errors
 ///
 /// G2000 if no edge type describes it.
-fn check_edge(
+pub(super) fn check_edge(
     cx: &mut Cx<'_>,
     g: &Graph,
     gt: &GraphType,
@@ -1000,20 +1138,20 @@ fn check_edge(
     let props = named_props(cx, e.props);
     let src = labels_of(cx, g, e.src, near)?;
     let dst = labels_of(cx, g, e.dst, near)?;
-    // No edge type describes an undirected edge (rmp #577).
-    if !e.directed || !gt.edge_matches(&label, &props, &src, &dst) {
+    if !gt.edge_matches(&label, &props, e.directed, (&src, &dst)) {
         let named = edge_violation(&label, &src, &dst);
         return Err(violation(cx, g, "edge", named));
     }
     if near.is_none() {
-        check_later_labels(cx, g, gt, &label, (e.src, &src), (e.dst, &dst))?;
+        let edge = (&label, props.as_slice(), e.directed);
+        check_later_labels(cx, g, gt, edge, (e.src, &src), (e.dst, &dst))?;
     }
     Ok(())
 }
 
-/// Checks a written edge of type `label` against the labels its endpoints,
-/// given with those the snapshot sees, have since then. Its properties are
-/// checked already.
+/// Checks a written edge, given by its label, its properties and whether it
+/// is directed, against the labels its endpoints, given with those the
+/// snapshot sees, have since then.
 ///
 /// # Errors
 ///
@@ -1022,7 +1160,7 @@ fn check_later_labels(
     cx: &mut Cx<'_>,
     g: &Graph,
     gt: &GraphType,
-    label: &String,
+    (label, props, directed): (&String, &[(String, Value)], bool),
     (src, src_labels): (u64, &BTreeSet<String>),
     (dst, dst_labels): (u64, &BTreeSet<String>),
 ) -> Result<(), Error> {
@@ -1033,7 +1171,7 @@ fn check_later_labels(
     }
     let src = new_src.as_ref().unwrap_or(src_labels);
     let dst = new_dst.as_ref().unwrap_or(dst_labels);
-    if !gt.edge_joins(label, src, dst) {
+    if !gt.edge_matches(label, props, directed, (src, dst)) {
         return Err(StorageError::Serialization.into());
     }
     Ok(())
@@ -1041,11 +1179,12 @@ fn check_later_labels(
 
 /// Checks the edges at node `id` of `g`, to which the statement gave
 /// `labels`, that were committed after the snapshot. Their own properties
-/// were checked by their writers.
+/// were checked by their writers, and the snapshot does not see them: where
+/// they decide between edge types of one label, the transaction fails.
 ///
 /// # Errors
 ///
-/// 25N11 if the new labels leave one without a type.
+/// 25N11 if the new labels leave one without a type, or may do so.
 fn check_later_edges(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -1073,7 +1212,7 @@ fn check_later_edges(
                 .token_name(a.ty)
                 .map(|(_, n)| n)
                 .unwrap_or_default();
-            if a.dir == UND || !gt.edge_joins(&label, src, dst) {
+            if !gt.edge_joins(&label, a.dir != UND, (src, dst)) || !gt.one_form(&label) {
                 return Err(StorageError::Serialization.into());
             }
         }
@@ -1205,7 +1344,14 @@ impl Write {
                 create_names(cx, &self.kind)?;
                 named = true;
             }
-            let r = apply(&self.kind, cx, &g, row, &mut written, &mut nodes)?;
+            let r = apply(
+                &self.kind,
+                cx,
+                (&g, self.graph),
+                row,
+                &mut written,
+                &mut nodes,
+            )?;
             self.buf.clear();
             cx.scratch(&r)?;
             encode_row(&r, &mut self.buf).map_err(too_large)?;
@@ -1367,30 +1513,107 @@ fn drop_named(
     }
 }
 
+/// Whether an object of `kind` is called `name` in `parent`.
+fn is_there(cx: &mut Cx<'_>, parent: u64, name: &str, kind: Kind) -> Result<bool, Error> {
+    Ok(cx.tx.lookup(parent, name)?.is_some_and(|o| o.kind == kind))
+}
+
+/// The graph type of a graph, for `LIKE` (GG04).
+enum TypeLike {
+    /// A graph type of the catalog, by its identifier.
+    Named(u64),
+    /// The type written with the graph, which is a part of it: its encoding.
+    Inline(Vec<u8>),
+}
+
+/// The graph type of the graph at `path`; `None` for an open graph.
+fn type_like(cx: &mut Cx<'_>, path: &[Box<str>]) -> Result<Option<TypeLike>, Error> {
+    let missing = || invalid_reference(path, "graph");
+    let id = resolve(cx, path, Kind::Graph)?.ok_or_else(missing)?;
+    let g = cx.tx.object(id)?.ok_or_else(missing)?;
+    let Definition::Graph(d) = &g.definition else {
+        return Err(missing());
+    };
+    if d.graph_type == 0 {
+        return Ok(None);
+    }
+    let t = cx.tx.object(d.graph_type)?.ok_or_else(corrupt)?;
+    Ok(Some(match t.definition {
+        Definition::GraphType(b) if t.name == inline_type_name(&g.name) => TypeLike::Inline(b),
+        _ => TypeLike::Named(t.id),
+    }))
+}
+
+/// A name that no object of `schema` has.
+fn free_name(cx: &mut Cx<'_>, schema: u64) -> Result<String, Error> {
+    let mut n = 0u64;
+    loop {
+        let name = format!("$copy {n}");
+        if cx.tx.lookup(schema, &name)?.is_none() {
+            return Ok(name);
+        }
+        n += 1;
+    }
+}
+
+/// Runs `op`. One that finds nothing to do because of its `IF [NOT] EXISTS`
+/// succeeds and counts as no catalog update; only the object itself may be
+/// absent, not its parent. An object of another kind with the name is not
+/// the one a `DROP ... IF EXISTS` names, so nothing is dropped.
 fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
     let owner = cx.st.session.principal.clone();
     match op {
-        CatalogOp::CreateSchema(path) => {
+        CatalogOp::CreateSchema { path, existing } => {
             let (parent, name) = in_directory(cx, path)?;
+            if *existing == OnExisting::Keep && is_there(cx, parent, name, Kind::Schema)? {
+                return Ok(());
+            }
             cx.tx.create_schema(parent, name, &owner)?;
         }
-        CatalogOp::DropSchema(path) => {
+        CatalogOp::DropSchema { path, if_exists } => {
             let (parent, name) = in_directory(cx, path)?;
+            // The standard has a warning for a graph and a graph type only.
+            if *if_exists && !is_there(cx, parent, name, Kind::Schema)? {
+                return Ok(());
+            }
             drop_named(cx, parent, name, Kind::Schema, path, "schema")?;
         }
         CatalogOp::CreateGraph {
             path,
-            replace,
+            existing,
             graph_type,
+            copy,
         } => {
             let (schema, name) = in_schema(cx, path)?;
-            if *replace
-                && cx
+            // What the statement reads is resolved first: it may be the graph
+            // that it replaces.
+            let source = match copy {
+                None => None,
+                Some(h) => Some(
+                    resolve(cx, h, Kind::Graph)?.ok_or_else(|| invalid_reference(h, "graph"))?,
+                ),
+            };
+            let like = match graph_type {
+                GraphTypeOf::Like(h) => type_like(cx, h)?,
+                _ => None,
+            };
+            // The name of the new graph until the graph it replaces, from
+            // which it is copied, is dropped.
+            let mut made = name.to_string();
+            if *existing != OnExisting::Fail
+                && let Some(old) = cx
                     .tx
                     .lookup(schema, name)?
-                    .is_some_and(|o| o.kind == Kind::Graph)
+                    .filter(|o| o.kind == Kind::Graph)
             {
-                drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                if *existing == OnExisting::Keep {
+                    return Ok(());
+                }
+                if source == Some(old.id) {
+                    made = free_name(cx, schema)?;
+                } else {
+                    drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                }
             }
             let gt = match graph_type {
                 GraphTypeOf::Open => None,
@@ -1400,25 +1623,60 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
                 ),
                 GraphTypeOf::Inline(t) => Some(cx.tx.create_graph_type(
                     schema,
-                    &inline_type_name(name),
+                    &inline_type_name(&made),
                     &owner,
                     &t.encode(),
                 )?),
+                GraphTypeOf::Like(_) => match like {
+                    None => None,
+                    Some(TypeLike::Named(id)) => Some(id),
+                    Some(TypeLike::Inline(bytes)) => Some(cx.tx.create_graph_type(
+                        schema,
+                        &inline_type_name(&made),
+                        &owner,
+                        &bytes,
+                    )?),
+                },
             };
-            cx.tx.create_graph(schema, name, &owner, gt)?;
+            let new = cx.tx.create_graph(schema, &made, &owner, gt)?;
+            if let Some(h) = source {
+                copy_graph(cx, h, new)?;
+            }
+            if made != name {
+                drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                cx.tx.rename_object(schema, &made, name)?;
+                let inline = inline_type_name(&made);
+                if is_there(cx, schema, &inline, Kind::GraphType)? {
+                    cx.tx
+                        .rename_object(schema, &inline, &inline_type_name(name))?;
+                }
+            }
         }
-        CatalogOp::DropGraph(path) => {
+        CatalogOp::DropGraph { path, if_exists } => {
             let (schema, name) = in_schema(cx, path)?;
+            if *if_exists && !is_there(cx, schema, name, Kind::Graph)? {
+                cx.st.warn(codes::C01G03);
+                return Ok(());
+            }
             drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
         }
         CatalogOp::CreateGraphType {
             path,
-            replace,
+            existing,
             source,
         } => {
             let (schema, name) = in_schema(cx, path)?;
+            let there =
+                *existing != OnExisting::Fail && is_there(cx, schema, name, Kind::GraphType)?;
+            if there && *existing == OnExisting::Keep {
+                return Ok(());
+            }
             let bytes = match source {
                 GraphTypeSource::Inline(t) => t.encode(),
+                GraphTypeSource::External(uri) => match cx.st.external.get(uri) {
+                    Some(t) => t.encode(),
+                    None => return Err(no_external()),
+                },
                 GraphTypeSource::Copy(p) => {
                     let id = resolve(cx, p, Kind::GraphType)?
                         .ok_or_else(|| invalid_reference(p, "graph type"))?;
@@ -1427,19 +1685,37 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
                         _ => return Err(invalid_reference(p, "graph type")),
                     }
                 }
+                GraphTypeSource::Like(h) => {
+                    let bytes = match type_like(cx, h)? {
+                        None => None,
+                        Some(TypeLike::Inline(b)) => Some(b),
+                        Some(TypeLike::Named(id)) => {
+                            match cx.tx.object(id)?.map(|o| o.definition) {
+                                Some(Definition::GraphType(b)) => Some(b),
+                                _ => None,
+                            }
+                        }
+                    };
+                    bytes.ok_or_else(|| {
+                        Error::new(
+                            codes::C42000,
+                            "syntax error or access rule violation: a graph type like a graph \
+                             whose graph type is open",
+                        )
+                    })?
+                }
             };
-            if *replace
-                && cx
-                    .tx
-                    .lookup(schema, name)?
-                    .is_some_and(|o| o.kind == Kind::GraphType)
-            {
+            if there {
                 drop_named(cx, schema, name, Kind::GraphType, path, "graph type")?;
             }
             cx.tx.create_graph_type(schema, name, &owner, &bytes)?;
         }
-        CatalogOp::DropGraphType(path) => {
+        CatalogOp::DropGraphType { path, if_exists } => {
             let (schema, name) = in_schema(cx, path)?;
+            if *if_exists && !is_there(cx, schema, name, Kind::GraphType)? {
+                cx.st.warn(codes::C01G04);
+                return Ok(());
+            }
             drop_named(cx, schema, name, Kind::GraphType, path, "graph type")?;
         }
     }

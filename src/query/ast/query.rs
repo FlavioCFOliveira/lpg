@@ -4,7 +4,7 @@
 use super::{
     CatalogObjectRef, Expr, GraphExpr, GraphPatternBindingTable, GraphTypeRef, Ident,
     InsertPathPattern, NestedGraphType, Procedure, ProcedureRef, PropertyKeyValuePair, SchemaPath,
-    ValueVariableDef,
+    StringLiteral, ValueVariableDef,
 };
 use crate::query::span::{BoxSpanned, OptSpanned, Spanned, VecSpanned};
 
@@ -107,6 +107,9 @@ pub(crate) struct CreateGraphTypeStatement {
 pub(crate) enum GraphTypeSource {
     /// `[AS] COPY OF graphTypeReference`.
     Copy(Spanned<GraphTypeRef>),
+    /// `[AS] COPY OF externalObjectReference` (GH01): a URI. `GQL.g4` has no
+    /// such production; the BNF of the standard has.
+    External(Spanned<StringLiteral>),
     /// `graphTypeLikeGraph`.
     Like(Spanned<GraphExpr>),
     /// `[AS] nestedGraphTypeSpecification`.
@@ -477,6 +480,8 @@ pub(crate) struct ReturnStatement {
 pub(crate) enum ReturnItems {
     /// `*`.
     All,
+    /// `NO BINDINGS` (ISO BNF `<return statement body>`; `GQL.g4` lacks it).
+    NoBindings,
     /// `returnItemList` or `selectItemList`.
     Items(VecSpanned<ReturnItem>),
 }

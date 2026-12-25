@@ -107,6 +107,7 @@ fn walk_all<const FIELDS: bool>(v: &Value, max: u64) -> Result<u64, Refused> {
                 Value::Point(_) => 32,
                 Value::ZonedDateTime(_) => 96,
                 Value::List(_) | Value::Record(_) => 16,
+                Value::Table(t) => t.bytes(),
                 _ => 0,
             };
         if *bytes > max {

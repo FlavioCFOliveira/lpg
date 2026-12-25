@@ -104,6 +104,9 @@ pub struct Summary {
     pub statement_type: StatementType,
     /// Its completion condition: 00000 for a result with rows, 02000 for a
     /// result without rows, 00001 for a statement with no result columns.
+    /// The first warning (class 01) that the statement raised takes the
+    /// place of any of them: 01004 when a `CAST` cut spaces from a character
+    /// string, or X'00' from a byte string.
     pub gqlstatus: GqlStatus,
     /// The profiled plan (PROFILE only); `None` for the `ROLLBACK` of a
     /// stopped or failed transaction, which runs no plan.
@@ -335,7 +338,9 @@ fn step(
                             StatementKind::ReadWrite => StatementType::ReadWrite,
                         }
                     },
-                    gqlstatus: if silent {
+                    gqlstatus: if let Some(w) = cursor.warning() {
+                        w
+                    } else if silent {
                         codes::C00001
                     } else if p.rows == 0 {
                         codes::C02000
