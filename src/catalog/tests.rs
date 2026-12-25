@@ -907,24 +907,93 @@ mod catalog {
         assert_intact(&e);
     }
 
-    /// rmp #75: the longest name counts each 0x00 byte twice, so that its
-    /// escaped key stays within the stamped-key limit (1 000 bytes).
+    /// rmp #75 and #545: a name whose key is whole counts each 0x00 byte
+    /// twice, so that its escaped key stays within the stamped-key limit
+    /// (1 000 bytes); the key of a longer one is cut.
     #[test]
     fn a_name_with_zero_bytes_counts_them_twice_against_the_limit() {
         let (_d, e) = db();
         let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let fits = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 10));
+        let fits = format!("{}{}", "\0".repeat(5), "n".repeat(WHOLE_NAME - 10));
         assert!(old_schema(&mut tx, &fits).is_ok());
-        let over = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 9));
-        assert!(matches!(
-            old_schema(&mut tx, &over),
-            Err(Error::InvalidArgument(_))
-        ));
+        let over = format!("{}{}", "\0".repeat(5), "n".repeat(WHOLE_NAME - 9));
+        assert!(old_schema(&mut tx, &over).is_ok());
+        assert_eq!(tx.lookup(ROOT, &over).unwrap().unwrap().name, over);
         tx.commit().unwrap();
         assert_eq!(
             name_key(ROOT, &fits).len(),
             crate::storage::btree::MAX_STAMPED_KEY
         );
+        assert_eq!(name_key(ROOT, &over).len(), 9 + CUT + 5 + 2 + 16);
+        assert_intact(&e);
+    }
+
+    /// rmp #545: long names that share the bytes of their cut keys stay
+    /// apart: the children keep the order of their names, a token of either
+    /// is found again after an open, and a name longer than [`MAX_NAME`] is
+    /// refused. An entry whose name is not that of its key is malformed.
+    #[test]
+    fn long_names_stay_apart() {
+        let (d, e) = db();
+        let mut names: Vec<String> = [WHOLE_NAME, WHOLE_NAME + 1, 1_014, 1_015, 5_000, MAX_NAME]
+            .iter()
+            .flat_map(|n| ["z", "a", "m"].map(|c| format!("{}{c}", "n".repeat(n - 1))))
+            .collect();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let ids: Vec<u64> = names
+            .iter()
+            .map(|n| tx.create_schema(ROOT, n, OWNER).unwrap())
+            .collect();
+        tx.commit().unwrap();
+        let batch: Vec<_> = names
+            .iter()
+            .map(|n| (TokenKind::Label, n.clone()))
+            .collect();
+        e.create_tokens(&batch).unwrap();
+        let tokens: Vec<u64> = names
+            .iter()
+            .map(|n| e.token(TokenKind::EdgeType, n).unwrap())
+            .collect();
+        assert!(matches!(
+            e.token(TokenKind::Label, &"n".repeat(MAX_NAME + 1)),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_intact(&e);
+        drop(e);
+        let e = reopen(d.path());
+        assert_intact(&e);
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for ((n, id), t) in names.iter().zip(&ids).zip(&tokens) {
+            assert_eq!(tx.lookup(ROOT, n).unwrap().unwrap().id, *id);
+            assert_eq!(tx.path(*id).unwrap().unwrap(), [n.as_str()]);
+            assert_eq!(e.token_id(TokenKind::EdgeType, n), Some(*t));
+            assert!(e.token_id(TokenKind::Label, n).is_some());
+        }
+        names.push(DEFAULT_SCHEMA.into());
+        names.sort();
+        let children: Vec<String> = tx
+            .children(ROOT)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        assert_eq!(children, names);
+        // Another name under the key of the first one.
+        let t = tx.catalog_tree().unwrap();
+        let long = "k".repeat(2_000);
+        let o = Object {
+            id: 1 << 40,
+            parent: ROOT,
+            name: format!("{}x", "k".repeat(1_999)),
+            kind: Kind::Schema,
+            owner: OWNER.into(),
+            definition: Definition::None,
+        };
+        assert!(decode_object(&name_key(ROOT, &long), &encode_object(&o)).is_none());
+        tx.put(t, &name_key(ROOT, &long), &encode_object(&o))
+            .unwrap();
+        assert!(tx.lookup(ROOT, &long).is_err());
+        tx.abort();
     }
 
     /// rmp #75: `create` makes the four trees whose identifiers format

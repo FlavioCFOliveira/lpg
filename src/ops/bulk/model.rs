@@ -9,7 +9,7 @@ use std::path::Path;
 use super::files::{ITEM, Outputs, io_error};
 use super::{OnInvalid, SkippedDefinition};
 use crate::api::{ConstraintKind, IndexKind};
-use crate::catalog::{MAX_TOKEN_NAME, TokenKind};
+use crate::catalog::{MAX_NAME, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::index::{
@@ -637,7 +637,7 @@ impl<T: Named> Batch<'_, T> {
         let heads = t.heads().iter().map(|n| (T::HEAD, n));
         let props = t.props().iter().map(|(n, _)| (TokenKind::PropertyKey, n));
         for (kind, name) in heads.chain(props) {
-            if name.len() > MAX_TOKEN_NAME || self.known.get(kind, name).is_some() {
+            if name.len() > MAX_NAME || self.known.get(kind, name).is_some() {
                 continue;
             }
             self.known.insert(kind, name, ());
