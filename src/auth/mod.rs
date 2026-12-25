@@ -460,6 +460,9 @@ pub(crate) fn requests(
             | Op::Select { .. }
             | Op::Filter(_)
             | Op::Apply { .. }
+            | Op::Eager
+            | Op::Table(_)
+            | Op::Combine { .. }
             | Op::Project(_)
             | Op::Aggregate { .. }
             | Op::Distinct(_)
@@ -601,11 +604,17 @@ impl Origins {
                 bound.extend(keys.iter().chain(post).map(|(s, e)| (*s, self.of(e))));
                 bound.extend(aggs.iter().map(|(s, _, _, e)| (*s, self.of(e))));
             }
-            Op::Unwind { slot, source } => bound.push((*slot, self.of(source))),
+            Op::Combine { columns, .. } => bound.extend(columns.iter().map(|(s, a, b)| {
+                let from = |x: &Slot| self.slots.get(*x).into_iter().flatten().copied();
+                (*s, from(a).chain(from(b)).collect())
+            })),
+            Op::Unwind { slot, source, .. } => bound.push((*slot, self.of(source))),
             Op::Argument
             | Op::Select { .. }
             | Op::Filter(_)
             | Op::Apply { .. }
+            | Op::Eager
+            | Op::Table(_)
             | Op::Distinct(_)
             | Op::Sort(_)
             | Op::Top { .. }
@@ -734,6 +743,9 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
         | Op::Expand { .. }
         | Op::Repeat(_)
         | Op::Apply { .. }
+        | Op::Eager
+        | Op::Table(_)
+        | Op::Combine { .. }
         | Op::Distinct(_)
         | Op::Remove { .. }
         | Op::Catalog(_)

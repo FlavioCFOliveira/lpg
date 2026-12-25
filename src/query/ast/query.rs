@@ -477,6 +477,8 @@ pub(crate) struct ReturnStatement {
 pub(crate) enum ReturnItems {
     /// `*`.
     All,
+    /// `NO BINDINGS` (ISO BNF `<return statement body>`; `GQL.g4` lacks it).
+    NoBindings,
     /// `returnItemList` or `selectItemList`.
     Items(VecSpanned<ReturnItem>),
 }

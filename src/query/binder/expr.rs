@@ -23,6 +23,8 @@ pub(super) struct ExprCtx<'x> {
     in_aggregate: bool,
     /// Whether the expression holds an aggregate.
     pub(super) saw_aggregate: bool,
+    /// The scope of the aggregates' arguments, when it is another one.
+    over: Option<&'x [(Box<str>, Slot)]>,
 }
 
 impl<'x> ExprCtx<'x> {
@@ -32,6 +34,15 @@ impl<'x> ExprCtx<'x> {
             aggs: Some(aggs),
             in_aggregate: false,
             saw_aggregate: false,
+            over: None,
+        }
+    }
+
+    /// The same, with the arguments of the aggregates bound over `scope`.
+    pub(super) fn over(self, scope: &'x [(Box<str>, Slot)]) -> ExprCtx<'x> {
+        ExprCtx {
+            over: Some(scope),
+            ..self
         }
     }
 
@@ -41,6 +52,7 @@ impl<'x> ExprCtx<'x> {
             aggs: None,
             in_aggregate: false,
             saw_aggregate: false,
+            over: None,
         }
     }
 }
@@ -280,7 +292,13 @@ impl Binder<'_> {
                     }
                 };
                 ctx.in_aggregate = true;
+                let scope = ctx
+                    .over
+                    .map(|s| std::mem::replace(&mut self.scope, s.to_vec()));
                 let x = self.at(expr.1, |b| b.bind_expr(&expr.0, ctx));
+                if let Some(scope) = scope {
+                    self.scope = scope;
+                }
                 ctx.in_aggregate = false;
                 (
                     k,
@@ -300,61 +318,36 @@ impl Binder<'_> {
     }
 
     fn bind_exists(&mut self, x: &ast::Exists) -> Result<Expr, Error> {
-        let scope = self.scope.clone();
-        let parts = std::mem::take(&mut self.parts);
-        let columns = std::mem::take(&mut self.columns);
-        let r = (|| -> Result<(), Error> {
-            match x {
-                ast::Exists::Pattern(p) => {
-                    let graph = self.graph_index(self.current_graph);
-                    let pattern = self.at(p.1, |b| b.bind_graph_pattern(&p.0, graph))?;
-                    self.parts.push(Part::Match {
-                        optional: false,
-                        graph,
-                        pattern,
-                    });
-                    Ok(())
-                }
-                ast::Exists::Match(stmts) => {
-                    if stmts.len() > 1 {
-                        return Err(unsupported("GQ22"));
-                    }
-                    let graph = self.graph_index(self.current_graph);
-                    for Spanned(m, span) in stmts {
-                        let t = match m {
-                            ast::MatchStatement::Simple(t) => &t.0,
-                            ast::MatchStatement::Optional(_) => {
-                                return Err(self.locate(
-                                    rule("OPTIONAL MATCH as the only statement of EXISTS"),
-                                    *span,
-                                ));
-                            }
-                        };
-                        if !t.yield_clause.is_empty() {
-                            return Err(unsupported("GQ19"));
-                        }
-                        let pattern =
-                            self.at(*span, |b| b.bind_graph_pattern(&t.pattern.0, graph))?;
-                        self.parts.push(Part::Match {
-                            optional: false,
-                            graph,
-                            pattern,
-                        });
-                    }
-                    Ok(())
-                }
-                ast::Exists::Nested(p) => {
-                    self.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate"))
-                }
+        let (i, _) = self.subquery(|b| match x {
+            ast::Exists::Pattern(p) => {
+                let graph = b.graph_index(b.current_graph);
+                let pattern = b.at(p.1, |b| b.bind_graph_pattern(&p.0, graph))?;
+                b.parts.push(Part::Match {
+                    optional: false,
+                    graph,
+                    pattern,
+                });
+                Ok(())
             }
-        })();
-        let sub = std::mem::replace(&mut self.parts, parts);
-        self.columns = columns;
-        self.scope = scope;
-        r?;
-        self.reads = true;
-        self.subqueries.push(sub);
-        Ok(Expr::Exists(self.subqueries.len() - 1))
+            // The statements are composed as in a linear query (GQ22).
+            ast::Exists::Match(stmts) => {
+                if stmts.len() > 1 {
+                    gate("GQ22")?;
+                }
+                for Spanned(m, span) in stmts {
+                    if stmts.len() == 1 && matches!(m, ast::MatchStatement::Optional(_)) {
+                        return Err(b.locate(
+                            rule("OPTIONAL MATCH as the only statement of EXISTS"),
+                            *span,
+                        ));
+                    }
+                    b.at(*span, |b| b.bind_match(m, false))?;
+                }
+                Ok(())
+            }
+            ast::Exists::Nested(p) => b.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate")),
+        })?;
+        Ok(Expr::Exists(i))
     }
 
     /// `VALUE { … }` (GQ18, rmp #198): a nested query bound as a subquery
@@ -366,26 +359,14 @@ impl Binder<'_> {
     /// `crates/zu-query/src/binder.rs` `bind_value_query`.
     fn bind_value_query(&mut self, p: &ast::Procedure) -> Result<Expr, Error> {
         gate("GQ18")?;
-        let scope = self.scope.clone();
-        let parts = std::mem::take(&mut self.parts);
-        let columns = std::mem::take(&mut self.columns);
-        let r = self.bind_query_body(p, "a value query expression");
-        let result = std::mem::replace(&mut self.columns, columns);
-        let sub = std::mem::replace(&mut self.parts, parts);
-        self.scope = scope;
-        r?;
-        let column = match result.as_slice() {
-            [(_, s)] => *s,
-            _ => {
-                return Err(rule(&format!(
-                    "a value query expression returns one column, not {}",
-                    result.len()
-                )));
-            }
-        };
-        self.reads = true;
-        self.subqueries.push(sub);
-        Ok(Expr::ValueQuery(self.subqueries.len() - 1, column))
+        let (i, result) = self.subquery(|b| b.bind_query_body(p, "a value query expression"))?;
+        match result.as_slice() {
+            [(_, s)] => Ok(Expr::ValueQuery(i, *s)),
+            _ => Err(rule(&format!(
+                "a value query expression returns one column, not {}",
+                result.len()
+            ))),
+        }
     }
 
     fn bind_case(&mut self, c: &ast::Case, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {

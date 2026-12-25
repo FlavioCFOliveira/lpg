@@ -24,7 +24,7 @@ impl Parser<'_> {
         let mut left = self.value_type_primary()?;
         let mut chain = Vec::new();
         loop {
-            if (self.at_kw(K::List) || self.at_kw(K::Array)) && 7 >= min {
+            if (self.at_kw(K::List) || self.at_kw(K::Array) || self.at_group_list()) && 7 >= min {
                 chain.push(self.nest()?);
                 // valueType listValueTypeName ([maxLength])? notNull?
                 let name = self.list_value_type_name();
@@ -49,8 +49,19 @@ impl Parser<'_> {
         }
     }
 
-    /// `listValueTypeName: listValueTypeNameSynonym`: `LIST | ARRAY`.
+    /// Whether `GROUP LIST` or `GROUP ARRAY` comes next.
+    fn at_group_list(&self) -> bool {
+        self.peek() == T::Keyword(K::Group)
+            && matches!(self.peek_nth(1), T::Keyword(K::List | K::Array))
+    }
+
+    /// `listValueTypeName: listValueTypeNameSynonym`: `LIST | ARRAY`. The
+    /// ISO BNF (`<list value type name>`) also allows `GROUP` before it, the
+    /// type of a group variable, which has the same values.
     fn list_value_type_name(&mut self) -> ListTypeName {
+        if self.at_group_list() {
+            self.bump();
+        }
         if self.eat_kw(K::Array) {
             ListTypeName::Array
         } else {
@@ -100,7 +111,8 @@ impl Parser<'_> {
                     not_null: self.not_null()?,
                 })
             }
-            (T::Keyword(K::List | K::Array), _) => {
+            (T::Keyword(K::List | K::Array), _)
+            | (T::Keyword(K::Group), T::Keyword(K::List | K::Array)) => {
                 let name = self.list_value_type_name();
                 let element = if self.at_type_angle() {
                     self.bump();
