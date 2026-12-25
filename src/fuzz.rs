@@ -72,7 +72,7 @@ pub fn binder(data: &[u8]) {
     });
     let mut tx = e.begin(crate::tx::Isolation::Serializable).expect("begin");
     let session = crate::query::binder::SessionCtx::new("fuzz");
-    let _ = crate::query::binder::bind(&text, &program, &mut tx, &session);
+    let _ = crate::query::binder::bind(&text, &program, &mut tx, &session, &Default::default());
     tx.abort();
 }
 

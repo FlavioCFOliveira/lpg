@@ -19,6 +19,7 @@ use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
 use crate::query::features::{gate, unsupported};
 use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
+use crate::sync::Arc;
 use crate::types::value_type::ValueType;
 
 /// The 42002 "invalid reference" error.
@@ -35,6 +36,12 @@ impl Binder<'_> {
             Some(p) => Ok(p.into_iter().map(Into::into).collect()),
             None => Err(invalid_reference("an object the transaction does not see")),
         }
+    }
+
+    /// The path of the current schema, such as `/public`.
+    pub(super) fn schema_text(&mut self) -> Result<Arc<str>, Error> {
+        let path = self.path_of(self.current_schema)?;
+        Ok(format!("/{}", path.join("/")).into())
     }
 
     /// The absolute path of a schema reference.
@@ -56,7 +63,10 @@ impl Binder<'_> {
             }
             ast::SchemaRef::Home => self.path_of(self.session.home_schema)?,
             ast::SchemaRef::Current => self.path_of(self.current_schema)?,
-            ast::SchemaRef::Parameter(_) => return Err(unsupported("GE08")),
+            ast::SchemaRef::Parameter(p) => {
+                let r = self.named_schema(p)?;
+                return self.schema_path(&r);
+            }
         })
     }
 
@@ -110,6 +120,14 @@ impl Binder<'_> {
         match g {
             ast::GraphExpr::Current => Ok(self.current_graph),
             ast::GraphExpr::Reference(ast::GraphRef::Home) => Ok(self.session.home_graph),
+            ast::GraphExpr::Object(_) => {
+                let x = self.graph_value(g)?;
+                self.static_graph(&x)
+            }
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let x = self.variable(n)?;
+                self.static_graph(&x)
+            }
             _ => {
                 let path = self.graph_path(g)?;
                 self.resolve_path(&path, Kind::Graph)
@@ -124,7 +142,10 @@ impl Binder<'_> {
             ast::GraphExpr::Current => self.path_of(self.current_graph)?,
             ast::GraphExpr::Reference(r) => match r {
                 ast::GraphRef::Home => self.path_of(self.session.home_graph)?,
-                ast::GraphRef::Parameter(_) => return Err(unsupported("GE08")),
+                ast::GraphRef::Parameter(p) => {
+                    let r = self.named_graph(p)?;
+                    return self.graph_path(&ast::GraphExpr::Reference(r));
+                }
                 ast::GraphRef::Object(o) => self.object_path(o)?,
                 ast::GraphRef::Delimited(n) => {
                     let mut p = self.path_of(self.current_schema)?;
@@ -137,7 +158,10 @@ impl Binder<'_> {
                 p.push(n.clone());
                 p
             }
-            ast::GraphExpr::Object(_) => return Err(unsupported("GE01")),
+            ast::GraphExpr::Object(_) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
         })
     }
 
@@ -198,7 +222,10 @@ impl Binder<'_> {
                     ast::OfGraphType::Ref(Spanned(r, span)) => {
                         gate("GG02")?;
                         match r {
-                            ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                            ast::GraphTypeRef::Parameter(p) => {
+                                let o = self.named_object(p, "graph type")?;
+                                GraphTypeOf::Named(self.object_path(&o)?)
+                            }
                             ast::GraphTypeRef::Object(o) => {
                                 GraphTypeOf::Named(self.at(*span, |b| b.object_path(o))?)
                             }
@@ -233,11 +260,18 @@ impl Binder<'_> {
                 let path = self.at(t.path.1, |b| b.object_path(&t.path.0))?;
                 let source = match &t.source.0 {
                     ast::GraphTypeSource::Copy(Spanned(r, span)) => match r {
-                        ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                        ast::GraphTypeRef::Parameter(p) => {
+                            let o = self.named_object(p, "graph type")?;
+                            GraphTypeSource::Copy(self.object_path(&o)?)
+                        }
                         ast::GraphTypeRef::Object(o) => {
                             GraphTypeSource::Copy(self.at(*span, |b| b.object_path(o))?)
                         }
                     },
+                    ast::GraphTypeSource::External(Spanned(uri, _)) => {
+                        gate("GH01")?;
+                        GraphTypeSource::External(uri.value.clone())
+                    }
                     ast::GraphTypeSource::Like(Spanned(h, span)) => {
                         gate("GG04")?;
                         GraphTypeSource::Like(self.at(*span, |b| b.graph_path(h))?)

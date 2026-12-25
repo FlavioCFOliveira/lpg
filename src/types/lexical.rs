@@ -26,7 +26,8 @@
 //!   Apache-2.0, `Copyright (c) "Neo4j" Neo4j Sweden AB [http://neo4j.com]`;
 //!   notice in `LICENSE-APACHE`), ported: a node is
 //!   `{id, labels, properties}`, an edge `{id, type, start, end,
-//!   properties}` and a path the list of its nodes and edges, written in
+//!   properties}`, with a last field `directed` that is false if it is
+//!   undirected (an addition), and a path the list of its nodes and edges, written in
 //!   the record form below.
 //! - **Floats**: Rust's shortest round-trip text (`f64` `Debug`), and
 //!   `NaN`, `Infinity`, `-Infinity`, as Neo4j's CSV import reads them with
@@ -85,6 +86,10 @@ pub(crate) enum TypeName {
     Node,
     Relationship,
     Path,
+    /// A graph reference; no text has this type.
+    Graph,
+    /// A binding table; no text has this type.
+    Table,
 }
 
 impl TypeName {
@@ -126,6 +131,8 @@ impl TypeName {
             Value::Node(_) => TypeName::Node,
             Value::Edge(_) => TypeName::Relationship,
             Value::Path(_) => TypeName::Path,
+            Value::Graph(_) => TypeName::Graph,
+            Value::Table(_) => TypeName::Table,
         }
     }
 
@@ -215,6 +222,8 @@ impl fmt::Display for TypeName {
             TypeName::Node => "NODE",
             TypeName::Relationship => "RELATIONSHIP",
             TypeName::Path => "PATH",
+            TypeName::Graph => "GRAPH",
+            TypeName::Table => "BINDING TABLE",
             TypeName::List(None) => "LIST<ANY>",
             TypeName::List(Some(t)) => return write!(f, "LIST<{t}>"),
         })
@@ -236,6 +245,11 @@ pub(crate) trait Contents {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>);
     /// The edge type, start node, end node and properties of edge `id`.
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>);
+    /// Whether edge `id` is directed; one that is not has no order of its
+    /// start and end node.
+    fn directed(&self, _: u64) -> bool {
+        true
+    }
 }
 
 /// Contents that show nothing: a node without labels or properties, an
@@ -355,6 +369,9 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
             out.push_str(&temporal::format(v).expect("a temporal value"));
         }
         Value::Point(p) => out.push_str(&p.lexical()),
+        // No result, property or file holds one: only a message would.
+        Value::Graph(_) => out.push_str("GRAPH"),
+        Value::Table(_) => out.push_str("BINDING TABLE"),
         Value::List(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -462,6 +479,10 @@ fn write_edge(id: u64, (ty, start, end): (&str, u64, u64), c: &dyn Contents, out
     quote(ty, '\'', out);
     let _ = write!(out, ", start: {start}, end: {end}, properties: ");
     write_record(props.iter().map(|(k, v)| (k.as_str(), v)), c, out);
+    if !c.directed(id) {
+        out.push_str(", directed: ");
+        write_element(&Value::Bool(false), c, out);
+    }
     out.push('}');
 }
 
@@ -545,7 +566,9 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
         | TypeName::Record
         | TypeName::Node
         | TypeName::Relationship
-        | TypeName::Path => {
+        | TypeName::Path
+        | TypeName::Graph
+        | TypeName::Table => {
             let mut p = Parser {
                 s: text.as_bytes(),
                 text,
@@ -896,7 +919,13 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         Value::List(items) => items
             .iter()
             .all(|v| !matches!(v, Value::List(_)) && is_property_value(v)),
-        Value::Null | Value::Record(_) | Value::Node(_) | Value::Edge(_) | Value::Path(_) => false,
+        Value::Null
+        | Value::Record(_)
+        | Value::Node(_)
+        | Value::Edge(_)
+        | Value::Path(_)
+        | Value::Graph(_)
+        | Value::Table(_) => false,
     }
 }
 

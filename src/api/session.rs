@@ -2,7 +2,7 @@
 //! FR-GQL-005, FR-API-004, FR-API-007 to FR-API-009, FR-CAT-005,
 //! FR-OBS-003 to FR-OBS-006).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -21,19 +21,20 @@ use crate::gqlstatus::codes;
 use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
 use crate::query::ast::{EndTransaction, ProgramActivity};
-use crate::query::binder::{SessionCtx, access_mode, session_zone};
+use crate::query::binder::{SessionCtx, SessionParams, access_mode, session_zone};
 use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
 use crate::query::lexer::only_ends_transaction;
 use crate::query::plan::Description;
 use crate::query::span::{Span, Spanned};
 use crate::storage::engine::Engine;
+use crate::storage::memory::Reservation;
 use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::status::{Reason, Status};
 use crate::tx::{AccessMode, Isolation};
 use crate::types::limits::{Given, MAX_BYTES, enter};
-use crate::types::temporal;
+use crate::types::{Value, temporal};
 
 pub use crate::index::PropertyType;
 
@@ -148,9 +149,18 @@ pub enum ConstraintKind {
 /// What a session's requests run against.
 struct SessionState {
     current_schema: u64,
+    /// The path of the current schema when it became current, for the
+    /// diagnostic records (GA08): a statement does not read it again.
+    schema_path: Arc<str>,
     current_graph: u64,
     /// The time zone (GS15).
     zone: TimeZone,
+    /// The parameters (GS01-GS03), and the memory reserved for each.
+    params: SessionParams,
+    held: HashMap<Box<str>, Reservation>,
+    /// Whether the database knows that the session may have parameters
+    /// ([`DbInner::note_parameters`]).
+    noted: bool,
     /// The active transaction (FR-GQL-005): one at most, begun by `START
     /// TRANSACTION` or [`Session::begin`].
     active: Option<Arc<TxShared>>,
@@ -159,11 +169,35 @@ struct SessionState {
     running: Option<Arc<Status>>,
 }
 
+/// The parameters of a session and their memory.
+type Parted = (SessionParams, HashMap<Box<str>, Reservation>);
+
+impl SessionInner {
+    /// Drops every parameter, once the state's lock is free: the file of a
+    /// binding table reports to the application's metrics sink when it goes.
+    pub(super) fn reset_parameters(&self) {
+        let old = self.state().take_parameters();
+        drop(old);
+    }
+}
+
+impl SessionState {
+    /// Takes every parameter out of the session.
+    fn take_parameters(&mut self) -> Parted {
+        (
+            std::mem::take(&mut self.params),
+            std::mem::take(&mut self.held),
+        )
+    }
+}
+
 /// The shared state of a session.
 pub(crate) struct SessionInner {
     pub(crate) db: Arc<DbInner>,
     pub(crate) principal: String,
     home_schema: u64,
+    /// The path of the home schema.
+    home_path: Arc<str>,
     home_graph: u64,
     /// Held for a few instructions and never while the application's code
     /// runs, so a `Drop` may take it (rmp #409).
@@ -177,6 +211,8 @@ pub(crate) struct SessionInner {
 impl Drop for SessionInner {
     /// Dropping the session rolls back its active transaction (FR-GQL-005).
     fn drop(&mut self) {
+        // Before the database: their files are among its own.
+        self.reset_parameters();
         let t = self
             .state
             .get_mut()
@@ -422,8 +458,14 @@ impl SessionInner {
             current_schema: st.current_schema,
             current_graph: st.current_graph,
             zone: st.zone.clone(),
+            params: st.params.clone(),
             procs: self.procs.clone(),
         }
+    }
+
+    /// The path of the current schema.
+    pub(crate) fn schema_path(&self) -> Arc<str> {
+        self.state().schema_path.clone()
     }
 
     /// The active transaction.
@@ -443,6 +485,7 @@ impl SessionInner {
     /// transaction; later requests fail with 08000.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.reset_parameters();
         let t = self.state().active.take();
         if let Some(t) = t {
             self.db.txs.abandon(&t);
@@ -562,7 +605,11 @@ impl SessionInner {
 /// Reads the graph at the absolute path `graph` with `e`: its identifier,
 /// path and owner.
 fn graph_of(e: &Engine, graph: &str) -> Result<(u64, String, String), Error> {
-    let mut tx = e.begin(Isolation::Snapshot)?;
+    graph_at(&mut e.begin(Isolation::Snapshot)?, graph)
+}
+
+/// As [`graph_of`], in `tx`.
+fn graph_at(tx: &mut crate::tx::Transaction, graph: &str) -> Result<(u64, String, String), Error> {
     let names: Vec<&str> = graph.split('/').filter(|n| !n.is_empty()).collect();
     match tx.resolve(&names)? {
         Some(o) if o.kind == Kind::Graph => Ok((o.id, format!("/{}", names.join("/")), o.owner)),
@@ -689,6 +736,16 @@ fn only_rolls_back(text: &str, end: End) -> bool {
 /// database, is the request's own.
 pub(crate) fn fails_as_aborted(t: &TxShared, e: &Error) -> bool {
     matches!(e.code(), "25N14" | "25N05") && !t.status.commit_begun()
+}
+
+/// `e`, the error of the request `text` that did not start, with what the
+/// request does and its working schema (GA08). The text is parsed again: most
+/// failures come before the plan that says it.
+pub(crate) fn of_request(s: &SessionInner, text: &str, e: Error) -> Error {
+    let operation = crate::query::parser::parse_program(text)
+        .map(|p| p.operation())
+        .unwrap_or_default();
+    e.within(operation, &s.schema_path(), &[])
 }
 
 /// Parses, chooses the transaction for, binds, plans and authorises the
@@ -860,24 +917,94 @@ fn open_in(
     };
     let asked = allowed
         .and_then(|()| cursor.requests(tx))
-        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)));
+        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)))
+        .and_then(|()| cursor.resolve(tx));
     if let Err(e) = asked {
         tx.fail_active();
-        return Err(e);
-    }
-    {
-        let mut st = s.state();
-        for cmd in &cursor.control().session {
-            match cmd {
-                SessionCmd::Schema(id) => st.current_schema = *id,
-                SessionCmd::Graph(id) => st.current_graph = *id,
-                SessionCmd::TimeZone(zone) => st.zone = zone.clone(),
-            }
-        }
+        return Err(match &cursor.control().schema {
+            Some(schema) => e.in_schema(schema),
+            None => e,
+        });
     }
     let status = t.status.clone();
     cursor.set_check(Arc::new(move |_| status.check()));
+    if !cursor.control().session.is_empty() {
+        apply(s, &mut cursor, tx)?;
+    }
     Ok(cursor)
+}
+
+/// Applies the session commands of `cursor`, in order: the values of the
+/// parameters are all evaluated before the first command changes the session.
+/// The session keeps them whatever becomes of the transaction, as it keeps its
+/// schema and its graph.
+fn apply(
+    s: &Arc<SessionInner>,
+    cursor: &mut Cursor,
+    tx: &mut crate::tx::Transaction,
+) -> Result<(), Error> {
+    let commands = cursor.control().session.clone();
+    let sets = |c: &SessionCmd| matches!(c, SessionCmd::Parameter { .. });
+    let mut paths = Vec::new();
+    for c in &commands {
+        if let SessionCmd::Schema(id) = c {
+            paths.push(if *id == s.home_schema {
+                s.home_path.clone()
+            } else {
+                format!("/{}", tx.path(*id)?.unwrap_or_default().join("/")).into()
+            });
+        }
+    }
+    let mut paths = paths.into_iter();
+    let mut held = Vec::new();
+    let mut values = Vec::new();
+    if commands.iter().any(sets) {
+        values = cursor.session_values(tx)?;
+        for v in &values {
+            let bytes = exec::value_bytes(v) as u64 + exec::table::table_bytes(v);
+            let r = tx.engine().core().pool.reserve(bytes);
+            held.push(Some(r.inspect_err(|_| tx.fail_active())?));
+        }
+    }
+    // Dropped after the lock ([`SessionInner::reset_parameters`]).
+    let mut old: (Vec<Value>, Vec<Parted>) = (Vec::new(), Vec::new());
+    let mut st = s.state();
+    for cmd in commands {
+        match cmd {
+            SessionCmd::Schema(id) => {
+                st.current_schema = id;
+                if let Some(path) = paths.next() {
+                    st.schema_path = path;
+                }
+            }
+            SessionCmd::Graph(id) => st.current_graph = id,
+            SessionCmd::TimeZone(zone) => st.zone = zone,
+            SessionCmd::Parameter { name, column } => {
+                let (Some(v), Some(Some(r))) =
+                    (values.get(column), held.get_mut(column).map(Option::take))
+                else {
+                    return Err(internal("a session parameter without a value"));
+                };
+                old.0
+                    .extend(Arc::make_mut(&mut st.params.0).insert(name.to_string(), v.clone()));
+                st.held.insert(name, r);
+            }
+            SessionCmd::ResetParameters => old.1.push(st.take_parameters()),
+            SessionCmd::ResetParameter(name) => {
+                if st.held.remove(&name).is_some() {
+                    old.0.extend(Arc::make_mut(&mut st.params.0).remove(&*name));
+                }
+            }
+        }
+    }
+    let first = !st.noted && !st.held.is_empty();
+    st.noted |= first;
+    drop(st);
+    drop(old);
+    if first {
+        s.db.note_parameters(Arc::downgrade(s));
+    }
+    Ok(())
 }
 
 /// A session (FR-SES-001): a principal, a home schema and graph, at most
@@ -909,7 +1036,7 @@ impl Session {
     pub(crate) fn new(
         db: Arc<DbInner>,
         principal: String,
-        home_schema: u64,
+        (home_schema, home_path): (u64, Arc<str>),
         home_graph: u64,
     ) -> Session {
         let procs = Procs {
@@ -921,11 +1048,16 @@ impl Session {
                 db,
                 principal,
                 home_schema,
+                home_path: home_path.clone(),
                 home_graph,
                 state: Mutex::new(SessionState {
                     current_schema: home_schema,
+                    schema_path: home_path,
                     current_graph: home_graph,
                     zone: TimeZone::fixed(Offset::UTC),
+                    params: SessionParams::default(),
+                    held: HashMap::new(),
+                    noted: false,
                     active: None,
                     running: None,
                 }),
@@ -989,17 +1121,52 @@ impl Session {
     }
 
     /// Gives the session back its home schema, its home graph and the time
-    /// zone UTC, as `SESSION RESET` does for later requests (GS04).
+    /// zone UTC, and drops its parameters, as `SESSION RESET` does for later
+    /// requests (GS04).
     pub fn reset(&self) {
         self.reset_schema();
         self.reset_graph();
         self.reset_time_zone();
+        self.reset_parameters();
+    }
+
+    /// Drops the session's parameters, as with `SESSION RESET ALL PARAMETERS`
+    /// (GS08).
+    pub fn reset_parameters(&self) {
+        self.inner.reset_parameters();
+    }
+
+    /// The graph at the absolute path `path`, such as `/public/lpg`, as the
+    /// value of a parameter (GE04): `USE $g` works in it. The active
+    /// transaction, if there is one, looks it up. A statement that reads or
+    /// changes the graph is authorised for it as with its name.
+    ///
+    /// # Errors
+    ///
+    /// 22N51 if the path names no graph; those of [`Session::execute`] for a
+    /// session that is busy or closed.
+    pub async fn graph(&self, path: &str) -> Result<Value, Error> {
+        let busy = self.inner.acquire().await?;
+        let path = path.to_string();
+        self.request(busy, move |s, status| {
+            let id = match s.active() {
+                Some(t) => {
+                    t.status.check()?;
+                    graph_at(&mut *s.db.txs.checkout(&t)?, &path)?.0
+                }
+                None => s.lookup(status, |e| graph_of(e, &path))?.0,
+            };
+            Ok(Value::Graph(id))
+        })
+        .await
     }
 
     /// The current schema becomes the home schema, as with `SESSION RESET
     /// SCHEMA` (GS05).
     pub fn reset_schema(&self) {
-        self.inner.state().current_schema = self.inner.home_schema;
+        let mut st = self.inner.state();
+        st.current_schema = self.inner.home_schema;
+        st.schema_path = self.inner.home_path.clone();
     }
 
     /// The current graph becomes the home graph, as with `SESSION RESET
@@ -1261,7 +1428,7 @@ impl Session {
         let text = gql.to_string();
         self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
-            match s.active() {
+            let plan = match s.active() {
                 Some(t) => {
                     let mut tx = s.db.txs.checkout(&t)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
@@ -1270,7 +1437,8 @@ impl Session {
                     let mut tx = e.begin(Isolation::Serializable)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
                 }),
-            }
+            };
+            plan.map_err(|e| of_request(s, &text, e))
         })
         .await
     }
@@ -1964,7 +2132,12 @@ impl Session {
     /// that of an impersonated transaction (FR-BOLT-012).
     pub(crate) fn acting_as(&self, principal: String) -> Session {
         let s = &self.inner;
-        let other = Session::new(s.db.clone(), principal, s.home_schema, s.home_graph);
+        let other = Session::new(
+            s.db.clone(),
+            principal,
+            (s.home_schema, s.home_path.clone()),
+            s.home_graph,
+        );
         other.set_limits(self.limits());
         other
     }
@@ -2007,7 +2180,10 @@ impl Session {
     /// does not name.
     pub(crate) fn go_to(&self, place: &Place) {
         let mut st = self.inner.state();
-        st.current_schema = place.schema.unwrap_or(self.inner.home_schema);
+        (st.current_schema, st.schema_path) = match place.schema {
+            Some(id) => (id, place.path.as_str().into()),
+            None => (self.inner.home_schema, self.inner.home_path.clone()),
+        };
         st.current_graph = place.graph.unwrap_or(self.inner.home_graph);
     }
 

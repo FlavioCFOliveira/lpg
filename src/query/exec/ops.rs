@@ -41,10 +41,11 @@ use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind, varying_percentile};
+use crate::query::bound::Dirs;
 use crate::query::expr::{Env, Expr, Slot, admit, condition, eval};
-use crate::query::plan::{BOTH, Node, Op, Seek};
+use crate::query::plan::{Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
-use crate::storage::graph::{Adj, IN, OUT, element_of};
+use crate::storage::graph::{Adj, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
 use crate::sync::Arc;
 use crate::types::record::{
@@ -320,7 +321,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             from,
             edge,
             to,
-            dir,
+            dirs,
             ty,
             into,
             bound_edge,
@@ -330,7 +331,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             from: *from,
             edge: *edge,
             to: *to,
-            dir: *dir,
+            dirs: *dirs,
             ty: *ty,
             into: *into,
             bound_edge: *bound_edge,
@@ -342,7 +343,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             target: None,
             resume: None,
             phase: OUT,
-            incoming: false,
+            left: Dirs::NONE,
             out: Queue::default(),
             done: false,
         }),
@@ -362,6 +363,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             *ends,
             *path,
         )),
+        Op::Product(spec) => Box::new(super::product::Match::new(child(), (**spec).clone())),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
             preds: e.clone(),
@@ -386,6 +388,10 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             })
         }
         Op::Eager => super::combine::eager(child()),
+        Op::Define(items) => Box::new(Define {
+            child: child(),
+            items: items.clone(),
+        }),
         Op::Table(t) => super::combine::table(*t),
         Op::Combine { op, columns, table } => {
             let left = child();
@@ -464,6 +470,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             list: None,
             kept: None,
             pos: 0,
+            table: None,
             done: false,
             after: Deferred::default(),
         }),
@@ -809,7 +816,7 @@ struct Expand {
     from: Slot,
     edge: Slot,
     to: Slot,
-    dir: u8,
+    dirs: Dirs,
     ty: Option<u64>,
     into: bool,
     bound_edge: bool,
@@ -825,11 +832,10 @@ struct Expand {
     /// alone are read (rmp #144 typed, #154 untyped).
     target: Option<u64>,
     resume: Option<Vec<u8>>,
-    /// The direction being read: `dir`, or for [`BOTH`] (G043) first
-    /// [`OUT`], then [`IN`].
+    /// The direction being read, and the ones of the current row still to
+    /// read: outgoing entries first, then incoming, then undirected ones.
     phase: u8,
-    /// [`BOTH`]: the current row's incoming entries are still to read.
-    incoming: bool,
+    left: Dirs,
     out: Queue,
     done: bool,
 }
@@ -844,11 +850,7 @@ impl Expand {
         let g = cx.st.graphs[self.graph];
         self.adj.clear();
         self.pos = 0;
-        let dir = if self.dir == BOTH {
-            self.phase
-        } else {
-            self.dir
-        };
+        let dir = self.phase;
         self.resume = match (self.ty, self.target) {
             (Some(ty), Some(nbr)) => {
                 cx.tx
@@ -882,11 +884,10 @@ impl Expand {
                 self.chunk(cx, Some(&from))?;
                 continue;
             }
-            if self.pos >= self.adj.len() && self.incoming {
-                // Either direction: the incoming entries after the
-                // outgoing ones.
-                self.incoming = false;
-                self.phase = IN;
+            if self.pos >= self.adj.len()
+                && let Some(dir) = self.left.take()
+            {
+                self.phase = dir;
                 self.chunk(cx, None)?;
                 continue;
             }
@@ -894,7 +895,7 @@ impl Expand {
                 let a = self.adj[self.pos];
                 self.pos += 1;
                 cx.st.tick()?;
-                if self.dir == BOTH && a.dir == IN && a.nbr == a.node {
+                if self.dirs.met(&a) {
                     // A self-loop, already met as an outgoing entry.
                     continue;
                 }
@@ -948,9 +949,7 @@ impl Expand {
             if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
                 self.target = target;
-                self.phase = OUT;
-                self.incoming = self.dir == BOTH;
-                self.chunk(cx, None)?;
+                self.left = self.dirs;
             }
         }
         Ok(())
@@ -976,7 +975,7 @@ impl Operator for Expand {
         self.target = None;
         self.pos = 0;
         self.phase = OUT;
-        self.incoming = false;
+        self.left = Dirs::NONE;
         self.out.clear();
         self.done = false;
     }
@@ -1887,6 +1886,9 @@ impl Aggregate {
                         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate() {
                             let before = cx.mark();
                             let v = eval(e, row, cx)?;
+                            if kind.skips(&v) {
+                                cx.st.warn(codes::C01G11);
+                            }
                             cx.walked(value_size(&v))?;
                             if kind.dedupes(*d) {
                                 // `growth` and `update` each encode its key.
@@ -2082,6 +2084,9 @@ impl Aggregate {
         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
             let mark = cx.mark();
             let v = eval(e, row, cx)?;
+            if kind.skips(&v) {
+                cx.st.warn(codes::C01G11);
+            }
             if kind.apart(*d) {
                 if v.is_null() {
                     continue;
@@ -2835,9 +2840,9 @@ impl Operator for Limit {
 /// row per element of the list `source` evaluates to, the element in
 /// `slot`, in list order. A NULL source gives no row, as Cypher's `UNWIND
 /// null` (openCypher 9 "UNWIND"; Neo4j, Memgraph `Unwind`), and an empty
-/// list none; any other value fails with 22G03: the ISO BNF insert makes
-/// `<for item source>` a list value expression (a binding table source is
-/// GQ23), where Neo4j would return a scalar as one row. The operator keeps
+/// list none; a binding table gives a record per row (GQ23); any other value
+/// fails with 22G03: the ISO BNF insert makes `<for item source>` a list or a
+/// binding table expression, where Neo4j would return a scalar as one row. The operator keeps
 /// the input batch, the row it is at and that row's list, and returns at
 /// most one batch per call (PostgreSQL's `unnest` is a set-returning
 /// function evaluated per row in the same way, `ProjectSet`).
@@ -2854,6 +2859,9 @@ struct Unwind {
     /// The charge of the list, when the source builds it.
     kept: Option<Arc<Charge>>,
     pos: usize,
+    /// The current row's binding table (GQ23), instead of a list; its rows
+    /// are the elements, each a record.
+    table: Option<super::table::Reader>,
     done: bool,
     after: Deferred,
 }
@@ -2861,7 +2869,6 @@ struct Unwind {
 impl Unwind {
     /// Fills `out`.
     fn fill(&mut self, cx: &mut Cx<'_>, out: &mut Batch) -> Result<(), Error> {
-        let mark = cx.mark();
         if let Some(b) = &self.input {
             out.inherit(b);
         }
@@ -2890,6 +2897,22 @@ impl Unwind {
             if self.done || (lists >= cx.batch_values() && !out.is_empty()) {
                 break;
             }
+            if let (Some(b), Some(t)) = (&self.input, &mut self.table) {
+                if let Some((record, bytes)) = t.record(cx)? {
+                    let mut r = b.row(self.row).to_vec();
+                    r[self.slot] = record;
+                    if let Some((s, first)) = self.position {
+                        r[s] = Value::Int(first + self.pos as i64);
+                    }
+                    self.pos += 1;
+                    lists += bytes;
+                    out.push_owned(r);
+                    cx.st.tick()?;
+                    continue;
+                }
+                self.table = None;
+                self.row += 1;
+            }
             let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
             if !have_row {
                 // As in `Queue::heavy` and `Queue::read`.
@@ -2913,6 +2936,8 @@ impl Unwind {
                 }
             }
             let Some(b) = &self.input else { break };
+            // Only what the source builds, not the records of a table.
+            let mark = cx.mark();
             let source = match eval(&self.source, b.row(self.row), cx) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2931,11 +2956,18 @@ impl Unwind {
                     self.kept = built;
                     lists += self.kept.as_ref().map_or(0, |c| out.charges.share(c));
                 }
+                Value::Table(t) => {
+                    // The value query that made it is done: what it built is
+                    // the table, which is charged for itself.
+                    drop(built);
+                    self.table = Some(super::table::Reader::new(t, cx)?);
+                    self.pos = 0;
+                }
                 Value::Null => self.row += 1,
                 _ => {
                     return Err(Error::new(
                         codes::C22G03,
-                        "invalid value type: the source of FOR must be a list",
+                        "invalid value type: the source of FOR must be a list or a binding table",
                     ));
                 }
             }
@@ -2960,8 +2992,50 @@ impl Operator for Unwind {
         self.list = None;
         self.kept = None;
         self.pos = 0;
+        self.table = None;
         self.done = false;
         self.after = Deferred::default();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+}
+
+/// The binding variable definitions of a procedure body (GP17): evaluates them
+/// in order when the body starts, for the row it runs for, and returns that
+/// row. Every other operator of the body gets its rows from this one, so none
+/// reads a definition before it has its value.
+struct Define {
+    child: Box<dyn Operator>,
+    items: Vec<(Slot, Expr)>,
+}
+
+impl Operator for Define {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let Some(b) = cx.pull(&mut *self.child)? else {
+            return Ok(None);
+        };
+        for row in b.rows() {
+            for (slot, e) in &self.items {
+                cx.st.constants.retain(|c| c.0 != *slot);
+                let mark = cx.mark();
+                let v = match eval(e, row, cx) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        cx.forget(mark);
+                        return Err(e);
+                    }
+                };
+                let charge = cx.claim(mark);
+                cx.st.constants.push((*slot, v, charge));
+            }
+        }
+        Ok(Some(b))
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
     }
 
     fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {

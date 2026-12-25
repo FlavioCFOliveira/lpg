@@ -100,7 +100,7 @@ use crate::storage::btree::node::{ADJ_KEY_LEN, put_varint};
 use crate::storage::btree::{Keys, MAX_KEY, Store, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error as StorageError, Result as StorageResult, Violation};
-use crate::storage::graph::{EDGE_ENDS, EdgeEnds, adj_key};
+use crate::storage::graph::{EDGE_ENDS, EdgeEnds, UNDIRECTED, adj_key};
 use crate::storage::sort::{MIN_MEMORY, Records, Sorted, Sorter};
 use crate::sync::Arc;
 use crate::tx::Isolation;
@@ -815,7 +815,10 @@ pub(crate) fn load(
         v.clear();
         put_meta(&mut v, &m);
         put_bytes(&mut v, &end);
-        v.extend_from_slice(&r.tokens[0].to_be_bytes());
+        // The type as an edge record has it, with the mark of an undirected
+        // edge. Its ends are put in order once their identifiers are known.
+        let ty = r.tokens[0] | if e.directed { 0 } else { UNDIRECTED };
+        v.extend_from_slice(&ty.to_be_bytes());
         if record::encode(&[], &r.props, &mut v).is_err() {
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
@@ -876,7 +879,8 @@ pub(crate) fn load(
                 Some(end) => end,
                 None => continue,
             };
-            let ty = f.u64();
+            let word = f.u64();
+            let (ty, directed) = (word & !UNDIRECTED, word & UNDIRECTED == 0);
             let rec = f.rest();
             let (_, props) = record::decode(rec).expect("encoded above");
             let el = Element {
@@ -884,7 +888,7 @@ pub(crate) fn load(
                 props,
             };
             let checked = l.constraints.check(Entity::Edge, &el);
-            if let Err(e) = checked.and_then(|()| l.types.edge(&el, start, end)) {
+            if let Err(e) = checked.and_then(|()| l.types.edge(&el, directed, start, end)) {
                 l.invalid(&m, e)?;
                 continue;
             }
@@ -895,10 +899,8 @@ pub(crate) fn load(
                     u.add(id, &m, &keys)?;
                 }
             }
-            let mut tv = Vec::with_capacity(24 + rec.len());
-            for x in [start.id, end.id, ty] {
-                tv.extend_from_slice(&x.to_be_bytes());
-            }
+            let mut tv = Vec::with_capacity(EDGE_ENDS + rec.len());
+            tv.extend_from_slice(&EdgeEnds::new(start.id, end.id, ty, directed).encode());
             tv.extend_from_slice(rec);
             edges_by_id.push(&id.to_be_bytes(), &tv)?;
         }

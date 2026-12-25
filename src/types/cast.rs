@@ -225,13 +225,15 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
             let base = match v {
                 Value::Node(_) => matches!(t.kind(), K::Node(_)),
                 Value::Edge(_) => matches!(t.kind(), K::Edge(_)),
+                Value::Graph(_) => matches!(t.kind(), K::Graph(_)),
+                Value::Table(_) => matches!(t.kind(), K::Table(_)),
                 _ => return Err(forbidden(&v, t)),
             };
             Err(if base {
                 Error::new(
                     codes::C22G0W,
                     format!(
-                        "reference value, invalid constrained type: the element is not of type {t}"
+                        "reference value, invalid constrained type: the value is not of type {t}"
                     ),
                 )
             } else {

@@ -108,6 +108,12 @@ const FLOAT256: u8 = 27;
 #[cfg(test)]
 pub(crate) const RESERVED: [u8; 1] = [25];
 
+/// The two references that only a row holds, never a node or edge record:
+/// a graph's identifier (GE01) and the number of a live binding table (GE02,
+/// [`super::table`]), in the length classes of a node reference.
+const GRAPH: u8 = 28;
+const TABLE: u8 = 29;
+
 /// Why a record cannot be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TooLarge {
@@ -122,12 +128,16 @@ pub(crate) enum TooLarge {
 /// What the encoder writes to: the bytes ([`Vec`]), or only their number
 /// ([`Length`]).
 trait Out {
+    /// Whether what is written will be read back.
+    const KEPT: bool;
     fn byte(&mut self, b: u8);
     fn bytes(&mut self, b: &[u8]);
     fn varint(&mut self, v: u64);
 }
 
 impl Out for Vec<u8> {
+    const KEPT: bool = true;
+
     fn byte(&mut self, b: u8) {
         self.push(b);
     }
@@ -145,6 +155,8 @@ impl Out for Vec<u8> {
 struct Length(u64);
 
 impl Out for Length {
+    const KEPT: bool = false;
+
     fn byte(&mut self, _: u8) {
         self.0 += 1;
     }
@@ -410,6 +422,17 @@ fn put_value<O: Out>(out: &mut O, v: &Value) -> Result<(), TooLarge> {
             for c in p.coords() {
                 out.bytes(&c.to_le_bytes());
             }
+        }
+        Value::Graph(id) => {
+            let class = width_class(*id);
+            head(out, GRAPH, class);
+            put_uint(out, *id, class);
+        }
+        Value::Table(t) => {
+            let n = t.number(O::KEPT);
+            let class = width_class(n);
+            head(out, TABLE, class);
+            put_uint(out, n, class);
         }
     }
     Ok(())
@@ -681,6 +704,8 @@ impl Reader<'_> {
             }
             NODE => Value::Node(self.uint(class)?),
             EDGE => Value::Edge(self.uint(class)?),
+            GRAPH => Value::Graph(self.uint(class)?),
+            TABLE => Value::Table(super::table::Table::by_number(self.uint(class)?)?),
             DATE if class == 0 => Value::Date(self.date()?),
             LOCAL_TIME if class == 0 => Value::LocalTime(self.time()?),
             LOCAL_DATE_TIME if class == 0 => {
@@ -760,7 +785,7 @@ impl Reader<'_> {
         match tag {
             NULL if class == 0 => {}
             BOOL if class <= 1 => {}
-            INT | NODE | EDGE => {
+            INT | NODE | EDGE | GRAPH | TABLE => {
                 self.uint(class)?;
             }
             FLOAT if class == 3 => {

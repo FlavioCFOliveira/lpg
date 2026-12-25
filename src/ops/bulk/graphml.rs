@@ -67,8 +67,14 @@
 //! > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 //! > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 //!
-//! **Refusals** (rmp #458): lpg stores no undirected edge, so one is an
-//! invalid record, as is an element with two values of one property. A
+//! **Direction** (rmp #580): the `directed` attribute of an edge, else the
+//! `edgedefault` of its graph, says whether it is directed. A graph whose
+//! edges are all undirected is written with `edgedefault="undirected"`,
+//! which NetworkX reads as an undirected graph; one with edges of both kinds with
+//! `edgedefault="directed"` and `directed="false"` on each undirected edge.
+//!
+//! **Refusals** (rmp #458): an element with two values of one property is an
+//! invalid record. A
 //! document that nests a graph, or holds a hyperedge, a port, markup inside
 //! a `<data>` or two keys of one identifier, or that ends early, fails the
 //! import, as does one whose root is no `graphml` element. So does whatever
@@ -180,6 +186,8 @@ fn labels_data(labels: &[String]) -> String {
 /// Writes a GraphML document: its keys, then nodes and edges.
 pub(crate) struct GraphWriter<'w> {
     w: &'w mut dyn Write,
+    /// The graph's `edgedefault`: directed.
+    directed: bool,
     node_keys: BTreeMap<String, (String, KeyKind)>,
     edge_keys: BTreeMap<String, (String, KeyKind)>,
 }
@@ -234,9 +242,12 @@ impl<'w> GraphWriter<'w> {
         };
         let node_keys = keys(&a.node, "node", w)?;
         let edge_keys = keys(&a.edge, "edge", w)?;
-        put(w, "<graph id=\"G\" edgedefault=\"directed\">\n")?;
+        let directed = a.directed || !a.undirected;
+        let default = if directed { "directed" } else { "undirected" };
+        put(w, &format!("<graph id=\"G\" edgedefault=\"{default}\">\n"))?;
         Ok(GraphWriter {
             w,
+            directed,
             node_keys,
             edge_keys,
         })
@@ -315,10 +326,15 @@ impl<'w> GraphWriter<'w> {
         put(
             self.w,
             &format!(
-                "<edge id=\"e{}\" source=\"n{}\" target=\"n{}\"><data key=\"label\">{}</data>",
+                "<edge id=\"e{}\" source=\"n{}\" target=\"n{}\"{}><data key=\"label\">{}</data>",
                 e.id,
                 e.src,
                 e.dst,
+                match e.directed {
+                    d if d == self.directed => "",
+                    true => " directed=\"true\"",
+                    false => " directed=\"false\"",
+                },
                 text(&e.ty)
             ),
         )?;
@@ -439,15 +455,16 @@ pub(crate) fn write_rows(
             sort.push(&k, &b)?;
         }
         for id in es {
-            let Some((ty, src, dst, props)) = contents.edges.get(&id) else {
+            let Some((ty, src, dst, directed, props)) = contents.edges.get(&id) else {
                 continue;
             };
-            let (ty, src, dst) = (ty.to_string(), *src, *dst);
+            let (ty, src, dst, directed) = (ty.to_string(), *src, *dst, *directed);
             let props = super::export::with_names(props);
             let e = EdgeOut {
                 id,
                 src,
                 dst,
+                directed,
                 ty,
                 props,
             };
@@ -456,6 +473,7 @@ pub(crate) fn write_rows(
             put_bytes(&mut b, e.ty.as_bytes());
             put_varint(&mut b, src);
             put_varint(&mut b, dst);
+            put_varint(&mut b, u64::from(directed));
             encode_props(&e.props, &mut b)?;
             let mut k = vec![1u8];
             k.extend_from_slice(&id.to_be_bytes());
@@ -482,11 +500,13 @@ pub(crate) fn write_rows(
         } else {
             let ty = c.string();
             let (src, dst) = (c.varint(), c.varint());
+            let directed = c.varint() != 0;
             let props = c.props();
             gw.edge(&EdgeOut {
                 id,
                 src,
                 dst,
+                directed,
                 ty,
                 props,
             })?;
@@ -581,6 +601,8 @@ struct Element {
     id: Option<String>,
     source: Option<String>,
     target: Option<String>,
+    /// Whether an edge is directed.
+    directed: bool,
     /// The `labels` attribute of a node.
     labels: Option<String>,
     /// The `label` attribute of an edge.
@@ -720,15 +742,15 @@ fn defaulted_bytes(keys: &Keys, el: &Element) -> u64 {
         .sum::<usize>() as u64
 }
 
-/// Why an edge is an invalid record by its `directed` attribute, an XML
-/// Schema boolean, or, without one, by whether its graph's edges are
-/// directed.
-fn edge_fault(attribute: Option<&str>, by_default: bool) -> Option<&'static str> {
+/// Whether an edge is directed, by its `directed` attribute, an XML Schema
+/// boolean, or, without one, as the edges of its graph are; an error for an
+/// edge that is an invalid record.
+fn edge_directed(attribute: Option<&str>, by_default: bool) -> Result<bool, &'static str> {
     match attribute {
-        Some("true" | "1") => None,
-        None if by_default => None,
-        None | Some("false" | "0") => Some("an undirected edge, which lpg cannot store"),
-        Some(_) => Some("an edge whose directed attribute is no boolean"),
+        None => Ok(by_default),
+        Some("true" | "1") => Ok(true),
+        Some("false" | "0") => Ok(false),
+        Some(_) => Err("an edge whose directed attribute is no boolean"),
     }
 }
 
@@ -779,8 +801,8 @@ fn parse_document(
     let mut start = true;
     // The open elements that are not read, one inside the other.
     let mut passed = 0u64;
-    // The graph's `edgedefault`. A graph without the attribute says nothing
-    // of undirected edges.
+    // The graph's `edgedefault`. The edges of a graph without the attribute
+    // are directed.
     let mut edges_directed = true;
     // The bytes of each open start tag, which the reader keeps until the
     // element ends: its name and its namespaces. The reader refuses more
@@ -953,6 +975,7 @@ fn parse_document(
                     (Inside::Nothing, true, "node" | "edge") => {
                         ordinal += 1;
                         let edge = local == "edge";
+                        let directed = edge_directed(get("directed").as_deref(), edges_directed);
                         let fault = if bad.is_some() || !edge {
                             bad
                         } else if ["sourceport", "targetport"]
@@ -961,7 +984,7 @@ fn parse_document(
                         {
                             Some("an edge of a port, which lpg cannot store")
                         } else {
-                            edge_fault(get("directed").as_deref(), edges_directed)
+                            directed.err()
                         };
                         Inside::Element(Element {
                             edge,
@@ -971,6 +994,7 @@ fn parse_document(
                             id: get("id"),
                             source: get("source"),
                             target: get("target"),
+                            directed: directed.unwrap_or(true),
                             labels: get("labels").filter(|l| !edge && !l.trim().is_empty()),
                             label: get("label").filter(|_| edge),
                             data: Vec::new(),
@@ -1373,6 +1397,7 @@ fn edge_record(
         id: el.id.clone(),
         start: (String::new(), s.clone()),
         end: (String::new(), t.clone()),
+        directed: el.directed,
         ty,
         props,
     })

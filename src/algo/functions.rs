@@ -29,7 +29,8 @@
 //!   (GDS's parser falls back to `OUTGOING`), and so does a node that the
 //!   working graph does not hold (rmp #480). Neighbours are the distinct other
 //!   endpoints, the node itself excluded; a degree counts edges, a
-//!   self-loop once under `BOTH`. Common neighbours of a node and itself
+//!   self-loop once under `BOTH`. An undirected edge is one of every
+//!   direction. Common neighbours of a node and itself
 //!   are none.
 //! * `sameCommunity`: 1 when both nodes have the property and its values
 //!   are equal by type and value, else 0.
@@ -41,7 +42,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Body, Parameter, ReadContext, Routine, Signature};
-use crate::storage::graph::{IN, OUT};
+use crate::storage::graph::{IN, OUT, UND};
 use crate::types::{Value, total_cmp};
 
 /// What a function of the family computes from its arguments.
@@ -506,9 +507,9 @@ fn streams(
         None => None,
     };
     let dirs: &[u8] = match dir {
-        Direction::Out => &[OUT],
-        Direction::In => &[IN],
-        Direction::Both => &[OUT, IN],
+        Direction::Out => &[OUT, UND],
+        Direction::In => &[IN, UND],
+        Direction::Both => &[OUT, IN, UND],
     };
     let mut out = Vec::new();
     for d in dirs {

@@ -94,6 +94,10 @@ pub(crate) enum Func {
     /// different-edges check (ID086) of a quantified step. Not a GQL
     /// function: the binder writes it.
     EdgesDisjoint,
+    /// `GRAPH x` (GE01): its argument, which must be a graph.
+    GraphRef,
+    /// `TABLE x` (GE02): its argument, which must be a binding table.
+    TableRef,
 }
 
 /// One row of the function table.
@@ -210,6 +214,8 @@ rows! {
     Func::PathValue, "PATH", 0, false, Arguments, path_kernel;
     Func::PathJoin, "$PATH_JOIN", 0, true, All, path_kernel;
     Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, All, path_kernel;
+    Func::GraphRef, "GRAPH", 1, true, Fixed, reference_kernel;
+    Func::TableRef, "TABLE", 1, true, Fixed, reference_kernel;
 }
 
 pub(crate) mod math;
@@ -491,7 +497,8 @@ fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
 ///   22G0C, "list element error" (PostgreSQL raises SQL's "array subscript
 ///   error" there);
 /// * `CARDINALITY(list)` and `SIZE(list)`: the number of elements, an
-///   `INT64` (ID070).
+///   `INT64` (ID070); `CARDINALITY(path)` too, the nodes and edges of the
+///   path (`<cardinality expression argument>`).
 ///
 /// A value that is not a list (and, for `TRIM`, a count that is not an
 /// `INT64`) raises 22G03.
@@ -501,6 +508,9 @@ fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     }
     let list = match &args[0] {
         Value::List(l) => l,
+        // The number of rows.
+        Value::Table(t) if f == Func::Cardinality => return Ok(Value::Int(t.len() as i64)),
+        Value::Path(ids) if f == Func::Cardinality => return Ok(Value::Int(ids.len() as i64)),
         other => {
             return Err(invalid_type(&format!(
                 "{} of {}",
@@ -1362,3 +1372,17 @@ fn shift(instant: &Value, d: &IsoDuration, minus: bool) -> Result<Value, Error> 
 mod charge_tests;
 #[cfg(test)]
 mod tests;
+
+/// `GRAPH x` and `TABLE x`: `x`, if it is of that type.
+fn reference_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
+    match (f, &args[0]) {
+        (Func::GraphRef, v @ Value::Graph(_)) | (Func::TableRef, v @ Value::Table(_)) => {
+            Ok(v.clone())
+        }
+        (_, other) => Err(invalid_type(&format!(
+            "{} of {}",
+            row(f).name,
+            type_name(other)
+        ))),
+    }
+}

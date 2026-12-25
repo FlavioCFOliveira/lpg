@@ -13,7 +13,7 @@ use super::{FIELD, PROTOCOL, Version, WireError, chain, tag};
 use crate::api::Parameters;
 use crate::api::contents::Row;
 use crate::error::Error;
-use crate::gqlstatus::{GqlStatus, codes};
+use crate::gqlstatus::{DiagnosticRecord, GqlStatus, Severity, StatusObject, codes};
 use crate::storage::error::Error as StorageError;
 use crate::sync::Arc;
 use crate::tx::status::Reason;
@@ -438,6 +438,9 @@ pub(super) struct Extra {
     /// An empty name is an absent one (FR-BOLT-007).
     pub(super) db: Name,
     pub(super) imp_user: Name,
+    /// Whether the client asks for the warnings of its statements; `None` if
+    /// it does not say.
+    pub(super) warnings: Option<bool>,
 }
 
 impl Request {
@@ -482,8 +485,9 @@ impl Request {
             Some("r") => true,
             Some(_) => return Err(Fault::refused(codes::C22N04, "mode must be r or w")),
         };
-        severity(&map)?;
+        let warnings = warnings(&map)?;
         Ok(Extra {
+            warnings,
             bookmarks,
             timeout,
             metadata,
@@ -561,20 +565,38 @@ fn bookmarks(map: &Map, outer: usize, uuid: &str) -> Result<Bookmarks, Fault> {
     Ok(all)
 }
 
-/// Checks `notifications_minimum_severity`. No statement of lpg has
-/// notifications, so there is nothing to select.
-fn severity(map: &Map) -> Result<(), Fault> {
-    match map.text(2, "notifications_minimum_severity")?.as_deref() {
-        None | Some("OFF" | "WARNING" | "INFORMATION") => Ok(()),
-        Some(_) => Err(Fault::refused(
-            codes::C22N04,
-            "notifications_minimum_severity is not a severity",
-        )),
-    }
+/// The severity and the classification of the warnings of lpg, as Neo4j's
+/// notification for 01G11 has them.
+const SEVERITY: &str = "WARNING";
+const CLASSIFICATION: &str = "UNRECOGNIZED";
+
+/// Whether the client asks for warnings, by `notifications_minimum_severity`
+/// and `notifications_disabled_classifications`; `None` if it gives neither.
+fn warnings(map: &Map) -> Result<Option<bool>, Fault> {
+    let least = map.text(2, "notifications_minimum_severity")?;
+    let severe = match least.as_deref() {
+        None | Some("WARNING" | "INFORMATION") => true,
+        Some("OFF") => false,
+        Some(_) => {
+            return Err(Fault::refused(
+                codes::C22N04,
+                "notifications_minimum_severity is not a severity",
+            ));
+        }
+    };
+    let disabled = match map.get("notifications_disabled_classifications") {
+        Some(Value::List(l)) => Some(
+            l.iter()
+                .any(|c| matches!(c, Value::String(c) if &**c == CLASSIFICATION)),
+        ),
+        _ => None,
+    };
+    Ok((least.is_some() || disabled.is_some()).then(|| severe && disabled != Some(true)))
 }
 
-/// Checks the dictionary of `HELLO`.
-pub(super) fn hello(map: &Map, version: Version) -> Result<(), Fault> {
+/// Checks the dictionary of `HELLO`; returns whether the client asks for the
+/// warnings of the statements that do not say it themselves.
+pub(super) fn hello(map: &Map, version: Version) -> Result<bool, Fault> {
     if map.text(1, "user_agent")?.is_none() {
         return Err(Fault::missing(1, "user_agent"));
     }
@@ -590,7 +612,7 @@ pub(super) fn hello(map: &Map, version: Version) -> Result<(), Fault> {
             ));
         }
     }
-    severity(map)
+    Ok(warnings(map)?.unwrap_or(true))
 }
 
 /// The scheme and the credentials of `HELLO` of 5.0 or of `LOGON`, in the
@@ -657,6 +679,49 @@ pub(super) fn failure(out: &mut Vec<u8>, version: Version, fault: &Fault) {
     with_map(out, version, tag::FAILURE, fields);
 }
 
+/// The keys of the standard in a diagnostic record (GA08). Neo4j's
+/// `OPERATION_CODE` is a string.
+fn diagnostics(r: &DiagnosticRecord) -> Meta<'static> {
+    vec![
+        ("OPERATION", Value::string(r.operation())),
+        (
+            "OPERATION_CODE",
+            Value::string(&r.operation_code().to_string()),
+        ),
+        ("CURRENT_SCHEMA", Value::string(r.current_schema())),
+    ]
+}
+
+/// The `statuses` of a `SUCCESS` from 5.6: the objects of a statement, the
+/// primary one first, without its warnings unless the client asks for them.
+pub(super) fn statuses(all: &[StatusObject], warnings: bool) -> Value {
+    let of = |s: &StatusObject| {
+        let c = s.status().condition();
+        let mut diagnostics = diagnostics(s.record());
+        // Neo4j's form of the text, which leaves out the class `warning`.
+        let text = match (c.severity, c.subclass) {
+            (Severity::Warning, sub) => {
+                diagnostics.push(("_severity", Value::string(SEVERITY)));
+                diagnostics.push(("_classification", Value::string(CLASSIFICATION)));
+                format!("warn: {}", sub.unwrap_or(c.class))
+            }
+            (_, Some(sub)) => format!("note: {} - {sub}", c.class),
+            (_, None) => format!("note: {}", c.class),
+        };
+        record(vec![
+            ("gql_status", Value::string(s.status().code())),
+            ("status_description", Value::string(&text)),
+            ("diagnostic_record", record(diagnostics)),
+        ])
+    };
+    Value::List(
+        all.iter()
+            .filter(|s| warnings || s.status().severity() != Severity::Warning)
+            .map(of)
+            .collect(),
+    )
+}
+
 /// The fields of a `FAILURE` or of a cause from 5.7. `code` classifies it.
 fn described(e: &Error, code: &str) -> Meta<'static> {
     let c = e.status().condition();
@@ -668,7 +733,8 @@ fn described(e: &Error, code: &str) -> Meta<'static> {
     } else {
         "DATABASE_ERROR"
     };
-    let mut diagnostics = vec![("_classification", Value::string(class))];
+    let mut diagnostics = diagnostics(&e.record());
+    diagnostics.push(("_classification", Value::string(class)));
     if let Some(p) = e.position() {
         let int = |n: usize| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
         let at = vec![
@@ -700,7 +766,9 @@ impl Contents for Row<'_> {
     }
 
     fn edge(&self, id: u64) -> Option<EdgeContent<'_>> {
-        let (kind, start, end, properties) = Row::edge(self, id)?;
+        // Bolt has no undirected relationship (module documentation of
+        // [`crate::bolt`]).
+        let (kind, start, end, _, properties) = Row::edge(self, id)?;
         Some(EdgeContent {
             kind,
             start: *start,

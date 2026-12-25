@@ -259,6 +259,29 @@ pub(crate) trait Elements {
     ///
     /// Storage errors.
     fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64, bool)>, Error>;
+    /// The closed type of the graph `id`; `None` for an open graph.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        let _ = id;
+        Ok(None)
+    }
+    /// Counts `bytes` of the rows of a binding table read to check them, and
+    /// charges them until [`Elements::passed`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the statement's memory and of its status check.
+    fn passing(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+    /// Gives back `bytes` of [`Elements::passing`].
+    fn passed(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
 }
 
 /// No graph: no element conforms to a closed reference type.
@@ -588,6 +611,12 @@ impl ValueType {
                 true
             }
             (K::Node(Some(t)), Value::Node(_)) => t.describes(v, graph)?,
+            (K::Graph(None), Value::Graph(_)) => true,
+            (K::Graph(Some(t)), Value::Graph(id)) => graph.graph_type(*id)?.is_some_and(|g| {
+                ValueType::from(K::Graph(Some(Box::new(g))))
+                    .is_subtype_of(&K::Graph(Some(t.clone())).into())
+            }),
+            (K::Table(fs), Value::Table(t)) => rows_belong(fs, t, graph)?,
             (K::Edge(Some(t)), Value::Edge(_)) => {
                 if !t.edge.describes(v, graph)? {
                     return Ok(false);
@@ -604,6 +633,53 @@ impl ValueType {
             _ => false,
         })
     }
+}
+
+/// Whether `t` has the columns `fs`, and every value of a column has its
+/// type.
+fn rows_belong(
+    fs: &Fields,
+    t: &crate::sync::Arc<super::Table>,
+    graph: &mut dyn Elements,
+) -> Result<bool, Error> {
+    let columns: Option<Vec<&ValueType>> = t.columns().iter().map(|c| field(fs, c)).collect();
+    let Some(columns) = columns.filter(|c| c.len() == fs.len()) else {
+        return Ok(false);
+    };
+    if columns
+        .iter()
+        .all(|t| t.nullable && matches!(t.kind, TypeKind::Any))
+    {
+        return Ok(true);
+    }
+    let mut rows = super::table::Reader::new(t.clone());
+    let mut long = 0;
+    let mut check = |graph: &mut dyn Elements| -> Result<bool, Error> {
+        while let Some(rec) = rows.next(&mut |n| {
+            long += n;
+            graph.passing(n)
+        })? {
+            let built = super::record::row_built(rec).map_or(0, |b| b.bytes + 2 * b.copied);
+            graph.passing(built)?;
+            let row = super::record::decode_row(rec).ok_or_else(|| {
+                crate::storage::error::Error::Corruption(
+                    "a row of a binding table does not decode".into(),
+                )
+            })?;
+            for (v, t) in row.iter().zip(&columns) {
+                if !t.contains(v, graph)? {
+                    graph.passed(built);
+                    return Ok(false);
+                }
+            }
+            drop(row);
+            graph.passed(built);
+        }
+        Ok(true)
+    };
+    let r = check(graph);
+    graph.passed(long);
+    r
 }
 
 /// The type of the field `name` of `fs`.

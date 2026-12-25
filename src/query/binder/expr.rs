@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::Binder;
-use super::statements::{rule, undefined};
+use super::statements::rule;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -13,7 +13,7 @@ use crate::query::ast;
 use crate::query::bound::{Name, Part, VarKind};
 use crate::query::expr::typed::Conversion;
 use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, When, invalid_type};
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::functions::{Func, Math};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
@@ -159,6 +159,7 @@ impl Binder<'_> {
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
             // A list constructor is folded only after binding (rmp #202).
             Expr::Call(Func::List, _) => "LIST".to_string(),
+            Expr::Each(_, None, _) => "LIST".to_string(),
             Expr::Record(_) => "RECORD".to_string(),
             Expr::Slot(s) => match self.slots[*s].ty {
                 crate::query::bound::Ty::Node => "a node reference".to_string(),
@@ -178,11 +179,17 @@ impl Binder<'_> {
         use ast::Expr as A;
         Ok(match e {
             A::Unary { op, child } => match op.0 {
-                ast::UnaryOp::Plus => Expr::Pos(self.sub(child, ctx)?),
+                ast::UnaryOp::Plus => {
+                    let x = self.sub(child, ctx)?;
+                    self.over_each([x], |[x]| Expr::Pos(x))?
+                }
                 ast::UnaryOp::Minus if is_min_magnitude(&child.0) => {
                     Expr::Lit(Value::Int(i64::MIN))
                 }
-                ast::UnaryOp::Minus => Expr::Neg(self.sub(child, ctx)?),
+                ast::UnaryOp::Minus => {
+                    let x = self.sub(child, ctx)?;
+                    self.over_each([x], |[x]| Expr::Neg(x))?
+                }
                 ast::UnaryOp::Not => {
                     let x = self.sub(child, ctx)?;
                     self.boolean(&x, "NOT")?;
@@ -191,12 +198,20 @@ impl Binder<'_> {
             },
             A::Binary { op, left, right } => {
                 let (l, r) = (self.sub(left, ctx)?, self.sub(right, ctx)?);
+                use ast::BinaryOp as B;
+                if matches!(op.0, B::Eq | B::Ne | B::Lt | B::Gt | B::Le | B::Ge) {
+                    self.comparable(&l, &r)?;
+                }
+                let arith =
+                    |b: &Self, op, l, r| b.over_each([l, r], |[l, r]| Expr::Arith(op, l, r));
                 match op.0 {
-                    ast::BinaryOp::Mul => Expr::Arith(ArithOp::Mul, l, r),
-                    ast::BinaryOp::Div => Expr::Arith(ArithOp::Div, l, r),
-                    ast::BinaryOp::Add => Expr::Arith(ArithOp::Add, l, r),
-                    ast::BinaryOp::Sub => Expr::Arith(ArithOp::Sub, l, r),
-                    ast::BinaryOp::Concat => Expr::Concat(l, r),
+                    ast::BinaryOp::Mul => arith(self, ArithOp::Mul, l, r)?,
+                    ast::BinaryOp::Div => arith(self, ArithOp::Div, l, r)?,
+                    ast::BinaryOp::Add => arith(self, ArithOp::Add, l, r)?,
+                    ast::BinaryOp::Sub => arith(self, ArithOp::Sub, l, r)?,
+                    // A list beside a list of elements' values is joined to it.
+                    ast::BinaryOp::Concat if is_list(&l) || is_list(&r) => Expr::Concat(l, r),
+                    ast::BinaryOp::Concat => self.over_each([l, r], |[l, r]| Expr::Concat(l, r))?,
                     ast::BinaryOp::Eq => compare(CmpOp::Eq, l, r)?,
                     ast::BinaryOp::Ne => compare(CmpOp::Ne, l, r)?,
                     ast::BinaryOp::Lt => compare(CmpOp::Lt, l, r)?,
@@ -250,11 +265,10 @@ impl Binder<'_> {
                     let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                     Expr::IsTyped(x, *not, Arc::new(t))
                 }
-                ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
-            A::Graph(_) => return Err(unsupported("GE01")),
-            A::BindingTable(_) => return Err(unsupported("GE02")),
+            A::Graph(g) => self.at(g.1, |b| b.graph_value(&g.0))?,
+            A::BindingTable(t) => self.at(t.1, |b| b.table_value(&t.0))?,
             A::Function(f) => self.bind_function(f, ctx)?,
             A::Aggregate(a) => self.bind_aggregate(a, ctx)?,
             A::Literal(ast::Literal::List { elements, .. }) => {
@@ -273,29 +287,16 @@ impl Binder<'_> {
                 self.record(fields, ctx)?
             }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
-            A::Parameter(p) => Expr::Param(self.param(p)),
+            A::Parameter(p) => self.parameter(p),
             A::SessionUser => Expr::SessionUser,
-            A::Variable(v) => match self.lookup(v) {
-                Some(s) => Expr::Slot(s),
-                None => return Err(undefined(v)),
-            },
+            A::Variable(v) => self.variable(v)?,
             A::Property { source, name } => {
                 let src = self.sub(source, ctx)?;
-                // A group variable (G035) holds a list of elements, not
-                // one element: 22G13 "invalid group variable value"
-                // (gql-compat @ `9de1991`
-                // `condition/22g13/group-variable-used-as-one-value`;
-                // GQ17, element-wise group operations, is not supported).
-                if let Expr::Slot(s) = *src
-                    && self.slots[s].degree == crate::query::bound::Degree::Group
-                {
-                    return Err(Error::new(
-                        codes::C22G13,
-                        format!(
-                            "invalid group variable value: a property of the group variable '{}'",
-                            self.slots[s].name
-                        ),
-                    ));
+                // Of a group variable, the list of its elements' (GQ17).
+                let src = self.of_each(src)?;
+                if matches!(*src, Expr::Each(_, None, _)) {
+                    let key = self.tok(TokenKind::PropertyKey, &name.0);
+                    return self.over_each([src], |[x]| Expr::Prop(x, key));
                 }
                 if let Expr::Slot(s) = *src
                     && self.slots[s].kind == VarKind::Value
@@ -331,12 +332,19 @@ impl Binder<'_> {
     }
 
     fn bind_aggregate(&mut self, a: &ast::Aggregate, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
-        if ctx.aggs.is_none() {
-            return Err(rule("an aggregate function is not allowed here"));
+        let allowed = |ctx: &ExprCtx<'_>| {
+            if ctx.aggs.is_none() {
+                return Err(rule("an aggregate function is not allowed here"));
+            }
+            if ctx.in_aggregate {
+                return Err(rule("an aggregate function inside an aggregate function"));
+            }
+            Ok(())
+        };
+        if matches!(a, ast::Aggregate::CountAll) {
+            allowed(ctx)?;
         }
-        if ctx.in_aggregate {
-            return Err(rule("an aggregate function inside an aggregate function"));
-        }
+        let outer = self.each.replace(Vec::new());
         let (kind, distinct, arg) = match a {
             ast::Aggregate::CountAll => (AggKind::CountStar, false, Expr::Lit(Value::Null)),
             ast::Aggregate::General {
@@ -386,6 +394,15 @@ impl Binder<'_> {
                 )
             }
         };
+        // One that reads group variables folds their elements in each row
+        // (GE09).
+        let read = std::mem::replace(&mut self.each, outer).unwrap_or_default();
+        if !read.is_empty() {
+            gate("GE09")?;
+            self.in_step(&read)?;
+            return Ok(Expr::Each(read, Some((kind, distinct)), Box::new(arg)));
+        }
+        allowed(ctx)?;
         let slot = self.hidden(VarKind::Value, None);
         ctx.saw_aggregate = true;
         ctx.aggs
@@ -403,7 +420,7 @@ impl Binder<'_> {
         e: &Spanned<ast::Expr>,
         ctx: &mut ExprCtx<'_>,
     ) -> Result<Expr, Error> {
-        ctx.in_aggregate = true;
+        let inside = std::mem::replace(&mut ctx.in_aggregate, true);
         let scope = ctx
             .over
             .map(|s| std::mem::replace(&mut self.scope, s.to_vec()));
@@ -411,7 +428,7 @@ impl Binder<'_> {
         if let Some(scope) = scope {
             self.scope = scope;
         }
-        ctx.in_aggregate = false;
+        ctx.in_aggregate = inside;
         let (x, read) = x?;
         match read.iter().find(|s| self.lets.contains(s)) {
             None => Ok(x),
@@ -591,7 +608,10 @@ impl Binder<'_> {
                 let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                 When::IsTyped(*not, Arc::new(t))
             }
-            ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
+            ast::WhenOperand::Directed { not } => {
+                gate("G110")?;
+                When::Directed(*not)
+            }
             ast::WhenOperand::Labeled { not, label } => {
                 gate("G111")?;
                 let test = self.label_test_of(operand, label)?;
@@ -925,6 +945,12 @@ fn compare(op: CmpOp, l: Box<Expr>, r: Box<Expr>) -> Result<Expr, Error> {
         ));
     }
     Ok(Expr::Cmp(op, l, r))
+}
+
+/// Whether `e` is a list by its form, that of a group variable's elements'
+/// values aside.
+fn is_list(e: &Expr) -> bool {
+    matches!(e, Expr::Call(Func::List, _) | Expr::Lit(Value::List(_)))
 }
 
 /// The value of a numeric literal, with the gates of its form (GL01 to

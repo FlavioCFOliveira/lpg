@@ -24,6 +24,7 @@ pub(crate) mod limits;
 pub(crate) mod numeric;
 pub(crate) mod record;
 pub(crate) mod spatial;
+pub(crate) mod table;
 pub(crate) mod temporal;
 pub(crate) mod value_type;
 pub(crate) mod wide_float;
@@ -43,6 +44,7 @@ pub use decimal::Decimal;
 pub use duration::IsoDuration;
 pub use numeric::Numeric;
 pub use spatial::{Point, Srid};
+pub use table::Table;
 
 /// A runtime value (TS-21): what parameters, properties and result
 /// columns hold.
@@ -89,6 +91,12 @@ pub enum Value {
     Path(Arc<[u64]>),
     /// A point (FR-TYPE-002).
     Point(Box<Point>),
+    /// A graph reference (GE01): the graph's identifier in the catalog, which
+    /// [`Session::graph`](crate::Session::graph) gives. Graphs are equal when
+    /// they are the same one.
+    Graph(u64),
+    /// A binding table (GE02).
+    Table(Arc<Table>),
 }
 
 /// A zoned time: local time and offset (GV40).
@@ -227,6 +235,8 @@ pub(crate) enum Group {
     Bytes,
     Boolean,
     Number,
+    Graph,
+    Table,
     Null,
 }
 
@@ -251,6 +261,8 @@ impl Value {
             Value::Record(_) => Group::Record,
             Value::Path(_) => Group::Path,
             Value::Point(_) => Group::Point,
+            Value::Graph(_) => Group::Graph,
+            Value::Table(_) => Group::Table,
         }
     }
 
@@ -341,7 +353,9 @@ fn int_float_cmp(i: i64, f: f64) -> Ordering {
 /// - temporal values chronologically; zoned date-times by instant, then
 ///   offset, then offset-only before named zones, then normalised zone
 ///   names ([`temporal::normalize_zone`]); zoned times by UTC time of day,
-///   then offset; durations as [`IsoDuration::order_parts`].
+///   then offset; durations as [`IsoDuration::order_parts`];
+/// - graphs by identifier; tables in an order that equal ones share
+///   ([`table`]).
 pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
     let g = a.group().cmp(&b.group());
     if g != Ordering::Equal {
@@ -407,6 +421,8 @@ pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Value::Point(x), Value::Point(y)) => x.total_cmp(y),
+        (Value::Graph(x), Value::Graph(y)) => x.cmp(y),
+        (Value::Table(x), Value::Table(y)) => x.identity().cmp(&y.identity()),
         _ => unreachable!("same group"),
     }
 }

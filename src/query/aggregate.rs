@@ -2,8 +2,8 @@
 //! #45): `COUNT(*)`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV_SAMP`,
 //! `STDDEV_POP`, each with or without `DISTINCT`.
 //!
-//! * NULL inputs are ignored; an empty input gives 0 for the counts and
-//!   NULL for the others.
+//! * NULL inputs are ignored, with the warning 01G11 ([`AggKind::skips`]);
+//!   an empty input gives 0 for the counts and NULL for the others.
 //! * `COUNT` is `INT64` (ID059). `SUM` of `INT64` values is `INT64` and
 //!   widens to `FLOAT64` when the total leaves the `INT64` range (ID095,
 //!   Neo4j `overflowSafeAdd`); with a `FLOAT64` input it is `FLOAT64`
@@ -112,6 +112,17 @@ impl AggKind {
     /// `COUNT(*)` ignores `DISTINCT`.
     pub(crate) fn dedupes(self, distinct: bool) -> bool {
         distinct && self != AggKind::CountStar
+    }
+
+    /// Whether the function ignores the input `v` because it is NULL (01G11):
+    /// for a percentile, the value of the pair. `COUNT(*)` counts rows.
+    pub(crate) fn skips(self, v: &Value) -> bool {
+        self != AggKind::CountStar
+            && match v {
+                Value::Null => true,
+                Value::List(pair) if self.ranks() => pair.first().is_some_and(Value::is_null),
+                _ => false,
+            }
     }
 
     /// Whether the function reads its inputs in order: a percentile.
