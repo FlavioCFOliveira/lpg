@@ -223,20 +223,7 @@ pub(super) fn mode_code(m: ast::PathMode) -> &'static str {
 ///
 /// 22003 above the `INT64` maximum (IL018, as Neo4j's `Long.MaxValue`).
 fn bound_value(i: &ast::UnsignedInteger) -> Result<u64, Error> {
-    match i.radix {
-        16 => return Err(unsupported("GL01")),
-        8 => return Err(unsupported("GL02")),
-        2 => return Err(unsupported("GL03")),
-        _ => {}
-    }
-    let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
-    let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
-        Error::new(
-            codes::C22003,
-            format!("numeric value out of range: {}", i.digits),
-        )
-    })?;
-    Ok(v.unsigned_abs())
+    Ok(super::expr::unsigned_count(i)?.unsigned_abs())
 }
 
 /// The fewest and most iterations of a quantifier (G060: bounded, G061:
@@ -603,14 +590,15 @@ struct Search<'a> {
 /// Whether a breadth-first search over nodes finds the paths of `items` that
 /// `selector` keeps (`plan::path` `bfs_shape`), and with them the shortest
 /// ones under every path mode: one quantified edge, at most one fewest
-/// iteration, one path or length kept, and no condition of an end node that
-/// reads the variables between them. The shortest path between two nodes
-/// repeats none. One that comes back to its start has at least one edge; it
-/// repeats an edge only if it can cross one both ways, which `different`
-/// excludes.
+/// iteration, one path or length kept, and no condition of an end node or of
+/// the path (`wheres`) that reads the variables between them. The shortest
+/// path between two nodes repeats none. One that comes back to its start has
+/// at least one edge; it repeats an edge only if it can cross one both ways,
+/// which `different` excludes.
 fn shortest_step(
     b: &Binder<'_>,
     items: &[Item<'_>],
+    wheres: &[&Spanned<ast::Expr>],
     selector: Option<&Selector>,
     different: bool,
 ) -> Option<u64> {
@@ -664,7 +652,9 @@ fn shortest_step(
     let reads = nodes.iter().any(|f| {
         let e = ast::PathPatternExpr::Element(ast::ElementPattern::Node((*f).clone()));
         super::automaton::reads(b, &e, &names)
-    });
+    }) || wheres
+        .iter()
+        .any(|w| super::automaton::mentions(b.text_of(w.1), &names));
     (!reads).then_some(min)
 }
 
@@ -1055,7 +1045,7 @@ impl Binder<'_> {
             let (mut items, mut wheres) = (Vec::new(), Vec::new());
             flatten(expr, false, &mut items, &mut wheres)?;
             let steps = items.iter().any(|i| matches!(i, Item::Rep { .. }));
-            let shortest = shortest_step(self, &items, selector.as_ref(), different);
+            let shortest = shortest_step(self, &items, &wheres, selector.as_ref(), different);
             // `None`: only the path matcher follows the mode.
             let distinct = match mode {
                 _ if walk && steps && shortest.is_none() => None,
@@ -1815,16 +1805,17 @@ impl Binder<'_> {
                 let next = self.at(*nspan, |b| {
                     b.insert_node(n, graph, &mut out, &mut local, &mut new_names)
                 })?;
-                let (src, dst) = match e.direction {
-                    ast::EdgeDirection::Right => (prev, next),
-                    ast::EdgeDirection::Left => (next, prev),
+                let ends = match e.direction {
+                    ast::EdgeDirection::Right => (prev, next, true),
+                    ast::EdgeDirection::Left => (next, prev, true),
                     ast::EdgeDirection::Undirected => {
-                        return Err(self.locate(unsupported("GH02"), *espan));
+                        self.at(*espan, |_| gate("GH02"))?;
+                        (prev, next, false)
                     }
                     _ => return Err(self.locate(unsupported("G043"), *espan)),
                 };
                 let edge = self.at(*espan, |b| {
-                    b.insert_edge(&e.filler, graph, src, dst, &mut new_names)
+                    b.insert_edge(&e.filler, graph, ends, &mut new_names)
                 })?;
                 out.edges.push(edge);
                 prev = next;
@@ -1940,12 +1931,12 @@ impl Binder<'_> {
         Ok(out.nodes.len() - 1)
     }
 
+    /// `src`, `dst` and whether the edge is directed.
     fn insert_edge(
         &mut self,
         e: &ast::InsertElement,
         graph: usize,
-        src: usize,
-        dst: usize,
+        (src, dst, directed): (usize, usize, bool),
         new_names: &mut Vec<(Box<str>, Slot)>,
     ) -> Result<IEdge, Error> {
         let labels: Vec<&Spanned<ast::Ident>> = e
@@ -1984,6 +1975,7 @@ impl Binder<'_> {
             slot,
             src,
             dst,
+            directed,
             ty,
             props,
         })

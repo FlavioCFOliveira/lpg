@@ -9,9 +9,9 @@
 
 use super::Binder;
 use super::statements::{rule, undefined};
-use crate::catalog::Kind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::proc::{Kind as ParameterKind, Parameter};
 use crate::query::ast;
 use crate::query::bound::Part;
 use crate::query::expr::typed::Conversion;
@@ -131,13 +131,8 @@ impl Binder<'_> {
             Some(id) => id,
             None => return Err(not_static()),
         };
-        match self.tx.object(id)? {
-            Some(o) if o.kind == Kind::Graph => Ok(id),
-            _ => Err(Error::new(
-                codes::C22G11,
-                "reference value, referent deleted: the graph was dropped",
-            )),
-        }
+        crate::query::exec::stored_graph(self.tx, id)?;
+        Ok(id)
     }
 
     /// The graph `x` is for every row; `None` if that depends on one.
@@ -299,5 +294,47 @@ impl Binder<'_> {
     /// The graph reference that `$$name` holds.
     pub(super) fn named_graph(&mut self, name: &str) -> Result<ast::GraphRef, Error> {
         self.named(name, "graph", crate::query::parser::parse_graph_reference)
+    }
+
+    /// The argument `x` of the procedure `name` for its parameter `p`
+    /// (GP14, GP15): assigned to the type of a table's columns. The call
+    /// checks what kind of value it is.
+    pub(super) fn argument(&mut self, name: &str, p: &Parameter, x: Expr) -> Result<Expr, Error> {
+        let columns = match &p.kind {
+            ParameterKind::Value => return Ok(x),
+            ParameterKind::Graph => {
+                gate("GP15")?;
+                return Ok(x);
+            }
+            ParameterKind::Table(columns) => {
+                gate("GP14")?;
+                columns
+            }
+        };
+        if columns.is_empty() {
+            return Ok(x);
+        }
+        let mut types = Vec::with_capacity(columns.len());
+        for (column, text) in columns {
+            let t = crate::query::parser::parse_value_type(text)
+                .and_then(|(t, invalid)| {
+                    super::check_text(text, &invalid)?;
+                    self.value_type(&t.0)
+                })
+                .map_err(|e| {
+                    Error::new(
+                        codes::C22N11,
+                        format!(
+                            "invalid argument: the procedure {name} declares the column {column} \
+                             of its parameter {} with a type that is not supported",
+                            p.name
+                        ),
+                    )
+                    .caused_by(e)
+                })?;
+            types.push((column.clone(), t));
+        }
+        let t = self.table_type(types, p.default.is_some())?;
+        Ok(Expr::Convert(Box::new(x), Conversion::Assign, Arc::new(t)))
     }
 }

@@ -12,6 +12,7 @@ use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::features::{gate, unsupported};
 use crate::query::span::Spanned;
+use crate::types::decimal::MAX_DIGITS;
 use crate::types::value_type::{
     DecimalType, EdgeRefType, ElementType, Fields, IntType, Invalid, Length, TypeKind, UNBOUNDED,
     ValueType, fields,
@@ -21,8 +22,13 @@ use crate::types::value_type::{
 /// IL015).
 const MAX_LENGTH: u64 = u32::MAX as u64;
 
-/// The most decimal digits a type can declare (IL011): those of `UINT256`.
-const MAX_PRECISION: u64 = 78;
+/// The most digits that a precision declares (IL011): decimal digits that
+/// INT256, UINT256 and DECIMAL hold whatever they are, and significand bits
+/// of FLOAT256.
+const INT_DIGITS: u64 = 76;
+const UINT_DIGITS: u64 = 77;
+const DECIMAL_DIGITS: u64 = MAX_DIGITS as u64;
+const FLOAT_BITS: u64 = 237;
 
 /// The 42001 error of a type that cannot be declared.
 fn invalid(what: &str) -> Error {
@@ -104,13 +110,19 @@ fn numeric(
 ) -> Result<TypeKind, Error> {
     use ast::IntegerWidth as W;
     use ast::NumericKind as N;
+    let most = match kind {
+        N::Integer { signed: true, .. } => INT_DIGITS,
+        N::Integer { signed: false, .. } => UINT_DIGITS,
+        N::Decimal => DECIMAL_DIGITS,
+        _ => FLOAT_BITS,
+    };
     let precision = precision
-        .map(|p| count(p, "a precision", MAX_PRECISION).map(|p| p as u16))
+        .map(|p| count(p, "a precision", most).map(|p| p as u16))
         .transpose()?;
     let scale = match scale {
         None => None,
         Some(s) if s.0.digits.chars().all(|c| matches!(c, '0' | '_')) => Some(0),
-        Some(s) => Some(count(s, "a scale", MAX_PRECISION)? as u16),
+        Some(s) => Some(count(s, "a scale", most)? as u16),
     };
     let (code, kind) = match kind {
         N::Integer { signed, width } => {
@@ -134,9 +146,21 @@ fn numeric(
                 (true, W::Bits(_)) => (Some("GV16"), 256),
                 (false, W::Bits(_)) => (Some("GV15"), 256),
             };
-            if precision.is_some() {
-                gate("GV09")?;
-            }
+            // The narrowest width that holds every number of `p` decimal
+            // digits (zu @ `a821319` `crates/zu-query/src/value_type.rs`).
+            let bits = match precision {
+                Some(p) => {
+                    gate("GV09")?;
+                    [8u16, 16, 32, 64, 128]
+                        .into_iter()
+                        .find(|b| {
+                            let bits = u32::from(*b) - u32::from(signed);
+                            u32::from(p) <= bits * 30_103 / 100_000
+                        })
+                        .unwrap_or(256)
+                }
+                None => bits,
+            };
             let t = IntType {
                 signed,
                 bits,
@@ -145,14 +169,15 @@ fn numeric(
             (code, TypeKind::Int(t))
         }
         N::Decimal => {
-            let t = precision.map(|precision| DecimalType {
-                precision,
+            // Without a precision DECIMAL(38, 0), as in SQL and in zu.
+            let t = DecimalType {
+                precision: precision.unwrap_or(MAX_DIGITS),
                 scale: scale.unwrap_or(0),
-            });
-            if t.is_some_and(|t| t.scale > t.precision) {
+            };
+            if t.scale > t.precision {
                 return Err(invalid("a scale above the precision"));
             }
-            (Some("GV17"), TypeKind::Decimal(t))
+            (Some("GV17"), TypeKind::Decimal(Some(t)))
         }
         N::FloatBits(16) => (Some("GV20"), TypeKind::Float(16)),
         N::FloatBits(32) => (Some("GV21"), TypeKind::Float(32)),
@@ -168,7 +193,8 @@ fn numeric(
                     ..=11 => 16,
                     12..=24 => 32,
                     25..=53 => 64,
-                    _ => 128,
+                    54..=113 => 128,
+                    _ => 256,
                 };
                 (Some("GV22"), TypeKind::Float(bits))
             }
@@ -362,6 +388,18 @@ impl Binder<'_> {
             out.push((f.name.0.to_string(), t));
         }
         fields(out).map_err(invalid_descriptor)
+    }
+
+    /// The type of binding tables with the columns `types`.
+    pub(super) fn table_type(
+        &mut self,
+        types: Vec<(String, ValueType)>,
+        nullable: bool,
+    ) -> Result<ValueType, Error> {
+        let kind = TypeKind::Table(fields(types).map_err(invalid_descriptor)?);
+        let t = ValueType::from(kind);
+        let t = if nullable { t.or_null() } else { t.not_null() };
+        t.checked().map_err(invalid_descriptor)
     }
 
     /// The labels and properties of an element reference type.

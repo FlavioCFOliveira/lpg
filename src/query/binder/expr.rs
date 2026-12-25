@@ -13,11 +13,12 @@ use crate::query::ast;
 use crate::query::bound::{Name, Part, VarKind};
 use crate::query::expr::typed::Conversion;
 use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, When, invalid_type};
-use crate::query::features::{gate, unsupported};
-use crate::query::functions::Func;
+use crate::query::features::gate;
+use crate::query::functions::{Func, Math};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
-use crate::types::{IsoDuration, Value, temporal};
+use crate::types::duration::interval;
+use crate::types::{Decimal, IsoDuration, Value, numeric, temporal};
 
 /// Where an expression is bound: whether aggregates may appear, and the
 /// aggregates found so far.
@@ -60,13 +61,56 @@ impl<'x> ExprCtx<'x> {
     }
 }
 
-/// The value of a decimal integer literal, underscores removed (IL010:
-/// one above `INT64` maximum raises 22003).
-fn integer(text: &str) -> Result<i64, Error> {
-    let digits: String = text.chars().filter(|c| *c != '_').collect();
-    digits
-        .parse::<i64>()
-        .map_err(|_| Error::new(codes::C22003, format!("numeric value out of range: {text}")))
+/// The digits of a numeric literal, without its underscores.
+fn digits(text: &str) -> String {
+    text.chars().filter(|c| *c != '_').collect()
+}
+
+fn literal_out_of_range(text: &str) -> Error {
+    Error::new(codes::C22003, format!("numeric value out of range: {text}"))
+}
+
+/// The value of the unsigned integer that `text` writes in `radix`, with the
+/// gate of the radix (GL01 to GL03): the one reader of every place that
+/// takes one.
+///
+/// The radixes are those of zu @ `a821319` `crates/zu-query/src/lexer.rs`
+/// (`radix_of`, `lex_radix_integer`), whose values stop at INT64.
+///
+/// # Errors
+///
+/// 22003 above the largest value of UINT256 (IL010).
+pub(super) fn unsigned(text: &str, radix: u32) -> Result<Value, Error> {
+    match radix {
+        16 => gate("GL01")?,
+        8 => gate("GL02")?,
+        2 => gate("GL03")?,
+        _ => {}
+    }
+    let all = digits(text);
+    let significant = all.trim_start_matches('0');
+    if significant.is_empty() {
+        return Ok(Value::Int(0));
+    }
+    // UINT256 has 256 digits in radix 2.
+    if significant.len() > 256 {
+        return Err(literal_out_of_range(text));
+    }
+    num_bigint::BigInt::parse_bytes(significant.as_bytes(), radix)
+        .and_then(numeric::int)
+        .ok_or_else(|| literal_out_of_range(text))
+}
+
+/// [`unsigned`] where only an INT64 has a meaning: a count, a quantifier.
+///
+/// # Errors
+///
+/// 22003 above the INT64 maximum.
+pub(super) fn unsigned_count(i: &ast::UnsignedInteger) -> Result<i64, Error> {
+    match unsigned(&i.digits, i.radix)? {
+        Value::Int(n) => Ok(n),
+        _ => Err(literal_out_of_range(&i.digits)),
+    }
 }
 
 /// The literal `9 223 372 036 854 775 808`, whose negation is `INT64`
@@ -222,7 +266,6 @@ impl Binder<'_> {
                     let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                     Expr::IsTyped(x, *not, Arc::new(t))
                 }
-                ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
             A::Graph(g) => self.at(g.1, |b| b.graph_value(&g.0))?,
@@ -566,7 +609,10 @@ impl Binder<'_> {
                 let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                 When::IsTyped(*not, Arc::new(t))
             }
-            ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
+            ast::WhenOperand::Directed { not } => {
+                gate("G110")?;
+                When::Directed(*not)
+            }
             ast::WhenOperand::Labeled { not, label } => {
                 gate("G111")?;
                 let test = self.label_test_of(operand, label)?;
@@ -617,17 +663,16 @@ impl Binder<'_> {
 
     fn bind_function(&mut self, f: &ast::Function, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
         use ast::Function as F;
+        let math = |code, m| gate(code).map(|()| Func::Math(m));
         Ok(match f {
             F::Unary { kind, arg } => {
                 let func = match kind {
                     ast::UnaryFunction::CharLength => Func::CharLength,
                     ast::UnaryFunction::Upper => Func::Upper,
                     ast::UnaryFunction::Lower => Func::Lower,
+                    // Of a number (GF01) or of a duration (GV41).
                     ast::UnaryFunction::Abs => {
-                        if let ast::Expr::Literal(ast::Literal::Numeric(_)) = arg.0 {
-                            return Err(unsupported("GF01"));
-                        }
-                        gate("GV41")?;
+                        gate("GF01")?;
                         Func::Abs
                     }
                     ast::UnaryFunction::ByteLength => {
@@ -650,25 +695,24 @@ impl Binder<'_> {
                         gate("GF13")?;
                         Func::Size
                     }
-                    ast::UnaryFunction::Sin
-                    | ast::UnaryFunction::Cos
-                    | ast::UnaryFunction::Tan
-                    | ast::UnaryFunction::Cot
-                    | ast::UnaryFunction::Sinh
-                    | ast::UnaryFunction::Cosh
-                    | ast::UnaryFunction::Tanh
-                    | ast::UnaryFunction::Asin
-                    | ast::UnaryFunction::Acos
-                    | ast::UnaryFunction::Atan
-                    | ast::UnaryFunction::Degrees
-                    | ast::UnaryFunction::Radians => return Err(unsupported("GF02")),
-                    ast::UnaryFunction::Log10 | ast::UnaryFunction::Ln => {
-                        return Err(unsupported("GF03"));
-                    }
-                    ast::UnaryFunction::Exp => return Err(unsupported("GF03")),
-                    ast::UnaryFunction::Sqrt
-                    | ast::UnaryFunction::Floor
-                    | ast::UnaryFunction::Ceiling => return Err(unsupported("GF01")),
+                    ast::UnaryFunction::Sin => math("GF02", Math::Sin)?,
+                    ast::UnaryFunction::Cos => math("GF02", Math::Cos)?,
+                    ast::UnaryFunction::Tan => math("GF02", Math::Tan)?,
+                    ast::UnaryFunction::Cot => math("GF02", Math::Cot)?,
+                    ast::UnaryFunction::Sinh => math("GF02", Math::Sinh)?,
+                    ast::UnaryFunction::Cosh => math("GF02", Math::Cosh)?,
+                    ast::UnaryFunction::Tanh => math("GF02", Math::Tanh)?,
+                    ast::UnaryFunction::Asin => math("GF02", Math::Asin)?,
+                    ast::UnaryFunction::Acos => math("GF02", Math::Acos)?,
+                    ast::UnaryFunction::Atan => math("GF02", Math::Atan)?,
+                    ast::UnaryFunction::Degrees => math("GF02", Math::Degrees)?,
+                    ast::UnaryFunction::Radians => math("GF02", Math::Radians)?,
+                    ast::UnaryFunction::Log10 => math("GF03", Math::Log10)?,
+                    ast::UnaryFunction::Ln => math("GF03", Math::Ln)?,
+                    ast::UnaryFunction::Exp => math("GF03", Math::Exp)?,
+                    ast::UnaryFunction::Sqrt => math("GF01", Math::Sqrt)?,
+                    ast::UnaryFunction::Floor => math("GF01", Math::Floor)?,
+                    ast::UnaryFunction::Ceiling => math("GF01", Math::Ceil)?,
                 };
                 Expr::Call(func, vec![*self.sub(arg, ctx)?])
             }
@@ -676,10 +720,9 @@ impl Binder<'_> {
                 let func = match kind {
                     ast::BinaryFunction::Left => Func::Left,
                     ast::BinaryFunction::Right => Func::Right,
-                    ast::BinaryFunction::Mod | ast::BinaryFunction::Power => {
-                        return Err(unsupported("GF01"));
-                    }
-                    ast::BinaryFunction::Log => return Err(unsupported("GF03")),
+                    ast::BinaryFunction::Mod => math("GF01", Math::Mod)?,
+                    ast::BinaryFunction::Power => math("GF01", Math::Power)?,
+                    ast::BinaryFunction::Log => math("GF03", Math::Log)?,
                     ast::BinaryFunction::TrimList => {
                         gate("GV50")?;
                         Func::TrimList
@@ -762,7 +805,7 @@ impl Binder<'_> {
     pub(super) fn literal(&mut self, l: &ast::Literal) -> Result<Value, Error> {
         use ast::Literal as L;
         Ok(match l {
-            L::Numeric(n) => numeric(n)?,
+            L::Numeric(n) => literal_number(n)?,
             L::Boolean(t) => match t {
                 ast::TruthValue::True => Value::Bool(true),
                 ast::TruthValue::False => Value::Bool(false),
@@ -790,6 +833,23 @@ impl Binder<'_> {
                 IsoDuration::parse(s).map(Value::from).ok_or_else(|| {
                     Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
                 })?
+            }
+            L::Interval {
+                negative,
+                value,
+                qualifier,
+            } => {
+                gate("GL12")?;
+                gate("GV41")?;
+                let s = &value.0.value;
+                interval::parse(s, qualifier, *negative)
+                    .map(Value::from)
+                    .map_err(|e| match e {
+                        interval::Refused::Format => {
+                            Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
+                        }
+                        interval::Refused::Overflow => crate::query::functions::interval_overflow(),
+                    })?
             }
             L::Null => Value::Null,
             // They hold expressions: `bind_expr` binds them.
@@ -911,39 +971,45 @@ fn is_list(e: &Expr) -> bool {
     matches!(e, Expr::Call(Func::List, _) | Expr::Lit(Value::List(_)))
 }
 
-/// The value of a numeric literal, with the gates of its form (GL01–GL10).
-fn numeric(n: &ast::NumericLiteral) -> Result<Value, Error> {
+/// The value of a numeric literal, with the gates of its form (GL01 to
+/// GL10). An exact literal with a point, an exponent or `M` is a DECIMAL; the
+/// suffix `F` gives a FLOAT32 and `D` a FLOAT64.
+///
+/// # Errors
+///
+/// 22003 for a number that its type does not hold.
+fn literal_number(n: &ast::NumericLiteral) -> Result<Value, Error> {
     let t = &*n.text;
     let last = t.chars().last().unwrap_or(' ').to_ascii_lowercase();
-    let sci = t.contains(['e', 'E']) && !t.starts_with("0x") && !t.starts_with("0X");
+    let sci = t.contains(['e', 'E']);
+    let beyond = || literal_out_of_range(t);
     match n.kind {
-        ast::NumericLiteralKind::Integer(10) => Ok(Value::Int(integer(t)?)),
-        ast::NumericLiteralKind::Integer(16) => Err(unsupported("GL01")),
-        ast::NumericLiteralKind::Integer(8) => Err(unsupported("GL02")),
-        ast::NumericLiteralKind::Integer(_) => Err(unsupported("GL03")),
-        ast::NumericLiteralKind::Exact => Err(unsupported(if sci {
-            "GL06"
-        } else if last == 'm' {
-            "GL05"
-        } else {
-            "GL04"
-        })),
+        ast::NumericLiteralKind::Integer(radix) => unsigned(t, radix),
+        ast::NumericLiteralKind::Exact => {
+            gate(match (sci, last) {
+                (true, _) => "GL06",
+                (false, 'm') => "GL05",
+                (false, _) => "GL04",
+            })?;
+            Decimal::parse(digits(t).trim_end_matches(['m', 'M']))
+                .map(Value::from)
+                .ok_or_else(beyond)
+        }
         ast::NumericLiteralKind::Approximate => {
             if matches!(last, 'f' | 'd') {
-                return Err(unsupported(if sci { "GL08" } else { "GL07" }));
+                gate(if sci { "GL08" } else { "GL07" })?;
+                gate(if last == 'f' { "GL09" } else { "GL10" })?;
             }
-            let digits: String = t.chars().filter(|c| *c != '_').collect();
-            let f: f64 = digits.parse().map_err(|_| {
-                Error::new(codes::C22003, format!("numeric value out of range: {t}"))
-            })?;
-            if f.is_finite() {
-                Ok(Value::Float(f))
+            let text = digits(t);
+            let text = text.trim_end_matches(['f', 'F', 'd', 'D']);
+            let f = if last == 'f' {
+                text.parse::<f32>().ok().map(f64::from)
             } else {
-                Err(Error::new(
-                    codes::C22003,
-                    format!("numeric value out of range: {t}"),
-                ))
-            }
+                text.parse::<f64>().ok()
+            };
+            f.filter(|f| f.is_finite())
+                .map(Value::Float)
+                .ok_or_else(beyond)
         }
     }
 }

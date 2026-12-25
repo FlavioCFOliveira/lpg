@@ -103,7 +103,8 @@ pub(crate) fn kind_of(seen: &Seen) -> Kind {
     // Neo4j 2026.09.0 refuses a point with a non-finite coordinate
     // (measured, rmp #59 FINDING 436): such a `point` or `point[]` column
     // is an `lpg:` column (DECISION 445, 448).
-    if seen.non_finite_point {
+    // A `long` holds 64 bits.
+    if seen.non_finite_point || seen.wide_integer {
         return Kind::Lpg(t.clone());
     }
     if neo4j_name(t).is_some() {

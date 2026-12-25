@@ -642,6 +642,9 @@ pub(crate) struct IEdge {
     pub(crate) src: usize,
     /// Its target node.
     pub(crate) dst: usize,
+    /// Whether it is directed; an undirected edge (GH02) has two ends in no
+    /// order.
+    pub(crate) directed: bool,
     /// Its edge type.
     pub(crate) ty: Name,
     /// Its properties.

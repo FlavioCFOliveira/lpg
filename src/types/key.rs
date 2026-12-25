@@ -47,6 +47,9 @@
 //!   proper prefix sorts first; **records**: the field count, the sorted
 //!   names, then the values in name order (Neo4j `MapValue`).
 
+use num_bigint::BigUint;
+
+use super::numeric::{self, Numeric};
 use super::{Group, Value, nanos_of_day, sorted_fields, temporal};
 
 /// What the encoder writes to: the bytes ([`Vec`]), or only their number
@@ -181,6 +184,47 @@ fn number_form(v: &Value) -> (u8, i32, u64) {
     }
 }
 
+/// The bits of a mantissa group, and the most groups.
+const GROUP: u64 = 63;
+const GROUPS: u64 = 5;
+
+/// Appends the class, the exponent and the mantissa groups of `n` (module
+/// documentation).
+fn put_numeric(n: &Numeric, out: &mut impl Out) {
+    // The leading bit and every group.
+    let Some(form) = numeric::binary(n, 1 + GROUP * GROUPS) else {
+        out.push(ZERO);
+        return;
+    };
+    let (class, mask) = if form.negative { (NEG, 0xFF) } else { (POS, 0) };
+    out.push(class);
+    let mut put = |bytes: &[u8]| {
+        for b in bytes {
+            out.push(b ^ mask);
+        }
+    };
+    match u16::try_from(form.top + i64::from(BIAS)) {
+        Ok(e) if e != 0 && e != u16::MAX => put(&e.to_be_bytes()),
+        _ => {
+            put(&if form.top < 0 { [0; 2] } else { [0xFF; 2] });
+            // A FLOAT256 has exponents of 19 bits.
+            put(&((form.top + (1 << 31)) as u32).to_be_bytes());
+        }
+    }
+    let mut left = form.bits.bits() - 1;
+    for _ in 0..GROUPS {
+        let take = left.min(GROUP);
+        left -= take;
+        let part = (&form.bits >> left) & BigUint::from((1u64 << take) - 1);
+        let part = part.iter_u64_digits().next().unwrap_or(0) << (GROUP - take);
+        let more = form.more || form.bits.trailing_zeros().is_some_and(|z| z < left);
+        put(&(part << 1 | u64::from(more)).to_be_bytes());
+        if !more {
+            break;
+        }
+    }
+}
+
 /// Appends the key encoding of `v` to `out`.
 pub(crate) fn encode(v: &Value, out: &mut impl Out) {
     out.push(group_byte(v.group()));
@@ -197,6 +241,7 @@ pub(crate) fn encode(v: &Value, out: &mut impl Out) {
                 out.extend_from_slice(&m.to_be_bytes());
             }
         }
+        Value::Numeric(n) => put_numeric(n, out),
         Value::Node(id) | Value::Edge(id) => out.extend_from_slice(&id.to_be_bytes()),
         Value::Date(d) => {
             out.extend_from_slice(&((d.year() as u16) ^ 0x8000).to_be_bytes());

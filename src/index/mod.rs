@@ -152,6 +152,12 @@ pub enum PropertyType {
     Point = 10,
     /// lpg extension: a byte string.
     Bytes = 11,
+    /// lpg extension: a decimal of any precision and scale.
+    Decimal = 12,
+    /// lpg extension: an integer outside the 64-bit range.
+    WideInteger = 13,
+    /// lpg extension: a float that 64 bits do not hold.
+    WideFloat = 14,
 }
 
 impl PropertyType {
@@ -170,6 +176,9 @@ impl PropertyType {
             Value::Duration(_) => PropertyType::Duration,
             Value::Point(_) => PropertyType::Point,
             Value::Bytes(_) => PropertyType::Bytes,
+            Value::Numeric(n) if n.is_integer() => PropertyType::WideInteger,
+            Value::Numeric(n) if n.is_float() => PropertyType::WideFloat,
+            Value::Numeric(_) => PropertyType::Decimal,
             _ => return None,
         })
     }
@@ -186,7 +195,7 @@ pub(crate) struct TypeSet(u32);
 const LIST_SHIFT: u32 = 16;
 
 /// Every bit a [`TypeSet`] may hold.
-const TYPE_BITS: u32 = ((1 << 12) - 1) | (((1 << 12) - 1) << LIST_SHIFT);
+const TYPE_BITS: u32 = ((1 << 15) - 1) | (((1 << 15) - 1) << LIST_SHIFT);
 
 impl TypeSet {
     /// The set of `T` alone.
@@ -216,7 +225,7 @@ impl TypeSet {
     /// LIST<STRING NOT NULL>` (Cypher Manual, "List constraints", read
     /// 2026-10-11).
     pub(crate) fn describe(self) -> String {
-        const NAMES: [&str; 12] = [
+        const NAMES: [&str; 15] = [
             "BOOLEAN",
             "INTEGER",
             "FLOAT",
@@ -229,6 +238,9 @@ impl TypeSet {
             "DURATION",
             "POINT",
             "BYTES",
+            "DECIMAL",
+            "WIDE INTEGER",
+            "WIDE FLOAT",
         ];
         let mut parts: Vec<String> = Vec::new();
         for (i, n) in NAMES.iter().enumerate() {

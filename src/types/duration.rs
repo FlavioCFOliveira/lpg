@@ -468,5 +468,6 @@ fn truncated(x: f64) -> Option<i64> {
     (-TWO_63..=TWO_63).contains(&x).then_some(x as i64)
 }
 
+pub(crate) mod interval;
 #[cfg(test)]
 pub(crate) mod tests;

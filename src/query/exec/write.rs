@@ -179,6 +179,7 @@ fn property_value(v: &Value) -> Result<(), Error> {
             Value::Bool(_)
                 | Value::Int(_)
                 | Value::Float(_)
+                | Value::Numeric(_)
                 | Value::String(_)
                 | Value::Bytes(_)
                 | Value::Date(_)
@@ -193,7 +194,7 @@ fn property_value(v: &Value) -> Result<(), Error> {
     let ok = match v {
         Value::List(l) => l
             .iter()
-            .all(|x| scalar(x) && std::mem::discriminant(x) == std::mem::discriminant(&l[0])),
+            .all(|x| scalar(x) && crate::types::numeric::same_kind(x, &l[0])),
         v => scalar(v),
     };
     if ok {
@@ -237,8 +238,9 @@ fn eval_props(
 enum Owner<'a> {
     /// A node with these labels.
     Node(&'a [u64]),
-    /// An edge of this type, from a node to a node.
-    Edge(u64, u64, u64),
+    /// An edge of this type, from a node to a node, and whether it is
+    /// directed.
+    Edge(u64, u64, u64, bool),
 }
 
 /// Cuts and pads the strings of `props`, those of `owner`, to the lengths
@@ -274,7 +276,7 @@ fn fit_props(
                 .map(|t| t.props.clone())
                 .collect()
         }
-        Owner::Edge(ty, src, dst) => {
+        Owner::Edge(ty, src, dst, directed) => {
             if !gt.edges.iter().any(|t| bounded(&t.props)) {
                 return Ok(());
             }
@@ -290,6 +292,7 @@ fn fit_props(
             };
             let (src, dst) = (names(cx, &src), names(cx, &dst));
             gt.edges_between(&label, &src, &dst)
+                .filter(|t| t.directed == directed)
                 .map(|t| t.props.clone())
                 .collect()
         }
@@ -305,8 +308,12 @@ fn fit_props(
     // that takes them once they are cut and padded.
     let named = |cx: &Cx<'_>, ps: &[(u64, Value)]| named_props(cx, ps.to_vec());
     let given = named(cx, props);
-    if declared.iter().any(|d| props_match(d, &given)) {
-        return Ok(());
+    if let Some(d) = declared.iter().find(|d| props_match(d, &given)) {
+        return if d.iter().any(|(_, t)| cast::rescales(t)) {
+            fit_to(cx, d, props)
+        } else {
+            Ok(())
+        };
     }
     for d in declared.iter().filter(|d| bounded(d)) {
         let mut fitted = props.to_vec();
@@ -334,7 +341,7 @@ fn fit_to(
             continue;
         };
         if let Some((_, t)) = declared.iter().find(|(n, _)| *n == name)
-            && !t.accepts(v)
+            && (cast::rescales(t) || !t.accepts(v))
         {
             *v = cast::fit(std::mem::replace(v, Value::Null), t, &mut InGraph(cx))?;
         }
@@ -427,9 +434,14 @@ fn apply(
                     None => cx.tx.token(TokenKind::EdgeType, &e.ty.name)?,
                 };
                 let mut props = eval_props(cx, &e.props, &row)?;
-                let owner = Owner::Edge(ty, ids[e.src], ids[e.dst]);
+                let (src, dst) = (ids[e.src], ids[e.dst]);
+                let owner = Owner::Edge(ty, src, dst, e.directed);
                 fit_props(cx, g, graph, &owner, &mut props)?;
-                let id = cx.tx.create_edge(g, ids[e.src], ids[e.dst], ty, &props)?;
+                let id = if e.directed {
+                    cx.tx.create_edge(g, src, dst, ty, &props)?
+                } else {
+                    cx.tx.create_undirected_edge(g, src, dst, ty, &props)?
+                };
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
                 row[e.slot] = Value::Edge(id);
@@ -629,8 +641,8 @@ fn element(el: &Value) -> Option<Element> {
 /// The record of an element that a `SET` or a `REMOVE` is changing.
 struct Change {
     el: Element,
-    /// The type and the ends of an edge.
-    edge: Option<(u64, u64, u64)>,
+    /// The type and the ends of an edge, and whether it is directed.
+    edge: Option<(u64, u64, u64, bool)>,
     labels: BTreeSet<u64>,
     props: BTreeMap<u64, Value>,
     /// Whether an item changed it.
@@ -696,7 +708,7 @@ impl Changes {
         } else {
             cx.tx
                 .edge(g, el.1)?
-                .map(|e| (Some((e.ty, e.src, e.dst)), Vec::new(), e.props))
+                .map(|e| (Some((e.ty, e.src, e.dst, e.directed)), Vec::new(), e.props))
         };
         let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
@@ -778,7 +790,10 @@ impl Changes {
                 fit_props(cx, g, self.graph, &Owner::Node(&labels), &mut props)?;
                 cx.tx.set_node(g, c.el.1, &labels, &props)?;
             } else {
-                if let Some(owner) = c.edge.map(|(ty, src, dst)| Owner::Edge(ty, src, dst)) {
+                if let Some(owner) = c
+                    .edge
+                    .map(|(ty, src, dst, directed)| Owner::Edge(ty, src, dst, directed))
+                {
                     fit_props(cx, g, self.graph, &owner, &mut props)?;
                 }
                 cx.tx.set_edge(g, c.el.1, &props)?;

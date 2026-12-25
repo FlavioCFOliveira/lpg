@@ -444,6 +444,7 @@ dependencies = [
  "jiff",
  "loom",
  "nalgebra",
+ "num-bigint",
  "petgraph",
  "quick-xml",
  "rand 0.10.3",

@@ -71,9 +71,8 @@ impl Scaler {
                 for (k, x) in r.iter() {
                     match (&**k, x) {
                         ("type", Value::String(s)) => name = Some(s.to_lowercase()),
-                        ("offset", Value::Int(i)) => offset = Some(*i as f64),
-                        ("offset", Value::Float(f)) => offset = Some(*f),
-                        ("type" | "offset", _) => return Err(wrong()),
+                        ("offset", x) => offset = Some(x.number().ok_or_else(wrong)?),
+                        ("type", _) => return Err(wrong()),
                         _ => return Err(bad(key)),
                     }
                 }

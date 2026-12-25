@@ -22,6 +22,8 @@ pub(crate) enum GraphOp {
     ElementId,
     /// `n IS SOURCE OF e`, or with `false` `n IS DESTINATION OF e`.
     Endpoint(bool),
+    /// `e IS DIRECTED`.
+    Directed,
     /// `ALL_DIFFERENT(x, y, …)`.
     AllDifferent,
     /// `SAME(x, y, …)`.
@@ -34,7 +36,10 @@ impl GraphOp {
     /// Whether the operator reads the content of its operands, and not only
     /// their identity.
     pub(crate) fn reads_content(&self) -> bool {
-        matches!(self, GraphOp::Endpoint(_) | GraphOp::PropertyExists(_))
+        matches!(
+            self,
+            GraphOp::Endpoint(_) | GraphOp::Directed | GraphOp::PropertyExists(_)
+        )
     }
 
     /// The operator as messages name it.
@@ -43,6 +48,7 @@ impl GraphOp {
             GraphOp::ElementId => "ELEMENT_ID",
             GraphOp::Endpoint(true) => "IS SOURCE OF",
             GraphOp::Endpoint(false) => "IS DESTINATION OF",
+            GraphOp::Directed => "IS DIRECTED",
             GraphOp::AllDifferent => "ALL_DIFFERENT",
             GraphOp::Same => "SAME",
             GraphOp::PropertyExists(_) => "PROPERTY_EXISTS",
@@ -65,7 +71,7 @@ pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Va
                 continue;
             }
             (GraphOp::Endpoint(_), v) if i == 0 => matches!(v, Value::Node(_)),
-            (GraphOp::Endpoint(_), v) => matches!(v, Value::Edge(_)),
+            (GraphOp::Endpoint(_) | GraphOp::Directed, v) => matches!(v, Value::Edge(_)),
             (_, v) => matches!(v, Value::Node(_) | Value::Edge(_)),
         };
         if !ok {
@@ -84,8 +90,11 @@ pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Va
         (GraphOp::ElementId, [Value::Node(id) | Value::Edge(id)]) => Value::string(&id.to_string()),
         (GraphOp::Endpoint(source), [Value::Node(n), e]) => {
             let ends = env.endpoints(e)?;
-            Value::Bool(ends.is_some_and(|(s, d)| *n == if *source { s } else { d }))
+            let is = ends.is_some_and(|(s, d)| *n == if *source { s } else { d });
+            // An undirected edge has neither a source nor a destination.
+            Value::Bool(is && env.is_directed(e)?)
         }
+        (GraphOp::Directed, [e]) => Value::Bool(env.is_directed(e)?),
         (GraphOp::AllDifferent, xs) => Value::Bool(
             xs.iter()
                 .enumerate()

@@ -11,7 +11,7 @@ use crate::query::ast;
 use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
 use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot};
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::span::Spanned;
 use crate::sync::Arc;
 
@@ -457,21 +457,7 @@ impl Binder<'_> {
                     gate(code)?;
                     Ok(match n {
                         ast::NonNegativeInteger::Integer(i) => {
-                            // The literal forms' gates, as in an
-                            // expression (GL01-GL03).
-                            match i.radix {
-                                16 => return Err(unsupported("GL01")),
-                                8 => return Err(unsupported("GL02")),
-                                2 => return Err(unsupported("GL03")),
-                                _ => {}
-                            }
-                            let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
-                            let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
-                                Error::new(
-                                    codes::C22003,
-                                    format!("numeric value out of range: {}", i.digits),
-                                )
-                            })?;
+                            let v = super::expr::unsigned_count(i)?;
                             Expr::Lit(crate::types::Value::Int(v))
                         }
                         ast::NonNegativeInteger::Parameter(p) => b.parameter(p),
@@ -551,8 +537,9 @@ impl Binder<'_> {
             ));
         }
         let mut args = Vec::with_capacity(params.len());
-        for a in &n.args {
-            args.push(self.bind_value(a)?);
+        for (a, p) in n.args.iter().zip(&params) {
+            let x = self.bind_value(a)?;
+            args.push(self.at(a.1, |b| b.argument(&name, p, x))?);
         }
         for p in &params[n.args.len()..] {
             match &p.default {

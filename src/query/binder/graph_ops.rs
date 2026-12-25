@@ -142,7 +142,11 @@ impl Binder<'_> {
                 let key = self.tok(TokenKind::PropertyKey, &property.0);
                 return Ok(Expr::Graph(GraphOp::PropertyExists(key), vec![x]));
             }
-            P::Directed { .. } => return Err(unsupported("G110")),
+            P::Directed { edge, not } => {
+                gate("G110")?;
+                let e = self.element_ref(edge, Some(VarKind::Edge))?;
+                return Ok(negated(Expr::Graph(GraphOp::Directed, vec![e]), *not));
+            }
             P::ValueType { .. } => return Err(unsupported("GA06")),
             P::Exists(_) | P::Null { .. } => {
                 return Err(rule("a predicate that is not over element variables"));

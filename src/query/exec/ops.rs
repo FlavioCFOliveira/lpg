@@ -509,6 +509,8 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             input: None,
             row: 0,
             current: None,
+            tables: None,
+            asked: Vec::new(),
             held: Held::default(),
             peak: 0,
             after: Deferred::default(),
@@ -1179,6 +1181,11 @@ struct Call {
     row: usize,
     /// The input row of the running call, and the rows it still returns.
     current: Option<(Vec<Value>, crate::proc::Rows)>,
+    /// The charge of its arguments when one is a binding table, which those
+    /// rows may read.
+    tables: Option<Charge>,
+    /// The graphs given to the routine that the principal may read.
+    asked: Vec<u64>,
     /// What the running call reserved ([`crate::proc::ReadContext::reserve`]),
     /// released with its rows ([`Call::end`]).
     held: Held,
@@ -1193,6 +1200,7 @@ impl Call {
     /// what it reserved for them.
     fn end(&mut self) {
         self.current = None;
+        self.tables = None;
         self.held.release();
     }
 
@@ -1271,8 +1279,9 @@ impl Call {
             self.row += 1;
             let before = cx.mark();
             let mut args = Vec::with_capacity(self.args.len());
-            for a in &self.args {
-                match eval(a, &input, cx) {
+            for (a, p) in self.args.iter().zip(&self.routine.get().sig.params) {
+                let v = eval(a, &input, cx);
+                match crate::proc::argument::accept(cx, p, v, &mut self.asked) {
                     Ok(v) => args.push(v),
                     Err(e) => {
                         cx.forget(before);
@@ -1284,7 +1293,11 @@ impl Call {
                 .routine
                 .get()
                 .invoke(cx, &mut self.held, self.graph, &args);
-            cx.forget(before);
+            if args.iter().any(|v| matches!(v, Value::Table(_))) {
+                self.tables = cx.claim(before);
+            } else {
+                cx.forget(before);
+            }
             let rows = match rows {
                 Ok(r) => r,
                 Err(e) => {
@@ -1332,12 +1345,22 @@ impl Operator for Call {
 ///
 /// # Errors
 ///
-/// 22N11 past them or for a record with a repeated field; 50N00 for a row of another width.
+/// 22N11 past them, for a record with a repeated field, and for a graph or a
+/// binding table, which no procedure returns; 50N00 for a row of another width.
 fn accepted(row: Vec<Value>, columns: usize) -> Result<Vec<Value>, Error> {
     let refused = row
         .iter()
         .find_map(|v| limits::enter(v, limits::MAX_BYTES).err())
         .map(|r| super::refused("a value returned by a procedure", r))
+        .or_else(|| {
+            row.iter().any(super::table::holds_reference).then(|| {
+                Error::new(
+                    codes::C22N11,
+                    "invalid argument: a value returned by a procedure is or holds a graph or a \
+                     binding table",
+                )
+            })
+        })
         .or_else(|| {
             (row.len() != columns).then(|| {
                 Error::new(
