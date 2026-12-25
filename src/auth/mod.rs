@@ -627,6 +627,13 @@ impl Origins {
             | Op::Catalog(_)
             | Op::Produce(_) => {}
         }
+        each_expr(op, &mut |e| {
+            e.walk(&mut |x| {
+                if let Expr::Let(defs, _) = x {
+                    bound.extend(defs.iter().map(|(s, d)| (*s, self.of(d))));
+                }
+            });
+        });
         let mut changed = false;
         for (s, from) in bound {
             changed |= self.add(s, from);

@@ -226,6 +226,10 @@ pub(crate) enum Expr {
     Coalesce(Vec<Expr>),
     /// A record constructor (GV45); its fields have distinct names.
     Record(Vec<(Arc<str>, Expr)>),
+    /// `LET … IN … END` (GE03): the value of the last expression over the row
+    /// with each slot set to the value of its definition. No definition sees
+    /// another one, and no slot is read outside.
+    Let(Vec<(Slot, Expr)>, Box<Expr>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
     /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
@@ -1107,11 +1111,39 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             }
             admit(Value::Record(Arc::from(out)), env)?
         }
+        Expr::Let(defs, x) => let_in(defs, x, row, env)?,
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
+
+/// The value of `x` over `row` with the slots of `defs` set
+/// ([`Expr::Let`]).
+#[inline(never)]
+fn let_in(
+    defs: &[(Slot, Expr)],
+    x: &Expr,
+    row: &[Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let bytes = size_of_val(row) as u64;
+    if bytes >= LARGE_ROW {
+        env.charge(bytes)?;
+    }
+    let mut over = row.to_vec();
+    for (s, d) in defs {
+        let v = eval(d, row, env)?;
+        match over.get_mut(*s) {
+            Some(at) => *at = v,
+            None => return Err(internal("a LET variable past the row")),
+        }
+    }
+    eval(x, &over, env)
+}
+
+/// The size of a row whose copy is charged.
+const LARGE_ROW: u64 = 64 << 10;
 
 impl Value {
     /// Whether the value is NULL.
@@ -1174,15 +1206,32 @@ impl Expr {
                 e.walk(f);
             }
             Expr::Record(fs) => fs.iter().for_each(|(_, x)| x.walk(f)),
+            Expr::Let(defs, x) => {
+                defs.iter().for_each(|(_, d)| d.walk(f));
+                x.walk(f);
+            }
         }
     }
 
-    /// The slots the expression reads.
+    /// The slots that a `LET` in the expression sets.
+    pub(crate) fn lets(&self) -> Vec<Slot> {
+        let mut out = Vec::new();
+        self.walk(&mut |e| {
+            if let Expr::Let(defs, _) = e {
+                out.extend(defs.iter().map(|(s, _)| *s));
+            }
+        });
+        out
+    }
+
+    /// The slots the expression reads, those it sets itself aside.
     pub(crate) fn slots(&self) -> Vec<Slot> {
+        let own = self.lets();
         let mut out = Vec::new();
         self.walk(&mut |e| {
             if let Expr::Slot(s) = e
                 && !out.contains(s)
+                && !own.contains(s)
             {
                 out.push(*s);
             }
@@ -1279,6 +1328,9 @@ impl Expr {
                     .collect(),
                 b(e),
             ),
+            Expr::Let(defs, x) => {
+                Expr::Let(defs.into_iter().map(|(s, d)| (s, d.fold())).collect(), b(x))
+            }
             Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, x.fold())).collect()),
             e => e,
         }

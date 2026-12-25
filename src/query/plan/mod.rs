@@ -1831,7 +1831,9 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
     }
     impl Reads {
         fn expr(&mut self, e: &Expr, late: bool) {
+            let own = e.lets();
             e.walk(&mut |x| match x {
+                Expr::Slot(s) if own.contains(s) => {}
                 Expr::Slot(s) => self.slots.push((*s, late)),
                 Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
                 Expr::Call(f, args) if !super::functions::deterministic(*f, args) => {
