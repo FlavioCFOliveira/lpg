@@ -16,6 +16,7 @@
 //!   system clock, lexical forms; [`duration`]: durations, their arithmetic
 //!   and their lexical form; [`spatial`]: points, distance and Hilbert keys.
 
+pub(crate) mod cast;
 pub(crate) mod duration;
 pub(crate) mod key;
 pub(crate) mod lexical;

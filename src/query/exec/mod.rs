@@ -309,6 +309,8 @@ pub(crate) struct State {
     pub(crate) scan_rows: u64,
     /// Calls of the closed-graph-type check (FR-GQL-004 checks).
     pub(crate) type_checks: u64,
+    /// Whether a cast cut padding from a string (01004).
+    pub(crate) truncated: bool,
     /// The write counters.
     pub(crate) counters: Counters,
     /// The most bytes the transaction held when an operator reserved
@@ -1187,6 +1189,11 @@ impl Env for Cx<'_> {
         self.tx.engine().token_id(kind, name)
     }
 
+    fn truncated(&mut self) -> Result<(), Error> {
+        self.st.truncated = true;
+        Ok(())
+    }
+
     fn live(&mut self, element: &Value) -> Result<(), Error> {
         self.referent(element)
     }
@@ -1386,6 +1393,11 @@ impl Cursor {
     /// The graphs the statement names.
     pub(crate) fn graphs(&self) -> &[Graph] {
         &self.st.graphs
+    }
+
+    /// Whether a cast of the statement cut padding from a string.
+    pub(crate) fn truncated(&self) -> bool {
+        self.st.truncated
     }
 
     /// The statement's write counters.
@@ -1851,6 +1863,7 @@ fn start_prepared(
         iterations: 0,
         scan_rows: 0,
         type_checks: 0,
+        truncated: false,
         counters: Counters::default(),
         peak_memory: 0,
         profile: profiler,

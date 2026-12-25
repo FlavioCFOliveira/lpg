@@ -392,6 +392,18 @@ impl ValueType {
         }
     }
 
+    /// Whether the conversion of a value to the type may read the
+    /// statement's clock or the session's time zone.
+    pub(crate) fn reads_clock(&self) -> bool {
+        match &self.kind {
+            TypeKind::ZonedTime | TypeKind::ZonedDateTime => true,
+            TypeKind::List(t, _) => t.reads_clock(),
+            TypeKind::Union(ts) => ts.iter().any(ValueType::reads_clock),
+            TypeKind::Record(Some(fs)) => fs.iter().any(|(_, t)| t.reads_clock()),
+            _ => false,
+        }
+    }
+
     /// The type, if it nests no deeper than a type may.
     ///
     /// # Errors
