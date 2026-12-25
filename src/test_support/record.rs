@@ -100,6 +100,7 @@ fn fits(v: &Value, left: &mut usize) -> bool {
     match v {
         Value::List(l) => l.iter().all(|x| fits(x, left)),
         Value::Record(r) => r.iter().all(|(_, x)| fits(x, left)),
+        // A recording has no form for them.
         Value::Graph(_) | Value::Table(_) => false,
         _ => true,
     }
@@ -135,8 +136,7 @@ pub(crate) fn encode(v: &Value) -> Json {
         Value::ZonedTime(_) => text("time"),
         Value::ZonedDateTime(_) => text("datetime"),
         Value::Duration(_) => text("duration"),
-        // Not in a recorded statement: `fits` refuses them.
-        Value::Graph(_) | Value::Table(_) => Json::Null,
+        Value::Graph(_) | Value::Table(_) => unreachable!("neither recorded nor a result"),
     }
 }
 

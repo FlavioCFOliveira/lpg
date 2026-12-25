@@ -60,6 +60,9 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// text (jiff's ISO 8601 `Display`), which is exact.
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
+        Value::Graph(_) | Value::Table(_) => {
+            unreachable!("no result has a graph or a binding table")
+        }
         Value::Null => out.push(0),
         Value::Bool(b) => {
             out.push(1);
