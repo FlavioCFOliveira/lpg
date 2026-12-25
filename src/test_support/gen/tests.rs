@@ -530,3 +530,31 @@ lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+#[cfg(feature = "bolt")]
+mod bolt {
+    //! The generators of Bolt input (rmp #511).
+
+    use super::super::bolt;
+    use super::{COVERAGE_SEEDS, Coverage, rng};
+    use crate::bolt::Version;
+
+    #[test]
+    fn bolt_values_repeat_and_cover_every_variant() {
+        let mut cov = Coverage::default();
+        for seed in COVERAGE_SEEDS {
+            let run = || {
+                let (mut r, mut bytes) = (rng(seed), Vec::new());
+                let sent = bolt::sent(&mut r, &mut bytes, Version::new(6, 1), 3);
+                let (mut chunks, mut damaged) = (Vec::new(), bytes.clone());
+                bolt::chunks(&mut r, &bytes, &mut chunks);
+                bolt::damage(&mut r, &mut damaged);
+                (sent, bytes, chunks, damaged)
+            };
+            let first = run();
+            assert!(first.1 == run().1 && first.2 == run().2 && first.3 == run().3);
+            bolt::variants(&first.0, &mut cov);
+        }
+        cov.assert_covers("bolt values", bolt::VARIANTS);
+    }
+}

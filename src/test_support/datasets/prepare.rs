@@ -275,6 +275,21 @@ fn safe(text: &str) -> String {
         .collect()
 }
 
+/// The directory name of the source `key`. A long one, such as a path in an
+/// archive, is cut and ends with the hash of the whole key: a file system
+/// takes 255 bytes, and [`temp_sibling`] adds to them.
+fn source_name(key: &str) -> String {
+    const MOST: usize = 160;
+    let mut name = format!("source-{}", safe(key));
+    if name.len() > MOST {
+        let hash = format_seed(fmix64(murmur3(key.as_bytes())));
+        // Only ASCII is left in a safe name.
+        name.truncate(MOST);
+        name = format!("{name}-{hash}");
+    }
+    name
+}
+
 /// A unique temporary sibling of `dir`.
 fn temp_sibling(dir: &Path) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -472,7 +487,7 @@ pub(crate) fn prepare_with(
     let root = cache.join("prepared").join(safe(&converter.id()));
     let part_dirs: Vec<PathBuf> = sources
         .iter()
-        .map(|s| root.join(format!("source-{}", safe(&s.key))))
+        .map(|s| root.join(source_name(&s.key)))
         .collect();
 
     // One job per source; each converts only a source not in the cache.

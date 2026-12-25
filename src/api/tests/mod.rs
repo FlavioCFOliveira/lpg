@@ -9,13 +9,17 @@ mod auth;
 mod authz;
 mod bulk;
 mod comparisons;
+mod contents;
 mod durations;
 mod limits;
 mod nan_unique;
 mod obs;
 mod procs;
+mod row_errors;
 mod stop;
+mod unknown;
 mod wrong_data;
+mod zones;
 
 use std::collections::BTreeSet;
 use std::future::Future;

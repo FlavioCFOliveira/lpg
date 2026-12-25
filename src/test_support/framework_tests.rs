@@ -298,6 +298,11 @@ fn the_reproduce_line_shows_the_seed_the_set_variables_and_the_test() {
         "REPRODUCE WITH: LPG_TEST_SEED=AB:CD LPG_TEST_NIGHTLY=1 LPG_TEST_TUNING='a b' \
          cargo nextest run -p lpg -- --exact m::t"
     );
+    assert_eq!(
+        reproduce_line("1:2", &[], "bolt::tests::t"),
+        "REPRODUCE WITH: LPG_TEST_SEED=1:2 \
+         cargo nextest run -p lpg --features bolt -- --exact bolt::tests::t"
+    );
     for (name, value) in [
         ("LPG_TEST_ITERS", "0"),
         ("LPG_TEST_MULTIPLIER", "x"),

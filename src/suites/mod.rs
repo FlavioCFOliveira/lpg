@@ -17,9 +17,12 @@
 use std::path::PathBuf;
 
 mod agree;
+#[cfg(feature = "bolt")]
+mod bolt;
 mod damage;
 mod fault;
 mod kill;
+mod ldbc_bi;
 mod ram_bound;
 mod read_faults;
 mod values;

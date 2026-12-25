@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 
 use super::ast::{Dialect, Query, print};
 use super::eval::{Edge, Graph, Node};
-use super::run::{Outcome, insert};
+use super::run::{Failure, Outcome, insert};
 use crate::api::Parameters;
 use crate::types::{IsoDuration, Srid, Value, temporal};
 
@@ -230,11 +230,11 @@ impl Neo4j {
     pub(crate) fn run_text(&self, text: &str, params: &Parameters) -> Outcome {
         let answer = self
             .post(text, params)
-            .map_err(|e| ("client".to_owned(), e))?;
+            .map_err(|e| Failure::new("client", e))?;
         if let Some(e) = answer["errors"].get(0) {
-            return Err((
-                e["code"].as_str().unwrap_or_default().to_owned(),
-                e["message"].as_str().unwrap_or_default().to_owned(),
+            return Err(Failure::new(
+                e["code"].as_str().unwrap_or_default(),
+                e["message"].as_str().unwrap_or_default(),
             ));
         }
         Ok(answer["data"]["values"]

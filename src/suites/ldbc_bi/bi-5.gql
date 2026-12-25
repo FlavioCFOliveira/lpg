@@ -1,0 +1,27 @@
+/*
+ * LDBC SNB Business Intelligence query 5 (BI5: Most active posters in a given
+ * topic) in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-5.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * The like count and the reply count of each message are counting value
+ *   subqueries (GQ18).
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Tag {name: $tag})<-[:HAS_TAG]-(message:Message)-[:HAS_CREATOR]->(person:Person)
+LET messageLikes = VALUE {
+      MATCH (message)<-[likes:LIKES]-(:Person) RETURN COUNT(likes) AS n },
+    messageReplies = VALUE {
+      MATCH (message)<-[:REPLY_OF]-(reply:Comment) RETURN COUNT(reply) AS n }
+RETURN person.id AS personId, SUM(messageReplies) AS replyCount,
+       SUM(messageLikes) AS likeCount, COUNT(message) AS messageCount,
+       1 * COUNT(message) + 2 * SUM(messageReplies) + 10 * SUM(messageLikes) AS score
+ORDER BY score DESC, personId ASC
+LIMIT 100

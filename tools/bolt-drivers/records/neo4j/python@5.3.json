@@ -1,0 +1,1185 @@
+{
+ "auth.none_refused": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Security.Unauthorized",
+   "description": "error: general processing exception - unexpected error. Unsupported authentication token, missing key `scheme`",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unsupported authentication token, missing key `scheme`",
+   "retryable": false
+  }
+ },
+ "auth.session_wrong": [
+  {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Security.Unauthorized",
+    "description": "error: general processing exception - unexpected error. The client is unauthorized due to authentication failure.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The client is unauthorized due to authentication failure.",
+    "retryable": false
+   }
+  },
+  [
+   [
+    1
+   ]
+  ]
+ ],
+ "auth.unknown_scheme": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Security.Unauthorized",
+   "description": "error: general processing exception - unexpected error. Unsupported authentication token, scheme 'nosuchscheme' is not supported.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unsupported authentication token, scheme 'nosuchscheme' is not supported.",
+   "retryable": false
+  }
+ },
+ "auth.unknown_user": {
+  "bolt": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Security.Unauthorized",
+    "description": "error: general processing exception - unexpected error. The client is unauthorized due to authentication failure.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The client is unauthorized due to authentication failure.",
+    "retryable": false
+   }
+  },
+  "neo4j": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Security.Unauthorized",
+    "description": "error: general processing exception - unexpected error. The client is unauthorized due to authentication failure.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The client is unauthorized due to authentication failure.",
+    "retryable": false
+   }
+  }
+ },
+ "auth.wrong_password": {
+  "bolt": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Security.Unauthorized",
+    "description": "error: general processing exception - unexpected error. The client is unauthorized due to authentication failure.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The client is unauthorized due to authentication failure.",
+    "retryable": false
+   }
+  }
+ },
+ "bookmark.future": {
+  "autocommit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.TransientError.Transaction.BookmarkTimeout",
+    "description": "error: general processing exception - unexpected error. Database 'neo4j' not up to the requested version: 2147483392. Latest database version is <n>",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Database 'neo4j' not up to the requested version: 2147483392. Latest database version is <n>",
+    "retryable": true
+   }
+  },
+  "autocommit_waited": true,
+  "begin": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.TransientError.Transaction.BookmarkTimeout",
+    "description": "error: general processing exception - unexpected error. Database 'neo4j' not up to the requested version: 2147483392. Latest database version is <n>",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Database 'neo4j' not up to the requested version: 2147483392. Latest database version is <n>",
+    "retryable": true
+   }
+  },
+  "begin_waited": true
+ },
+ "bookmark.malformed": {
+  "empty": {
+   "autocommit": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.DatabaseError.General.UnknownError",
+     "description": "error: general processing exception - unexpected error. Range [3, 0) out of bounds for length 0",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Range [3, 0) out of bounds for length 0",
+     "retryable": false
+    }
+   },
+   "autocommit_waited": false,
+   "begin": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.DatabaseError.General.UnknownError",
+     "description": "error: general processing exception - unexpected error. Range [3, 0) out of bounds for length 0",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Range [3, 0) out of bounds for length 0",
+     "retryable": false
+    }
+   },
+   "begin_waited": false
+  },
+  "uuid_and_number": {
+   "autocommit": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.ClientError.Transaction.InvalidBookmark",
+     "description": "error: general processing exception - unexpected error. Parsing of supplied bookmarks failed with message: Illegal base64 character 2d",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Parsing of supplied bookmarks failed with message: Illegal base64 character 2d",
+     "retryable": false
+    }
+   },
+   "autocommit_waited": false,
+   "begin": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.ClientError.Transaction.InvalidBookmark",
+     "description": "error: general processing exception - unexpected error. Parsing of supplied bookmarks failed with message: Illegal base64 character 2d",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Parsing of supplied bookmarks failed with message: Illegal base64 character 2d",
+     "retryable": false
+    }
+   },
+   "begin_waited": false
+  },
+  "word": {
+   "autocommit": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.ClientError.Transaction.InvalidBookmark",
+     "description": "error: general processing exception - unexpected error. Parsing of supplied bookmarks failed with message: org.neo4j.packstream.error.reader.UnexpectedTypeException: Unexpected type: Expected LIST but got INT",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Parsing of supplied bookmarks failed with message: org.neo4j.packstream.error.reader.UnexpectedTypeException: Unexpected type: Expected LIST but got INT",
+     "retryable": false
+    }
+   },
+   "autocommit_waited": false,
+   "begin": {
+    "error": {
+     "causes": [],
+     "classification": null,
+     "code": "Neo.ClientError.Transaction.InvalidBookmark",
+     "description": "error: general processing exception - unexpected error. Parsing of supplied bookmarks failed with message: org.neo4j.packstream.error.reader.UnexpectedTypeException: Unexpected type: Expected LIST but got INT",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "from": "server",
+     "gql_status": "50N42",
+     "message": "Parsing of supplied bookmarks failed with message: org.neo4j.packstream.error.reader.UnexpectedTypeException: Unexpected type: Expected LIST but got INT",
+     "retryable": false
+    }
+   },
+   "begin_waited": false
+  }
+ },
+ "concurrent.deadlock": {
+  "error": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.TransientError.Transaction.DeadlockDetected",
+    "description": "error: general processing exception - unexpected error. ForsetiClient[transactionId=<n>, clientId=<n>] can't acquire EXCLUSIVE NODE(<n>) because it would form this deadlock wait cycle:\nNODE(<n>)-[EXCLUSIVE_OWNER]->(tx:<n>)-[WAITING_FOR_EXCLUSIVE]->(NODE(<n>))-[EXCLUSIVE_OWNER]->(tx:<n>)-[WAITING_FOR_EXCLUSIVE]->(NODE(<n>))",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "ForsetiClient[transactionId=<n>, clientId=<n>] can't acquire EXCLUSIVE NODE(<n>) because it would form this deadlock wait cycle:\nNODE(<n>)-[EXCLUSIVE_OWNER]->(tx:<n>)-[WAITING_FOR_EXCLUSIVE]->(NODE(<n>))-[EXCLUSIVE_OWNER]->(tx:<n>)-[WAITING_FOR_EXCLUSIVE]->(NODE(<n>))",
+    "retryable": true
+   }
+  },
+  "failed": 1,
+  "same_winner": true
+ },
+ "connect.bolt": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "protocol": [
+   5,
+   3
+  ]
+ },
+ "connect.neo4j": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "database": "neo4j",
+  "protocol": [
+   5,
+   3
+  ],
+  "read": 1,
+  "write": 1
+ },
+ "connect.neo4j_unknown_database": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Database.DatabaseNotFound",
+   "description": "error: general processing exception - unexpected error. Unable to get a routing table for database 'nosuchdb' because this database does not exist",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unable to get a routing table for database 'nosuchdb' because this database does not exist",
+   "retryable": false
+  }
+ },
+ "db.illegal_name": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Database.DatabaseNotFound",
+   "description": "error: general processing exception - unexpected error. Graph not found: no such/db!",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Graph not found: no such/db!",
+   "retryable": false
+  }
+ },
+ "db.unknown": {
+  "autocommit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Database.DatabaseNotFound",
+    "description": "error: general processing exception - unexpected error. Graph not found: nosuchdb",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Graph not found: nosuchdb",
+    "retryable": false
+   }
+  },
+  "begin": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Database.DatabaseNotFound",
+    "description": "error: general processing exception - unexpected error. Graph not found: nosuchdb",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Graph not found: nosuchdb",
+    "retryable": false
+   }
+  }
+ },
+ "error.constraint": {
+  "autocommit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Schema.ConstraintValidationFailed",
+    "description": "error: general processing exception - unexpected error. Node(<n>) already exists with label `U` and property `k` = 1",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Node(<n>) already exists with label `U` and property `k` = 1",
+    "retryable": false
+   }
+  },
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "statement": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Schema.ConstraintValidationFailed",
+    "description": "error: general processing exception - unexpected error. Node(<n>) already exists with label `U` and property `k` = 1",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Node(<n>) already exists with label `U` and property `k` = 1",
+    "retryable": false
+   }
+  }
+ },
+ "error.delete_connected": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Schema.ConstraintValidationFailed",
+   "description": "error: general processing exception - unexpected error. Cannot delete node<n>, because it still has relationships. To delete this node, you must first delete its relationships.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Cannot delete node<n>, because it still has relationships. To delete this node, you must first delete its relationships.",
+   "retryable": false
+  }
+ },
+ "error.division": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.ArithmeticError",
+   "description": "error: general processing exception - unexpected error. / by zero",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "/ by zero",
+   "retryable": false
+  }
+ },
+ "error.empty_text": {
+  "empty": {
+   "error": {
+    "class": "ValueError",
+    "from": "driver"
+   }
+  },
+  "space": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Unexpected end of input: expected CYPHER, EXPLAIN, PROFILE or Query (line 1, column 1 (offset: 0))\n\"\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Unexpected end of input: expected CYPHER, EXPLAIN, PROFILE or Query (line 1, column 1 (offset: 0))\n\"\"\n ^",
+    "retryable": false
+   }
+  }
+ },
+ "error.mid_stream": {
+  "at": "stream",
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.ArithmeticError",
+   "description": "error: general processing exception - unexpected error. / by zero",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "/ by zero",
+   "retryable": false
+  },
+  "rows_before": 10
+ },
+ "error.missing_parameter": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.ParameterMissing",
+   "description": "error: general processing exception - unexpected error. Expected parameter(s): absent",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Expected parameter(s): absent",
+   "retryable": false
+  }
+ },
+ "error.syntax": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Invalid input 'RETRUN': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"RETRUN 1 AS x\"\n ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Invalid input 'RETRUN': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"RETRUN 1 AS x\"\n ^",
+   "retryable": false
+  }
+ },
+ "error.type": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Type mismatch: expected Float, Integer, String or List<T> but was Boolean (line 1, column 12 (offset: 11))\n\"RETURN 1 + true AS x\"\n            ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Type mismatch: expected Float, Integer, String or List<T> but was Boolean (line 1, column 12 (offset: 11))\n\"RETURN 1 + true AS x\"\n            ^",
+   "retryable": false
+  }
+ },
+ "error.type_runtime": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Type mismatch for parameter 'v': expected Float, Integer, String or List<T> but was Boolean (line 1, column 12 (offset: 11))\n\"RETURN 1 + $v AS x\"\n            ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Type mismatch for parameter 'v': expected Float, Integer, String or List<T> but was Boolean (line 1, column 12 (offset: 11))\n\"RETURN 1 + $v AS x\"\n            ^",
+   "retryable": false
+  }
+ },
+ "error.unknown_function": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Unknown function 'no_such_function' (line 1, column 8 (offset: 7))\n\"RETURN no_such_function(1) AS x\"\n        ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unknown function 'no_such_function' (line 1, column 8 (offset: 7))\n\"RETURN no_such_function(1) AS x\"\n        ^",
+   "retryable": false
+  }
+ },
+ "error.unknown_procedure": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Procedure.ProcedureNotFound",
+   "description": "error: general processing exception - unexpected error. There is no procedure with the name `no.such.procedure` registered for this database instance. Please ensure you've spelled the procedure name correctly and that the procedure is properly deployed.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "There is no procedure with the name `no.such.procedure` registered for this database instance. Please ensure you've spelled the procedure name correctly and that the procedure is properly deployed.",
+   "retryable": false
+  }
+ },
+ "error.unknown_variable": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Variable `nope` not defined (line 1, column 8 (offset: 7))\n\"RETURN nope AS x\"\n        ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Variable `nope` not defined (line 1, column 8 (offset: 7))\n\"RETURN nope AS x\"\n        ^",
+   "retryable": false
+  }
+ },
+ "impersonation.other": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.ArgumentError",
+   "description": "error: general processing exception - unexpected error. Impersonation is not supported in community edition.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Impersonation is not supported in community edition.",
+   "retryable": false
+  }
+ },
+ "impersonation.self": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.ArgumentError",
+   "description": "error: general processing exception - unexpected error. Impersonation is not supported in community edition.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Impersonation is not supported in community edition.",
+   "retryable": false
+  }
+ },
+ "mode.read": {
+  "read": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "stored": 0,
+  "write": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.AccessMode",
+    "description": "error: general processing exception - unexpected error. Writing in read access mode not allowed. Attempted write to neo4j",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Writing in read access mode not allowed. Attempted write to neo4j",
+    "retryable": false
+   }
+  }
+ },
+ "mode.read_transaction": {
+  "stored": 0,
+  "write": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.AccessMode",
+    "description": "error: general processing exception - unexpected error. Writing in read access mode not allowed. Attempted write to neo4j",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Writing in read access mode not allowed. Attempted write to neo4j",
+    "retryable": false
+   }
+  }
+ },
+ "stream.duplicate_columns": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Multiple result columns with the same name are not supported (line 1, column 21 (offset: 20))\n\"RETURN 1 AS a, 2 AS a\"\n                     ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Multiple result columns with the same name are not supported (line 1, column 21 (offset: 20))\n\"RETURN 1 AS a, 2 AS a\"\n                     ^",
+   "retryable": false
+  }
+ },
+ "summary.cartesian": {
+  "counters": {},
+  "database": "neo4j",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00000",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": "PERFORMANCE",
+    "description": "If a part of a query contains multiple disconnected patterns, this will build a cartesian product between all those parts. This may produce a large amount of data and slow down query processing. While occasionally intended, it may often be possible to reformulate the query that avoids the use of this cross product, perhaps by adding a relationship between the different parts or by using OPTIONAL MATCH (identifier is: (b))",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_classification": "PERFORMANCE",
+     "_position": {
+      "column": 1,
+      "line": 1,
+      "offset": 0
+     },
+     "_severity": "INFORMATION"
+    },
+    "gql_status": "03N42",
+    "position": [
+     1,
+     1,
+     0
+    ],
+    "severity": "INFORMATION"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "PERFORMANCE",
+    "code": "Neo.ClientNotification.Statement.CartesianProduct",
+    "description": "If a part of a query contains multiple disconnected patterns, this will build a cartesian product between all those parts. This may produce a large amount of data and slow down query processing. While occasionally intended, it may often be possible to reformulate the query that avoids the use of this cross product, perhaps by adding a relationship between the different parts or by using OPTIONAL MATCH (identifier is: (b))",
+    "position": [
+     1,
+     1,
+     0
+    ],
+    "severity": "INFORMATION",
+    "title": "This query builds a cartesian product between disconnected patterns."
+   }
+  ],
+  "query_type": "r",
+  "times": true
+ },
+ "summary.notification": {
+  "counters": {},
+  "database": "neo4j",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: no data",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "02000",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": "UNRECOGNIZED",
+    "description": "One of the labels in your query is not available in the database, make sure you didn't misspell it or that the label is available when you run this statement in your application (the missing label name is: NoSuchLabel)",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_classification": "UNRECOGNIZED",
+     "_position": {
+      "column": 10,
+      "line": 1,
+      "offset": 9
+     },
+     "_severity": "WARNING"
+    },
+    "gql_status": "01N42",
+    "position": [
+     1,
+     10,
+     9
+    ],
+    "severity": "WARNING"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "UNRECOGNIZED",
+    "code": "Neo.ClientNotification.Statement.UnknownLabelWarning",
+    "description": "One of the labels in your query is not available in the database, make sure you didn't misspell it or that the label is available when you run this statement in your application (the missing label name is: NoSuchLabel)",
+    "position": [
+     1,
+     10,
+     9
+    ],
+    "severity": "WARNING",
+    "title": "The provided label is not in the database."
+   }
+  ],
+  "query_type": "r",
+  "times": true
+ },
+ "summary.notifications_severity": {
+  "information": {
+   "counters": {},
+   "database": "neo4j",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "r",
+   "times": true
+  },
+  "warning": {
+   "counters": {},
+   "database": "neo4j",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: no data",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "02000",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": "UNRECOGNIZED",
+     "description": "One of the labels in your query is not available in the database, make sure you didn't misspell it or that the label is available when you run this statement in your application (the missing label name is: NoSuchLabel)",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_classification": "UNRECOGNIZED",
+      "_position": {
+       "column": 10,
+       "line": 1,
+       "offset": 9
+      },
+      "_severity": "WARNING"
+     },
+     "gql_status": "01N42",
+     "position": [
+      1,
+      10,
+      9
+     ],
+     "severity": "WARNING"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "UNRECOGNIZED",
+     "code": "Neo.ClientNotification.Statement.UnknownLabelWarning",
+     "description": "One of the labels in your query is not available in the database, make sure you didn't misspell it or that the label is available when you run this statement in your application (the missing label name is: NoSuchLabel)",
+     "position": [
+      1,
+      10,
+      9
+     ],
+     "severity": "WARNING",
+     "title": "The provided label is not in the database."
+    }
+   ],
+   "query_type": "r",
+   "times": true
+  }
+ },
+ "timeout.autocommit": {
+  "result": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
+    "description": "error: general processing exception - unexpected error. The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "retryable": false
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "within_10_s": true
+ },
+ "timeout.idle": {
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "run": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
+    "description": "error: general processing exception - unexpected error. The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "retryable": false
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "stored": 0
+ },
+ "timeout.transaction": {
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "run": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration",
+    "description": "error: general processing exception - unexpected error. The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "The transaction has been terminated. Retry your operation in a new transaction, and you should see a successful result. The transaction has not completed within the timeout specified at its start by the client. You may want to retry with a longer timeout. ",
+    "retryable": false
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ]
+ },
+ "tx.gql_statements": {
+  "commit_inside_a_transaction": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'COMMIT': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"COMMIT\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'COMMIT': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"COMMIT\"\n ^",
+    "retryable": false
+   }
+  },
+  "gql_commit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'COMMIT': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"COMMIT\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'COMMIT': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"COMMIT\"\n ^",
+    "retryable": false
+   }
+  },
+  "gql_rollback": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'ROLLBACK': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"ROLLBACK\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'ROLLBACK': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"ROLLBACK\"\n ^",
+    "retryable": false
+   }
+  },
+  "gql_session_close": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'SESSION': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"SESSION CLOSE\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'SESSION': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"SESSION CLOSE\"\n ^",
+    "retryable": false
+   }
+  },
+  "gql_session_set": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'SESSION': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"SESSION SET TIME ZONE 'UTC'\"\n ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'SESSION': expected 'ALTER', 'ORDER BY', 'CALL', 'CREATE', 'LOAD CSV', 'START DATABASE', 'STOP DATABASE', 'DEALLOCATE', 'DELETE', 'DENY', 'DETACH', 'DROP', 'DRYRUN', 'FILTER', 'FINISH', 'FOR', 'FOREACH', 'GRANT', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'MERGE', 'NODETACH', 'OFFSET', 'OPTIONAL', 'REALLOCATE', 'REMOVE', 'RENAME', 'RETURN', 'REVOKE', 'ENABLE SERVER', 'SET', 'SHOW', 'SKIP', 'TERMINATE', 'UNWIND', 'USE', 'WHEN', 'WITH' or '{' (line 1, column 1 (offset: 0))\n\"SESSION SET TIME ZONE 'UTC'\"\n ^",
+    "retryable": false
+   }
+  },
+  "gql_start_transaction": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Neo.ClientError.Statement.SyntaxError",
+    "description": "error: general processing exception - unexpected error. Invalid input 'TRANSACTION': expected 'DATABASE' (line 1, column 7 (offset: 6))\n\"START TRANSACTION\"\n       ^",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Invalid input 'TRANSACTION': expected 'DATABASE' (line 1, column 7 (offset: 6))\n\"START TRANSACTION\"\n       ^",
+    "retryable": false
+   }
+  }
+ },
+ "value.param.point_wgs84_latitude_out_of_range": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: general processing exception - unexpected error. Illegal value for field \"params\": Illegal value for field \"coords\": Illegal CRS/coords combination (crs=wgs-84, x=0.0, y=91.0)",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Illegal value for field \"params\": Illegal value for field \"coords\": Illegal CRS/coords combination (crs=wgs-84, x=0.0, y=91.0)",
+   "retryable": false
+  }
+ },
+ "value.param.uuid": {
+  "error": {
+   "class": "ValueError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float32": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float64": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int16": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int32": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int64": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int8": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.uuid_literal": [
+  [
+   {
+    "map": {
+     "originalType": "UUID",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ],
+ "value.vector_literal": [
+  [
+   {
+    "map": {
+     "originalType": "VECTOR(3, INTEGER8)",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ]
+}

@@ -32,8 +32,9 @@
 //!   inserts its own marker key first, so a failed batch that came back is
 //!   seen even though later batches rewrite the same keys. For backup, restore
 //!   and migration, each location opens as the old or the new database and
-//!   matches that database's model; a backup without a valid `MANIFEST`
-//!   is refused by restore. A target a restore left without `CONTROL`
+//!   matches that database's model; a restored one has a UUID that is not
+//!   the source's, and opens twice with it (rmp #528); a backup without a
+//!   valid `MANIFEST` is refused by restore. A target a restore left without `CONTROL`
 //!   then takes, on alternate runs, a second restore or a create, whose
 //!   database is empty and passes the integrity check.
 //!
@@ -426,11 +427,20 @@ fn setup(w: Workload, r: &Run) -> State {
                     commit(&e, tree, &b).unwrap();
                     apply(&mut s.base, &b);
                 }
+                // An overflow value takes new pages, so the log also holds
+                // page 0, with the UUID of this database (rmp #528).
+                let long = [(b"overflow".to_vec(), Some(vec![9; 3_000]))];
+                commit(&e, tree, &long).unwrap();
+                apply(&mut s.base, &long);
                 go_tx.send(()).unwrap();
                 let st = b.join().unwrap();
                 assert!(
                     st.manifest.stop > st.manifest.start,
                     "precondition: commits in the backup's WAL"
+                );
+                assert!(
+                    crate::ops::restore::tests::wal_names(r.target.path(), &st.manifest.uuid),
+                    "precondition: page 0 in the backup's WAL"
                 );
             });
             *e.wal().points.backup_started.lock().unwrap() = None;
@@ -619,6 +629,12 @@ fn assert_prefix(e: &Engine, s: &State, what: &str) {
     assert_intact(e, what);
 }
 
+/// The database UUID in the `MANIFEST` of the backup of `r`.
+fn source(r: &Run) -> [u8; 16] {
+    let b = std::fs::read(r.target.path().join(MANIFEST)).unwrap();
+    crate::ops::backup::Manifest::decode(&b).unwrap().uuid
+}
+
 /// The oracle after the crash or failure (module documentation).
 fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
     let has = |dir: &Path, name: &str| FsStorage.list(dir).unwrap().iter().any(|n| n == name);
@@ -741,6 +757,16 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                     .unwrap_or_else(|e| panic!("{what}: open restored: {e}"));
                 assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
                 assert_intact(&e, what);
+                // Every file names one database, which is not the source: the
+                // next open reads what this one wrote.
+                let id = e.wal().database_uuid();
+                assert_ne!(id, source(r), "{what}: the UUID of the source");
+                drop(e);
+                let e = r
+                    .open(r.restored.path())
+                    .unwrap_or_else(|e| panic!("{what}: open restored again: {e}"));
+                assert_eq!(e.wal().database_uuid(), id, "{what}: another UUID");
+                assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
             } else {
                 assert!(matches!(r.open(r.restored.path()), Err(Error::NoDatabase)));
                 // A location without `CONTROL` holds no database (TS-05):
@@ -770,6 +796,7 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                     let e = restore(r.target.path(), r.restored.path(), r.storage(), CAP, sink())
                         .unwrap_or_else(|e| panic!("{what}: second restore: {e}"));
                     assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
+                    assert_ne!(e.wal().database_uuid(), source(r), "{what}");
                 }
             }
         }
@@ -813,6 +840,9 @@ fn once(w: Workload, base: &Path, arm: Arm) -> u64 {
         _ => Crash::DropAll,
     };
     r.fault.crash(mode).unwrap();
+    // The calls of a run vary with its background work, so a run may end
+    // before the call that was to fail: the oracle must not meet the failure.
+    r.fault.clear_faults();
     verify(w, &r, &s, arm, &format!("{w:?} {arm:?}"));
     points
 }
@@ -1744,7 +1774,22 @@ lpg_test! {
 
 lpg_test! {
     fn restore_(ctx) {
-        sweep(ctx.run_seed, Workload::Restore, &NOSPACE, false);
+        let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
+        f.extend(NOSPACE);
+        sweep(ctx.run_seed, Workload::Restore, &f, false);
+    }
+}
+
+/// A run may make fewer calls than the dry run, so that the call that was to
+/// fail never comes. The oracle's own calls must then not fail in its place:
+/// here the failure is due 1 to 40 reads after the restore ends.
+#[test]
+fn a_failure_that_never_came_does_not_reach_the_oracle() {
+    let base = crate::test_support::graph_base();
+    let reads = dry_counts(Workload::Restore, base).counts[&Kind::ReadAt];
+    for late in [1, 20, 40] {
+        let arm = Arm::Fail(Kind::ReadAt, reads + late, Fault::Eio);
+        once(Workload::Restore, base, arm);
     }
 }
 

@@ -110,6 +110,7 @@ Checked between 2026-09-24 and 2026-10-08. Citations added on or after 2026-10-0
 |---|---|
 | D-HS | Neo4j Bolt, "Handshake": <https://neo4j.com/docs/bolt/current/bolt/handshake/> |
 | D-BC | Neo4j Bolt, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> |
+| D-PS | Neo4j Bolt, "PackStream": <https://neo4j.com/docs/bolt/current/packstream/> |
 | D-SS | Neo4j Bolt, "Structure semantics": <https://neo4j.com/docs/bolt/current/bolt/structure-semantics/> |
 | D-CFG | Neo4j Operations Manual 2026.09, "Configuration settings": <https://neo4j.com/docs/operations-manual/current/configuration/configuration-settings/> |
 | D-PRIV | Neo4j Operations Manual 2026.09, read, write and database privileges: <https://neo4j.com/docs/operations-manual/current/authentication-authorization/> |

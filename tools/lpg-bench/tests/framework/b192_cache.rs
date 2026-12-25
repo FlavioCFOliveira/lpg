@@ -278,7 +278,8 @@ fn cache_alg_cold_reads_order_faults_by_cap() {
     for name in ["ExpandCold_2000", "PointCold_2000"] {
         let mut by_round: Vec<(usize, u64)> = stats
             .iter()
-            .filter(|s| s.name == name)
+            // Round 0 is discarded: it draws the start nodes.
+            .filter(|s| s.name == name && s.round != Some(0))
             .map(|s| {
                 (
                     s.round.expect("one round per run"),

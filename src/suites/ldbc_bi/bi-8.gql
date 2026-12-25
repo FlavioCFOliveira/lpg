@@ -1,0 +1,43 @@
+/*
+ * LDBC SNB Business Intelligence query 8 (BI8: Central person for a tag) in
+ * lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-8.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference joins the persons interested in the tag and the creators of
+ *   its messages in the window by list concatenation, then computes the score
+ *   of each person and of each friend by pattern comprehensions, which GQL
+ *   does not have. Its comment calls this computation redundant.
+ * * Here the first statement gives every scored person its score once: from
+ *   the tag, HAS_INTEREST ends at the person itself (`origin = owner`, 100
+ *   points) and HAS_TAG then HAS_CREATOR ends at the creator of a message in
+ *   the window (1 point per message). A Forum also has HAS_TAG edges, but no
+ *   HAS_CREATOR edge, so it gives no row.
+ * * The second statement gives each score to its owner (no KNOWS edge) and to
+ *   every friend of the owner (one KNOWS edge). A friend without a score adds
+ *   0 in the reference and no row here.
+ * * `score > 0` keeps the persons of the reference: each has an interest or a
+ *   message, and no other person has a score.
+ * * `totalScore` is the sort key `score + friendsScore`.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Tag {name: $tag})<-[:HAS_INTEREST|HAS_TAG]-(origin)-[:HAS_CREATOR]->{0,1}(owner:Person)
+WHERE origin = owner
+   OR ($startDate < origin.creationDate AND origin.creationDate < $endDate)
+RETURN owner, SUM(CASE WHEN origin = owner THEN 100 ELSE 1 END) AS ownerScore
+NEXT
+MATCH (owner)-[:KNOWS]-{0,1}(person:Person)
+RETURN person, SUM(CASE WHEN person = owner THEN ownerScore ELSE 0 END) AS score,
+       SUM(CASE WHEN person = owner THEN 0 ELSE ownerScore END) AS friendsScore
+NEXT
+FILTER score > 0
+RETURN person.id AS personId, score, friendsScore, score + friendsScore AS totalScore
+ORDER BY totalScore DESC, personId ASC
+LIMIT 100

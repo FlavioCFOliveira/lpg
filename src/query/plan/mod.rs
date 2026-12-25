@@ -48,13 +48,14 @@ mod tests;
 
 pub(crate) use path::{BOTH, RepeatOp};
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
     CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
-    StatementKind,
+    StatementKind, VarKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -924,7 +925,14 @@ impl Planner<'_> {
     /// every property of an ONLINE range index with a distinct-key count
     /// takes the index's group size as the base instead of its default
     /// selectivity, as the seek of [`Planner::access`] does (rmp #143).
-    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr]) -> f64 {
+    ///
+    /// A slot in `bound` has one value per input row, so a predicate may
+    /// read it as it reads a parameter: `{id: x}` with `x` from a `FOR` or
+    /// an earlier `MATCH` is a seek, as `access` plans it (rmp #527).
+    /// PostgreSQL sizes such a scan with the join clauses its outer rows
+    /// give a value (`get_baserel_parampathinfo`, R-PG @ `0fd30e2`
+    /// `src/backend/optimizer/util/relnode.c`).
+    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr], bound: &BTreeSet<Slot>) -> f64 {
         let labels = required_labels(preds, slot);
         if labels.iter().any(Option::is_none) {
             return 0.0;
@@ -935,13 +943,13 @@ impl Planner<'_> {
             .map(|&l| self.est.nodes(g, l))
             .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
             .unwrap_or_else(|| self.est.all_nodes(g));
-        // Comparisons of the node's properties with values that read no
-        // slot: the equalities an index seek could take.
+        // Comparisons of the node's properties with values known before the
+        // node: the equalities an index seek could take.
         visited(2 * preds.len());
         let cmps: Vec<(u64, CmpOp, &Expr)> = preds
             .iter()
             .filter_map(|p| prop_cmp(p, slot))
-            .filter(|(_, _, e)| e.slots().is_empty() && !e.has_subquery())
+            .filter(|(_, _, e)| Self::independent(e, bound))
             .collect();
         let mut keyed: Vec<u64> = Vec::new();
         if let Some((rows, props)) = self.indexed_group(g, &labels, &cmps) {
@@ -954,13 +962,12 @@ impl Planner<'_> {
             }
             if let Some((k, CmpOp::Eq, e)) = prop_cmp(p, slot)
                 && keyed.contains(&k)
-                && e.slots().is_empty()
-                && !e.has_subquery()
+                && Self::independent(e, bound)
             {
                 // Counted by the group size.
                 continue;
             }
-            if p.slots() == [slot] {
+            if p.slots().iter().all(|s| *s == slot || bound.contains(s)) {
                 n *= match p {
                     Expr::Cmp(CmpOp::Eq, ..) => EQ_SELECTIVITY,
                     _ => OTHER_SELECTIVITY,
@@ -1070,7 +1077,10 @@ impl Planner<'_> {
                         if bound.contains(&p.nodes[v].slot) {
                             1.0
                         } else {
-                            self.node_estimate(g, p.nodes[v].slot, preds.of(p.nodes[v].slot))
+                            {
+                                let slot = p.nodes[v].slot;
+                                self.node_estimate(g, slot, preds.of(slot), bound)
+                            }
                         }
                     })
                     .collect(),
@@ -1121,7 +1131,10 @@ impl Planner<'_> {
             // next expansion that binds a node and at the end of the
             // component. Filters commute with the checks: they read only
             // slots bound before, so the rows are the same; a filter after
-            // a check evaluates a subset of the rows.
+            // a check evaluates a subset of the rows. They do not wait for a
+            // quantified step, which can read records and whose predicates
+            // can fail: a node that a filter drops must not fail the
+            // statement (rmp #526).
             let mut pending: Vec<Expr> = Vec::new();
             let place = |cur: Node, ready: Vec<Expr>, pending: &mut Vec<Expr>| -> Node {
                 let (free, reads): (Vec<Expr>, Vec<Expr>) =
@@ -1141,7 +1154,7 @@ impl Planner<'_> {
                 };
                 let dir = if pe.both { BOTH } else { dir };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
-                if !(step.into || bound.contains(&to_slot)) {
+                if pe.rep.is_some() || !(step.into || bound.contains(&to_slot)) {
                     cur = filter(cur, std::mem::take(&mut pending));
                 }
                 let est = cur.est
@@ -1219,8 +1232,14 @@ impl Planner<'_> {
         bound: &mut BTreeSet<Slot>,
     ) -> Result<Node, Error> {
         let mut i = 0;
-        while i < parts.len() {
-            let part = &parts[i];
+        // Items computed above the part before `parts[.0]` (`after_page`).
+        let mut late: Option<(usize, Vec<(Slot, Expr)>)> = None;
+        loop {
+            if let Some((_, items)) = late.take_if(|(at, _)| *at == i) {
+                let est = cur.est;
+                cur = over(Op::Project(items), cur, est);
+            }
+            let Some(part) = parts.get(i) else { break };
             i += 1;
             self.check()?;
             cur = match part {
@@ -1252,7 +1271,13 @@ impl Planner<'_> {
                     n.est = est;
                     n
                 }
-                Part::Project(pr) => self.project(cur, pr, bound),
+                Part::Project(pr) => {
+                    let (n, now, items) = self.after_page(pr, &parts[i..], writes(&cur));
+                    if !items.is_empty() {
+                        late = Some((i + n, items));
+                    }
+                    self.project(cur, &now, bound)
+                }
                 Part::Sort(keys) => match parts.get(i) {
                     Some(Part::Page {
                         offset,
@@ -1422,9 +1447,69 @@ impl Planner<'_> {
         count(limit).map_or(skipped, |l| skipped.min(l))
     }
 
+    /// Splits the projection `pr`, before the parts `rest`, around the `ORDER
+    /// BY` and the page that follow it: the parts they take, `pr` without the
+    /// items that are computed after them, and those items (rmp #523; TS-20
+    /// Errors of a row). They are the items that can fail and that no sort key
+    /// reads. A row outside the page is not in the result, so its items must
+    /// not fail the statement; the rows of a sort without a page come before
+    /// the first that fails. Neo4j 2026.09.0 computes them there (observed),
+    /// and PostgreSQL its volatile ones and, with a `LIMIT`, the expensive
+    /// ones (R-PG @ `9d8a5ab` `src/backend/optimizer/plan/planner.c`
+    /// `make_sort_input_target`;
+    /// studied, nothing copied). `DISTINCT` compares every item, so it moves
+    /// none. `written`: the rows come from a write, which can have deleted the
+    /// element of a property.
+    fn after_page<'p>(
+        &self,
+        pr: &'p Project,
+        rest: &[Part],
+        written: bool,
+    ) -> (usize, Cow<'p, Project>, Vec<(Slot, Expr)>) {
+        let (n, keys): (usize, &[(Expr, bool)]) = match rest {
+            [Part::Sort(k), Part::Page { .. }, ..] => (2, k),
+            [Part::Sort(k), ..] => (1, k),
+            [Part::Page { .. }, ..] => (1, &[]),
+            _ => (0, &[]),
+        };
+        if n == 0 || pr.distinct {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let keys: Vec<Slot> = keys.iter().flat_map(|(e, _)| e.slots()).collect();
+        let late = |(s, e): &(Slot, Expr)| {
+            let sure = match e {
+                Expr::Lit(_) | Expr::Param(_) | Expr::Slot(_) | Expr::SessionUser => true,
+                Expr::Prop(x, _) => {
+                    let element = |s: Slot| self.q.slots[s].kind != VarKind::Value;
+                    !written && matches!(**x, Expr::Slot(s) if element(s))
+                }
+                _ => false,
+            };
+            !sure && !keys.contains(s)
+        };
+        let grouped = !pr.aggregates.is_empty() || pr.having.is_some();
+        let from = if grouped { &pr.post } else { &pr.items };
+        if !from.iter().any(late) {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let mut now = pr.clone();
+        let from = if grouped {
+            &mut now.post
+        } else {
+            &mut now.items
+        };
+        let (items, kept) = std::mem::take(from).into_iter().partition(late);
+        *from = kept;
+        (n, Cow::Owned(now), items)
+    }
+
     fn project(&self, cur: Node, pr: &Project, bound: &mut BTreeSet<Slot>) -> Node {
         bound.extend(pr.output.iter().copied());
         let mut node = if pr.aggregates.is_empty() && pr.having.is_none() {
+            if pr.items.is_empty() {
+                // Every item is computed after the page (`after_page`).
+                return cur;
+            }
             let est = cur.est;
             over(Op::Project(pr.items.clone()), cur, est)
         } else {

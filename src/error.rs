@@ -9,7 +9,7 @@
 //! nested `cause`, and Neo4j's diagnostic record, whose `_position` holds
 //! the offset, line and column of a syntax error.
 
-use crate::gqlstatus::GqlStatus;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::storage::error as storage;
 use std::fmt;
 
@@ -104,6 +104,13 @@ impl Error {
         self
     }
 
+    /// The error of a commit that failed with `cause` when its transaction
+    /// may already have been stored (TS-16 Unknown outcome).
+    #[must_use]
+    pub(crate) fn commit_unknown(cause: Error) -> Self {
+        Error::new(codes::C08007, storage::COMMIT_UNKNOWN).caused_by(cause)
+    }
+
     /// The GQLSTATUS of the error.
     #[must_use]
     pub fn status(&self) -> GqlStatus {
@@ -154,15 +161,23 @@ impl std::error::Error for Error {
 impl From<storage::Error> for Error {
     /// The error of a storage-kernel failure while the database is open
     /// (`storage::Error::gqlstatus`); the message is the kernel's.
+    /// A value that another element has is caused by 22N80, as in Neo4j.
     fn from(e: storage::Error) -> Self {
-        Error::new(e.gqlstatus(), e.to_string())
+        if let storage::Error::CommitUnknown(cause) = e {
+            return Error::commit_unknown((*cause).into());
+        }
+        let error = Error::new(e.gqlstatus(), e.to_string());
+        if error.status == codes::C22N79 {
+            error.caused_by(Error::new(codes::C22N80, "index entry conflict"))
+        } else {
+            error
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gqlstatus::codes;
 
     #[test]
     fn error_exposes_code_message_position_and_cause() {
@@ -240,5 +255,11 @@ mod tests {
         assert_eq!(e.code(), "25N11");
         assert_eq!(e.message(), storage::Error::Serialization.to_string());
         assert_eq!(Error::from(storage::Error::Deadlock).code(), "50N05");
+        // An unknown outcome keeps the failure as its cause.
+        let failure = || storage::Error::Io(std::io::Error::other("disk"));
+        let e = Error::from(storage::Error::CommitUnknown(Box::new(failure())));
+        assert_eq!(e.code(), "08007");
+        assert_eq!(e.message(), storage::COMMIT_UNKNOWN);
+        assert_eq!(e.cause(), Some(&Error::from(failure())));
     }
 }

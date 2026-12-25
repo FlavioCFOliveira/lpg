@@ -1468,6 +1468,10 @@ impl Transaction {
         self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
         let r = engine.commit_transaction(&mut self);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         // Step 10: the locks are released after publication.
         self.end();
         self.state = State::Aborted;
@@ -1497,6 +1501,10 @@ impl Transaction {
         let installs = request.install_step()?;
         self.engine.begin_commit()?;
         let r = engine.commit_transaction_installing(&mut self, &[(&built, None)]);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         drop(installs);
         drop(built);
         self.end();
@@ -1527,6 +1535,10 @@ impl Transaction {
         let pairs: Vec<(&crate::storage::btree::bulk::Built<'_>, Option<Tree>)> =
             built.iter().map(|(b, t)| (b, Some(*t))).collect();
         let r = engine.commit_transaction_installing(&mut self, &pairs);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         drop(installs);
         drop(pairs);
         drop(built);

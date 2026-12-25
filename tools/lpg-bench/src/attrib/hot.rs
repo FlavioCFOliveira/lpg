@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::phases::{self, Place};
+
 /// Functions or sites listed per task.
 pub const TOP_N: usize = 10;
 
@@ -217,6 +219,8 @@ pub struct CpuTally {
     pub self_counts: BTreeMap<String, u64>,
     /// Samples whose stack holds the function.
     pub inclusive: BTreeMap<String, u64>,
+    /// Samples by phase of the Bolt endpoints ([`super::phases`]).
+    pub phases: phases::Tally,
 }
 
 /// Calls `f(window, item)` for every window holding each timed item,
@@ -251,14 +255,15 @@ pub fn attribute_cpu(samples: &Samples, w: &[Window]) -> BTreeMap<String, CpuTal
     let mut items: Vec<(u64, &Sample)> = samples.samples.iter().map(|s| (s.time_ns, s)).collect();
     items.sort_by_key(|x| x.0);
     // Counted by name index, named once at the end.
-    type Ids = BTreeMap<u32, u64>;
-    let mut by: BTreeMap<String, (u64, Ids, Ids)> = BTreeMap::new();
+    let places: Vec<Place> = samples.names.iter().map(|n| Place::of(n)).collect();
+    let mut by: BTreeMap<String, IdTally> = BTreeMap::new();
     sweep(&items, w, |win, s| {
         let t = by.entry(win.name.clone()).or_default();
         t.0 += 1;
         if let Some(leaf) = s.frames.first() {
             *t.1.entry(*leaf).or_default() += 1;
         }
+        *t.3.entry(place(&places, &s.frames)).or_default() += 1;
         let mut seen = std::collections::BTreeSet::new();
         for f in &s.frames {
             if seen.insert(*f) {
@@ -268,13 +273,14 @@ pub fn attribute_cpu(samples: &Samples, w: &[Window]) -> BTreeMap<String, CpuTal
     });
     let name = |i: u32| samples.names.get(i as usize).cloned().unwrap_or_default();
     by.into_iter()
-        .map(|(task, (n, selfs, incl))| {
+        .map(|(task, (n, selfs, incl, phases))| {
             (
                 task,
                 CpuTally {
                     samples: n,
                     self_counts: selfs.into_iter().map(|(i, c)| (name(i), c)).collect(),
                     inclusive: incl.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                    phases,
                 },
             )
         })
@@ -320,8 +326,17 @@ pub struct CpuAttribution {
     pub tallies: BTreeMap<String, CpuTally>,
 }
 
-/// Samples, self and inclusive counts by function name index.
-type IdTally = (u64, BTreeMap<u32, u64>, BTreeMap<u32, u64>);
+/// Samples, self and inclusive counts by function name index, and samples
+/// by phase.
+type IdTally = (u64, BTreeMap<u32, u64>, BTreeMap<u32, u64>, phases::Tally);
+
+/// The place of a stack, its leaf first, from the places of its functions.
+fn place(places: &[Place], frames: &[u32]) -> Place {
+    frames
+        .iter()
+        .filter_map(|i| places.get(*i as usize))
+        .fold(Place::default(), |p, outer| p.or(*outer))
+}
 
 /// [`read_perf_script`] and [`attribute_cpu`] in one pass over a stream of
 /// `perf script` lines (rmp #245): each sample is attributed when its last
@@ -336,6 +351,8 @@ pub struct CpuStream {
     /// The largest ends of the ranges of `windows` ([`max_ends`]).
     max_end: Vec<u64>,
     names: Vec<String>,
+    /// What each name says of a stack's phase.
+    places: Vec<Place>,
     ids: std::collections::HashMap<String, u32>,
     /// Per task: samples, self and inclusive counts by name index.
     by: BTreeMap<String, IdTally>,
@@ -364,6 +381,7 @@ impl CpuStream {
             return i;
         }
         let i = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+        self.places.push(Place::of(&name));
         self.names.push(name.clone());
         self.ids.insert(name, i);
         i
@@ -379,6 +397,7 @@ impl CpuStream {
                 self.seen.push(*f);
             }
         }
+        let at = place(&self.places, &s.frames);
         holding(&self.windows, &self.max_end, s.time_ns, &mut |win| {
             let e = self.by.entry(win.name.clone()).or_default();
             e.0 += 1;
@@ -388,6 +407,7 @@ impl CpuStream {
             for f in &self.seen {
                 *e.2.entry(*f).or_default() += 1;
             }
+            *e.3.entry(at).or_default() += 1;
         });
     }
 
@@ -427,13 +447,14 @@ impl CpuStream {
             samples: self.samples,
             tallies: std::mem::take(&mut self.by)
                 .into_iter()
-                .map(|(task, (n, selfs, incl))| {
+                .map(|(task, (n, selfs, incl, phases))| {
                     (
                         task,
                         CpuTally {
                             samples: n,
                             self_counts: selfs.into_iter().map(|(i, c)| (name(i), c)).collect(),
                             inclusive: incl.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                            phases,
                         },
                     )
                 })
@@ -581,6 +602,9 @@ pub struct HeapTally {
     /// the counting allocator cannot see. Totalled apart, in no site and
     /// in neither `allocations` nor `framework`: allocations and bytes.
     pub outside: (u64, u64),
+    /// `allocations` and `bytes` by phase of the Bolt endpoints
+    /// ([`super::phases`]).
+    pub phases: [phases::Tally; 2],
 }
 
 /// The framework's modules (rmp #309): the executor, the probes, the hooks
@@ -864,14 +888,15 @@ pub fn attribute_heap(
 }
 
 /// A task's allocations, bytes, per site id (allocations, bytes), the
-/// framework's (allocations, bytes), and those outside Rust's global
-/// allocator (allocations, bytes).
+/// framework's (allocations, bytes), those outside Rust's global allocator
+/// (allocations, bytes), and allocations and bytes by phase.
 type SiteTally = (
     u64,
     u64,
     std::collections::HashMap<u32, (u64, u64)>,
     (u64, u64),
     (u64, u64),
+    [phases::Tally; 2],
 );
 
 /// [`attribute_heap`] over a reader, one line at a time (rmp #193 defect
@@ -913,6 +938,8 @@ pub fn attribute_heap_read(
     // ip index → whether one of its frames is Rust's global allocator's
     // (rmp #328).
     let mut ip_global: Vec<bool> = vec![false];
+    // ip index → what its frames say of the phase, inlined ones included.
+    let mut ip_place: Vec<Place> = vec![Place::default()];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
@@ -925,6 +952,7 @@ pub fn attribute_heap_read(
     // trace index → whether the allocation passed through Rust's global
     // allocator (rmp #328).
     let mut global_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    let mut place_of: std::collections::HashMap<usize, Place> = std::collections::HashMap::new();
     let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
@@ -961,6 +989,7 @@ pub fn attribute_heap_read(
                 let mut kinds = Vec::new();
                 let mut decided = false;
                 let mut global = false;
+                let mut place = Place::default();
                 let frames: Vec<u64> = line.split(' ').skip(3).step_by(3).filter_map(hex).collect();
                 for &fi in &frames {
                     let Some(f) = strings
@@ -970,6 +999,7 @@ pub fn attribute_heap_read(
                         continue;
                     };
                     global |= global_allocator_frame(&f);
+                    place = place.or(Place::of(&f));
                     if decided {
                         continue;
                     }
@@ -980,6 +1010,7 @@ pub fn attribute_heap_read(
                 }
                 ip_fw.push(kinds);
                 ip_global.push(global);
+                ip_place.push(place);
                 let mut toks = line.split(' ');
                 let (_, ip, module, function) =
                     (toks.next(), toks.next(), toks.next(), toks.next());
@@ -1087,6 +1118,18 @@ pub fn attribute_heap_read(
                     }
                     only
                 });
+                let place = *place_of.entry(trace).or_insert_with(|| {
+                    let mut p = Place::default();
+                    let mut t = trace;
+                    let mut guard = 0;
+                    while t != 0 && guard < 4096 {
+                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                        p = p.or(ip_place.get(ip).copied().unwrap_or_default());
+                        t = parent;
+                        guard += 1;
+                    }
+                    p
+                });
                 let mut seen: Vec<&str> = Vec::new();
                 for run in open.keys() {
                     let Some(name) = names.get(run) else { continue };
@@ -1110,6 +1153,8 @@ pub fn attribute_heap_read(
                     let e = h.2.entry(site).or_default();
                     e.0 += 1;
                     e.1 += size;
+                    *h.5[0].entry(place).or_default() += 1;
+                    *h.5[1].entry(place).or_default() += size;
                 }
             }
             _ => {}
@@ -1117,21 +1162,24 @@ pub fn attribute_heap_read(
     }
     Ok(tallies
         .into_iter()
-        .map(|(task, (allocations, bytes, sites, framework, outside))| {
-            (
-                task.to_owned(),
-                HeapTally {
-                    allocations,
-                    bytes,
-                    sites: sites
-                        .into_iter()
-                        .map(|(s, v)| (name_of[s as usize].clone(), v))
-                        .collect(),
-                    framework,
-                    outside,
-                },
-            )
-        })
+        .map(
+            |(task, (allocations, bytes, sites, framework, outside, phases))| {
+                (
+                    task.to_owned(),
+                    HeapTally {
+                        allocations,
+                        bytes,
+                        sites: sites
+                            .into_iter()
+                            .map(|(s, v)| (name_of[s as usize].clone(), v))
+                            .collect(),
+                        framework,
+                        outside,
+                        phases,
+                    },
+                )
+            },
+        )
         .collect())
 }
 
@@ -1258,6 +1306,19 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             for (s, c) in &by_count {
                 let _ = writeln!(out, "    count {c:>14}  {s}");
             }
+            let bolt = phases::crosses_bolt(&h.phases[0]);
+            let by_phase: Vec<(String, u64, u64)> = phases::rows(&h.phases[1])
+                .into_iter()
+                .map(|(p, bytes)| {
+                    let n = h.phases[0].iter().find(|(k, _)| k.to_string() == p);
+                    (p, bytes, n.map_or(0, |(_, n)| *n))
+                })
+                .collect();
+            if bolt {
+                for (p, bytes, n) in &by_phase {
+                    let _ = writeln!(out, "    phase {bytes:>14} B in {n} allocations  {p}");
+                }
+            }
             tops.insert(
                 task.clone(),
                 by_bytes
@@ -1266,12 +1327,14 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
                     .map(|(s, b)| format!("{s} ({b} B)"))
                     .collect(),
             );
-            tj.push(
-                json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
+            let mut j = json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
                 "framework_allocations": h.framework.0, "framework_bytes": h.framework.1,
                 "outside_allocations": h.outside.0, "outside_bytes": h.outside.1,
-                "by_bytes": by_bytes, "by_count": by_count }),
-            );
+                "by_bytes": by_bytes, "by_count": by_count });
+            if bolt {
+                j["bolt_phases"] = json!(by_phase);
+            }
+            tj.push(j);
         }
         json!({ "type": "hotspots", "profiler": "heap", "tasks": tj })
     } else {
@@ -1320,7 +1383,15 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
                     .map(|(f, c)| format!("{f} ({:.1} % self)", pct(*c)))
                     .collect(),
             );
-            tj.push(json!({ "task": task, "samples": t.samples, "self": s, "inclusive": i }));
+            let mut j = json!({ "task": task, "samples": t.samples, "self": s, "inclusive": i });
+            if phases::crosses_bolt(&t.phases) {
+                let rows = phases::rows(&t.phases);
+                for (p, c) in &rows {
+                    let _ = writeln!(out, "    phase     {:>5.1} %  {p}", pct(*c));
+                }
+                j["bolt_phases"] = json!(rows);
+            }
+            tj.push(j);
         }
         json!({ "type": "hotspots", "profiler": "cpu", "samples": a.samples,
             "inline_frames": crate::profile::INLINE_NOTE, "tasks": tj })

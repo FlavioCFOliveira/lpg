@@ -3,8 +3,8 @@
 //!
 //! Every statement is well typed but for the property `m`, whose values
 //! have mixed types and are only compared. A statement is *risky* when it
-//! may fail on some row (an overflow, a zero divisor); then, and only then,
-//! an error is accepted, and only one of [`super::eval::risks`].
+//! may fail on some row (an overflow, a zero divisor). The reference
+//! evaluator says which row fails and with which codes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -352,7 +352,7 @@ pub(crate) struct Gen<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct Statement {
     pub(crate) query: Query,
-    /// Whether it may fail; [`super::eval::risks`] says with which codes.
+    /// Whether it may fail on some row.
     pub(crate) risky: bool,
 }
 
@@ -442,6 +442,176 @@ impl<'a> Gen<'a> {
                 ],
             },
             risky: false,
+        }
+    }
+
+    /// A statement over the elements of a list, some of which fail in an
+    /// expression, a predicate, a subquery or a written value: the place of
+    /// each row is defined, so the rows before the error are too (rmp #523,
+    /// #524).
+    pub(crate) fn failing(rng: &mut ChaCha8Rng) -> Statement {
+        let mut g = Gen::new(rng);
+        g.risky = true;
+        let mut clauses = Vec::new();
+        if g.chance(25) {
+            // Every node in a defined order, with its list of numbers.
+            let (n, k) = (g.fresh("n"), g.fresh("k"));
+            let start = Element {
+                var: Some(n.clone()),
+                ..Element::default()
+            };
+            clauses.push(Clause::Match {
+                optional: false,
+                paths: vec![Path {
+                    var: None,
+                    select: None,
+                    start,
+                    steps: vec![],
+                }],
+                cond: None,
+            });
+            clauses.push(Clause::Let(vec![(k.clone(), prop(&n, "uid"))]));
+            clauses.push(Clause::Order(Page {
+                keys: vec![(k.clone(), g.rng.random())],
+                offset: None,
+                limit: None,
+            }));
+            g.scope.push((n, Ty::Node));
+            g.scope.push((k, Int));
+        }
+        // One time in twenty the rows fill more than a batch of the engine
+        // (1 024 rows, TS-20).
+        let len = if g.chance(5) {
+            g.rng.random_range(1_000..1_100)
+        } else {
+            g.rng.random_range(1..13)
+        };
+        // Few zeros, so that good rows come before the failing one.
+        let zeros = *pick(g.rng, &[0, 5, 15, 40]);
+        let mut list: Vec<Value> = (0..len)
+            .map(|_| match g.rng.random_range(0..100) {
+                x if x < zeros && len < 100 => Value::Int(0),
+                98.. => Value::Null,
+                _ => Value::Int(g.rng.random_range(1..4)),
+            })
+            .collect();
+        if len >= 100 {
+            let at = g.rng.random_range(0..len);
+            list[at] = Value::Int(0);
+        }
+        let x = g.fresh("x");
+        clauses.push(Clause::For(
+            x.clone(),
+            Expr::Lit(Value::List(list.into()), len >= 100 || g.rng.random()),
+        ));
+        g.scope.push((x.clone(), Int));
+        let mut of = x;
+        let parts = 1 + u32::from(g.chance(35));
+        for part in 1..=parts {
+            for _ in 0..*pick(g.rng, &[0, 0, 1, 1, 2]) {
+                let e = g.fragile(&of);
+                if g.rng.random() {
+                    let v = g.fresh("x");
+                    clauses.push(Clause::Let(vec![(v.clone(), e)]));
+                    g.scope.push((v.clone(), Int));
+                    if g.rng.random() {
+                        of = v;
+                    }
+                } else {
+                    let to = int(g.rng.random_range(-1..2));
+                    clauses.push(Clause::Filter(Expr::Cmp(
+                        g.cmp(),
+                        Box::new(e),
+                        Box::new(to),
+                    )));
+                }
+            }
+            if part == parts && g.chance(12) {
+                // The written value fails.
+                let (k, e) = ("i".to_owned(), g.fragile(&of));
+                let labels = vec![(*pick(g.rng, &LABELS)).to_owned()];
+                clauses.push(Clause::Insert(NewEnd::New(labels, vec![(k, e)]), None));
+            }
+            let (c, d) = (g.fresh("c"), g.fresh("c"));
+            let mut items = vec![(g.fragile(&of), c.clone())];
+            match g.rng.random_range(0..10) {
+                0 => items.push((
+                    Expr::Agg(Agg::CountStar, false, Box::new(int(1))),
+                    d.clone(),
+                )),
+                1..=4 => items.push((var(&of), d.clone())),
+                _ => {}
+            }
+            let mut keys = Vec::new();
+            if g.chance(10) {
+                keys.push((items[0].1.clone(), g.rng.random()));
+            }
+            let limit = match (g.rng.random_range(0..10), len) {
+                (0..4, _) => None,
+                (4, 100..) => Some(g.rng.random_range(0..1_100)),
+                _ => Some(g.rng.random_range(0..7)),
+            };
+            let page = Page {
+                keys,
+                offset: g.chance(12).then(|| g.rng.random_range(0..4)),
+                limit,
+            };
+            g.scope = items.iter().map(|(_, a)| (a.clone(), Int)).collect();
+            clauses.push(Clause::Return(Return {
+                distinct: g.chance(15),
+                items,
+                having: None,
+                select: false,
+                page,
+            }));
+            of = c;
+            if part < parts {
+                clauses.push(Clause::Next(None));
+            }
+        }
+        Statement {
+            query: Query { clauses },
+            risky: true,
+        }
+    }
+
+    /// An `INT64` expression over the integer variable `x` that fails for
+    /// some of its values, or one time in six for none.
+    fn fragile(&mut self, x: &str) -> Expr {
+        let x = || Box::new(var(x));
+        let n = self.rng.random_range(1..4);
+        let least = |by: Expr| Expr::Arith(Op::Sub, x(), Box::new(by));
+        match self.rng.random_range(0..12) {
+            // 22012 for 0, or for n.
+            0..=4 => Expr::Arith(Op::Div, Box::new(int(n)), x()),
+            5 | 6 => Expr::Arith(Op::Div, Box::new(int(n)), Box::new(least(int(n)))),
+            // 22003 for every value of at least 2.
+            7 => Expr::Arith(Op::Mul, x(), Box::new(int(i64::MAX / 2 + 1))),
+            // 22011 for a value below n.
+            8 => {
+                let s = Box::new(Expr::Lit(Value::string("ab"), false));
+                let left = Expr::Call(Fun::Left, vec![*s, least(int(n))]);
+                Expr::Call(Fun::CharLength, vec![left])
+            }
+            // A subquery that stops at its first row, good or failing.
+            9 => {
+                let (y, c) = (self.fresh("y"), self.fresh("c"));
+                let l = [(); 3].map(|()| int(self.rng.random_range(0..4)));
+                let exists = Expr::Exists(Box::new(Query {
+                    clauses: vec![
+                        Clause::For(y.clone(), Expr::List(l.to_vec())),
+                        Clause::Return(Return {
+                            distinct: false,
+                            items: vec![(Expr::Arith(Op::Div, x(), Box::new(var(&y))), c)],
+                            having: None,
+                            select: false,
+                            page: Page::default(),
+                        }),
+                    ],
+                }));
+                Expr::Case(vec![(exists, *x())], Some(Box::new(int(n))))
+            }
+            _ => Expr::Arith(Op::Add, x(), Box::new(int(n))),
         }
     }
 

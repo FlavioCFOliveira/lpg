@@ -648,12 +648,18 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
         .suppress(Suppress::SpillQuota);
     let files = ctx.dataset_files("snb", tier);
     eprintln!("NOTE: ldbc-snb {}: env {}", tier.name(), ctx.env());
-    let (data, validation) = match tier {
+    // One archive, of the quick tier, holds the validation file of every scale.
+    let archive = ctx.dataset_files("snb", Tier::Quick);
+    let validation = file(&archive, "validation_params-");
+    let (data, member) = match tier {
         Tier::Quick => (
             file(&files, "social_network-sf0.1-"),
-            Some(file(&files, "validation_params-")),
+            "validation_params-sf0.1.csv",
         ),
-        _ => (file(&files, "social_network-sf1-"), None),
+        _ => (
+            file(&files, "social_network-sf1-"),
+            "validation_params-sf1.csv",
+        ),
     };
     let cache = cache_dir();
     // Elapsed times locate a slow phase of the suite; nothing checks them.
@@ -666,12 +672,10 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
         "the graph CSV files of {}",
         data.entry.name
     );
-    let vpath: Option<PathBuf> = validation.map(|v| {
-        extract_member(&cache, v, "validation_params-sf0.1.csv")
-            .unwrap_or_else(|e| panic!("extract the validation file: {e}"))
-    });
+    let vpath: PathBuf = extract_member(&cache, validation, member)
+        .unwrap_or_else(|e| panic!("extract the validation file: {e}"));
     let p = prepare(&cache, &SnbConverter, &sources).unwrap_or_else(|e| panic!("prepare: {e}"));
-    publish_bench_manifest(&cache, "snb", tier.name(), &p, vpath.as_deref())
+    publish_bench_manifest(&cache, "snb", tier.name(), &p, Some(&vpath))
         .unwrap_or_else(|e| panic!("the benchmark manifest: {e}"));
     let tables: Vec<String> = SnbConverter.tables().into_iter().map(|t| t.name).collect();
 
@@ -733,9 +737,10 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
             tier.name(),
             started.elapsed().as_secs()
         );
-        let replayed = match &vpath {
-            Some(path) => {
-                let r = replay(&s, sessions, GRAPH, path)
+        // Only the quick tier replays its file: the benchmarks alone read that of SF1.
+        let replayed = match tier {
+            Tier::Quick => {
+                let r = replay(&s, sessions, GRAPH, &vpath)
                     .await
                     .unwrap_or_else(|e| panic!("{e}"));
                 eprintln!(
@@ -745,7 +750,7 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
                 );
                 Some(r)
             }
-            None => None,
+            _ => None,
         };
         let location = db.engine_handle().core().location.clone();
         let peak = eq.peak_bytes.max(space_used(&location));

@@ -61,14 +61,17 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::probes::Measure;
 
-/// A metric. The compared ones ([`Metric::ALL`]) are costs: lower is
-/// better. The diagnosis figures ([`Metric::DIAGNOSIS`]: cache diagnosis,
+/// A metric. The compared ones ([`Metric::ALL`]) are costs, lower is
+/// better, but for [`Metric::Throughput`]. The diagnosis figures ([`Metric::DIAGNOSIS`]: cache diagnosis,
 /// rmp #192; hot spot attribution, rmp #193) are recorded in the history
 /// and trended by `lpg-bench history --metric`, never compared as costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Metric {
     /// Elapsed time of a run, ns.
     Time,
+    /// Records of a run per second of its elapsed time (rmp #518); higher
+    /// is better.
+    Throughput,
     /// Process user + system CPU over the run, µs.
     Cpu,
     /// Heap bytes allocated.
@@ -111,8 +114,9 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in report order.
-    pub const ALL: [Metric; 9] = [
+    pub const ALL: [Metric; 10] = [
         Metric::Time,
+        Metric::Throughput,
         Metric::Cpu,
         Metric::HeapBytes,
         Metric::Allocations,
@@ -150,6 +154,7 @@ impl Metric {
             Metric::KarpFlatt => "karp_flatt",
             Metric::GrowthExponent => "growth_exponent",
             Metric::Time => "time_ns",
+            Metric::Throughput => "records_per_s",
             Metric::Cpu => "cpu_us",
             Metric::HeapBytes => "heap_bytes",
             Metric::Allocations => "allocations",
@@ -192,6 +197,7 @@ impl Metric {
     pub fn unit(self) -> &'static str {
         match self {
             Metric::Time | Metric::Cpu => "ms",
+            Metric::Throughput => "1/s",
             Metric::HeapBytes | Metric::HeapPeak | Metric::ReadBytes | Metric::WriteBytes => "B",
             Metric::Allocations | Metric::StorageOps | Metric::Syncs => "count",
             Metric::KneeCap => "B",
@@ -225,6 +231,17 @@ impl Metric {
             _ => format!("{:.1}", self.shown(v)),
         }
     }
+}
+
+/// Records per second of elapsed time.
+fn throughput(records: u64, elapsed_ns: u64) -> Measure<f64> {
+    if records == 0 {
+        return Err("the run counted no record".to_owned());
+    }
+    if elapsed_ns == 0 {
+        return Err("no elapsed time".to_owned());
+    }
+    Ok(as_f64(records) * 1e9 / as_f64(elapsed_ns))
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -373,6 +390,10 @@ impl Sample {
         let mut metrics = BTreeMap::new();
         metrics.insert(Metric::Time, Ok(as_f64(u("elapsed_ns")?)));
         metrics.insert(
+            Metric::Throughput,
+            u("records").and_then(|n| throughput(n, u("elapsed_ns")?)),
+        );
+        metrics.insert(
             Metric::Cpu,
             number(r, &["cpu", "user_us"], reasons)
                 .and_then(|a| Ok(a + number(r, &["cpu", "sys_us"], reasons)?)),
@@ -452,6 +473,7 @@ impl Sample {
         };
         let mut metrics = BTreeMap::new();
         metrics.insert(Metric::Time, Ok(as_f64(st.elapsed_ns)));
+        metrics.insert(Metric::Throughput, throughput(st.records, st.elapsed_ns));
         metrics.insert(
             Metric::Cpu,
             r.cpu
@@ -1164,20 +1186,23 @@ pub fn significance(b: &Moments, c: &Moments) -> Comparison {
 }
 
 impl Comparison {
-    /// The verdict text; every metric is a cost, so a significant increase
-    /// is a regression. Both directions are printed alike (Reporting
-    /// honesty, rule 6).
+    /// The verdict text for `metric`: a significant increase of a cost is a
+    /// regression, and so is a significant decrease of the throughput. Both
+    /// directions are printed alike (Reporting honesty, rule 6).
     #[must_use]
-    pub fn verdict(&self) -> String {
+    pub fn verdict(&self, metric: Metric) -> String {
         match &self.tested {
             Err(r) => format!("not tested: {r}"),
             Ok(()) if !self.significant => "no significant difference".to_owned(),
             Ok(()) => {
-                if self.pct.is_some_and(|p| p > 0.0) {
-                    "REGRESSION (higher cost)".to_owned()
-                } else {
-                    "IMPROVEMENT (lower cost)".to_owned()
+                let higher = self.pct.is_some_and(|p| p > 0.0);
+                match (metric, higher) {
+                    (Metric::Throughput, true) => "IMPROVEMENT (higher throughput)",
+                    (Metric::Throughput, false) => "REGRESSION (lower throughput)",
+                    (_, true) => "REGRESSION (higher cost)",
+                    (_, false) => "IMPROVEMENT (lower cost)",
                 }
+                .to_owned()
             }
         }
     }
@@ -1208,7 +1233,7 @@ impl Comparison {
 
     /// As JSON.
     #[must_use]
-    pub fn json(&self) -> Value {
+    pub fn json(&self, metric: Metric) -> Value {
         json!({
             "pooled_sd": self.pooled_sd,
             "t": self.t.map(|t| if t.is_finite() { json!(t) } else { json!("inf") }),
@@ -1221,7 +1246,7 @@ impl Comparison {
             "pct": self.pct,
             "range_low_pct": self.range_low,
             "range_high_pct": self.range_high,
-            "verdict": self.verdict(),
+            "verdict": self.verdict(metric),
         })
     }
 }
@@ -1680,7 +1705,7 @@ impl Report {
                     }
                 }
                 let (pct, p, verdict) = match &r.comparison {
-                    Some(c) => (c.pct_text(), c.p_text(), c.verdict()),
+                    Some(c) => (c.pct_text(), c.p_text(), c.verdict(r.metric)),
                     None => (
                         "-".into(),
                         "-".into(),
@@ -1776,7 +1801,7 @@ impl Report {
             {
                 l.push(format!(
                     "{}: {} {} {} (p {})",
-                    c.verdict(),
+                    c.verdict(r.metric),
                     r.key,
                     r.metric.name(),
                     c.pct_text(),
@@ -1937,7 +1962,7 @@ impl Report {
                 json!({
                     "key": r.key, "metric": r.metric.name(), "baseline": side(&r.baseline),
                     "candidate": side(&r.candidate),
-                    "comparison": r.comparison.as_ref().map(Comparison::json),
+                    "comparison": r.comparison.as_ref().map(|c| c.json(r.metric)),
                     "shared": r.shared,
                     "clock_edges": r.clock_edges,
                     "start_up": r.start_up.iter().map(|s| match s {

@@ -1,0 +1,233 @@
+{
+ "connect.bolt": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "protocol": [
+   5,
+   8
+  ]
+ },
+ "connect.neo4j": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/2026.09.0",
+  "database": "neo4j",
+  "protocol": [
+   5,
+   8
+  ],
+  "read": 1,
+  "write": 1
+ },
+ "value.param.uuid": {
+  "error": {
+   "class": "UsageError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float32": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.param.vector_float64": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.param.vector_int16": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.param.vector_int32": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.param.vector_int64": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.param.vector_int8": {
+  "error": {
+   "causes": [
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unsupported value. The provided value is unsupported and cannot be processed.",
+     "gql_status": "22N00",
+     "message": "22N00: The provided value is unsupported and cannot be processed."
+    },
+    {
+     "classification": "CLIENT_ERROR",
+     "description": "error: data exception - unexpected struct tag. Unexpected struct tag: 0x56.",
+     "gql_status": "22N97",
+     "message": "22N97: Unexpected struct tag: 0x56."
+    }
+   ],
+   "classification": "CLIENT_ERROR",
+   "code": "Neo.ClientError.Request.Invalid",
+   "description": "error: connection exception - protocol error. General network protocol error.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0",
+    "_classification": "CLIENT_ERROR"
+   },
+   "from": "server",
+   "gql_status": "08N06",
+   "message": "Illegal value for field \"params\": Unexpected struct tag: 0x56",
+   "retryable": false
+  }
+ },
+ "value.uuid_literal": [
+  [
+   {
+    "map": {
+     "originalType": "UUID",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ],
+ "value.vector_literal": [
+  [
+   {
+    "map": {
+     "originalType": "VECTOR(3, INTEGER8)",
+     "reason": "UNKNOWN_TYPE"
+    }
+   }
+  ]
+ ]
+}

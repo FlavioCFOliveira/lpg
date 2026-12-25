@@ -109,7 +109,7 @@ fn significance_by_hand() {
     assert!((r.pct.unwrap() - 25.0).abs() < 1e-12);
     assert!((r.range_low.unwrap() + 100.0 / 14.0).abs() < 1e-12);
     assert!((r.range_high.unwrap() - 70.0).abs() < 1e-12);
-    assert_eq!(r.verdict(), "no significant difference");
+    assert_eq!(r.verdict(Metric::Time), "no significant difference");
     // 10 samples a side, 3 sd apart: significant, a regression.
     let b = Moments::of(&[
         100.0, 101.0, 99.0, 100.0, 102.0, 98.0, 100.0, 101.0, 99.0, 100.0,
@@ -121,20 +121,23 @@ fn significance_by_hand() {
     .unwrap();
     let r = significance(&b, &c);
     assert!(r.significant && r.p <= 0.05, "{r:?}");
-    assert_eq!(r.verdict(), "REGRESSION (higher cost)");
+    assert_eq!(r.verdict(Metric::Time), "REGRESSION (higher cost)");
     // luceneutil: p = 1, not tested, when both sd are 0 or counts differ.
     let z = Moments::of(&[5.0, 5.0]).unwrap();
     let r = significance(&z, &z);
     assert_eq!((r.p, r.significant), (1.0, false));
     assert!(
-        r.verdict()
+        r.verdict(Metric::Time)
             .starts_with("not tested: both standard deviations are 0")
     );
     let r = significance(
         &Moments::of(&[1.0, 2.0]).unwrap(),
         &Moments::of(&[1.0, 2.0, 3.0]).unwrap(),
     );
-    assert!(r.verdict().contains("sample counts differ (2 vs 3)"));
+    assert!(
+        r.verdict(Metric::Time)
+            .contains("sample counts differ (2 vs 3)")
+    );
 }
 
 /// rmp #273: the two-sided Student t tail against reference values,
@@ -185,8 +188,8 @@ fn student_t_tail_matches_reference_values() {
     assert!((r.t.unwrap() - 2.0).abs() < 1e-12);
     assert!((r.p - 0.116_116_52).abs() < 1e-7, "{}", r.p);
     assert!(!r.significant);
-    assert_eq!(r.verdict(), "no significant difference");
-    assert_eq!(r.json()["df"], 4);
+    assert_eq!(r.verdict(Metric::Time), "no significant difference");
+    assert_eq!(r.json(Metric::Time)["df"], 4);
 }
 
 #[test]
@@ -569,6 +572,41 @@ fn relative_planted_cost_adds_its_share_to_the_planted_task_only() {
             );
         }
     }
+}
+
+/// rmp #518: the harness copy holds every file that its sources embed.
+/// `compare3/known-differences.json` was missing, and every comparison
+/// failed at its build.
+#[test]
+fn harness_copy_holds_every_embedded_file() {
+    fn check(dir: &Path, seen: &mut usize) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                check(&path, seen);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for rest in text.split("include_str!(\"").skip(1) {
+                    let file = dir.join(rest.split('"').next().unwrap());
+                    assert!(
+                        file.is_file(),
+                        "{} embeds {}",
+                        path.display(),
+                        file.display()
+                    );
+                    *seen += 1;
+                }
+            }
+        }
+    }
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tree = from.join("../..").canonicalize().unwrap();
+    let to = Scratch::results("b121-harness-embedded");
+    let copy = to.path().join("lpg-bench");
+    lpg_bench::compare::copy_harness(from, &copy, &tree).expect("copy the harness");
+    let mut seen = 0;
+    check(&copy.join("src"), &mut seen);
+    assert!(seen >= 2, "found {seen} embedded files");
 }
 
 /// rmp #129 FINDING: the harness copy that `compare` builds for each

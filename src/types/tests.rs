@@ -744,6 +744,10 @@ fn zone_offsets_equal_the_operating_systems() {
         }
     }
     assert!(temporal::zone("No/Such_Zone").is_none());
+    // Names that the host may set to any zone (rmp #519).
+    for name in ["localtime", "posixrules", "Localtime", "PosixRules"] {
+        assert!(temporal::zone(name).is_none(), "{name}");
+    }
 }
 
 /// FR-TYPE-006: the current timestamp comes from the system clock: it lies
@@ -1001,6 +1005,34 @@ fn duration_overflow_is_rejected() {
         IsoDuration::parse("P0DT0H0M9223372036854775807.999999999S"),
         IsoDuration::new(0, 0, i64::MAX, 999_999_999)
     );
+}
+
+/// `+`, `-` and `*` by an integer are exact: only the result must fit, not
+/// the terms on the way to it (rmp #525).
+#[test]
+fn duration_arithmetic_checks_only_its_result() {
+    let d = |seconds: i64, nanos: i64| IsoDuration::new(0, 0, seconds, nanos).unwrap();
+    const HALF: i64 = 500_000_000;
+    let min = d(i64::MIN, 0);
+    let max = d(i64::MAX, 999_999_999);
+    // 1.5 s, 2^53 times.
+    let product = d(1, HALF).checked_mul(1 << 53);
+    assert_eq!(product, Some(d(13_510_798_882_111_488, 0)));
+    // -0.5 s is held as -1 s and half a second.
+    assert_eq!(d(-1, HALF).checked_mul(i64::MIN), Some(d(1 << 62, 0)));
+    assert_eq!(d(-1, HALF).checked_mul(i64::MAX), Some(d(-(1 << 62), HALF)));
+    assert_eq!(d(-2, HALF).checked_mul(i64::MAX), None);
+    assert_eq!(d(1, HALF).checked_mul(i64::MAX), None);
+    assert_eq!(d(i64::MIN, HALF).checked_neg(), Some(d(i64::MAX, HALF)));
+    assert_eq!(min.checked_neg(), None);
+    assert_eq!(max.checked_neg(), Some(d(i64::MIN, 1)));
+    // Half a second above the least, less half a second.
+    let near = d(i64::MIN, HALF);
+    assert_eq!(near.checked_add(d(-1, HALF)), Some(min));
+    assert_eq!(near.checked_sub(d(0, HALF)), Some(min));
+    assert_eq!(min.checked_sub(d(0, 1)), None);
+    assert_eq!(max.checked_add(d(0, 1)), None);
+    assert_eq!(max.checked_sub(d(i64::MAX, 0)), Some(d(0, 999_999_999)));
 }
 
 /// Whether `a` and `b` are the same value bit for bit: floats and point
@@ -1400,6 +1432,9 @@ pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
     ("DATETIME", "2020-01-01T10:00+05:00[Europe/Berlin]", None),
     ("DATETIME", "2020-01-01T10:00[Mars/Phobos]", None),
     ("DATETIME", "2020-01-01T10:00+01:00[Mars/Phobos]", None),
+    // Zones that the host chooses (rmp #519).
+    ("DATETIME", "2020-01-01T10:00[localtime]", None),
+    ("DATETIME", "2020-01-01T10:00Z[posixrules]", None),
     ("DATETIME", "2020-01-01T10:00[+01:00]", None),
     ("DATETIME", "2020-01-01T10:00[]", None),
     ("DATETIME", "2020-01-01T10:00[!Europe/Berlin]", None),

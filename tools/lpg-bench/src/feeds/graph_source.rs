@@ -88,6 +88,7 @@ pub fn prepare_command(dataset: &str, part: &str) -> String {
         ("portal-base", _) => ("portal_base_quick_tier", "quick"),
         ("snb", "monster") => ("ldbc_snb_monster_tier", "monster"),
         ("snb", _) => ("ldbc_snb_quick_tier", "quick"),
+        ("snb-bi", _) => ("ldbc_bi_sf1", "monster"),
         ("graphalytics", "wiki-Talk" | "kgs" | "dota-league") => ("graphalytics_full_tier", "full"),
         ("graphalytics", _) => ("graphalytics_quick_tier", "quick"),
         _ => ("<unknown dataset>", "quick"),
@@ -125,9 +126,9 @@ impl GraphSource {
             )));
         }
         let (dataset, part) = split_spec(spec);
-        if !matches!(dataset, "portal-base" | "snb" | "graphalytics") {
+        if !matches!(dataset, "portal-base" | "snb" | "snb-bi" | "graphalytics") {
             return Err(TaskError::Fatal(format!(
-                "graph.source={spec}: unknown dataset {dataset:?} (portal-base, snb, graphalytics, synthetic)"
+                "graph.source={spec}: unknown dataset {dataset:?} (portal-base, snb, snb-bi, graphalytics, synthetic)"
             )));
         }
         let path = GraphSource::manifest_path(datasets_dir, spec);

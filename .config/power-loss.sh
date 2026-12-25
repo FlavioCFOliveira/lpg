@@ -31,6 +31,7 @@
 # Exits 0 only if every point of every run passed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source .config/target-dir.sh
 fss=(ext4 xfs)
 workloads=(commits spill checkpoint load backup)
 seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
@@ -60,8 +61,7 @@ for tool in qemu-system-x86_64 busybox dmsetup mkfs.ext4 mkfs.xfs cpio zstd modi
 done
 
 [[ -n ${LPG_POWER_PREBUILT:-} ]] || cargo build --release --manifest-path tools/power-loss/Cargo.toml
-target=$(cargo metadata --format-version 1 --no-deps --manifest-path tools/power-loss/Cargo.toml |
-    sed 's/.*"target_directory":"\([^"]*\)".*/\1/')
+target=$(target_of tools/power-loss/Cargo.toml)
 
 dir=$(mktemp -d "$base/power-loss.XXXXXX")
 trap 'rm -rf "$dir"' EXIT

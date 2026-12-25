@@ -1,0 +1,23 @@
+/*
+ * LDBC SNB Business Intelligence query 3 (BI3: Popular topics in a country)
+ * in lpg GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-3.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * `<-[:REPLY_OF*0..]-` is the quantified edge `<-[:REPLY_OF]-{0,}` (G036,
+ *   G061).
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (:Country {name: $country})<-[:IS_PART_OF]-(:City)<-[:IS_LOCATED_IN]-(person:Person)<-[:HAS_MODERATOR]-(forum:Forum)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(message:Message)-[:HAS_TAG]->(:Tag)-[:HAS_TYPE]->(:TagClass {name: $tagClass})
+RETURN forum.id AS forumId, forum.title AS forumTitle,
+       forum.creationDate AS forumCreationDate, person.id AS personId,
+       COUNT(DISTINCT message) AS messageCount
+ORDER BY messageCount DESC, forumId ASC
+LIMIT 20

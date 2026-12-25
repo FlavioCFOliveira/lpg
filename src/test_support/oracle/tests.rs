@@ -11,12 +11,12 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Dialect, Fun, print};
+use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, print};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
 use super::relations::{RELATIONS, holds, pick, subject};
-use super::run::{Lpg, Verdict, check, describe};
+use super::run::{Failure, Lpg, Outcome, Verdict, check, describe, expected, judge};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
 use super::value::{call, component};
@@ -68,6 +68,8 @@ const STATEMENTS_OF_ONE_DATABASE: usize = 50;
 
 /// Closes the database of `lpg`, runs the check on close and removes it.
 pub(super) fn finish(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) {
+    let mut lpg = lpg;
+    lpg.hang_up(rt);
     let Lpg { db, session, .. } = lpg;
     drop(session);
     let location = db.inner.location.clone();
@@ -83,8 +85,32 @@ pub(super) fn renewed(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) -> Lpg {
     Lpg::new(rt, db, &Graph::default())
 }
 
-/// Compares lpg with the reference evaluator on `graphs` graphs.
-fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
+/// Compares lpg with the reference evaluator on `graphs` graphs, with the
+/// statements of `draw`, or four reads for each write, and returns how often
+/// each verdict came.
+fn against_reference(
+    ctx: &mut TestContext,
+    graphs: usize,
+    statements: usize,
+    draw: Option<Draw>,
+) -> BTreeMap<String, usize> {
+    against_reference_through(ctx, graphs, statements, draw, &|_, lpg, _| lpg)
+}
+
+/// How a generator draws a statement.
+type Draw = fn(&mut rand::rngs::ChaCha8Rng) -> Statement;
+
+/// What a new database is reached through.
+type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
+
+/// [`against_reference`], with the statements sent as `through` says.
+fn against_reference_through(
+    ctx: &mut TestContext,
+    graphs: usize,
+    statements: usize,
+    draw: Option<Draw>,
+    through: Through<'_>,
+) -> BTreeMap<String, usize> {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
@@ -92,18 +118,18 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
-    let mut lpg = Lpg::new(&rt, db, &Graph::default());
+    let mut lpg = through(&rt, Lpg::new(&rt, db, &Graph::default()), ctx.rng());
     'graphs: for n in 0..graphs {
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
-            lpg = renewed(ctx, &rt, lpg);
+            lpg = through(&rt, renewed(ctx, &rt, lpg), ctx.rng());
         }
         let g = graph(ctx.rng());
         lpg.load(&rt, &g);
         for i in 0..statements {
-            let s = if i % 5 == 4 {
-                Gen::write(ctx.rng())
-            } else {
-                Gen::read(ctx.rng())
+            let s = match draw {
+                Some(draw) => draw(ctx.rng()),
+                None if i % 5 == 4 => Gen::write(ctx.rng()),
+                None => Gen::read(ctx.rng()),
             };
             print(&s.query, Dialect::Gql).unwrap();
             let v = check(&rt, &lpg, &g, &s);
@@ -138,6 +164,7 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
         wrong.len(),
         wrong[0]
     );
+    counts
 }
 
 lpg_test! {
@@ -145,7 +172,276 @@ lpg_test! {
     /// graph it leaves (rmp #467).
     fn the_answers_are_those_of_the_reference(ctx) {
         let graphs = rounds(ctx, 6);
-        against_reference(ctx, graphs, 40);
+        against_reference(ctx, graphs, 40, None);
+    }
+}
+
+lpg_test! {
+    /// A statement fails only on a row that its result needs, and gives the
+    /// rows before that one first (rmp #523, #524).
+    fn a_failing_row_fails_only_what_needs_it(ctx) {
+        let graphs = rounds(ctx, 4);
+        let counts = against_reference(ctx, graphs, 60, Some(Gen::failing));
+        for verdict in ["Rows", "Failed"] {
+            assert!(counts.contains_key(verdict), "no statement is judged {verdict}: {counts:?}");
+        }
+    }
+}
+
+// Through Bolt the answers, the rows before an error and the stored graphs
+// are the same: every kind of operation has a random check there too (rmp
+// #524).
+#[cfg(feature = "bolt")]
+lpg_test! {
+    fn the_answers_through_bolt_are_those_of_the_reference(ctx) {
+        // A statement that takes too long would lose the connection.
+        fn draw(rng: &mut rand::rngs::ChaCha8Rng) -> Statement {
+            loop {
+                let s = any(rng);
+                if s.query.longest_path() <= 3 {
+                    return s;
+                }
+            }
+        }
+        let graphs = rounds(ctx, 6);
+        let counts = against_reference_through(ctx, graphs, 40, Some(draw), &|rt, lpg, rng| {
+            lpg.over_bolt(rt, rng)
+        });
+        for verdict in ["Rows", "Failed"] {
+            assert!(counts.contains_key(verdict), "no statement is judged {verdict}: {counts:?}");
+        }
+    }
+}
+
+/// The statement of `FOR x IN [1, 1, 0, 1] …`, whose third row divides by 0.
+fn third_row_fails(filter: bool, page: Page) -> Statement {
+    let int = |i| Expr::Lit(Value::Int(i), false);
+    let x = || Expr::Var("x".to_owned());
+    let quotient = || Expr::Arith(Op::Div, Box::new(int(1)), Box::new(x()));
+    let mut clauses = vec![Clause::For(
+        "x".to_owned(),
+        Expr::List([1, 1, 0, 1].map(int).to_vec()),
+    )];
+    if filter {
+        clauses.push(Clause::Filter(Expr::Cmp(
+            Cmp::Eq,
+            Box::new(quotient()),
+            Box::new(int(1)),
+        )));
+    }
+    clauses.push(Clause::Return(Return {
+        distinct: false,
+        items: vec![(if filter { x() } else { quotient() }, "y".to_owned())],
+        having: None,
+        select: false,
+        page,
+    }));
+    Statement {
+        query: Query { clauses },
+        risky: true,
+    }
+}
+
+/// The oracle reports each form of the defect of rmp #523, which its earlier
+/// rules excused, and accepts the right answers.
+#[test]
+fn the_oracle_reports_an_error_on_a_row_that_is_not_needed() {
+    let rows = |n: usize| vec![vec![Value::Int(1)]; n];
+    let fails = |n: usize, code: &str| {
+        Err(Failure {
+            code: code.to_owned(),
+            text: "division by zero".to_owned(),
+            before: rows(n),
+        })
+    };
+    let page = |offset, limit| Page {
+        keys: vec![],
+        offset,
+        limit,
+    };
+    let verdict = |filter: bool, p: Page, got: Outcome| {
+        let s = third_row_fails(filter, p);
+        let (want, _) = expected(&Graph::default(), &s).unwrap();
+        judge(&s, &want, &got)
+    };
+    for filter in [false, true] {
+        // Right: the rows before the failing one, and an error only where
+        // the page holds it.
+        assert_eq!(
+            verdict(filter, page(None, Some(2)), Ok(rows(2))),
+            Verdict::Rows
+        );
+        for p in [page(None, None), page(None, Some(3))] {
+            assert_eq!(verdict(filter, p, fails(2, "22012")), Verdict::Failed);
+        }
+        // Wrong: each is a defect that the oracle accepted before.
+        for (p, got, class) in [
+            (page(None, Some(2)), fails(0, "22012"), "a needless error"),
+            (page(None, Some(2)), fails(2, "22012"), "a needless error"),
+            (page(None, Some(0)), fails(0, "22012"), "a needless error"),
+            (page(None, None), fails(0, "22012"), "rows before the error"),
+            (page(None, None), fails(1, "22012"), "rows before the error"),
+            (page(None, None), fails(2, "22003"), "another error"),
+            (page(None, None), Ok(rows(3)), "no error"),
+            (page(None, Some(3)), Ok(rows(3)), "no error"),
+            (page(None, Some(2)), Ok(rows(1)), "rows"),
+        ] {
+            let v = verdict(filter, p.clone(), got);
+            let is = matches!(&v, Verdict::Wrong(c, _) if c.starts_with(class));
+            assert!(is, "{class} with {p:?}: {v:?}");
+        }
+    }
+    // A projected value that fails outside the page is not needed, a filter
+    // that fails on a row that the page counts is, and a sort needs all.
+    let after = || page(Some(3), None);
+    let v = verdict(false, after(), fails(0, "22012"));
+    assert!(matches!(&v, Verdict::Wrong(c, _) if c.starts_with("a needless error")));
+    assert_eq!(verdict(false, after(), Ok(rows(1))), Verdict::Rows);
+    assert_eq!(verdict(true, after(), fails(0, "22012")), Verdict::Failed);
+    let sorted = || Page {
+        keys: vec![("y".to_owned(), false)],
+        ..page(None, Some(1))
+    };
+    assert_eq!(verdict(false, sorted(), fails(0, "22012")), Verdict::Failed);
+    for (got, class) in [
+        (Ok(rows(1)), "no error"),
+        (fails(1, "22012"), "rows before the error"),
+    ] {
+        let v = verdict(false, sorted(), got);
+        assert!(
+            matches!(&v, Verdict::Wrong(c, _) if c.starts_with(class)),
+            "{v:?}"
+        );
+    }
+}
+
+/// Each rule that accepts an error or fewer rows still reports a lost row, a
+/// lost error and another error (rmp #524): a row before an `OFFSET`, a write
+/// below a `LIMIT`, a sort that does not read the failing value, and
+/// `DISTINCT` after a write.
+#[test]
+fn no_rule_of_the_oracle_hides_a_lost_row() {
+    let int = |i| Expr::Lit(Value::Int(i), false);
+    let x = || Expr::Var("x".to_owned());
+    let quotient = || Expr::Arith(Op::Div, Box::new(int(1)), Box::new(x()));
+    // `FOR x IN [1, 1, 0, 1] <between> RETURN <items> <page>`.
+    let statement = |between: Option<Clause>, distinct, items: Vec<Expr>, page| {
+        let list = Expr::List([1, 1, 0, 1].map(int).to_vec());
+        let mut clauses = vec![Clause::For("x".to_owned(), list)];
+        clauses.extend(between);
+        let names = ["y", "z"].map(str::to_owned);
+        clauses.push(Clause::Return(Return {
+            distinct,
+            items: items.into_iter().zip(names).collect(),
+            having: None,
+            select: false,
+            page,
+        }));
+        Statement {
+            query: Query { clauses },
+            risky: true,
+        }
+    };
+    let page = |offset, limit| Page {
+        keys: vec![],
+        offset,
+        limit,
+    };
+    let by_y = |limit| Page {
+        keys: vec![("y".to_owned(), true)],
+        ..page(None, limit)
+    };
+    let insert = |fields| {
+        Some(Clause::Insert(
+            NewEnd::New(vec!["A".to_owned()], fields),
+            None,
+        ))
+    };
+    let failing = || vec![("i".to_owned(), quotient())];
+    let define = || Some(Clause::Let(vec![("w".to_owned(), quotient())]));
+    let one = || vec![quotient()];
+    let two = || vec![x(), quotient()];
+    // A statement, its number of columns, the rows that it gives, and
+    // whether an error follows them.
+    let cases = [
+        (
+            statement(define(), false, vec![x()], page(Some(3), None)),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(None, false, one(), page(Some(3), None)),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(failing()), false, vec![x()], page(None, Some(0))),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(0))),
+            1,
+            0,
+            false,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(2))),
+            1,
+            2,
+            false,
+        ),
+        (statement(None, false, two(), by_y(None)), 2, 3, true),
+        (statement(None, false, two(), by_y(Some(3))), 2, 3, false),
+        (
+            statement(None, true, one(), page(None, Some(1))),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(vec![]), true, one(), page(None, Some(1))),
+            1,
+            1,
+            true,
+        ),
+    ];
+    for (s, columns, n, fails) in cases {
+        let (want, _) = expected(&Graph::default(), &s).unwrap();
+        let outcome = |n: usize, code: Option<&str>| {
+            let rows = vec![vec![Value::Int(1); columns]; n];
+            match code {
+                None => Ok(rows),
+                Some(code) => Err(Failure {
+                    code: code.to_owned(),
+                    text: String::new(),
+                    before: rows,
+                }),
+            }
+        };
+        let text = &s.query;
+        let code = fails.then_some("22012");
+        let right = if fails {
+            Verdict::Failed
+        } else {
+            Verdict::Rows
+        };
+        assert_eq!(judge(&s, &want, &outcome(n, code)), right, "{text:?}");
+        let mut wrong = vec![
+            // A row too many, an error lost or too much, another error.
+            outcome(n + 1, code),
+            outcome(n, (!fails).then_some("22012")),
+            outcome(n, Some("22003")),
+        ];
+        // Each row lost.
+        wrong.extend((0..n).map(|n| outcome(n, code)));
+        for got in wrong {
+            let v = judge(&s, &want, &got);
+            assert!(matches!(v, Verdict::Wrong(..)), "{text:?}: {got:?}: {v:?}");
+        }
     }
 }
 
@@ -224,12 +520,13 @@ lpg_test! {
     }
 }
 
-/// A read, or one time in five a write.
+/// A read, or two times in ten a write and one time a statement with failing
+/// rows.
 fn any(rng: &mut rand::rngs::ChaCha8Rng) -> Statement {
-    if rng.random_range(0..5) == 0 {
-        Gen::write(rng)
-    } else {
-        Gen::read(rng)
+    match rng.random_range(0..10) {
+        0 | 1 => Gen::write(rng),
+        2 => Gen::failing(rng),
+        _ => Gen::read(rng),
     }
 }
 

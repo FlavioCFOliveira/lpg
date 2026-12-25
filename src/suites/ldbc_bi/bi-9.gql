@@ -1,0 +1,25 @@
+/*
+ * LDBC SNB Business Intelligence query 9 (BI9: Top thread initiators) in lpg
+ * GQL (rmp #515).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-9.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * `<-[:REPLY_OF*0..]-` is the quantified edge `<-[:REPLY_OF]-{0,}` (G036,
+ *   G061).
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
+ * a column that follows the columns of the reference is only a sort key,
+ * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
+ * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
+ * subquery (GQ18) where that keeps the same rows.
+ */
+MATCH (person:Person)<-[:HAS_CREATOR]-(post:Post)<-[:REPLY_OF]-{0,}(reply:Message)
+WHERE post.creationDate >= $startDate AND post.creationDate <= $endDate
+  AND reply.creationDate >= $startDate AND reply.creationDate <= $endDate
+RETURN person.id AS personId, person.firstName AS personFirstName,
+       person.lastName AS personLastName, COUNT(DISTINCT post) AS threadCount,
+       COUNT(DISTINCT reply) AS messageCount
+ORDER BY messageCount DESC, personId ASC
+LIMIT 100

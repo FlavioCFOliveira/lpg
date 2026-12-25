@@ -195,12 +195,12 @@ impl Planner<'_> {
 
     /// Whether the unbound end node `slot` of a selective path pattern is
     /// worth binding before a search (module documentation): an equality
-    /// on one of its properties with a value that reads no slot, or an
-    /// estimate of at most one row.
-    fn pinned(&self, g: usize, slot: Slot, preds: &[Expr]) -> bool {
-        preds.iter().any(|p| {
-            matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if e.slots().is_empty() && !e.has_subquery())
-        }) || self.node_estimate(g, slot, preds) <= 1.0
+    /// on one of its properties with a value that reads only `bound` slots,
+    /// or an estimate of at most one row.
+    fn pinned(&self, g: usize, slot: Slot, preds: &[Expr], bound: &BTreeSet<Slot>) -> bool {
+        preds.iter().any(
+            |p| matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if Self::independent(e, bound)),
+        ) || self.node_estimate(g, slot, preds, bound) <= 1.0
     }
 
     /// Plans the selective path patterns of a pattern over `cur`, in
@@ -237,7 +237,7 @@ impl Planner<'_> {
         let (a, z) = sp.ends;
         let pair = [a, z]
             .iter()
-            .all(|s| bound.contains(s) || self.pinned(g, *s, &pat.predicates));
+            .all(|s| bound.contains(s) || self.pinned(g, *s, &pat.predicates, bound));
         if !pair || a == z {
             // One end, then a search to every node (or the step's
             // `Expand(Into)` form when the other end is bound).

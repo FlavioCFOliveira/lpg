@@ -1,12 +1,15 @@
-//! The dataset tasks of the suites `algs/portal-base/`, `algs/ldbc-snb/`
-//! and `algs/graphalytics/` (TS-30 Benchmark framework, Suites; rmp #125,
-//! #126, #127): the operations and result checks that need a dataset's own
+//! The dataset tasks of the suites `algs/portal-base/`, `algs/ldbc-snb/`,
+//! `algs/ldbc-bi/` and `algs/graphalytics/` (TS-30 Benchmark framework,
+//! Suites; rmp #125, #126, #127, #515): the operations and result checks that need a dataset's own
 //! rules, which the generic tasks of rmp #119 and #120 cannot express.
 //!
 //! * [`snb`]: `SnbValidate`, `SnbOp`, `SnbUpdate`: the LDBC SNB Interactive
 //!   v1 operations as sprint 9 rmp #110 runs them (GQL translations, the
 //!   validation file, the IC13 call, the update stages), ported from lpg's
 //!   `src/test_support/datasets/ldbc_snb.rs`, which is `cfg(test)`.
+//! * [`bi`]: `BiOp`, `BiPrecompute`, `BiDropPrecomputed`, `BiBatch`: the LDBC
+//!   SNB Business Intelligence queries, precomputations and update batches
+//!   that lpg's `src/suites/ldbc_bi/` checks against the reference.
 //! * [`graphalytics`]: `GraphalyticsKernel`: the six kernels with the
 //!   parameters of each graph's `.properties` file, checked vertex by
 //!   vertex against the reference output by the Graphalytics rules, ported
@@ -20,6 +23,7 @@
 //! extracted archives (`prepared/extract/`) and the reports (`reports/`).
 //! Nothing of a dataset enters the repository.
 
+pub mod bi;
 pub mod graphalytics;
 pub mod portal;
 pub mod snb;
@@ -35,6 +39,7 @@ use crate::task::{Registry, TaskError};
 /// Registers the dataset tasks.
 pub fn register(r: &mut Registry) {
     snb::register(r);
+    bi::register(r);
     graphalytics::register(r);
     portal::register(r);
 }

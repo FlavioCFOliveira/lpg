@@ -34,7 +34,9 @@
 //!   input (as Neo4j's `Eager`).
 //! * **Failure.** Any error of a statement aborts its transaction: its
 //!   writes are discarded and later statements fail with 25N05, as a Bolt
-//!   failure ends an explicit Neo4j transaction.
+//!   failure ends an explicit Neo4j transaction. The error of a row comes
+//!   after the rows before it, and only if a consumer asks for more
+//!   ([`deferred`], rmp #523).
 //! * **PROFILE** ([`profile`]): each operator wrapped in a decorator that
 //!   measures it; a normal plan holds no decorator.
 //!
@@ -49,6 +51,7 @@ pub(crate) mod asserting;
 #[cfg(test)]
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
+pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;
 #[cfg(test)]
@@ -64,6 +67,8 @@ mod path;
 #[cfg(test)]
 mod path_tests;
 pub(crate) mod profile;
+#[cfg(test)]
+mod row_error_tests;
 #[cfg(test)]
 mod spill_ops_tests;
 #[cfg(test)]
@@ -158,6 +163,15 @@ impl Batch {
         &self.data[i * self.width..(i + 1) * self.width]
     }
 
+    /// A batch of the rows from `from` on, without the charges of this one.
+    pub(crate) fn uncharged_from(&self, from: usize) -> Batch {
+        Batch::from_parts(
+            self.width,
+            self.rows - from,
+            self.data[from * self.width..].to_vec(),
+        )
+    }
+
     /// Appends a row of `width` values.
     pub(crate) fn push(&mut self, row: &[Value]) {
         debug_assert_eq!(row.len(), self.width);
@@ -177,9 +191,9 @@ impl Batch {
     }
 
     /// Keeps the rows `i` with `keep[i]`, in order, moved up in place;
-    /// `keep` has one flag per row.
+    /// `keep` has one flag per row, and the rows after its last are dropped.
     pub(crate) fn keep_rows(&mut self, keep: &[bool]) {
-        debug_assert_eq!(keep.len(), self.rows);
+        debug_assert!(keep.len() <= self.rows);
         let w = self.width;
         let mut k = 0;
         for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
@@ -551,7 +565,9 @@ pub(crate) trait Operator: Send {
     ///
     /// # Errors
     ///
-    /// The statement's errors.
+    /// The statement's errors. An operator that holds good rows when it meets
+    /// the error of a row returns them first ([`deferred`]). After an error
+    /// only `reset` may be called.
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error>;
 
     /// Starts again from the beginning, with the current argument row.
@@ -629,19 +645,31 @@ impl Held {
     /// 51N72 when the memory cap refuses the reservation after the merges;
     /// 51N73 when the memory limit refuses it after the spill.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        if self.grow_in(cx.tx, bytes)? {
+            cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
+        }
+        Ok(())
+    }
+
+    /// [`Held::grow`] for a holder that is no operator of a statement.
+    /// Returns whether it reserved.
+    ///
+    /// # Errors
+    ///
+    /// As [`Held::grow`].
+    pub(crate) fn grow_in(&mut self, tx: &mut Transaction, bytes: u64) -> Result<bool, Error> {
         // Saturating: a sum past `u64` is refused below, where a wrapped one
         // would be granted (rmp #416).
         self.used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
-            cx.tx.make_room(need)?;
-            let r = cx.tx.reserve_merging_reads(need)?;
+            tx.make_room(need)?;
+            let r = tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
-                .get_or_insert_with(|| cx.tx.operator_bytes.clone());
+                .get_or_insert_with(|| tx.operator_bytes.clone());
             c.fetch_add(need, crate::sync::atomic::Ordering::Relaxed);
-            cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
             match &mut self.res {
                 Some(h) => h.absorb(r),
                 None => self.res = Some(r),
@@ -649,8 +677,9 @@ impl Held {
             self.peak = self
                 .peak
                 .max(self.res.as_ref().map_or(0, Reservation::bytes));
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The most bytes reserved at once.
@@ -1344,6 +1373,11 @@ impl Cursor {
         self.st.iterations
     }
 
+    /// The graphs the statement names.
+    pub(crate) fn graphs(&self) -> &[Graph] {
+        &self.st.graphs
+    }
+
     /// The statement's write counters.
     pub(crate) fn counters(&self) -> Counters {
         self.st.counters
@@ -1520,7 +1554,7 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
 ///
 /// # Errors
 ///
-/// 42002 for a parameter not given.
+/// 42002, with the cause 42N81, for a parameter not given.
 fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
     let mut values = Vec::with_capacity(names.len());
     for name in names {
@@ -1530,7 +1564,11 @@ fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error
                 return Err(Error::new(
                     codes::C42002,
                     format!("invalid reference: the parameter ${name} is not given"),
-                ));
+                )
+                .caused_by(Error::new(
+                    codes::C42N81,
+                    format!("expected the parameter ${name}"),
+                )));
             }
         }
     }
@@ -1604,18 +1642,19 @@ fn prepare_cached(
     Ok(p)
 }
 
-/// The transaction start and end of `text` if the plan cache holds it
-/// compiled in any session: what the session reads before it chooses the
-/// statement's transaction, without parsing it again (rmp #220).
+/// The transaction start and end of `text`, and whether it closes the
+/// session, if the plan cache holds it compiled in any session: what the
+/// session reads before it chooses the statement's transaction, without
+/// parsing it again (rmp #220). A program of session commands has no plan,
+/// so the cache does not hold it.
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>)> {
-    engine
-        .core()
-        .plans
-        .any(text)
-        .map(|e| (e.compiled.control.start, e.compiled.control.end))
+) -> Option<(bool, Option<EndTransaction>, bool)> {
+    engine.core().plans.any(text).map(|e| {
+        let c = &e.compiled.control;
+        (c.start, c.end, c.close || !c.session.is_empty())
+    })
 }
 
 /// The heap bytes a compilation of `text` keeps ([`Prepared`]): what a

@@ -599,6 +599,8 @@ fn a_malformed_timezone_field_is_refused() {
         ("01:00", None),
         ("", None),
         ("Mars/Phobos", None),
+        ("localtime", None),
+        ("posixrules", None),
     ] {
         for (record, at) in [
             (

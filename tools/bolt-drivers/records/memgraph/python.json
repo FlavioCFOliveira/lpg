@@ -1,0 +1,2489 @@
+{
+ "auth.basic": "ok",
+ "auth.none_refused": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.Security.Unauthenticated",
+   "description": "error: general processing exception - unexpected error. Authentication failure",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Authentication failure",
+   "retryable": false
+  }
+ },
+ "auth.session": [
+  [
+   [
+    1
+   ]
+  ],
+  [
+   [
+    1
+   ]
+  ]
+ ],
+ "auth.session_wrong": [
+  {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.Security.Unauthenticated",
+    "description": "error: general processing exception - unexpected error. Authentication failure",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Authentication failure",
+    "retryable": false
+   }
+  },
+  [
+   [
+    1
+   ]
+  ]
+ ],
+ "auth.unknown_scheme": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.Security.Unauthenticated",
+   "description": "error: general processing exception - unexpected error. Authentication failure",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Authentication failure",
+   "retryable": false
+  }
+ },
+ "auth.unknown_user": {
+  "bolt": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.Security.Unauthenticated",
+    "description": "error: general processing exception - unexpected error. Authentication failure",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Authentication failure",
+    "retryable": false
+   }
+  },
+  "neo4j": {
+   "error": {
+    "class": "ServiceUnavailable",
+    "from": "driver"
+   }
+  }
+ },
+ "auth.verify": {
+  "right": true,
+  "wrong": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.Security.Unauthenticated",
+    "description": "error: general processing exception - unexpected error. Authentication failure",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Authentication failure",
+    "retryable": false
+   }
+  }
+ },
+ "auth.wrong_password": {
+  "bolt": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.Security.Unauthenticated",
+    "description": "error: general processing exception - unexpected error. Authentication failure",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Authentication failure",
+    "retryable": false
+   }
+  }
+ },
+ "bookmark.chain": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "bookmark.commit": {
+  "autocommit": 0,
+  "autocommit_new": false,
+  "commit": 0,
+  "failure_new": false,
+  "new_session": 0,
+  "read": 0,
+  "read_new": false,
+  "rollback_new": false
+ },
+ "bookmark.foreign": "the server gives no bookmark",
+ "bookmark.future": "the server gives no bookmark",
+ "bookmark.malformed": {
+  "empty": {
+   "autocommit": "ok",
+   "autocommit_waited": false,
+   "begin": "ok",
+   "begin_waited": false
+  },
+  "uuid_and_number": {
+   "autocommit": "ok",
+   "autocommit_waited": false,
+   "begin": "ok",
+   "begin_waited": false
+  },
+  "word": {
+   "autocommit": "ok",
+   "autocommit_waited": false,
+   "begin": "ok",
+   "begin_waited": false
+  }
+ },
+ "bookmark.several": {
+  "count": 2,
+  "given": 0
+ },
+ "cancel.running": {
+  "client": "cancelled",
+  "free_within_10_s": true,
+  "k_after": null,
+  "lock": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "retryable": true
+   }
+  }
+ },
+ "cancel.stream": [
+  [
+   1
+  ]
+ ],
+ "concurrent.deadlock": {
+  "error": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "retryable": true
+   }
+  },
+  "failed": 1,
+  "same_winner": true
+ },
+ "concurrent.readers_during_write": {
+  "after": {
+   "int": "2"
+  },
+  "commit": "ok",
+  "read": {
+   "int": "1"
+  },
+  "waited": false
+ },
+ "concurrent.sessions": {
+  "count": 80,
+  "outcomes": [
+   "ok",
+   "ok",
+   "ok",
+   "ok",
+   "ok",
+   "ok",
+   "ok",
+   "ok"
+  ]
+ },
+ "concurrent.write_conflict": {
+  "first_commit": "ok",
+  "k": {
+   "int": "1"
+  },
+  "second": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs",
+    "retryable": true
+   }
+  },
+  "second_waits": false
+ },
+ "concurrent.write_skew": {
+  "first_commit": "ok",
+  "first_read": null,
+  "first_write": "ok",
+  "second_commit": "ok",
+  "second_read": null,
+  "second_write": "ok"
+ },
+ "connect.bolt": {
+  "address_is_the_one_given": true,
+  "agent": "Neo4j/v5.11.0 compatible graph database server - Memgraph",
+  "protocol": [
+   5,
+   2
+  ]
+ },
+ "connect.execute_query": {
+  "keys": [
+   "i"
+  ],
+  "rows": [
+   [
+    {
+     "int": "7"
+    }
+   ]
+  ],
+  "summary": {
+   "counters": {
+    "contains_updates": true,
+    "labels_added": 1,
+    "nodes_created": 1
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "w",
+   "times": false
+  }
+ },
+ "connect.neo4j": {
+  "broken": "ServiceUnavailable: Unable to retrieve routing information"
+ },
+ "connect.neo4j_database": {
+  "broken": "ServiceUnavailable: Unable to retrieve routing information"
+ },
+ "connect.neo4j_unknown_database": {
+  "error": {
+   "class": "ServiceUnavailable",
+   "from": "driver"
+  }
+ },
+ "db.illegal_name": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. You are not authorized on the database \"no such/db!\"! Please contact your database administrator.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "You are not authorized on the database \"no such/db!\"! Please contact your database administrator.",
+   "retryable": false
+  }
+ },
+ "db.name_case": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. You are not authorized on the database \"MEMGRAPH\"! Please contact your database administrator.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "You are not authorized on the database \"MEMGRAPH\"! Please contact your database administrator.",
+   "retryable": false
+  }
+ },
+ "db.named": {
+  "database": "memgraph",
+  "rows": [
+   [
+    1
+   ]
+  ]
+ },
+ "db.unknown": {
+  "autocommit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. You are not authorized on the database \"nosuchdb\"! Please contact your database administrator.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "You are not authorized on the database \"nosuchdb\"! Please contact your database administrator.",
+    "retryable": false
+   }
+  },
+  "begin": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. You are not authorized on the database \"nosuchdb\"! Please contact your database administrator.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "You are not authorized on the database \"nosuchdb\"! Please contact your database administrator.",
+    "retryable": false
+   }
+  }
+ },
+ "error.connection_after": {
+  "explicit": [
+   [
+    1
+   ]
+  ],
+  "failed": true,
+  "same_session": [
+   [
+    1
+   ]
+  ]
+ },
+ "error.constraint": {
+  "autocommit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Unable to commit due to unique constraint violation on :U(k)",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Unable to commit due to unique constraint violation on :U(k)",
+    "retryable": false
+   }
+  },
+  "commit": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Unable to commit due to unique constraint violation on :U(k)",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Unable to commit due to unique constraint violation on :U(k)",
+    "retryable": false
+   }
+  },
+  "statement": "ok"
+ },
+ "error.delete_connected": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Failed to remove node because of its existing connections. Consider using DETACH DELETE.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Failed to remove node because of its existing connections. Consider using DETACH DELETE.",
+   "retryable": false
+  }
+ },
+ "error.division": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Invalid types: int and int for '/'.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Invalid types: int and int for '/'.",
+   "retryable": false
+  }
+ },
+ "error.empty_text": {
+  "empty": {
+   "error": {
+    "class": "ValueError",
+    "from": "driver"
+   }
+  },
+  "space": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Error on line 1 position 1. The underlying parsing error is mismatched input '<EOF>' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Error on line 1 position 1. The underlying parsing error is mismatched input '<EOF>' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}",
+    "retryable": false
+   }
+  }
+ },
+ "error.in_transaction": {
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "failure": true,
+  "next_run": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "stored": 0
+ },
+ "error.mid_stream": {
+  "at": "stream",
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Invalid types: int and int for '/'.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Invalid types: int and int for '/'.",
+   "retryable": false
+  },
+  "rows_before": 10
+ },
+ "error.missing_parameter": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Parameter $absent not provided.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Parameter $absent not provided.",
+   "retryable": false
+  }
+ },
+ "error.syntax": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}",
+   "retryable": false
+  }
+ },
+ "error.type": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Invalid types: int and bool for '+'.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Invalid types: int and bool for '+'.",
+   "retryable": false
+  }
+ },
+ "error.type_runtime": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Invalid types: int and bool for '+'.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Invalid types: int and bool for '+'.",
+   "retryable": false
+  }
+ },
+ "error.unknown_function": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Function 'no_such_function' doesn't exist.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Function 'no_such_function' doesn't exist.",
+   "retryable": false
+  }
+ },
+ "error.unknown_procedure": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. There is no procedure named 'no.such.procedure'.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "There is no procedure named 'no.such.procedure'.",
+   "retryable": false
+  }
+ },
+ "error.unknown_variable": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Unbound variable: nope.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unbound variable: nope.",
+   "retryable": false
+  }
+ },
+ "impersonation.other": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Trying to impersonate a user that doesn't exist.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Trying to impersonate a user that doesn't exist.",
+   "retryable": false
+  }
+ },
+ "impersonation.self": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Access to impersonate user requires an enterprise, ai_platform, or oem license.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Access to impersonate user requires an enterprise, ai_platform, or oem license.",
+   "retryable": false
+  }
+ },
+ "metadata.types": {
+  "not_in_dialect": "Listing the transactions is no part of GQL: Neo4j has SHOW TRANSACTIONS, lpg the procedure show_transactions (FR-OBS-003). Memgraph's SHOW TRANSACTIONS cannot be filtered or projected."
+ },
+ "metadata.visible": {
+  "not_in_dialect": "Listing the transactions is no part of GQL: Neo4j has SHOW TRANSACTIONS, lpg the procedure show_transactions (FR-OBS-003). Memgraph's SHOW TRANSACTIONS cannot be filtered or projected."
+ },
+ "mode.read": {
+  "read": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "stored": 1,
+  "write": "ok"
+ },
+ "mode.read_transaction": {
+  "stored": 0,
+  "write": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Accessor type READ and query type WRITE are misaligned!",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Accessor type READ and query type WRITE are misaligned!",
+    "retryable": false
+   }
+  }
+ },
+ "noauth.basic": "ok",
+ "noauth.none": "ok",
+ "retry.client_error": {
+  "attempts": 1,
+  "failed": true
+ },
+ "retry.managed": {
+  "attempts": 3,
+  "outcomes": [
+   "ok",
+   "ok"
+  ],
+  "same_winner": true
+ },
+ "retry.unmanaged_error": {
+  "attempts": 1,
+  "stored": 0
+ },
+ "stream.columns": {
+  "keys": [
+   "b",
+   "a",
+   "c d"
+  ],
+  "rows": [
+   [
+    1,
+    2,
+    3
+   ]
+  ]
+ },
+ "stream.duplicate_columns": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Multiple results with the same name 'a' are not allowed.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Multiple results with the same name 'a' are not allowed.",
+   "retryable": false
+  }
+ },
+ "stream.empty": {
+  "keys": [
+   "i",
+   "k"
+  ],
+  "rows": [],
+  "summary": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: no data",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "02000",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N and properties i. Consider creating a label-property index."
+    }
+   ],
+   "query_type": "r",
+   "times": false
+  }
+ },
+ "stream.fetch_all": {
+  "in_order": true,
+  "rows": 5000
+ },
+ "stream.large_value": {
+  "bytes": 1114112,
+  "equal": true
+ },
+ "stream.many_columns": {
+  "equal": true,
+  "keys": 300
+ },
+ "stream.partial_consume": {
+  "next": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "read": [
+   0,
+   1,
+   2
+  ],
+  "summary": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "rw",
+   "times": false
+  }
+ },
+ "stream.partial_next_run": {
+  "next": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "read": [
+   0,
+   1,
+   2
+  ]
+ },
+ "stream.several_open": {
+  "broken": "DatabaseError: {neo4j_code: Memgraph.ExecutionException} {message: Something went wrong while executing the query! Check the server logs for more details.} {gql_status: 50N42} {gql_status_description: error: general processing exception - unexpected error. Something went wrong while executing the query! Check the server logs for more details.}"
+ },
+ "stream.small_fetch": {
+  "in_order": true,
+  "rows": 5000
+ },
+ "summary.cartesian": {
+  "counters": {},
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00000",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "",
+    "code": "PlanHinting",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Sequential scan will be used on symbol `a` although there is a filter on labels :N. Consider creating a label index."
+   },
+   {
+    "category": "",
+    "code": "PlanHinting",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Sequential scan will be used on symbol `b` although there is a filter on labels :N. Consider creating a label index."
+   }
+  ],
+  "query_type": "r",
+  "times": false
+ },
+ "summary.delete": {
+  "counters": {
+   "contains_updates": true,
+   "nodes_deleted": 2,
+   "relationships_deleted": 1
+  },
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion - omitted result",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00001",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "",
+    "code": "PlanHinting",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N. Consider creating a label index."
+   }
+  ],
+  "query_type": "rw",
+  "times": false
+ },
+ "summary.insert": {
+  "graph": {
+   "counters": {
+    "contains_updates": true,
+    "labels_added": 3,
+    "nodes_created": 2,
+    "relationships_created": 1
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "rw",
+   "times": false
+  },
+  "node": {
+   "counters": {
+    "contains_updates": true,
+    "labels_added": 1,
+    "nodes_created": 1
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "w",
+   "times": false
+  }
+ },
+ "summary.insert_return": {
+  "counters": {
+   "contains_updates": true,
+   "labels_added": 1,
+   "nodes_created": 1
+  },
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00000",
+    "position": null,
+    "severity": null
+   }
+  ],
+  "notifications": [],
+  "query_type": "w",
+  "times": false
+ },
+ "summary.notification": {
+  "counters": {},
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: no data",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "02000",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "",
+    "code": "PlanHinting",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :NoSuchLabel. Consider creating a label index."
+   }
+  ],
+  "query_type": "r",
+  "times": false
+ },
+ "summary.notifications_off": {
+  "counters": {},
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: no data",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "02000",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "",
+    "code": "PlanHinting",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :NoSuchLabel. Consider creating a label index."
+   }
+  ],
+  "query_type": "r",
+  "times": false
+ },
+ "summary.notifications_severity": {
+  "information": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `a` although there is a filter on labels :N. Consider creating a label index."
+    },
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `b` although there is a filter on labels :N. Consider creating a label index."
+    }
+   ],
+   "query_type": "r",
+   "times": false
+  },
+  "warning": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: no data",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "02000",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :NoSuchLabel. Consider creating a label index."
+    }
+   ],
+   "query_type": "r",
+   "times": false
+  }
+ },
+ "summary.read": {
+  "no_rows": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: no data",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "02000",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N and properties i. Consider creating a label-property index."
+    }
+   ],
+   "query_type": "r",
+   "times": false
+  },
+  "rows": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00000",
+     "position": null,
+     "severity": null
+    }
+   ],
+   "notifications": [],
+   "query_type": "rw",
+   "times": false
+  }
+ },
+ "summary.schema": {
+  "counters": {},
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion - omitted result",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00001",
+    "position": null,
+    "severity": null
+   },
+   {
+    "classification": null,
+    "description": "info: unknown notification",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0",
+     "_severity": "INFO"
+    },
+    "gql_status": "03N42",
+    "position": null,
+    "severity": "INFO"
+   }
+  ],
+  "notifications": [
+   {
+    "category": "",
+    "code": "CreateIndex",
+    "description": "",
+    "position": null,
+    "severity": "INFO",
+    "title": "Created index on label N on properties z."
+   }
+  ],
+  "query_type": "w",
+  "times": false
+ },
+ "summary.set": {
+  "label": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N. Consider creating a label index."
+    }
+   ],
+   "query_type": "rw",
+   "times": false
+  },
+  "no_match": {
+   "counters": {},
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N and properties i. Consider creating a label-property index."
+    }
+   ],
+   "query_type": "rw",
+   "times": false
+  },
+  "property": {
+   "counters": {
+    "contains_updates": true,
+    "properties_set": 1
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N and properties i. Consider creating a label-property index."
+    }
+   ],
+   "query_type": "rw",
+   "times": false
+  },
+  "remove": {
+   "counters": {
+    "contains_updates": true,
+    "labels_removed": 2
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N. Consider creating a label index."
+    }
+   ],
+   "query_type": "rw",
+   "times": false
+  },
+  "same_value": {
+   "counters": {
+    "contains_updates": true,
+    "properties_set": 1
+   },
+   "database": "memgraph",
+   "gql": [
+    {
+     "classification": null,
+     "description": "note: successful completion - omitted result",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0"
+     },
+     "gql_status": "00001",
+     "position": null,
+     "severity": null
+    },
+    {
+     "classification": null,
+     "description": "info: unknown notification",
+     "diagnostic_record": {
+      "CURRENT_SCHEMA": "/",
+      "OPERATION": "",
+      "OPERATION_CODE": "0",
+      "_severity": "INFO"
+     },
+     "gql_status": "03N42",
+     "position": null,
+     "severity": "INFO"
+    }
+   ],
+   "notifications": [
+    {
+     "category": "",
+     "code": "PlanHinting",
+     "description": "",
+     "position": null,
+     "severity": "INFO",
+     "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :N and properties i. Consider creating a label-property index."
+    }
+   ],
+   "query_type": "rw",
+   "times": false
+  }
+ },
+ "timeout.autocommit": {
+  "result": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Transaction was asked to abort because of transaction timeout.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Transaction was asked to abort because of transaction timeout.",
+    "retryable": true
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "within_10_s": true
+ },
+ "timeout.idle": {
+  "commit": "ok",
+  "run": [
+   [
+    1
+   ]
+  ],
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "stored": 1
+ },
+ "timeout.not_reached": [
+  [
+   1
+  ]
+ ],
+ "timeout.transaction": {
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "run": {
+   "error": {
+    "causes": [],
+    "classification": null,
+    "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+    "description": "error: general processing exception - unexpected error. Transaction was asked to abort because of transaction timeout.",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "from": "server",
+    "gql_status": "50N42",
+    "message": "Transaction was asked to abort because of transaction timeout.",
+    "retryable": true
+   }
+  },
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ]
+ },
+ "timeout.zero": [
+  [
+   1
+  ]
+ ],
+ "tx.autocommit": [
+  [
+   {
+    "int": "1"
+   }
+  ]
+ ],
+ "tx.autocommit_unconsumed": [
+  [
+   {
+    "int": "1"
+   }
+  ],
+  [
+   {
+    "int": "2"
+   }
+  ]
+ ],
+ "tx.close": {
+  "count": 0,
+  "session_goes_on": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ]
+ },
+ "tx.commit": {
+  "after": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "inside": [
+   [
+    {
+     "int": "1"
+    }
+   ]
+  ],
+  "outside": []
+ },
+ "tx.gql_statements": {
+  "broken": "ClientError: {neo4j_code: Memgraph.ClientError.MemgraphError.MemgraphError} {message: No current transaction to rollback.} {gql_status: 50N42} {gql_status_description: error: general processing exception - unexpected error. No current transaction to rollback.}"
+ },
+ "tx.repeatable_read": {
+  "commit": "ok",
+  "first": {
+   "int": "1"
+  },
+  "second": {
+   "int": "1"
+  }
+ },
+ "tx.rollback": 0,
+ "tx.run_after_commit": {
+  "commit": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  },
+  "run": {
+   "error": {
+    "class": "TransactionError",
+    "from": "driver"
+   }
+  }
+ },
+ "tx.second_begin": {
+  "error": {
+   "class": "TransactionError",
+   "from": "driver"
+  }
+ },
+ "tx.session_close": 0,
+ "value.elements": [
+  [
+   {
+    "node": {
+     "id": "e0",
+     "labels": [
+      "M",
+      "N"
+     ],
+     "properties": {
+      "i": {
+       "int": "1"
+      },
+      "l": [
+       {
+        "int": "1"
+       },
+       {
+        "int": "2"
+       }
+      ],
+      "s": "a"
+     }
+    }
+   },
+   {
+    "relationship": {
+     "end": "e2",
+     "id": "e1",
+     "properties": {
+      "w": {
+       "int": "2"
+      }
+     },
+     "start": "e0",
+     "type": "R"
+    }
+   },
+   {
+    "node": {
+     "id": "e2",
+     "labels": [
+      "N"
+     ],
+     "properties": {
+      "i": {
+       "int": "2"
+      }
+     }
+    }
+   }
+  ]
+ ],
+ "value.elements_nested": [
+  [
+   [
+    {
+     "node": {
+      "id": "e0",
+      "labels": [
+       "M",
+       "N"
+      ],
+      "properties": {
+       "i": {
+        "int": "1"
+       },
+       "l": [
+        {
+         "int": "1"
+        },
+        {
+         "int": "2"
+        }
+       ],
+       "s": "a"
+      }
+     }
+    },
+    {
+     "node": {
+      "id": "e2",
+      "labels": [
+       "N"
+      ],
+      "properties": {
+       "i": {
+        "int": "2"
+       }
+      }
+     }
+    }
+   ]
+  ]
+ ],
+ "value.node_as_parameter": {
+  "error": {
+   "class": "ValueError",
+   "from": "driver"
+  }
+ },
+ "value.param.bytes": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ExecutionException",
+   "description": "error: general processing exception - unexpected error. Something went wrong while executing the query! Check the server logs for more details.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Something went wrong while executing the query! Check the server logs for more details.",
+   "retryable": false
+  }
+ },
+ "value.param.bytes_empty": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ExecutionException",
+   "description": "error: general processing exception - unexpected error. Something went wrong while executing the query! Check the server logs for more details.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Something went wrong while executing the query! Check the server logs for more details.",
+   "retryable": false
+  }
+ },
+ "value.param.date": {
+  "date": "2024-02-29"
+ },
+ "value.param.date_0001": {
+  "date": "0001-01-01"
+ },
+ "value.param.date_9999": {
+  "date": "9999-12-31"
+ },
+ "value.param.date_before_epoch": {
+  "date": "1969-12-31"
+ },
+ "value.param.datetime_offset": {
+  "datetime": "2024-02-29T12:34:56.123456+01:00"
+ },
+ "value.param.datetime_utc_offset": {
+  "datetime": "2024-02-29T12:34:56+00:00[Etc/UTC]"
+ },
+ "value.param.datetime_zone": {
+  "datetime": "2024-07-01T12:00:00+01:00[Europe/Lisbon]"
+ },
+ "value.param.datetime_zone_link": {
+  "datetime": "2024-01-01T12:00:00+03:00[Europe/Istanbul]"
+ },
+ "value.param.datetime_zone_overlap_first": {
+  "datetime": "2024-10-27T02:30:00+02:00[Europe/Berlin]"
+ },
+ "value.param.datetime_zone_overlap_second": {
+  "datetime": "2024-10-27T02:30:00+01:00[Europe/Berlin]"
+ },
+ "value.param.duration": {
+  "duration": [
+   0,
+   429,
+   24750,
+   500000000
+  ]
+ },
+ "value.param.duration_days_only": {
+  "duration": [
+   0,
+   41,
+   13600,
+   0
+  ]
+ },
+ "value.param.duration_negative": {
+  "duration": [
+   0,
+   -28,
+   -37748,
+   -999999000
+  ]
+ },
+ "value.param.duration_zero": {
+  "duration": [
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ "value.param.false": false,
+ "value.param.float_1_5": {
+  "float": "1.5"
+ },
+ "value.param.float_infinity": {
+  "float": "Infinity"
+ },
+ "value.param.float_max": {
+  "float": "1.7976931348623157e+308"
+ },
+ "value.param.float_min_subnormal": {
+  "float": "5e-324"
+ },
+ "value.param.float_minus_infinity": {
+  "float": "-Infinity"
+ },
+ "value.param.float_minus_zero": {
+  "float": "-0.0"
+ },
+ "value.param.float_nan": {
+  "float": "NaN"
+ },
+ "value.param.float_whole": {
+  "float": "1.0"
+ },
+ "value.param.int_0": {
+  "int": "0"
+ },
+ "value.param.int_127": {
+  "int": "127"
+ },
+ "value.param.int_128": {
+  "int": "128"
+ },
+ "value.param.int_2147483648": {
+  "int": "2147483648"
+ },
+ "value.param.int_32768": {
+  "int": "32768"
+ },
+ "value.param.int_max": {
+  "int": "9223372036854775807"
+ },
+ "value.param.int_min": {
+  "int": "-9223372036854775808"
+ },
+ "value.param.int_minus_129": {
+  "int": "-129"
+ },
+ "value.param.int_minus_16": {
+  "int": "-16"
+ },
+ "value.param.int_minus_17": {
+  "int": "-17"
+ },
+ "value.param.list_empty": [],
+ "value.param.list_mixed": [
+  {
+   "int": "1"
+  },
+  {
+   "float": "1.0"
+  },
+  "a",
+  null,
+  true,
+  [
+   {
+    "int": "2"
+   }
+  ]
+ ],
+ "value.param.local_datetime": {
+  "local_datetime": "2024-02-29T12:34:56.123456"
+ },
+ "value.param.local_datetime_before_epoch": {
+  "error": {
+   "class": "BrokenRecordError",
+   "from": "driver"
+  }
+ },
+ "value.param.local_time": {
+  "local_time": "23:59:59.999999"
+ },
+ "value.param.map": {
+  "map": {
+   "a": {
+    "int": "1"
+   },
+   "b c": {
+    "map": {
+     "d": [
+      null
+     ]
+    }
+   },
+   "é": "x"
+  }
+ },
+ "value.param.map_empty": {
+  "map": {}
+ },
+ "value.param.null": null,
+ "value.param.point_cartesian_2d": {
+  "point": [
+   7203,
+   "1.5",
+   "-2.0"
+  ]
+ },
+ "value.param.point_cartesian_3d": {
+  "point": [
+   9157,
+   "1.5",
+   "-2.0",
+   "3.0"
+  ]
+ },
+ "value.param.point_wgs84_2d": {
+  "point": [
+   4326,
+   "-9.14",
+   "38.71"
+  ]
+ },
+ "value.param.point_wgs84_3d": {
+  "point": [
+   4979,
+   "-9.14",
+   "38.71",
+   "100.0"
+  ]
+ },
+ "value.param.point_wgs84_latitude_out_of_range": {
+  "point": [
+   4326,
+   "0.0",
+   "91.0"
+  ]
+ },
+ "value.param.string_empty": "",
+ "value.param.string_not_normalised": "é é",
+ "value.param.string_nul": "a\u0000b",
+ "value.param.string_unicode": "aé€😀́",
+ "value.param.time": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ExecutionException",
+   "description": "error: general processing exception - unexpected error. Something went wrong while executing the query! Check the server logs for more details.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Something went wrong while executing the query! Check the server logs for more details.",
+   "retryable": false
+  }
+ },
+ "value.param.time_negative_offset": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ExecutionException",
+   "description": "error: general processing exception - unexpected error. Something went wrong while executing the query! Check the server logs for more details.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Something went wrong while executing the query! Check the server logs for more details.",
+   "retryable": false
+  }
+ },
+ "value.param.true": true,
+ "value.param.uuid": {
+  "error": {
+   "class": "ValueError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float32": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_float64": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int16": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int32": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int64": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.param.vector_int8": {
+  "error": {
+   "class": "ConfigurationError",
+   "from": "driver"
+  }
+ },
+ "value.path": {
+  "path": [
+   [
+    {
+     "path": {
+      "nodes": [
+       {
+        "node": {
+         "id": "e0",
+         "labels": [
+          "M",
+          "N"
+         ],
+         "properties": {
+          "i": {
+           "int": "1"
+          },
+          "l": [
+           {
+            "int": "1"
+           },
+           {
+            "int": "2"
+           }
+          ],
+          "s": "a"
+         }
+        }
+       },
+       {
+        "node": {
+         "id": "e2",
+         "labels": [
+          "N"
+         ],
+         "properties": {
+          "i": {
+           "int": "2"
+          }
+         }
+        }
+       }
+      ],
+      "relationships": [
+       {
+        "relationship": {
+         "end": "e2",
+         "id": "e1",
+         "properties": {
+          "w": {
+           "int": "2"
+          }
+         },
+         "start": "e0",
+         "type": "R"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "node": {
+      "id": "e0",
+      "labels": [
+       "M",
+       "N"
+      ],
+      "properties": {
+       "i": {
+        "int": "1"
+       },
+       "l": [
+        {
+         "int": "1"
+        },
+        {
+         "int": "2"
+        }
+       ],
+       "s": "a"
+      }
+     }
+    },
+    {
+     "relationship": {
+      "end": "e2",
+      "id": "e1",
+      "properties": {
+       "w": {
+        "int": "2"
+       }
+      },
+      "start": "e0",
+      "type": "R"
+     }
+    },
+    {
+     "node": {
+      "id": "e2",
+      "labels": [
+       "N"
+      ],
+      "properties": {
+       "i": {
+        "int": "2"
+       }
+      }
+     }
+    }
+   ]
+  ],
+  "path_reversed": [
+   [
+    {
+     "path": {
+      "nodes": [
+       {
+        "node": {
+         "id": "e2",
+         "labels": [
+          "N"
+         ],
+         "properties": {
+          "i": {
+           "int": "2"
+          }
+         }
+        }
+       },
+       {
+        "node": {
+         "id": "e0",
+         "labels": [
+          "M",
+          "N"
+         ],
+         "properties": {
+          "i": {
+           "int": "1"
+          },
+          "l": [
+           {
+            "int": "1"
+           },
+           {
+            "int": "2"
+           }
+          ],
+          "s": "a"
+         }
+        }
+       }
+      ],
+      "relationships": [
+       {
+        "relationship": {
+         "end": "e2",
+         "id": "e1",
+         "properties": {
+          "w": {
+           "int": "2"
+          }
+         },
+         "start": "e0",
+         "type": "R"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  ],
+  "path_zero": [
+   [
+    {
+     "path": {
+      "nodes": [
+       {
+        "node": {
+         "id": "e0",
+         "labels": [
+          "M",
+          "N"
+         ],
+         "properties": {
+          "i": {
+           "int": "1"
+          },
+          "l": [
+           {
+            "int": "1"
+           },
+           {
+            "int": "2"
+           }
+          ],
+          "s": "a"
+         }
+        }
+       }
+      ],
+      "relationships": []
+     }
+    }
+   ]
+  ]
+ },
+ "value.scalar_literals": [
+  [
+   null,
+   true,
+   {
+    "int": "9223372036854775807"
+   },
+   {
+    "float": "1.5"
+   },
+   "x",
+   [
+    {
+     "int": "1"
+    },
+    "a",
+    null
+   ]
+  ]
+ ],
+ "value.temporal_literals": [
+  [
+   {
+    "date": "2024-02-29"
+   },
+   {
+    "local_time": "01:02:03"
+   },
+   null,
+   {
+    "local_datetime": "2024-02-29T01:02:03"
+   },
+   {
+    "datetime": "2024-02-29T01:02:03+01:00"
+   },
+   {
+    "datetime": "2024-07-01T01:02:03+01:00[Europe/Lisbon]"
+   },
+   {
+    "duration": [
+     0,
+     428,
+     14706,
+     0
+    ]
+   }
+  ]
+ ],
+ "value.uuid_literal": {
+  "not_in_dialect": "GQL has no UUID type and lpg does not support it (known limitation of 0.1.0): it must answer with an error. Memgraph does not support it."
+ },
+ "value.vector_literal": {
+  "not_in_dialect": "GQL has no vector type and lpg does not support vectors (known limitation of 0.1.0): it must answer with an error. Memgraph has no vector type over Bolt."
+ }
+}

@@ -84,31 +84,24 @@ pub const CACHE_DIR: &str = "compare-cache";
 /// (rmp #258 F1), on a target directory that is often RAM-backed.
 pub const CACHE_KEEP: usize = 4;
 
-/// The cargo target directory in use for the harness at `harness`: the
-/// `target_directory` of `cargo metadata`, run there, as `.config/bench.sh`
-/// finds it (it honours `CARGO_TARGET_DIR` and `build.target-dir`).
+/// The cargo target directory in use for the harness at `harness`, as
+/// `.config/target-dir.sh` of the same tree gives it to every runner: a git
+/// worktree has its own (rmp #524), and `CARGO_TARGET_DIR` wins.
 ///
 /// # Errors
 ///
-/// `cargo metadata` fails or prints no target directory.
+/// The script fails or prints no directory.
 pub fn target_root(harness: &Path) -> Result<PathBuf, String> {
     let out = run_cmd(
-        Command::new("cargo")
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--offline",
-            ])
-            .current_dir(harness),
-        "cargo metadata",
+        Command::new("bash")
+            .arg(harness.join("../../.config/target-dir.sh"))
+            .arg(harness.join("Cargo.toml")),
+        "target-dir.sh",
     )?;
-    let v: Value = serde_json::from_str(&out).map_err(|e| format!("cargo metadata output: {e}"))?;
-    v["target_directory"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| "cargo metadata printed no target_directory".to_owned())
+    match out.trim() {
+        "" => Err("target-dir.sh printed no directory".to_owned()),
+        dir => Ok(PathBuf::from(dir)),
+    }
 }
 
 /// The lpg tree of a competitor, as its build key sees it.
@@ -219,13 +212,19 @@ pub fn hash_text(text: &str) -> Result<String, String> {
         .ok_or_else(|| "sha256sum printed no sum".to_owned())
 }
 
+/// The directories of the harness that a competitor build needs: the sources,
+/// the vendored `mod-alloc` that `[patch.crates-io]` names by its relative
+/// path (rmp #217), and the files that the sources embed with `include_str!`
+/// from `algs/` (rmp #121) and `compare3/` (rmp #518).
+const HARNESS_DIRS: [&str; 4] = ["src", "vendor", "algs", "compare3"];
+
 /// The harness files a competitor build copies ([`copy_harness`]).
 fn harness_files(harness: &Path) -> Result<Vec<String>, String> {
     let mut rels: Vec<String> = ["Cargo.toml", "Cargo.lock", "build.rs"]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    for d in ["src", "vendor", "algs"] {
+    for d in HARNESS_DIRS {
         files_under(harness, &harness.join(d), &mut rels)?;
     }
     Ok(rels)
@@ -714,7 +713,7 @@ struct Build {
 }
 
 /// Copies the harness sources (`Cargo.toml`, `Cargo.lock`, `build.rs`,
-/// `src/`, `algs/`, `vendor/`) to `to`, with the `lpg` path dependency
+/// and [`HARNESS_DIRS`]) to `to`, with the `lpg` path dependency
 /// pointing at `tree`.
 pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     fn copy_dir(a: &Path, b: &Path) -> Result<(), String> {
@@ -745,19 +744,37 @@ pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
             "the harness Cargo.toml has no `{old}` dependency line"
         ));
     }
-    let manifest = manifest.replace(old, &format!("lpg = {{ path = \"{tree_s}\""));
+    let mut manifest = manifest.replace(old, &format!("lpg = {{ path = \"{tree_s}\""));
+    if !feature_args(tree).is_empty() {
+        // cargo refuses a manifest that names a feature its dependency
+        // does not have, also when no selected feature needs it.
+        let bolt = "\"lpg/bolt\", ";
+        if !manifest.contains(bolt) {
+            return Err(format!("the harness Cargo.toml has no `{bolt}`"));
+        }
+        manifest = manifest.replace(bolt, "");
+    }
     std::fs::write(to.join("Cargo.toml"), manifest).map_err(|e| e.to_string())?;
     for f in ["Cargo.lock", "build.rs"] {
         std::fs::copy(from.join(f), to.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
-    copy_dir(&from.join("src"), &to.join("src"))?;
-    // `[patch.crates-io]` names the vendored `mod-alloc` by the relative
-    // path `vendor/mod-alloc` (rmp #217): without it the copy does not
-    // build (rmp #129 FINDING).
-    copy_dir(&from.join("vendor"), &to.join("vendor"))?;
-    // `src/tasks/algo.rs` embeds `algs/algorithms/complexity.tsv`
-    // (`include_str!`): the suites go with the sources (rmp #121 FINDING).
-    copy_dir(&from.join("algs"), &to.join("algs"))
+    for d in HARNESS_DIRS {
+        copy_dir(&from.join(d), &to.join(d))?;
+    }
+    Ok(())
+}
+
+/// The cargo arguments for the features of the harness: an lpg whose
+/// benchmark interface has no Bolt (before rmp #518) is built without the
+/// Bolt tasks. The choice follows from the tree, which [`build_inputs`]
+/// already holds.
+#[must_use]
+pub fn feature_args(tree: &Path) -> &'static [&'static str] {
+    if tree.join("src/bench/bolt.rs").is_file() {
+        &[]
+    } else {
+        &["--no-default-features"]
+    }
 }
 
 /// Builds the competitor `name` from `spec` (an lpg source tree, or a
@@ -874,6 +891,7 @@ fn build(
     let status = Command::new("cargo")
         .args(["build", "--profile", "lab", "--manifest-path"])
         .arg(copy.join("Cargo.toml"))
+        .args(feature_args(&tree))
         .arg("--target-dir")
         .arg(&target)
         .env("LPG_BENCH_LPG_TREE", &tree)

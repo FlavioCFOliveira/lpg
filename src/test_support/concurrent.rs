@@ -106,9 +106,9 @@ pub(crate) struct ConcurrentWorkload {
 }
 
 /// One planned transaction: its operations, and whether it rolls back.
-struct Plan {
-    ops: Vec<Op>,
-    rollback: bool,
+pub(crate) struct Plan {
+    pub(crate) ops: Vec<Op>,
+    pub(crate) rollback: bool,
 }
 
 /// The graph of the keys: node `k` holds list `k`, the edge from the hub
@@ -207,7 +207,7 @@ fn distinct(rng: &mut ChaCha8Rng, keys: u64, n: usize) -> Vec<u64> {
 }
 
 /// A transaction of Turso's chaotic templates (module documentation).
-fn plan(rng: &mut ChaCha8Rng, list: bool, keys: u64, next: &AtomicU64) -> Plan {
+pub(crate) fn plan(rng: &mut ChaCha8Rng, list: bool, keys: u64, next: &AtomicU64) -> Plan {
     let ops = |ops| Plan {
         ops,
         rollback: false,
@@ -296,7 +296,7 @@ fn plan(rng: &mut ChaCha8Rng, list: bool, keys: u64, next: &AtomicU64) -> Plan {
 
 /// A read-only transaction of the templates: a multi-key or a long
 /// reader.
-fn read_plan(rng: &mut ChaCha8Rng, list: bool, keys: u64) -> Plan {
+pub(crate) fn read_plan(rng: &mut ChaCha8Rng, list: bool, keys: u64) -> Plan {
     let n = rng.random_range(1..=4);
     let mut ops: Vec<Op> = distinct(rng, keys, n)
         .into_iter()

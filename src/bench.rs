@@ -10,6 +10,8 @@
 
 // The micro-benchmark layer's components (rmp #122), each in its own
 // file under `src/bench/`.
+#[cfg(feature = "bolt")]
+pub mod bolt;
 pub mod btree;
 pub mod engine;
 pub mod gql;

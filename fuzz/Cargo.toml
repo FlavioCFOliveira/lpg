@@ -15,6 +15,7 @@ libfuzzer-sys = "0.4.13"
 
 [dependencies.lpg]
 path = ".."
+features = ["bolt"]
 
 [[bin]]
 name = "record_decode"
@@ -81,3 +82,31 @@ bench = false
 
 # Standalone: never a member of the lpg workspace.
 [workspace]
+
+[[bin]]
+name = "bolt_packstream"
+path = "fuzz_targets/bolt_packstream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bolt_framing"
+path = "fuzz_targets/bolt_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bolt_handshake"
+path = "fuzz_targets/bolt_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bolt_server"
+path = "fuzz_targets/bolt_server.rs"
+test = false
+doc = false
+bench = false

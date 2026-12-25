@@ -168,6 +168,9 @@ pub(crate) fn discard(v: Value) {
 /// accepts, and dropping them must not overflow the stack of the thread that
 /// refuses them. A public call wraps them before it makes its future, which
 /// may be dropped before its first poll.
+///
+/// More than [`FEW`] values are dropped on a thread of the crate, since the
+/// last holder may be a task on the application's runtime.
 #[derive(Debug)]
 pub(crate) struct Given(pub(crate) std::collections::BTreeMap<String, Value>);
 
@@ -180,6 +183,53 @@ impl std::ops::Deref for Given {
 }
 
 impl Drop for Given {
+    fn drop(&mut self) {
+        let rest = Rest(std::mem::take(&mut self.0));
+        if rest.many() {
+            crate::api::dispose(rest);
+        }
+    }
+}
+
+/// The values that a [`Given`] drops where it is dropped: less than 1 ms of
+/// work (about 170 ns each, rmp #512).
+const FEW: usize = 4096;
+
+/// What a [`Given`] held.
+struct Rest(std::collections::BTreeMap<String, Value>);
+
+impl Rest {
+    /// Whether it holds more than [`FEW`] values, at any depth. Looks at no
+    /// more than that.
+    fn many(&self) -> bool {
+        fn nested(v: &Value) -> bool {
+            matches!(v, Value::List(_) | Value::Record(_))
+        }
+        let mut n = self.0.len();
+        if n > FEW {
+            return true;
+        }
+        let mut left: Vec<&Value> = self.0.values().filter(|v| nested(v)).collect();
+        while let Some(v) = left.pop() {
+            n += match v {
+                Value::List(l) => l.len(),
+                Value::Record(r) => r.len(),
+                _ => 0,
+            };
+            if n > FEW {
+                return true;
+            }
+            match v {
+                Value::List(l) => left.extend(l.iter().filter(|v| nested(v))),
+                Value::Record(r) => left.extend(r.iter().map(|(_, v)| v).filter(|v| nested(v))),
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Rest {
     fn drop(&mut self) {
         while let Some((_, v)) = self.0.pop_first() {
             discard(v);

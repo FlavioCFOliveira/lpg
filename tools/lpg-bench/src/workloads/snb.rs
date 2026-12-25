@@ -488,27 +488,155 @@ fn creates(n: u8) -> (u64, u64) {
     }
 }
 
-/// A statement's rows and write counters, in `tx`.
-async fn tx_run(
-    tx: &lpg::Transaction,
-    gql: &str,
-    p: Parameters,
-) -> Result<(u64, lpg::Counters), String> {
-    let mut st = tx
-        .execute(gql, p)
-        .await
-        .map_err(|e| format!("{} {}", e.code(), e.message()))?;
-    let mut rows = 0u64;
-    while st
-        .next()
-        .await
-        .map_err(|e| format!("{} {}", e.code(), e.message()))?
-        .is_some()
-    {
-        rows += 1;
+/// An open transaction that runs the statements of an update: lpg's own,
+/// or one over Bolt (`crate::tasks::bolt`; rmp #518).
+pub(crate) trait Statements {
+    /// Runs `gql` with `p` to its end: the rows it returned and its
+    /// counters, or the error's code and message.
+    async fn run(&mut self, gql: &str, p: &Parameters) -> Result<(u64, lpg::Counters), String>;
+}
+
+impl Statements for lpg::Transaction {
+    async fn run(&mut self, gql: &str, p: &Parameters) -> Result<(u64, lpg::Counters), String> {
+        let mut st = self
+            .execute(gql, p.clone())
+            .await
+            .map_err(|e| format!("{} {}", e.code(), e.message()))?;
+        let mut rows = 0u64;
+        while st
+            .next()
+            .await
+            .map_err(|e| format!("{} {}", e.code(), e.message()))?
+            .is_some()
+        {
+            rows += 1;
+        }
+        let counters = st.summary().map(|s| s.counters).unwrap_or_default();
+        Ok((rows, counters))
     }
-    let counters = st.summary().map(|s| s.counters).unwrap_or_default();
-    Ok((rows, counters))
+}
+
+/// The statements of one update operation with their parameters, to run in
+/// one transaction.
+pub(crate) struct UpdatePlan<'a> {
+    main: &'a str,
+    base: Parameters,
+    /// The nodes and edges that the main statement creates.
+    creates: (u64, u64),
+    stages: Vec<(&'a str, Vec<Parameters>)>,
+    gated: bool,
+}
+
+impl<'a> UpdatePlan<'a> {
+    /// The plan of the operation `op` of type `ty`; `what` names it in
+    /// errors.
+    ///
+    /// # Errors
+    ///
+    /// Fatal for an operation that is not an update or lacks a field.
+    pub(crate) fn new(
+        gql: &'a Gql,
+        ty: OpType,
+        op: &serde_json::Map<String, J>,
+        what: &str,
+    ) -> Result<UpdatePlan<'a>, TaskError> {
+        let OpType::Update(n) = ty else {
+            return Err(fatal(format!("{what}: {} is not an update", ty.code())));
+        };
+        let base = params_of(ty, op).map_err(|e| fatal(format!("{what}: {e}")))?;
+        let main = gql.get(&ty.code())?;
+        let (stage_list, gated) = stages(n);
+        let mut plan = Vec::new();
+        for st in stage_list {
+            let list = field(op, &[st.list])
+                .and_then(|l| {
+                    l.as_array()
+                        .ok_or_else(|| format!("{} is not a list", st.list))
+                })
+                .map_err(|e| fatal(format!("{what}: {e}")))?;
+            let mut items = Vec::with_capacity(list.len());
+            for e in list {
+                items.push(
+                    element_params(&base, st.element, e)
+                        .map_err(|e| fatal(format!("{what}: {e}")))?,
+                );
+            }
+            plan.push((gql.get(st.category)?, items));
+        }
+        Ok(UpdatePlan {
+            main,
+            base,
+            creates: creates(n),
+            stages: plan,
+            gated,
+        })
+    }
+
+    /// The statements in the order [`UpdatePlan::run`] sends them, when
+    /// every stage matches, and the nodes and edges they create: the main
+    /// statement's, and one edge per stage statement. A gated plan ends at
+    /// its first empty stage. The comparison harness (`crate::external`;
+    /// rmp #516) sends them to a server.
+    pub(crate) fn steps(&self) -> (Vec<(&'a str, &Parameters)>, (u64, u64)) {
+        let mut steps = vec![(self.main, &self.base)];
+        for (text, items) in &self.stages {
+            if self.gated && items.is_empty() {
+                break;
+            }
+            steps.extend(items.iter().map(|p| (*text, p)));
+        }
+        let (nodes, edges) = self.creates;
+        let stages = steps.len() as u64 - 1;
+        (steps, (nodes, edges + stages))
+    }
+
+    /// Runs the statements in `tx` and checks what each one wrote; returns
+    /// the elements written. The caller commits.
+    ///
+    /// # Errors
+    ///
+    /// The statement's error, or `WRONG: ` and a counter that differs.
+    pub(crate) async fn run(&self, tx: &mut impl Statements) -> Result<u64, String> {
+        let (_, c) = tx.run(self.main, &self.base).await?;
+        let (nodes, edges) = self.creates;
+        if c.nodes_created != nodes || c.edges_created != edges {
+            return Err(format!(
+                "WRONG: the main statement created {} nodes and {} edges, expected {nodes} \
+                 and {edges}",
+                c.nodes_created, c.edges_created
+            ));
+        }
+        let mut written = nodes + edges;
+        for (text, items) in &self.stages {
+            let mut matched = 0u64;
+            for p in items {
+                let (rows, c) = tx.run(text, p).await?;
+                if c.edges_created != rows {
+                    return Err(format!(
+                        "WRONG: a stage statement returned {rows} rows and created {} edges",
+                        c.edges_created
+                    ));
+                }
+                matched += rows;
+                written += c.edges_created;
+            }
+            if self.gated && matched == 0 {
+                break;
+            }
+        }
+        Ok(written)
+    }
+}
+
+/// The error of [`UpdatePlan::run`] as a task outcome.
+pub(crate) fn update_error(what: &str, e: &str) -> TaskError {
+    if let Some(wrong) = e.strip_prefix("WRONG: ") {
+        fatal(format!("{what}: {wrong}"))
+    } else if e.starts_with("51N72") || e.starts_with("51N73") {
+        TaskError::Refused(format!("{what}: {e}"))
+    } else {
+        TaskError::Failed(format!("{what}: {e}"))
+    }
 }
 
 /// Applies update `ty` of `op` in one transaction: its main statement,
@@ -529,62 +657,10 @@ fn apply_update(
     op: &serde_json::Map<String, J>,
     what: &str,
 ) -> Result<u64, TaskError> {
-    let OpType::Update(n) = ty else {
-        return Err(fatal(format!("{what}: {} is not an update", ty.code())));
-    };
-    let base = params_of(ty, op).map_err(|e| fatal(format!("{what}: {e}")))?;
-    let main = gql.get(&ty.code())?;
-    let (stage_list, gated) = stages(n);
-    let mut plan = Vec::new();
-    for st in stage_list {
-        let list = field(op, &[st.list])
-            .and_then(|l| {
-                l.as_array()
-                    .ok_or_else(|| format!("{} is not a list", st.list))
-            })
-            .map_err(|e| fatal(format!("{what}: {e}")))?;
-        let mut items = Vec::with_capacity(list.len());
-        for e in list {
-            items.push(
-                element_params(&base, st.element, e).map_err(|e| fatal(format!("{what}: {e}")))?,
-            );
-        }
-        plan.push((gql.get(st.category)?, items));
-    }
+    let plan = UpdatePlan::new(gql, ty, op, what)?;
     let r: Result<Result<u64, String>, lpg::Error> = run.block_on(async {
-        let tx = s.begin(TransactionOptions::default()).await?;
-        let work = async {
-            let (_, c) = tx_run(&tx, main, base.clone()).await?;
-            let (nodes, edges) = creates(n);
-            if c.nodes_created != nodes || c.edges_created != edges {
-                return Err(format!(
-                    "WRONG: the main statement created {} nodes and {} edges, expected {nodes} \
-                     and {edges}",
-                    c.nodes_created, c.edges_created
-                ));
-            }
-            let mut written = nodes + edges;
-            for (text, items) in &plan {
-                let mut matched = 0u64;
-                for p in items {
-                    let (rows, c) = tx_run(&tx, text, p.clone()).await?;
-                    if c.edges_created != rows {
-                        return Err(format!(
-                            "WRONG: a stage statement returned {rows} rows and created {} edges",
-                            c.edges_created
-                        ));
-                    }
-                    matched += rows;
-                    written += c.edges_created;
-                }
-                if gated && matched == 0 {
-                    break;
-                }
-            }
-            Ok(written)
-        }
-        .await;
-        match work {
+        let mut tx = s.begin(TransactionOptions::default()).await?;
+        match plan.run(&mut tx).await {
             Ok(w) => {
                 tx.commit().await?;
                 Ok(Ok(w))
@@ -597,14 +673,7 @@ fn apply_update(
     });
     match r {
         Ok(Ok(w)) => Ok(w),
-        Ok(Err(e)) if e.starts_with("WRONG: ") => Err(fatal(format!("{what}: {}", &e[7..]))),
-        Ok(Err(e)) => {
-            if e.starts_with("51N72") || e.starts_with("51N73") {
-                Err(TaskError::Refused(format!("{what}: {e}")))
-            } else {
-                Err(TaskError::Failed(format!("{what}: {e}")))
-            }
-        }
+        Ok(Err(e)) => Err(update_error(what, &e)),
         Err(e) => Err(crate::tasks::lpg_err(what, &e)),
     }
 }
@@ -1231,7 +1300,7 @@ fn cached<T>(
 
 /// The scale factor of an SNB part: `quick` is SF0.1, `monster` SF1
 /// (TS-30 Feeds).
-fn scale(part: &str) -> Result<&'static str, TaskError> {
+pub(crate) fn scale(part: &str) -> Result<&'static str, TaskError> {
     match part {
         "quick" => Ok("0.1"),
         "monster" => Ok("1"),
@@ -1285,18 +1354,18 @@ fn validation_file(run: &PerfRunData) -> Result<PathBuf, TaskError> {
 }
 
 /// One line of the validation file.
-struct Line {
+pub(crate) struct Line {
     number: u64,
-    ty: OpType,
-    op: serde_json::Map<String, J>,
-    expected: J,
+    pub(crate) ty: OpType,
+    pub(crate) op: serde_json::Map<String, J>,
+    pub(crate) expected: J,
 }
 
 /// Parses line `number`: a JSON object, `|`, then a JSON value; the first
 /// value is read as JSON, so a `|` inside one of its strings is not the
 /// separator (#110 `parse_line`). With `expected` false, the expected
 /// result is not parsed.
-fn parse_line(text: &str, number: u64, expected: bool) -> Result<Line, String> {
+pub(crate) fn parse_line(text: &str, number: u64, expected: bool) -> Result<Line, String> {
     let mut stream = serde_json::Deserializer::from_str(text).into_iter::<J>();
     let op = match stream.next() {
         Some(Ok(J::Object(o))) => o,
@@ -1356,8 +1425,8 @@ fn read_ops(path: &Path) -> Result<Ops, String> {
 /// The official update streams, merged by scheduled start time (ties in
 /// file order: the person stream first), each event as the operation
 /// object of its type.
-struct Stream {
-    events: Vec<(OpType, serde_json::Map<String, J>)>,
+pub(crate) struct Stream {
+    pub(crate) events: Vec<(OpType, serde_json::Map<String, J>)>,
     next: AtomicUsize,
 }
 
@@ -1522,7 +1591,7 @@ fn decode_event(row: &str) -> Result<(i64, OpType, serde_json::Map<String, J>), 
     Ok((time, OpType::Update(n), op))
 }
 
-fn read_stream(dir: &Path) -> Result<Stream, String> {
+pub(crate) fn read_stream(dir: &Path) -> Result<Stream, String> {
     let mut all = Vec::new();
     for (k, name) in ["updateStream_0_0_person.csv", "updateStream_0_0_forum.csv"]
         .iter()
@@ -1788,8 +1857,49 @@ impl PerfTask for SnbOp {
     }
 }
 
-/// The session, streams, statements and event index of the next update.
-type NextUpdate = (Session, Arc<Stream>, Arc<Gql>, usize);
+/// The next event of the run's update stream and the statements.
+pub(crate) struct NextEvent {
+    stream: Arc<Stream>,
+    /// The statements of the updates.
+    pub(crate) gql: Arc<Gql>,
+    index: usize,
+}
+
+impl NextEvent {
+    /// Takes the next event; every task of the run draws from one stream.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError::NoMoreData`] at the end of the stream; fatal for a
+    /// missing input.
+    pub(crate) fn take(run: &PerfRunData) -> Result<NextEvent, TaskError> {
+        let gql = gql_of(run)?;
+        let dir = stream_dir(run)?;
+        let stream = cached(&STREAM, &dir, || read_stream(&dir))?;
+        let index = stream.next.fetch_add(1, Ordering::Relaxed);
+        if index >= stream.events.len() {
+            return Err(TaskError::NoMoreData);
+        }
+        Ok(NextEvent { stream, gql, index })
+    }
+
+    /// Its type and operation.
+    pub(crate) fn event(&self) -> &(OpType, serde_json::Map<String, J>) {
+        &self.stream.events[self.index]
+    }
+
+    /// Its name in errors.
+    pub(crate) fn what(&self) -> String {
+        format!(
+            "update stream event {} ({})",
+            self.index + 1,
+            self.event().0.code()
+        )
+    }
+}
+
+/// The session and the event of the next update.
+type NextUpdate = (Session, NextEvent);
 
 /// `SnbUpdate` (module documentation).
 struct SnbUpdate {
@@ -1799,30 +1909,24 @@ struct SnbUpdate {
 impl PerfTask for SnbUpdate {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         let run = ctx.run;
-        let gql = gql_of(run)?;
-        let dir = stream_dir(run)?;
-        let stream = cached(&STREAM, &dir, || read_stream(&dir))?;
-        let i = stream.next.fetch_add(1, Ordering::Relaxed);
-        if i >= stream.events.len() {
-            return Err(TaskError::NoMoreData);
-        }
-        let ty = stream.events[i].0;
-        ctx.set_label(&ty.code(), &ty.code());
+        let event = NextEvent::take(run)?;
+        let code = event.event().0.code();
+        ctx.set_label(&code, &code);
         let s = super::session(run)?;
-        self.next = Some((s, stream, gql, i));
+        self.next = Some((s, event));
         Ok(())
     }
 
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let (s, stream, gql, i) = self
+        let (s, event) = self
             .next
             .take()
             .ok_or_else(|| fatal("SnbUpdate: no update prepared"))?;
-        let (ty, op) = &stream.events[i];
-        let what = format!("update stream event {} ({})", i + 1, ty.code());
+        let (ty, op) = event.event();
+        let what = event.what();
         let r = {
             let _write = ctx.run.ext().write_guard();
-            apply_update(ctx.run, &s, &gql, *ty, op, &what)
+            apply_update(ctx.run, &s, &event.gql, *ty, op, &what)
         };
         r?;
         Ok(1)
@@ -1844,7 +1948,7 @@ impl PerfTask for SnbUpdate {
 
 /// The statements of the SNB tasks for `run --check`: every entry of
 /// `snb.tasks.file` (default `snb.tasks`), its placeholders bound.
-fn snb_check_items() -> Vec<CheckItem> {
+pub(crate) fn snb_check_items() -> Vec<CheckItem> {
     vec![CheckItem::TaskFile {
         property: "snb.tasks.file",
         default: Some("snb.tasks"),

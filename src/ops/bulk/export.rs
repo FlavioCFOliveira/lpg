@@ -23,8 +23,10 @@ use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::index::SchemaDef;
+use crate::query::exec::{Held, value_bytes};
 use crate::storage::engine::Engine;
 use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::sync::Arc;
 use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
@@ -282,23 +284,38 @@ pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>, Error> {
 /// transaction ([`Contents`]).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ContentsMap {
-    pub(crate) nodes: HashMap<u64, super::model::Labelled>,
+    pub(crate) nodes: HashMap<u64, NodeContents>,
     pub(crate) edges: HashMap<u64, EdgeContents>,
 }
 
+/// Properties by name.
+type Named = Vec<(Arc<str>, Value)>;
+
+/// A node's labels and properties.
+pub(crate) type NodeContents = (Vec<Arc<str>>, Named);
+
 /// An edge's type, start, end and properties.
-pub(crate) type EdgeContents = (String, u64, u64, Vec<(String, Value)>);
+pub(crate) type EdgeContents = (Arc<str>, u64, u64, Named);
+
+/// Copies of the names of `props`.
+pub(super) fn with_names(props: &[(Arc<str>, Value)]) -> Vec<(String, Value)> {
+    let own = |(k, v): &(Arc<str>, Value)| (k.to_string(), v.clone());
+    props.iter().map(own).collect()
+}
 
 impl Contents for ContentsMap {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>) {
-        self.nodes.get(&id).cloned().unwrap_or_default()
+        self.nodes.get(&id).map_or_else(Default::default, |(l, p)| {
+            (l.iter().map(|l| l.to_string()).collect(), with_names(p))
+        })
     }
 
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>) {
         self.edges
             .get(&id)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), 0, 0, Vec::new()))
+            .map_or_else(Default::default, |(ty, src, dst, p)| {
+                (ty.to_string(), *src, *dst, with_names(p))
+            })
     }
 }
 
@@ -331,77 +348,186 @@ pub(crate) fn elements(v: &Value, nodes: &mut Vec<u64>, edges: &mut Vec<u64>) {
     }
 }
 
-/// Reads the contents of the nodes and edges `values` hold into `into`,
-/// from transaction `tx`: each is looked up in every graph the snapshot
-/// sees, since element identifiers are unique in the database (TS-07).
-///
-/// A result can hold an element its statement never read, such as one given
-/// as a parameter (rmp #381). So `auth` is asked `TRAVERSE` and `READ` on
-/// the graph of each element before its contents are kept, once per graph
-/// while `asked` lives.
-///
-/// # Errors
-///
-/// 42NFF for a refusal; storage errors; 50N00 for a malformed record.
-pub(crate) fn read_contents(
-    engine: &Engine,
-    tx: &mut Transaction,
-    values: &[Value],
-    into: &mut ContentsMap,
-    asked: &mut BTreeSet<u64>,
-    auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut allow = |tx: &mut Transaction, graph: u64| -> Result<(), Error> {
-        if asked.contains(&graph) {
+/// How [`read_contents`] reads: the graphs it looks in, whom it asks and
+/// what it charges.
+pub(crate) struct Reading<'a> {
+    engine: &'a Engine,
+    /// The graphs looked in before the others: those of the statement, which
+    /// hold nearly every element of its result.
+    first: &'a [Graph],
+    /// The other graphs the snapshot sees, once an element was in none of
+    /// `first`.
+    others: Option<Vec<Graph>>,
+    /// The graphs allowed so far.
+    asked: &'a mut BTreeSet<u64>,
+    auth: &'a dyn Fn(&[Request]) -> Result<(), Error>,
+    /// What the contents kept are charged to, if anything.
+    pub(crate) held: Option<&'a mut Held>,
+}
+
+impl<'a> Reading<'a> {
+    /// Looks in every graph and charges nothing. `asked` holds the graphs
+    /// that `auth` has allowed.
+    pub(crate) fn new(
+        engine: &'a Engine,
+        asked: &'a mut BTreeSet<u64>,
+        auth: &'a dyn Fn(&[Request]) -> Result<(), Error>,
+    ) -> Reading<'a> {
+        Reading {
+            engine,
+            first: &[],
+            others: None,
+            asked,
+            auth,
+            held: None,
+        }
+    }
+
+    /// Looks in `first` before the other graphs, and charges the contents to
+    /// `held` before they are kept.
+    pub(crate) fn charged(self, first: &'a [Graph], held: &'a mut Held) -> Reading<'a> {
+        Reading {
+            first,
+            held: Some(held),
+            ..self
+        }
+    }
+
+    /// What `read` finds in the graph that holds it, once the graph is
+    /// allowed; `None` if no graph has it.
+    fn find<T>(
+        &mut self,
+        tx: &mut Transaction,
+        read: impl Fn(&mut Transaction, &Graph) -> crate::storage::error::Result<Option<T>>,
+    ) -> Result<Option<T>, Error> {
+        for g in self.first {
+            if let Some(found) = read(tx, g)? {
+                self.allow(tx, g.id)?;
+                return Ok(Some(found));
+            }
+        }
+        if self.others.is_none() {
+            let mut others = Vec::new();
+            for id in tx.graph_ids()? {
+                if !self.first.iter().any(|g| g.id == id) {
+                    others.push(tx.graph(id)?);
+                }
+            }
+            self.others = Some(others);
+        }
+        for g in self.others.iter().flatten() {
+            if let Some(found) = read(tx, g)? {
+                let id = g.id;
+                self.allow(tx, id)?;
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn allow(&mut self, tx: &mut Transaction, graph: u64) -> Result<(), Error> {
+        if self.asked.contains(&graph) {
             return Ok(());
         }
-        auth(&[
+        (self.auth)(&[
             on_graph(tx, Action::Traverse, graph)?,
             on_graph(tx, Action::Read, graph)?,
         ])?;
-        asked.insert(graph);
+        self.asked.insert(graph);
         Ok(())
-    };
+    }
+
+    /// Charges an entry of a map of `T` with the heap bytes `heap` counts.
+    fn charge<T>(
+        &mut self,
+        tx: &mut Transaction,
+        heap: impl FnOnce() -> usize,
+    ) -> Result<(), Error> {
+        if let Some(held) = &mut self.held {
+            // A hash map has at most 16/7 slots per entry, with a byte of
+            // control each, and half as many more while it grows.
+            let slots = 4 * (size_of::<(u64, T)>() + 1);
+            held.grow_in(tx, (slots + heap()) as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// The heap bytes of properties by name, without the names, which are shared.
+fn props_heap(props: &Named) -> usize {
+    let slots = props.capacity() * size_of::<(Arc<str>, Value)>();
+    let held = props
+        .iter()
+        .map(|(_, v)| value_bytes(v) - size_of::<Value>());
+    slots + held.sum::<usize>()
+}
+
+/// The name of token `id`, shared with the catalog, which is charged for it.
+fn shared_name(engine: &Engine, id: u64) -> Result<Arc<str>, Error> {
+    engine
+        .shared_name(id)
+        .ok_or_else(|| crate::api::internal("a record names an unknown token"))
+}
+
+/// `props` by shared names.
+fn shared_names(engine: &Engine, props: Vec<(u64, Value)>) -> Result<Named, Error> {
+    // Collected into a `Result`, the vector would not know its length and grow.
+    let mut out = Vec::with_capacity(props.len());
+    for (k, v) in props {
+        out.push((shared_name(engine, k)?, v));
+    }
+    Ok(out)
+}
+
+/// Reads the contents of the nodes and edges `values` hold into `into`,
+/// from transaction `tx`: each is looked up in every graph the snapshot
+/// sees, since element identifiers are unique in the database (TS-07). One
+/// that no graph holds, because it was deleted, gets no entry in `into`.
+///
+/// A result can hold an element its statement never read, such as one given
+/// as a parameter (rmp #381). So the authoriser of `how` is asked `TRAVERSE`
+/// and `READ` on the graph of each element before its contents are kept,
+/// once per graph while the set of `how` lives.
+///
+/// # Errors
+///
+/// 42NFF for a refusal; 51N72 and 51N73 for contents that do not fit the
+/// memory; storage errors; 50N00 for a malformed record.
+pub(crate) fn read_contents(
+    how: &mut Reading<'_>,
+    tx: &mut Transaction,
+    values: &[Value],
+    into: &mut ContentsMap,
+) -> Result<(), Error> {
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for v in values {
         elements(v, &mut nodes, &mut edges);
     }
-    if nodes.is_empty() && edges.is_empty() {
-        return Ok(());
-    }
-    let graphs: Vec<Graph> = tx
-        .graph_ids()?
-        .into_iter()
-        .map(|g| tx.graph(g))
-        .collect::<Result<_, _>>()?;
     for id in nodes {
         if into.nodes.contains_key(&id) {
             continue;
         }
-        for g in &graphs {
-            if let Some((labels, props)) = tx.node(g, id)? {
-                allow(tx, g.id)?;
-                let labels = labels
-                    .into_iter()
-                    .map(|t| token_name(engine, t))
-                    .collect::<Result<_, _>>()?;
-                into.nodes.insert(id, (labels, named(engine, props)?));
-                break;
-            }
+        if let Some((labels, props)) = how.find(tx, |tx, g| tx.node(g, id))? {
+            let labels: Vec<Arc<str>> = labels
+                .into_iter()
+                .map(|t| shared_name(how.engine, t))
+                .collect::<Result<_, _>>()?;
+            let props = shared_names(how.engine, props)?;
+            how.charge::<NodeContents>(tx, || {
+                labels.capacity() * size_of::<Arc<str>>() + props_heap(&props)
+            })?;
+            into.nodes.insert(id, (labels, props));
         }
     }
     for id in edges {
         if into.edges.contains_key(&id) {
             continue;
         }
-        for g in &graphs {
-            if let Some(e) = tx.edge(g, id)? {
-                allow(tx, g.id)?;
-                let ty = token_name(engine, e.ty)?;
-                into.edges
-                    .insert(id, (ty, e.src, e.dst, named(engine, e.props)?));
-                break;
-            }
+        if let Some(e) = how.find(tx, |tx, g| tx.edge(g, id))? {
+            let ty = shared_name(how.engine, e.ty)?;
+            let props = shared_names(how.engine, e.props)?;
+            how.charge::<EdgeContents>(tx, || props_heap(&props))?;
+            into.edges.insert(id, (ty, e.src, e.dst, props));
         }
     }
     Ok(())

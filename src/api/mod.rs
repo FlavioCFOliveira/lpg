@@ -60,6 +60,11 @@
 //!
 //! [TS-02]: ../../docs/technical-spec/architecture.md
 
+#[cfg_attr(
+    not(any(test, feature = "bolt")),
+    allow(dead_code, reason = "only the Bolt server endpoint uses it")
+)]
+pub(crate) mod contents;
 mod database;
 mod session;
 mod stream;
@@ -72,9 +77,12 @@ pub use session::{
     ConstraintKind, Entity, IndexKind, Limits, Session, Transaction, TransactionInfo,
     TransactionOptions, TypeSpec,
 };
+#[cfg(feature = "bolt")]
+pub(crate) use session::{Place, Remote};
 pub use stream::{Counters, ResultStream, StatementType, Summary};
-#[cfg(any(test, feature = "bench"))]
+#[cfg(any(test, feature = "bench", feature = "bolt"))]
 pub(crate) use threads::blocking;
+pub(crate) use threads::dispose;
 #[cfg(test)]
 pub(crate) use threads::{PANIC_TIME_LIMIT, most_threads};
 

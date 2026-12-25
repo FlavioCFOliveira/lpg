@@ -37,7 +37,7 @@ This folder is the functional specification of the `lpg` crate. It states what t
 
 External facts in this folder were checked on 2026-09-24 against these sources. Neo4j pages marked "current" were at version 2026.09 on that date.
 
-- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version: Bolt 6.0).
+- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version, read 2026-12-24: Bolt 6.1).
 - [S2] Neo4j, Bolt Protocol, "Messages": <https://neo4j.com/docs/bolt/current/bolt/message/> (LOGON added in 5.1; TELEMETRY added in 5.4; FAILURE carries `gql_status` from 5.7, with `code` renamed `neo4j_code`).
 - [S3] Neo4j, Bolt Protocol, "Structure semantics": <https://neo4j.com/docs/bolt/current/bolt/structure-semantics/> (`UnsupportedType` introduced in Bolt 6.0).
 - [S4] opengql/grammar: <https://github.com/opengql/grammar> (Apache-2.0; an ANTLR grammar for GQL, which the repository states ISO standardised in April 2024). On 2026-10-02 the project's reference is commit `16ea71bd320ad07fd2c46a3066afbaef7d226922` (2025-06-17), file `GQL.g4`.
@@ -120,5 +120,11 @@ These sources were checked on 2026-12-20:
 
 - [S64] Neo4j Graph Data Science Library Manual 2026.11, "Native projection": <https://neo4j.com/docs/graph-data-science/current/management-ops/graph-creation/graph-project/> (configuration of `gds.graph.project`: `readConcurrency`, Integer, default 4, optional, "The number of concurrent threads used for creating the graph").
 - [S65] Neo4j Operations Manual, "DBMS EXECUTE privileges": <https://neo4j.com/docs/operations-manual/current/authentication-authorization/dbms-administration/dbms-execute-privileges/>, read 2026-12-22 (`EXECUTE PROCEDURE` and `EXECUTE USER DEFINED FUNCTION`; the latter "does not apply to built-in functions, which are always executable").
+
+These sources were checked on 2026-12-24:
+
+- [S66] ISO catalogue page of ISO/IEC 39075:2024/Cor 1:2026: <https://www.iso.org/standard/93701.html> (it refused the automated request with HTTP 403; not read).
+- [S67] Institute for Standardization of Serbia (ISS), record of the ISO project 93701: <https://iss.rs/en/project/show/iso:proj:93701> (ISO/IEC 39075:2024/Cor 1:2026, stage 60.60, published 2026-07-31, ISO/IEC JTC 1/SC 32; a project ISO/IEC CD 39075 revises it).
+- [S68] European Standards, catalogue entry of ISO/IEC 39075:2024/Cor 1:2026: <https://www.en-standard.eu/iso-iec-39075-2024-cor1-2026-information-technology-database-languages-gql-technical-corrigendum-1/> (released 2026-07-31, 21 pages; no description of the changes).
 
 The ISO/IEC 39075:2024 text is not available to the project. The authority for GQL syntax is opengql/grammar [S4] ([NFR-VER-002](non-functional-requirements.md#verification)). The ISO electronic inserts [S45], consulted on 2026-10-02, are a supplementary source for the GQLSTATUS conditions, the feature identifiers and the implementation-defined items cited in this folder. What still depends on the standard's Syntax Rules, General Rules and Conformance Rules, or on ISO/IEC 39075:2024/Cor 1:2026, is listed in [OQ-005](open-questions.md#oq-005) (user decision 2026-10-02).

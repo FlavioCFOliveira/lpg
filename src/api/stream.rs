@@ -20,9 +20,10 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::database::{DbInner, Kept, TxShared};
+use super::contents::{ContentBatch, Hold, Reader};
+use super::database::{DbInner, InUse, Kept, TxShared};
 use super::session::{
-    Busy, Opened, Owned, SessionInner, fails_as_aborted, open_request, stoppable,
+    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, open_request, stoppable,
 };
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
@@ -140,13 +141,37 @@ struct Progress {
 
 /// The outcome of one blocking step.
 enum Step {
-    Rows(Batch),
-    Done(Box<Summary>),
+    Rows(Rows),
+    /// The end, with what [`ResultStream::commit_timestamp`] returns.
+    Done(Box<Summary>, Option<u64>),
+}
+
+/// The rows of one pull.
+pub(super) enum Rows {
+    Plain(Batch),
+    /// With the contents of their elements, for a stream with a [`Reader`].
+    Read(Box<ContentBatch>),
+}
+
+/// How a request is opened, besides its text and parameters.
+#[derive(Default)]
+pub(super) struct How {
+    /// PROFILE.
+    pub(super) profiling: bool,
+    /// Each pull also reads the contents of the elements in its rows.
+    pub(super) reader: Option<Box<Reader>>,
+    /// What the request of a remote client has.
+    pub(super) remote: Option<Remote>,
 }
 
 /// What a pull returns from its thread: the cursor, unless the statement
-/// has ended, its progress and its outcome.
-type Pulled = (Option<Kept>, Progress, Result<Step, Error>);
+/// has ended, the reader, its progress and its outcome.
+type Pulled = (
+    Option<Kept>,
+    Option<Box<Reader>>,
+    Progress,
+    Result<Step, Error>,
+);
 
 /// The rows of a statement (FR-API-010).
 ///
@@ -163,6 +188,9 @@ pub struct ResultStream {
     owned: Owned,
     /// Where a pull runs when no request thread is to be had.
     lane: Lane,
+    /// Reads the contents of the elements in the rows, for a
+    /// [`super::contents::ContentStream`]; with the pull while one runs.
+    reader: Option<Box<Reader>>,
     session: Arc<SessionInner>,
     columns: Vec<String>,
     buffer: VecDeque<Vec<Value>>,
@@ -171,6 +199,7 @@ pub struct ResultStream {
     only_rolls_back: bool,
     done: bool,
     summary: Option<Summary>,
+    committed: Option<u64>,
     progress: Progress,
     span: tracing::Span,
     started: Instant,
@@ -197,7 +226,7 @@ fn limit_error(what: &str) -> Error {
 fn step(
     s: &Arc<SessionInner>,
     t: &Arc<TxShared>,
-    cursor: &mut Cursor,
+    (cursor, mut reader): (&mut Cursor, Option<&mut Reader>),
     end: End,
     close: bool,
     p: &mut Progress,
@@ -209,7 +238,25 @@ fn step(
             Err(e) => return Err(stop(s, t, end, e)),
         };
         let before = counters::current();
-        let r = cursor.next_batch(&mut tx);
+        // The rows of the last batch whose contents are still to be read come
+        // before the next one.
+        if let Some(read) = reader.as_mut().filter(|r| r.has_rest()) {
+            let Some(rest) = read.take_rest(None) else {
+                continue;
+            };
+            let r = match read.peeked(rest) {
+                Ok(none) => Ok(none),
+                Err(rest) => read.read(s, t, cursor.graphs(), &mut tx, rest),
+            };
+            return contents_step(s, t, end, tx, p, before, r);
+        }
+        let held = reader.as_ref().is_some_and(|r| r.hold == Hold::Ended);
+        let r = if held {
+            // It ended in an earlier step; a stop since then aborts it.
+            t.status.check().map(|()| None)
+        } else {
+            cursor.next_batch(&mut tx)
+        };
         #[cfg(test)]
         {
             p.max_running = p.max_running.max(cursor.max_running().unwrap_or(0));
@@ -242,10 +289,29 @@ fn step(
                     drop(tx);
                     return Err(stop(s, t, end, e));
                 }
-                return Ok(Step::Rows(b));
+                let Some(read) = reader.as_mut() else {
+                    return Ok(Step::Rows(Rows::Plain(b)));
+                };
+                let Some(rest) = read.take_rest(Some(b)) else {
+                    continue;
+                };
+                let before = counters::current();
+                let r = match read.peeked(rest) {
+                    Ok(none) => Ok(none),
+                    Err(rest) => read.read(s, t, cursor.graphs(), &mut tx, rest),
+                };
+                return contents_step(s, t, end, tx, p, before, r);
             }
             Ok(None) => {
                 drop(tx);
+                if silent
+                    && end == End::Auto
+                    && !held
+                    && let Some(r) = reader.as_mut()
+                {
+                    r.hold = Hold::Ended;
+                    return Ok(Step::Rows(Rows::Read(Box::new(ContentBatch::empty()))));
+                }
                 let summary = Summary {
                     counters: {
                         let c = cursor.counters();
@@ -279,11 +345,11 @@ fn step(
                     profile: cursor.profile(),
                 };
                 let r = match end {
-                    End::Keep => Ok(()),
-                    End::Auto | End::Commit => s.db.txs.commit_tx(t),
+                    End::Keep => Ok(None),
+                    End::Auto | End::Commit => s.db.txs.commit_tx(t).map(Some),
                     End::Rollback => {
                         s.db.txs.abandon(t);
-                        Ok(())
+                        Ok(None)
                     }
                 };
                 if matches!(end, End::Commit | End::Rollback) {
@@ -292,12 +358,38 @@ fn step(
                 if close {
                     s.close();
                 }
-                return r.map(|()| Step::Done(Box::new(summary)));
+                return r.map(|ts| Step::Done(Box::new(summary), ts));
             }
             Err(e) => {
                 drop(tx);
                 return Err(stop(s, t, end, e));
             }
+        }
+    }
+}
+
+/// The outcome of a step that read the contents of rows in `tx` as `r`: a
+/// failure aborts the transaction, as one of the statement does. `before` is
+/// what the thread had counted when the reading began.
+fn contents_step(
+    s: &SessionInner,
+    t: &Arc<TxShared>,
+    end: End,
+    mut tx: InUse<'_>,
+    p: &mut Progress,
+    before: counters::Counts,
+    r: Result<ContentBatch, Error>,
+) -> Result<Step, Error> {
+    let after = counters::current();
+    p.hits += after.hits - before.hits;
+    p.misses += after.misses - before.misses;
+    p.peak = p.peak.max(tx.memory_held());
+    match r {
+        Ok(b) => Ok(Step::Rows(Rows::Read(Box::new(b)))),
+        Err(e) => {
+            tx.fail_active();
+            drop(tx);
+            Err(stop(s, t, end, e))
         }
     }
 }
@@ -322,18 +414,27 @@ impl ResultStream {
         profiling: bool,
         via: Option<&Arc<TxShared>>,
     ) -> Result<ResultStream, Error> {
-        ResultStream::start_in(s.acquire().await?, gql, params, profiling, via).await
+        let how = How {
+            profiling,
+            ..How::default()
+        };
+        ResultStream::start_in(s.acquire().await?, gql, params, via, how).await
     }
 
     /// [`ResultStream::start`] for a request that has the session's busy
     /// flag, of which the caller may keep a clone.
-    pub(crate) async fn start_in(
+    pub(super) async fn start_in(
         busy: Busy,
         gql: &str,
         params: Given,
-        profiling: bool,
         via: Option<&Arc<TxShared>>,
+        how: How,
     ) -> Result<ResultStream, Error> {
+        let How {
+            profiling,
+            reader,
+            remote,
+        } = how;
         let s = &busy.session.clone();
         let span = tracing::info_span!(
             target: "lpg::query",
@@ -357,7 +458,7 @@ impl ResultStream {
             Lane::Request
         };
         let work = threads::blocking_on(lane, move || {
-            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref())?;
+            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)?;
             // Dropped unused, the statement and its transaction end before
             // the session is free.
             o.owned.busy = Some(busy);
@@ -391,6 +492,7 @@ impl ResultStream {
             pull: None,
             owned,
             lane,
+            reader,
             session: s.clone(),
             columns,
             buffer: VecDeque::new(),
@@ -398,15 +500,18 @@ impl ResultStream {
             only_rolls_back,
             done: false,
             summary: None,
+            committed: None,
             progress,
             span,
             started,
         };
         if has_ended {
             stream.owned.busy = None;
-            stream.succeeded(Summary::of_rollback());
+            stream.succeeded(Summary::of_rollback(), None);
         } else if silent {
-            stream.next().await?;
+            // With a reader, the end of an auto-commit statement waits
+            // ([`Hold`]).
+            while stream.pull().await?.is_some() && stream.reader.is_none() {}
         }
         Ok(stream)
     }
@@ -442,66 +547,84 @@ impl ResultStream {
     /// The statement's errors (its transaction is then aborted); 51N66 for
     /// a row or byte limit, or when no thread can be created; 25N14 when
     /// cancelled, terminated or timed out;
-    /// the commit's errors for an auto-commit statement.
+    /// the commit's errors for an auto-commit statement, 08007 among them if
+    /// its outcome is unknown, as for
+    /// [`Transaction::commit`](super::Transaction::commit).
     pub async fn next(&mut self) -> Result<Option<Vec<Value>>, Error> {
         loop {
             if let Some(r) = self.buffer.pop_front() {
                 return Ok(Some(r));
             }
-            if self.done {
-                return Ok(None);
+            match self.pull().await? {
+                Some(Rows::Plain(b)) => self.buffer.extend(b.rows().map(<[Value]>::to_vec)),
+                Some(Rows::Read(_)) => unreachable!("only a ContentStream sets a reader"),
+                None => return Ok(None),
             }
-            // `None` when a previous `next()` was dropped before it returned:
-            // that cancelled the statement, unless it was committing.
-            let busy = self.owned.busy.take();
-            let starts = match &busy {
-                Some(b) if self.pull.is_none() => {
-                    let cursor = self.owned.cursor.take();
-                    cursor.map(|c| self.start_pull(c, b.clone()))
-                }
-                _ => None,
-            };
-            match starts {
-                Some(Ok(p)) => self.pull = Some(p),
-                Some(Err(e)) => return Err(self.failed(e, busy)),
-                None => {}
+        }
+    }
+
+    /// The rows of the next pull, or of one that a dropped future left;
+    /// `None` after the last, or once the statement has failed. Dropping the
+    /// future does what [`ResultStream::next`] says.
+    ///
+    /// # Errors
+    ///
+    /// As [`ResultStream::next`]; with a reader, those of its reading.
+    pub(super) async fn pull(&mut self) -> Result<Option<Rows>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        // `None` when a previous `next()` was dropped before it returned:
+        // that cancelled the statement, unless it was committing.
+        let busy = self.owned.busy.take();
+        let starts = match &busy {
+            Some(b) if self.pull.is_none() => {
+                let cursor = self.owned.cursor.take();
+                cursor.map(|c| self.start_pull(c, b.clone()))
             }
-            let Some(pull) = &mut self.pull else {
-                let e = self.owned.tx.ended();
-                return Err(self.failed(e, busy));
-            };
-            let status = self.owned.tx.status.clone();
-            let pulled = stoppable(&self.session.db, &status, pull.done()).await;
-            self.pull = None;
-            let (cursor, p, r) = match pulled {
-                Ok(x) => x,
-                // The batch panicked, which ended its transaction.
-                Err(e) => return Err(self.failed(e, busy)),
-            };
-            self.progress = p;
-            // The statement of an abandoned pull ended its transaction, or
-            // was cancelled with it.
-            let ended = self.owned.end != End::Keep && matches!(r, Ok(Step::Done(_)));
-            if busy.is_none() && r.is_ok() && !ended {
+            _ => None,
+        };
+        match starts {
+            Some(Ok(p)) => self.pull = Some(p),
+            Some(Err(e)) => return Err(self.failed(e, busy)),
+            None => {}
+        }
+        let Some(pull) = &mut self.pull else {
+            let e = self.owned.tx.ended();
+            return Err(self.failed(e, busy));
+        };
+        let status = self.owned.tx.status.clone();
+        let pulled = stoppable(&self.session.db, &status, pull.done()).await;
+        self.pull = None;
+        let (cursor, reader, p, r) = match pulled {
+            Ok(x) => x,
+            // The batch panicked, which ended its transaction.
+            Err(e) => return Err(self.failed(e, busy)),
+        };
+        self.reader = reader;
+        self.progress = p;
+        // The statement of an abandoned pull ended its transaction, or
+        // was cancelled with it.
+        let ended = self.owned.end != End::Keep && matches!(r, Ok(Step::Done(..)));
+        if busy.is_none() && r.is_ok() && !ended {
+            self.owned.cursor = cursor;
+            let e = self.owned.tx.ended();
+            return Err(self.failed(e, None));
+        }
+        match r {
+            Ok(Step::Rows(rows)) => {
                 self.owned.cursor = cursor;
-                let e = self.owned.tx.ended();
-                return Err(self.failed(e, None));
+                self.owned.busy = busy;
+                Ok(Some(rows))
             }
-            match r {
-                Ok(Step::Rows(b)) => {
-                    self.owned.cursor = cursor;
-                    self.owned.busy = busy;
-                    self.buffer.extend(b.rows().map(<[Value]>::to_vec));
-                }
-                Ok(Step::Done(summary)) => {
-                    self.succeeded(*summary);
-                    return Ok(None);
-                }
-                Err(e) => {
-                    self.ended();
-                    record_failure(&self.session, &self.span, &e);
-                    return Err(e);
-                }
+            Ok(Step::Done(summary, committed)) => {
+                self.succeeded(*summary, committed);
+                Ok(None)
+            }
+            Err(e) => {
+                self.ended();
+                record_failure(&self.session, &self.span, &e);
+                Err(e)
             }
         }
     }
@@ -513,22 +636,30 @@ impl ResultStream {
     ///
     /// 51N66 if no thread is to be had; the statement cannot go on then, so
     /// its transaction is aborted.
-    fn start_pull(&self, mut cursor: Kept, busy: Busy) -> Result<Reply<Pulled>, Error> {
+    fn start_pull(&mut self, mut cursor: Kept, busy: Busy) -> Result<Reply<Pulled>, Error> {
         let (t, end, close) = (self.owned.tx.clone(), self.owned.end, self.close);
         let only_rolls_back = self.only_rolls_back;
+        let mut reader = self.reader.take();
         let mut p = self.progress;
         let started = threads::start(self.lane, move || {
-            let r = match step(&busy.session, &t, &mut cursor, end, close, &mut p) {
+            let r = match step(
+                &busy.session,
+                &t,
+                (&mut cursor, reader.as_deref_mut()),
+                end,
+                close,
+                &mut p,
+            ) {
                 // It has ended its transaction, as it was asked to.
                 Err(e) if only_rolls_back && fails_as_aborted(&t, &e) => {
-                    Ok(Step::Done(Box::new(Summary::of_rollback())))
+                    Ok(Step::Done(Box::new(Summary::of_rollback()), None))
                 }
                 r => r,
             };
             // The caller may be gone: a cursor that is of no more use is
             // dropped before the session is free.
             let more = matches!(r, Ok(Step::Rows(_))) && t.status.reason().is_none();
-            (more.then_some(cursor), p, r)
+            (more.then_some(cursor), reader, p, r)
         });
         started.inspect_err(|_| {
             if end == End::Keep
@@ -547,8 +678,9 @@ impl ResultStream {
     }
 
     /// The statement has succeeded with `summary`.
-    fn succeeded(&mut self, summary: Summary) {
+    fn succeeded(&mut self, summary: Summary, committed: Option<u64>) {
         self.ended();
+        self.committed = committed;
         self.summary = Some(summary);
         self.record_success();
     }
@@ -574,6 +706,33 @@ impl ResultStream {
     #[must_use]
     pub fn summary(&self) -> Option<&Summary> {
         self.summary.as_ref()
+    }
+
+    /// The timestamp of the commit that ended the statement, or of the
+    /// snapshot of its transaction if that wrote nothing: what a bookmark
+    /// names (TS-22 Bookmarks). `None` until the summary is available, and for
+    /// a statement whose end committed nothing: one of an explicit transaction
+    /// that goes on, or a `ROLLBACK`.
+    #[cfg_attr(
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
+    )]
+    pub(crate) fn commit_timestamp(&self) -> Option<u64> {
+        self.committed
+    }
+
+    /// The reader, while no pull has it and the statement goes on.
+    pub(super) fn reader_mut(&mut self) -> Option<&mut Reader> {
+        if self.done {
+            return None;
+        }
+        self.reader.as_deref_mut()
+    }
+
+    /// The reader, while no pull has it, also once the statement has ended.
+    #[cfg(feature = "bolt")]
+    pub(super) fn reader(&self) -> Option<&Reader> {
+        self.reader.as_deref()
     }
 
     fn record_success(&self) {

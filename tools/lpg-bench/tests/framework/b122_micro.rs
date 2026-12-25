@@ -109,6 +109,20 @@ fn wal() {
     );
 }
 
+/// rmp #22: the latch alone, the TS-05 estimate and the extents.
+#[test]
+fn latch_and_space() {
+    micro(
+        "m-space",
+        &[
+            "latch.read batch:1000",
+            "latch.read threads:2 on:own batch:1000",
+            "space.estimate entries:50 batch:20",
+            "space.extent mib:1 batch:2",
+        ],
+    );
+}
+
 #[test]
 fn codec_spill_sort_obs() {
     micro(
@@ -177,6 +191,26 @@ fn layout_and_snb_short_checks() {
     }
     let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
     micro("m-queries", &refs);
+}
+
+/// rmp #524: projection, filter and `LIMIT` over a list give the rows of the
+/// reference, below, at and above the size of a batch of the executor.
+#[test]
+fn the_row_path_checks_its_rows() {
+    let mut specs: Vec<String> = Vec::new();
+    for case in [
+        "project",
+        "filter",
+        "filter_project",
+        "limit",
+        "filter_limit",
+    ] {
+        for rows in [100, 1_024, 2_500] {
+            specs.push(format!("query.rows case:{case} rows:{rows} batch:3"));
+        }
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-rows", &refs);
 }
 
 /// A sub-microsecond operation is measured in batches; `RepMicro` shows

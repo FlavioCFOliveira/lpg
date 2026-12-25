@@ -5,7 +5,7 @@
 //! `a513c87`, MIT, studied only): try each smaller form, keep the first that
 //! fails in the same way, and start again until none does.
 
-use super::ast::{Clause, Element, Expr, Query, Return, Step, When};
+use super::ast::{Clause, Dialect, Element, Expr, Query, Return, Step, When, print};
 use super::eval::Graph;
 use super::r#gen::Statement;
 use crate::types::Value;
@@ -326,6 +326,22 @@ fn smaller_graphs(g: &Graph) -> Vec<Graph> {
     out
 }
 
+/// Whether a `FOR` runs over a constant that is not a list, which fails in
+/// GQL and is one row in Cypher.
+fn scalar(q: &Query) -> bool {
+    let one = |v: &Value| !matches!(v, Value::List(_) | Value::Null);
+    let here = |q: &Query| {
+        (q.clauses.iter()).any(|c| matches!(c, Clause::For(_, Expr::Lit(v, _)) if one(v)))
+    };
+    let mut found = here(q);
+    q.walk(&mut |e| {
+        if let Expr::Exists(sub) | Expr::Scalar(sub) = e {
+            found |= here(sub);
+        }
+    });
+    found
+}
+
 /// The smallest graph and statement found that still fail; `fails` runs
 /// them, and is called at most `tries` times.
 pub(crate) fn shrink(
@@ -338,6 +354,11 @@ pub(crate) fn shrink(
         let mut progress = false;
         'statement: loop {
             for query in smaller(&s.query) {
+                // Some edits leave a statement that GQL cannot write, or a
+                // failure of another kind in the place of the one drawn.
+                if print(&query, Dialect::Gql).is_err() || (scalar(&query) && !scalar(&s.query)) {
+                    continue;
+                }
                 if tries == 0 {
                     return (g, s);
                 }

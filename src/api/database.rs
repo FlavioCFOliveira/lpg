@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::session::{Clearing, Limits, Session};
 use super::threads::{self, Lane, blocking};
-use super::{Parameters, closed_error};
+use super::{Parameters, closed_error, internal};
 use crate::auth::{self, Action, Authoriser, Object, Request};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, TokenKind};
 use crate::error::Error;
@@ -255,6 +255,9 @@ impl Database {
     /// Restores the backup at `artefact` into `target`, a location that
     /// holds no database, and opens it (FR-OPS-002, FR-OPS-009). Backup and
     /// restore are API calls only (FR-OPS-010).
+    ///
+    /// The restored database has an identity of its own: a Bolt bookmark that
+    /// the source issued, before or after the backup, is refused.
     ///
     /// Asks the authoriser nothing: the handle is an administrative
     /// capability ([`Database`]).
@@ -601,6 +604,33 @@ impl Database {
                 Err(e)
             }
         }
+    }
+
+    /// The database's UUID, drawn when the database is created or restored.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 after `close`.
+    #[cfg_attr(
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
+    )]
+    pub(crate) fn uuid(&self) -> Result<[u8; 16], Error> {
+        self.inner.with_engine(|e| e.core().wal.database_uuid())
+    }
+
+    /// The highest published commit timestamp: a transaction that begins
+    /// from here on sees that commit and every earlier one.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 after `close`.
+    #[cfg_attr(
+        not(any(test, feature = "bolt")),
+        allow(dead_code, reason = "only the Bolt server endpoint calls it")
+    )]
+    pub(crate) fn last_commit(&self) -> Result<u64, Error> {
+        self.inner.with_engine(|e| e.core().wal.published())
     }
 
     /// The engine, for the crate's tests.
@@ -1119,13 +1149,13 @@ impl Txs {
     /// Ends `t`: unregisters it and reports it.
     /// `committed` is the duration of its storage commit call when it
     /// committed, `None` when it rolled back.
-    fn end_tx(&self, t: &TxShared, committed: Option<Duration>) {
+    fn end_tx(&self, t: &TxShared, how: Ended) {
         if !self.unregister(t) {
             return;
         }
         // Nothing else takes it: a request on it fails as ended.
         t.slot().kernel = Kernel::Gone;
-        let tell = || self.report_end(t, committed);
+        let tell = || self.report_end(t, how);
         if crate::sync::thread::panicking() {
             // A second panic, of the application's sink or subscriber, would
             // end the process.
@@ -1136,32 +1166,34 @@ impl Txs {
     }
 
     /// Counts and reports the end of `t` ([`Txs::end_tx`]).
-    fn report_end(&self, t: &TxShared, committed: Option<Duration>) {
+    fn report_end(&self, t: &TxShared, how: Ended) {
         // `transaction.committed` counts user transactions only, read-only
         // ones included, as Neo4j and Memgraph do (rmp #151); the storage
         // commits of tokens, index builds and bulk installs are not counted.
         // `transaction.commit_latency` has one sample per counted commit
-        // (rmp #153).
-        if let Some(latency) = committed {
-            self.sink.counter(transactions::COMMITTED, 1);
-            self.sink.histogram(
-                transactions::COMMIT_LATENCY,
-                u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
-            );
-        } else {
-            self.sink.counter(transactions::ROLLBACKS, 1);
-        }
+        // (rmp #153). A commit with an unknown outcome counts in neither
+        // (rmp #520): the kernel has counted it as a failed commit.
+        let event = match how {
+            Ended::Committed(latency) => {
+                self.sink.counter(transactions::COMMITTED, 1);
+                self.sink.histogram(
+                    transactions::COMMIT_LATENCY,
+                    u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+                );
+                "commit"
+            }
+            Ended::RolledBack => {
+                self.sink.counter(transactions::ROLLBACKS, 1);
+                "rollback"
+            }
+            Ended::Unknown => "commit_unknown",
+        };
         tracing::info!(
             target: "lpg::transaction",
             transaction_id = t.id,
             principal = %t.principal,
             tx_metadata = ?*t.metadata,
-            "{}",
-            if committed.is_some() {
-                "commit"
-            } else {
-                "rollback"
-            }
+            "{event}",
         );
     }
 
@@ -1184,7 +1216,9 @@ impl Txs {
     }
 
     /// Commits `t` (rmp #49 cancel against commit): a stopped transaction
-    /// is aborted instead. `t` has ended when this returns, or panics.
+    /// is aborted instead. `t` has ended when this returns.
+    /// Returns the timestamp of the commit, or of the transaction's snapshot,
+    /// the last commit it could see, if it wrote nothing.
     ///
     /// The kernel transaction is taken out first. Begun with it still here,
     /// the commit could lose it to a `close` or a drop that aborts what is
@@ -1193,8 +1227,11 @@ impl Txs {
     /// # Errors
     ///
     /// 25N14 for a stopped transaction; 25N05 for one already ended; the
-    /// commit's errors.
-    pub(crate) fn commit_tx(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<(), Error> {
+    /// commit's errors, among them 08007 if the transaction may be stored
+    /// all the same. A panic of the commit, or of the application's metrics
+    /// sink or `tracing` subscriber when it is told of a stored one, is that
+    /// too, with the cause 50N00; it is reported.
+    pub(crate) fn commit_tx(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<u64, Error> {
         let Some(tx) = t.take() else {
             // The thread that aborts it in place has it, or it has ended.
             self.abandon(t);
@@ -1204,18 +1241,23 @@ impl Txs {
             self.roll_back(t, tx);
             return Err(r.error());
         }
-        /// Ends the transaction, also when the commit panics.
-        struct Ending<'a>(&'a Txs, &'a TxShared, Option<Duration>);
-        impl Drop for Ending<'_> {
-            fn drop(&mut self) {
-                self.0.end_tx(self.1, self.2);
-            }
-        }
-        let mut ending = Ending(self, t, None);
         let started = Instant::now();
-        tx.commit()?;
-        ending.2 = Some(started.elapsed());
-        Ok(())
+        let snapshot = tx.snapshot();
+        let done = threads::guarded(|| tx.commit());
+        let how = match &done {
+            Some(Ok(_)) => Ended::Committed(started.elapsed()),
+            Some(Err(StorageError::CommitUnknown(_))) | None => Ended::Unknown,
+            Some(Err(_)) => Ended::RolledBack,
+        };
+        // It ends also when the commit panicked.
+        let told = threads::guarded(|| self.end_tx(t, how));
+        match (done, told) {
+            (Some(Err(e)), _) => Err(e.into()),
+            (Some(Ok(ts)), Some(())) => Ok(ts.unwrap_or(snapshot)),
+            // It wrote nothing, so there is no outcome to know.
+            (Some(Ok(None)), None) => Err(internal("a commit's report panicked")),
+            _ => Err(Error::commit_unknown(internal("a commit panicked"))),
+        }
     }
 
     /// Aborts `tx`, the kernel transaction of `t`, and ends `t`, also when
@@ -1459,6 +1501,17 @@ impl Drop for Operation {
     }
 }
 
+/// How a transaction ended ([`Txs::end_tx`]).
+#[derive(Debug, Clone, Copy)]
+enum Ended {
+    /// Committed, by a storage commit that took this long.
+    Committed(Duration),
+    RolledBack,
+    /// Its commit failed when it may already have been stored (TS-16 Unknown
+    /// outcome).
+    Unknown,
+}
+
 /// The kernel transaction of `t`, held by the thread that runs a statement
 /// or a batch in it ([`Txs::checkout`]). Dropping it gives the
 /// transaction back, unless:
@@ -1514,7 +1567,7 @@ impl Drop for InUse<'_> {
         }
         // It ends, whatever panics: otherwise `close` would wait for ever.
         let aborted = catch_unwind(AssertUnwindSafe(|| tx.abort())).err();
-        self.txs.end_tx(self.t, None);
+        self.txs.end_tx(self.t, Ended::RolledBack);
         // A second panic while this thread panics would end the process.
         if let Some(p) = failed.or(aborted)
             && !panicking
@@ -1702,7 +1755,7 @@ mod shuttle_tests {
                 let commit = ::shuttle::thread::spawn(move || db2.txs.commit_tx(&tx));
                 db.close(Duration::ZERO).unwrap();
                 let stored = match commit.join().unwrap() {
-                    Ok(()) => Some(b"v".to_vec()),
+                    Ok(_) => Some(b"v".to_vec()),
                     Err(e) => {
                         assert_eq!(e.code(), "25N14", "{e}");
                         None

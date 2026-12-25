@@ -145,7 +145,7 @@ fn builder(name: &str) -> thread::Builder {
 }
 
 /// Runs `f`, whose panic does not end the thread and is reported.
-fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(f)).map_err(report).ok()
 }
 
@@ -461,6 +461,15 @@ pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {
     blocking_on(Lane::Request, f).await
+}
+
+/// Drops `v`, whose drop takes long, on a request thread: at once if this is
+/// one of the crate's threads at a job, or if no other is to be had.
+pub(crate) fn dispose<T: Send + 'static>(v: T) {
+    if !at_work() {
+        // The drop needs no answer. Refused, the call has dropped `v` here.
+        let _ = start(Lane::Request, move || drop(v));
+    }
 }
 
 /// [`blocking`], doing what `lane` says when no request thread is to be

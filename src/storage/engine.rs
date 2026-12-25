@@ -832,7 +832,7 @@ impl Engine {
         // page 0 is read; the open checkpoint syncs them.
         let mut replay = catalog::stats::Replay::default();
         let mut large = None;
-        let redone = recovery::redo(&rec, &pool, &data, &mut replay, &mut large)?;
+        let redone = recovery::redo(&rec, &pool, &data, &c.uuid, &mut replay, &mut large)?;
         if redone > 0 {
             pool.write_dirty()?;
         }
@@ -1344,8 +1344,9 @@ impl Drop for Engine {
     }
 }
 
-/// A random (version 4) UUID (RFC 9562 §5.4).
-fn new_uuid() -> [u8; 16] {
+/// A random (version 4) UUID (RFC 9562 §5.4): the identity of a database
+/// that is created or restored.
+pub(crate) fn new_uuid() -> [u8; 16] {
     let mut u: [u8; 16] = rand::random();
     u[6] = (u[6] & 0x0F) | 0x40;
     u[8] = (u[8] & 0x3F) | 0x80;
