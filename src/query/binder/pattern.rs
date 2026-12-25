@@ -65,7 +65,7 @@ use crate::query::bound::{
     Product, Repeat, SearchPattern, Selector, Ty, VarKind,
 };
 use crate::query::expr::{CmpOp, Expr, LabelTest, Slot};
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::functions::Func;
 use crate::query::span::{Span, Spanned};
 use crate::types::Value;
@@ -1812,7 +1812,14 @@ impl Binder<'_> {
                         self.at(*espan, |_| gate("GH02"))?;
                         (prev, next, false)
                     }
-                    _ => return Err(self.locate(unsupported("G043"), *espan)),
+                    // The grammar has no other one (`GQL.g4`
+                    // `insertEdgePattern`).
+                    _ => {
+                        return Err(self.locate(
+                            rule("an inserted edge points right, points left or is undirected"),
+                            *espan,
+                        ));
+                    }
                 };
                 let edge = self.at(*espan, |b| {
                     b.insert_edge(&e.filler, graph, ends, &mut new_names)

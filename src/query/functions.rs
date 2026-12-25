@@ -498,7 +498,8 @@ fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
 ///   error" there);
 /// * `CARDINALITY(list)` and `SIZE(list)`: the number of elements, an
 ///   `INT64` (ID070); `CARDINALITY(path)` too, the nodes and edges of the
-///   path (`<cardinality expression argument>`).
+///   path, the fields of a record and the rows of a binding table
+///   (`<cardinality expression argument>`).
 ///
 /// A value that is not a list (and, for `TRIM`, a count that is not an
 /// `INT64`) raises 22G03.
@@ -511,6 +512,9 @@ fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
         // The number of rows.
         Value::Table(t) if f == Func::Cardinality => return Ok(Value::Int(t.len() as i64)),
         Value::Path(ids) if f == Func::Cardinality => return Ok(Value::Int(ids.len() as i64)),
+        // The number of fields, as in zu @ a821319
+        // `crates/zu-query/src/functions.rs`.
+        Value::Record(r) if f == Func::Cardinality => return Ok(Value::Int(r.len() as i64)),
         other => {
             return Err(invalid_type(&format!(
                 "{} of {}",
