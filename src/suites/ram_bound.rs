@@ -446,6 +446,7 @@ impl Source for Generated {
             start: (String::new(), start),
             end: (String::new(), end),
             ty: ty.into(),
+            directed: true,
             props: Vec::new(),
         };
         for i in 0..HUB_DEGREE {
@@ -1166,6 +1167,7 @@ impl Source for AlgoGraph {
                 start: (String::new(), format!("a{}", j % self.nodes)),
                 end: (String::new(), format!("a{}", edge_end(j, self.nodes))),
                 ty: "R".into(),
+                directed: true,
                 props: Vec::new(),
             }))?;
         }
