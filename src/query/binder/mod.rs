@@ -32,10 +32,12 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+mod automaton;
 mod catalog;
 mod expr;
 mod graph_ops;
 mod pattern;
+mod simplified;
 mod statements;
 #[cfg(test)]
 mod tests;

@@ -47,13 +47,16 @@ pub(crate) struct Feature {
 /// GE06 (`PATH [ … ]`) and GF04 (`PATH_LENGTH`, `ELEMENTS`) by rmp #201,
 /// and G043 (edge patterns pointing left or in either direction, which
 /// the acceptance criteria of rmp #200 use), same requirement; every other
-/// one by the user's goal of 2026-12-25, full GQL support (sprint 14).
+/// one by the user's goal of 2026-12-25, full GQL support (sprint 14), the
+/// path pattern ones by rmp #570–#574 and #579.
 pub(crate) const SUPPORTED: &[&str] = &[
-    "G004", "G005", "G015", "G016", "G017", "G018", "G019", "G020", "G035", "G036", "G038", "G043",
-    "G060", "G061", "G074", "G100", "G111", "G112", "G113", "G114", "G115", "GA06", "GC01", "GC04",
-    "GD01", "GD02", "GD03", "GD04", "GE06", "GE07", "GF04", "GF10", "GF12", "GF13", "GG01", "GG02",
-    "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12", "GQ13", "GQ18", "GQ20", "GT01",
-    "GT03", "GV39", "GV40", "GV41", "GV50", "GV70", "GV71", "GV72", "GV90",
+    "G002", "G003", "G004", "G005", "G006", "G007", "G010", "G011", "G012", "G013", "G014", "G015",
+    "G016", "G017", "G018", "G019", "G020", "G030", "G031", "G032", "G033", "G035", "G036", "G037",
+    "G038", "G039", "G041", "G043", "G044", "G045", "G046", "G047", "G048", "G049", "G050", "G051",
+    "G060", "G061", "G074", "G080", "G081", "G082", "G100", "G111", "G112", "G113", "G114", "G115",
+    "GA06", "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GE06", "GE07", "GF04", "GF10", "GF12",
+    "GF13", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12", "GQ13",
+    "GQ18", "GQ20", "GT01", "GT03", "GV39", "GV40", "GV41", "GV50", "GV70", "GV71", "GV72", "GV90",
 ];
 
 /// Every feature of the insert, in code order.
