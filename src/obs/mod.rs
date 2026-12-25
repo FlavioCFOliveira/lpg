@@ -49,10 +49,12 @@ pub mod names {
         /// Internal commits (tokens, index builds, bulk installs) are not
         /// counted.
         pub const COMMITTED: &str = "transaction.committed";
-        /// Counter: transactions rolled back.
+        /// Counter: transactions rolled back. A commit whose outcome is unknown
+        /// (GQLSTATUS 08007) counts neither here nor in `transaction.committed`.
         pub const ROLLBACKS: &str = "transaction.rollbacks";
-        /// Counter: commits that failed and were undone or lost their
-        /// group (TS-16). lpg name.
+        /// Counter: storage commits that returned an error, internal ones
+        /// included (TS-16). Most were undone; one whose outcome is unknown
+        /// (GQLSTATUS 08007) may be stored. lpg name.
         pub const FAILED_COMMITS: &str = "transaction.failed_commits";
         /// Counter: garbage-collection passes of the background thread that
         /// failed (TS-14); each also emits a `tracing` event of target

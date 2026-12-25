@@ -145,7 +145,7 @@ fn builder(name: &str) -> thread::Builder {
 }
 
 /// Runs `f`, whose panic does not end the thread and is reported.
-fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
+pub(super) fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(f)).map_err(report).ok()
 }
 

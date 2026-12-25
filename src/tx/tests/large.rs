@@ -26,11 +26,11 @@ fn with_quota<T>(q: u64, f: impl FnOnce() -> T) -> T {
     r
 }
 
-fn graph(tx: &mut Transaction) -> Graph {
+pub(super) fn graph(tx: &mut Transaction) -> Graph {
     tx.graph(DEFAULT_GRAPH_ID).unwrap()
 }
 
-fn assert_whole(e: &Engine, what: &str) {
+pub(super) fn assert_whole(e: &Engine, what: &str) {
     let mut p = e.check_integrity().unwrap();
     // These tests number property keys without naming them, and one gives
     // its generated edges their identifiers itself.
@@ -52,7 +52,7 @@ fn spill_files(dir: &Path) -> usize {
 
 /// The nodes of `g` carrying `label`, with their records, as a new
 /// transaction sees them.
-fn labelled(e: &Engine, label: u64) -> BTreeMap<u64, Vec<(u64, Value)>> {
+pub(super) fn labelled(e: &Engine, label: u64) -> BTreeMap<u64, Vec<(u64, Value)>> {
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     let g = graph(&mut tx);
     let mut ids = Vec::new();
@@ -277,7 +277,7 @@ fn abort_removes_every_spill_file() {
 
 /// The base state of the crash tests: 40 `Old` nodes, committed; returns
 /// the two labels and the nodes.
-fn crash_base(e: &Engine) -> (u64, u64, Vec<u64>) {
+pub(super) fn crash_base(e: &Engine) -> (u64, u64, Vec<u64>) {
     let l = e.token(TokenKind::Label, "Old").unwrap();
     let m = e.token(TokenKind::Label, "New").unwrap();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
@@ -294,6 +294,17 @@ fn crash_base(e: &Engine) -> (u64, u64, Vec<u64>) {
 /// the result of its statements and commit, which an injected crash may
 /// fail.
 fn crash_tx(e: &Engine, l: u64, m: u64, old: &[u64]) -> Result<Option<u64>> {
+    crash_tx_from(e, l, m, old, || ())
+}
+
+/// [`crash_tx`] that runs `before` just before the commit.
+pub(super) fn crash_tx_from(
+    e: &Engine,
+    l: u64,
+    m: u64,
+    old: &[u64],
+    before: impl FnOnce(),
+) -> Result<Option<u64>> {
     with_quota(100_000, || {
         let mut tx = e.begin(Isolation::Serializable)?;
         let g = tx.graph(DEFAULT_GRAPH_ID)?;
@@ -305,13 +316,14 @@ fn crash_tx(e: &Engine, l: u64, m: u64, old: &[u64]) -> Result<Option<u64>> {
             tx.create_node(&g, &[m], &[(1, Value::String(format!("{i:0300}").into()))])?;
         }
         assert!(tx.writes.spilled());
+        before();
         tx.commit()
     })
 }
 
 /// All or nothing: either 40 `Old` nodes and no `New` one, or 190 `New`
 /// nodes and no `Old` one. Returns whether the commit is there.
-fn all_or_nothing(e: &Engine, l: u64, m: u64, what: &str) -> bool {
+pub(super) fn all_or_nothing(e: &Engine, l: u64, m: u64, what: &str) -> bool {
     let (old, new) = (labelled(e, l).len(), labelled(e, m).len());
     assert!(
         (old, new) == (40, 0) || (old, new) == (0, 190),
@@ -408,15 +420,16 @@ lpg_test! {
             for at in points {
                 let (d, f, e, l, m, old) = fresh();
                 *e.core().large_crash.lock().unwrap() = Some(at);
-                assert!(crash_tx(&e, l, m, &old).is_err(), "{at:?}");
+                let r = crash_tx(&e, l, m, &old);
+                // Before the group is written, the failure is final.
+                let unknown = matches!(r, Err(Error::CommitUnknown(_)));
+                assert!(r.is_err() && unknown == (at != LargeCrash::BeforeSync), "{at:?}: {r:?}");
                 drop(e);
                 let mode = modes(&mut rng);
                 f.crash(mode).unwrap();
                 let e = open(d.path(), &f).unwrap();
                 let got = all_or_nothing(&e, l, m, &format!("{at:?}, {mode:?}"));
-                if at != LargeCrash::BeforeSync {
-                    assert!(got, "{at:?}: committed after the sync");
-                }
+                assert_eq!(got, unknown, "{at:?}: committed by the sync");
                 there += usize::from(got);
             }
             // Crashes after a random number of the commit's storage calls.

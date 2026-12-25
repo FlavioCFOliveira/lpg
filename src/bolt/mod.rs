@@ -23,6 +23,10 @@
 //! - **Transactions are serializable:** two that conflict do not both commit.
 //!   The one that fails has a transient error, which the transaction functions
 //!   of the drivers try again.
+//! - **A commit that fails while it is written** has the GQLSTATUS 08007 from
+//!   Bolt 5.7, and in every version the code
+//!   `Neo.DatabaseError.Transaction.TransactionCommitFailed`, which no driver
+//!   retries. It may be stored: check after the database is open again.
 //! - **`COMMIT` with a result that was not read** stores the whole write. Neo4j
 //!   can drop the rest of it.
 //! - **Bookmarks** of another database, or of a commit that does not exist, are

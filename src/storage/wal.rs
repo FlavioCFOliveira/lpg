@@ -755,6 +755,9 @@ struct Flow {
     durable: u64,
     /// Counters of the last durable group.
     durable_counters: Counters,
+    /// Highest group whose commit frame began to be written: its commits may
+    /// be on stable storage from then on ([`Progress::begin_commit_frame`]).
+    begun: u64,
     /// Set when the writer fails; every waiter then fails.
     failed: Option<(io::ErrorKind, String)>,
     /// Set by [`Wal::stop`].
@@ -1006,6 +1009,42 @@ impl Progress {
         }
     }
 
+    /// Records that the commit frame of group `seq` is about to be written.
+    /// From here on a failure leaves the outcome of its commits unknown
+    /// ([`Progress::outcome`]).
+    ///
+    /// # Errors
+    ///
+    /// The failure that the waiters were already told, when there is one: a
+    /// commit that has failed for good must not be stored afterwards, so the
+    /// frame must not be written.
+    pub(crate) fn begin_commit_frame(&self, seq: u64) -> io::Result<()> {
+        // Under the flow latch, as every waiter's failure: one of the two
+        // comes first, and the other sees it.
+        let mut f = self.flow();
+        if let Some((kind, msg)) = &f.failed {
+            return Err(io::Error::new(*kind, msg.clone()));
+        }
+        if f.ended {
+            return Err(io::Error::other("the WAL writer has ended"));
+        }
+        f.begun = f.begun.max(seq);
+        Ok(())
+    }
+
+    /// `e`, the failure of a commit of group `seq`, as its caller must see
+    /// it: [`Error::CommitUnknown`] once the group's commit frame began to be
+    /// written, `e` itself before. Called after the failure, which keeps the
+    /// frame of a group not begun from being written
+    /// ([`Progress::begin_commit_frame`]).
+    pub(crate) fn outcome(&self, seq: u64, e: Error) -> Error {
+        if self.flow().begun >= seq {
+            Error::CommitUnknown(Box::new(e))
+        } else {
+            e
+        }
+    }
+
     /// The number of commits undone so far.
     pub(crate) fn undo_epoch(&self) -> u64 {
         self.flow().undo_epoch
@@ -1140,6 +1179,9 @@ pub(crate) struct TestPoints {
     /// In a commit, after its apply step and before it joins the open
     /// group, with the commit latch held (TS-16 between steps 6 and 7).
     pub(crate) after_apply: Mutex<Option<Hook>>,
+    /// In a transaction's commit, once it is stored and before its locks are
+    /// released (TS-16 between steps 9 and 10).
+    pub(crate) after_commit: Mutex<Option<Hook>>,
     /// In a checkpoint, once step 1 has fixed the redo point and released
     /// the commit latch, before step 3 writes pages.
     pub(crate) checkpoint_fixed: Mutex<Option<Hook>>,
@@ -1517,8 +1559,9 @@ impl Wal {
     }
 
     /// Writes `frames`, sealed frame slots for the LSNs from `from` on, to
-    /// their segments, one `write_at` per segment.
-    fn write_frames(&self, from: u64, frames: &[u8]) -> io::Result<()> {
+    /// their segments, one `write_at` per segment. If the last one is the
+    /// commit frame of a group, `commits` is that group's number.
+    fn write_frames(&self, from: u64, frames: &[u8], commits: Option<u64>) -> io::Result<()> {
         let end = from + frames.len() as u64;
         let mut lsn = from;
         for (first, file) in self.segments_in(from, end) {
@@ -1529,6 +1572,11 @@ impl Wal {
             let stop = limit.min(end);
             let a = (lsn - from) as usize;
             let b = (stop - from) as usize;
+            if stop == end
+                && let Some(seq) = commits
+            {
+                self.progress.begin_commit_frame(seq)?;
+            }
             file.write_at(&frames[a..b], lsn - first)?;
             lsn = stop;
         }
@@ -1544,7 +1592,7 @@ impl Wal {
     /// syncs every segment the group touched, those of the frames
     /// [`Wal::make_room`] wrote out included. Returns the syncs made.
     fn write_group(&self, g: &ClosedGroup) -> io::Result<u64> {
-        self.write_frames(g.write_from(), &g.frames)?;
+        self.write_frames(g.write_from(), &g.frames, Some(g.seq))?;
         let touched = self.segments_in(g.start, g.end());
         for (_, file) in &touched {
             file.sync_data()?;
@@ -1660,7 +1708,7 @@ impl Wal {
         {
             seal_frame(f, KIND_RECORDS, from + i as u64 * FRAME_BYTES, salt, 0, 0);
         }
-        self.write_frames(from, &group.frames[..bytes])
+        self.write_frames(from, &group.frames[..bytes], None)
             .map_err(|e| self.health.fail(e.into()))?;
         group.drop_written(n);
         if !group.has_room(need) {
@@ -1785,6 +1833,12 @@ impl Wal {
     /// As [`Progress::wait_durable`].
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         self.progress.wait_durable(seq)
+    }
+
+    /// The failure `e` of a commit of group `seq`, as its caller must see it;
+    /// see [`Progress::outcome`].
+    pub(crate) fn outcome(&self, seq: u64, e: Error) -> Error {
+        self.progress.outcome(seq, e)
     }
 
     /// The number of commits undone so far.

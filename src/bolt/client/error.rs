@@ -10,7 +10,8 @@ use crate::sync::Arc;
 
 /// Why a call of [`Client`](super::Client) failed.
 ///
-/// The connection is still usable after [`Server`](ClientError::Server),
+/// The connection is still usable after [`Server`](ClientError::Server), and
+/// after a [`CommitUnknown`](ClientError::CommitUnknown) that holds one,
 /// unless [`Client::is_closed`](super::Client::is_closed) says otherwise,
 /// and after [`Request`](ClientError::Request), [`Value`](ClientError::Value)
 /// and [`Ended`](ClientError::Ended). It is closed after every other error.
@@ -48,17 +49,24 @@ pub enum ClientError {
     /// [`Client::close`](super::Client::close), or because the future of a
     /// call was dropped before it completed.
     Closed,
-    /// The connection failed after `COMMIT` was sent and before the answer:
-    /// the transaction may or may not be committed.
+    /// The transaction, or the statement outside one, may or may not be
+    /// committed. Either the connection failed after `COMMIT` was sent and
+    /// before the answer, or the server answered, in the
+    /// [`Server`](ClientError::Server) held here, that it does not know the
+    /// outcome or that the commit failed inside it: GQLSTATUS 08007 or 40003,
+    /// or Neo4j's code `TransactionCommitFailed` or `TransactionLogError`.
+    /// Check whether the data is there before running it again.
     CommitUnknown(Box<ClientError>),
 }
 
 impl ClientError {
-    /// What the server said, for [`ClientError::Server`].
+    /// What the server said, for [`ClientError::Server`], also inside
+    /// [`ClientError::CommitUnknown`].
     #[must_use]
     pub fn failure(&self) -> Option<&Failure> {
         match self {
             ClientError::Server(f) => Some(f),
+            ClientError::CommitUnknown(e) => e.failure(),
             _ => None,
         }
     }
@@ -116,6 +124,20 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// Whether the server says that a commit may be stored although it
+    /// failed. Before Bolt 5.7 only the code tells. Neo4j sends its two codes
+    /// when a commit fails while its log is written, or after that.
+    pub(super) fn commit_unknown(&self) -> bool {
+        matches!(self.gql_status(), Some("08007" | "40003"))
+            || matches!(
+                self.code(),
+                Some(
+                    "Neo.DatabaseError.Transaction.TransactionCommitFailed"
+                        | "Neo.DatabaseError.Transaction.TransactionLogError"
+                )
+            )
+    }
+
     /// The code of Neo4j, such as `Neo.ClientError.Statement.SyntaxError`.
     /// A cause has none.
     #[must_use]

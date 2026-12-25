@@ -37,6 +37,14 @@
 //!
 //! Snapshot-isolation transactions run every step except 4.
 //!
+//! **Unknown outcome.** Once a commit's `COMMIT` record began to be written,
+//! by step 8 or L4, a failure does not tell whether the next open finds the
+//! commit, so it is [`Error::CommitUnknown`], which holds the failure. A
+//! failure before that point is returned as it is, and the commit is never
+//! stored ([`crate::storage::wal::Progress::begin_commit_frame`]). The commits
+//! that are only a step of other work, such as those of tokens and of a bulk
+//! build, return the bare failure: what they are a step of is not committed.
+//!
 //! Without the transaction layer, a commit's input is the whole batch, and
 //! it runs steps 2, 3 and 6-9 only (TS-16 Batch): [`Engine::commit`], used
 //! by the storage tests and the bulk build.
@@ -267,10 +275,28 @@ impl Engine {
     /// Errors of `apply`; the WAL writer's failure (step 8).
     pub(crate) fn commit_latched(
         &self,
-        mut st: CommitLatch<'_>,
+        st: CommitLatch<'_>,
         ids: Ids,
         apply: impl FnOnce(&Store<'_>, &mut WriteState, &Wal, u64) -> Result<Vec<Tree>>,
     ) -> Result<Committed> {
+        let (committed, seq) = self.join_latched(st, ids, apply)?;
+        let wal = &self.core().wal;
+        // Step 8.
+        wal.wait_durable(seq)?;
+        // Step 9.
+        debug_assert!(wal.published() >= committed.commit_ts);
+        Ok(committed)
+    }
+
+    /// [`Engine::commit_latched`] up to step 7, the release of the latch.
+    /// Returns what is committed once the group, whose number it returns
+    /// too, is durable.
+    fn join_latched(
+        &self,
+        mut st: CommitLatch<'_>,
+        ids: Ids,
+        apply: impl FnOnce(&Store<'_>, &mut WriteState, &Wal, u64) -> Result<Vec<Tree>>,
+    ) -> Result<(Committed, u64)> {
         let core = self.core();
         let store = core.store();
         // Step 3.
@@ -294,11 +320,7 @@ impl Engine {
         // window sees this commit in the group it closes.
         core.wal.note_join(seq);
         drop(st);
-        // Step 8.
-        core.wal.wait_durable(seq)?;
-        // Step 9.
-        debug_assert!(core.wal.published() >= commit_ts);
-        Ok(Committed { commit_ts, trees })
+        Ok((Committed { commit_ts, trees }, seq))
     }
 
     /// Records the result of a finished commit attempt: a success counts
@@ -321,8 +343,10 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::Serialization`] (step 4); ENOSPC or [`Error::MemoryLimit`],
-    /// with nothing applied and the database usable; any other error with
-    /// the database unusable, as [`Engine::commit`].
+    /// with nothing applied and the database usable;
+    /// [`Error::CommitUnknown`], with the database unusable, if the commit
+    /// may be stored all the same; any other error with the database
+    /// unusable and the commit not stored.
     pub(crate) fn commit_transaction(&self, tx: &mut Transaction) -> Result<Option<u64>> {
         self.commit_transaction_installing(tx, &[])
     }
@@ -503,7 +527,7 @@ impl Engine {
             core.ids.current()
         };
         let mut pre = pre;
-        let committed = self.commit_latched(st, ids, |store, st, wal, ts| {
+        let (committed, seq) = self.join_latched(st, ids, |store, st, wal, ts| {
             #[cfg(test)]
             let misses = crate::storage::counters::current().misses;
             // Step 4.
@@ -626,6 +650,11 @@ impl Engine {
             );
             r.map(|()| Vec::new())
         })?;
+        // Step 8.
+        let wal = &core.wal;
+        wal.wait_durable(seq).map_err(|e| wal.outcome(seq, e))?;
+        // Step 9.
+        debug_assert!(wal.published() >= committed.commit_ts);
         Ok(Some(committed.commit_ts))
     }
 
@@ -726,8 +755,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// Before the commit point, as [`Engine::commit_transaction`], with
-    /// nothing applied; after it, any error, with the database unusable.
+    /// Before its `COMMIT` record is written, as
+    /// [`Engine::commit_transaction`], with nothing applied; from then on
+    /// [`Error::CommitUnknown`], with the database unusable.
     fn commit_large(&self, tx: &mut Transaction) -> Result<u64> {
         let core = self.core();
         core.health.check()?;
@@ -813,7 +843,7 @@ impl Engine {
         st.set_copy_reserve(None);
         core.pool.clear_frame_credit();
         if let Err(e) = r {
-            return Err(core.health.fail(e));
+            return Err(Error::CommitUnknown(Box::new(core.health.fail(e))));
         }
         // L6.
         let exact = super::conflict::Committed::ranges_charge(&ranges).min(summary_charge.bytes());
@@ -895,17 +925,16 @@ impl Engine {
         let counters = log.counters;
         log.group.join(ts, counters);
         log.group.mark_large();
+        let seq = log.group.seq();
         // From here the group cannot be withdrawn: a failure leaves the
         // database unusable, so that no writer closes it.
         let r = crash!(core, LargeCrash::BeforeSync).and_then(|()| {
             wal.progress.hold(ts);
             wal.write_open_group(&mut st.log().group)
         });
-        if let Err(e) = r {
-            return Err(core.health.fail(e));
-        }
         // The commit point (FR-REC-001).
-        crash!(core, LargeCrash::AfterSync).map_err(|e| core.health.fail(e))
+        r.and_then(|()| crash!(core, LargeCrash::AfterSync))
+            .map_err(|e| wal.outcome(seq, core.health.fail(e)))
     }
 
     /// L5 of [`Engine::commit_large`]: applies the write set, the drops and

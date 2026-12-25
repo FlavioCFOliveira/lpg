@@ -17,6 +17,7 @@ mod obs;
 mod procs;
 mod row_errors;
 mod stop;
+mod unknown;
 mod wrong_data;
 mod zones;
 
