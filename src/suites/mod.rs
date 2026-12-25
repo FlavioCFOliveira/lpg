@@ -242,7 +242,7 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
         .schema()
         .values()
         .filter(|d| d.kind.is_index())
-        .map(|d| (d.id, d.kind))
+        .map(|d| (d.id, d.kind.clone()))
         .collect();
     for &(id, _) in &defs {
         e.wait_index(id)
@@ -254,7 +254,7 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
         );
     }
     defs.into_iter()
-        .filter(|&(_, kind)| kind != crate::index::SchemaKind::Lookup)
+        .filter(|(_, kind)| *kind != crate::index::SchemaKind::Lookup)
         .map(|(id, _)| id)
         .collect()
 }

@@ -864,7 +864,7 @@ fn payload_only(a: &DbState, b: &DbState) -> bool {
             .map(|d| {
                 (
                     d.id,
-                    d.kind,
+                    d.kind.clone(),
                     d.entity,
                     d.link,
                     d.label.clone(),

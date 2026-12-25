@@ -60,9 +60,6 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// text (jiff's ISO 8601 `Display`), which is exact.
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
-        Value::Graph(_) | Value::Table(_) => {
-            unreachable!("no result has a graph or a binding table")
-        }
         Value::Null => out.push(0),
         Value::Bool(b) => {
             out.push(1);
@@ -160,8 +157,36 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.push(21);
             out.extend_from_slice(&id.to_le_bytes());
         }
-        // The crate refuses a result column that holds one.
-        Value::Table(_) => unreachable!("a binding table in a result"),
+        // Its rows have no order: their hashes are sorted.
+        Value::Table(t) => {
+            out.push(22);
+            out.extend_from_slice(&(t.columns().len() as u64).to_le_bytes());
+            for c in t.columns() {
+                put_bytes(out, c.as_bytes());
+            }
+            let mut rows: Vec<u64> = t
+                .rows()
+                .map(|r| row_hash(&r.expect("the rows of a binding table are readable")))
+                .collect();
+            rows.sort_unstable();
+            out.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+            for r in rows {
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+        // A wide integer, a decimal or a wide float: its exact text, after
+        // which of them it is.
+        Value::Numeric(n) => {
+            out.push(23);
+            out.push(if n.is_integer() {
+                0
+            } else if n.is_float() {
+                1
+            } else {
+                2
+            });
+            put_bytes(out, n.to_string().as_bytes());
+        }
         Value::Point(p) => {
             out.push(18);
             out.extend_from_slice(&p.srid().code().to_le_bytes());
