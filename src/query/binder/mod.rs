@@ -39,6 +39,7 @@ mod pattern;
 mod statements;
 #[cfg(test)]
 mod tests;
+mod types;
 
 use jiff::tz::{Offset, TimeZone};
 

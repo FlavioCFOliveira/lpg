@@ -17,11 +17,12 @@ use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
 use crate::query::features::{gate, unsupported};
-use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
+use crate::query::graph_type::{EdgeType, GraphType, NodeType};
 use crate::query::span::Spanned;
+use crate::types::value_type::ValueType;
 
 /// The 42002 "invalid reference" error.
-fn invalid_reference(what: &str) -> Error {
+pub(super) fn invalid_reference(what: &str) -> Error {
     Error::new(codes::C42002, format!("invalid reference: {what}"))
 }
 
@@ -244,12 +245,12 @@ impl Binder<'_> {
 
     /// A graph type specification (GG03), with its rules
     /// ([`crate::query::graph_type`]).
-    fn graph_type(&mut self, spec: &ast::NestedGraphType) -> Result<GraphType, Error> {
+    pub(super) fn graph_type(&mut self, spec: &ast::NestedGraphType) -> Result<GraphType, Error> {
         let mut g = GraphType::default();
         let mut aliases: Vec<(Box<str>, usize)> = Vec::new();
         for Spanned(el, span) in spec {
             if let ast::ElementTypeSpec::Node(n) = el {
-                let t = self.at(*span, |_| node_type(n))?;
+                let t = self.at(*span, |b| node_type(b, n))?;
                 if g.nodes.iter().any(|o| o.labels == t.labels) {
                     return Err(self.locate(rule("two node types with the same label set"), *span));
                 }
@@ -261,7 +262,7 @@ impl Binder<'_> {
         }
         for Spanned(el, span) in spec {
             if let ast::ElementTypeSpec::Edge(e) = el {
-                let t = self.at(*span, |_| edge_type(e, &mut g, &aliases))?;
+                let t = self.at(*span, |b| edge_type(b, e, &mut g, &aliases))?;
                 if g.edges.iter().any(|o| o.label == t.label) {
                     return Err(self.locate(rule("two edge types with the same label"), *span));
                 }
@@ -295,10 +296,13 @@ fn absolute(p: &ast::SchemaPath) -> Path {
 }
 
 /// The labels and properties of an element type.
-type Filler = (BTreeSet<String>, Vec<(String, PropType)>);
+pub(super) type Filler = (BTreeSet<String>, Vec<(String, ValueType)>);
 
 /// The labels and properties of an element type filler.
-fn filler(f: Option<&Spanned<ast::TypeFiller>>) -> Result<Filler, Error> {
+pub(super) fn filler(
+    b: &mut Binder<'_>,
+    f: Option<&Spanned<ast::TypeFiller>>,
+) -> Result<Filler, Error> {
     let Some(Spanned(f, _)) = f else {
         return Ok((BTreeSet::new(), Vec::new()));
     };
@@ -311,23 +315,23 @@ fn filler(f: Option<&Spanned<ast::TypeFiller>>) -> Result<Filler, Error> {
         .flat_map(|Spanned(ls, _)| ls.iter())
         .map(|Spanned(l, _)| l.to_string())
         .collect();
-    let mut props: Vec<(String, PropType)> = Vec::new();
+    let mut props: Vec<(String, ValueType)> = Vec::new();
     for Spanned(ft, _) in f.properties.iter().flatten() {
         let name = ft.name.0.to_string();
         if props.iter().any(|(n, _)| *n == name) {
             return Err(rule(&format!("the property '{name}' is declared twice")));
         }
-        props.push((name, prop_type(&ft.value_type.0)?));
+        props.push((name, prop_type(b, &ft.value_type)?));
     }
-    props.sort();
+    props.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((labels, props))
 }
 
-fn node_type(n: &ast::NodeTypeSpec) -> Result<NodeType, Error> {
+fn node_type(b: &mut Binder<'_>, n: &ast::NodeTypeSpec) -> Result<NodeType, Error> {
     if n.name.is_some() {
         return Err(unsupported("GG20"));
     }
-    let (labels, props) = filler(n.filler.as_ref())?;
+    let (labels, props) = filler(b, n.filler.as_ref())?;
     if labels.is_empty() {
         return Err(Error::new(
             codes::C42012,
@@ -340,6 +344,7 @@ fn node_type(n: &ast::NodeTypeSpec) -> Result<NodeType, Error> {
 /// An edge type; endpoint fillers that no node type has yet declare one
 /// (provisional, OQ-005).
 fn edge_type(
+    b: &mut Binder<'_>,
     e: &ast::EdgeTypeSpec,
     g: &mut GraphType,
     aliases: &[(Box<str>, usize)],
@@ -350,7 +355,7 @@ fn edge_type(
     if e.name.is_some() {
         return Err(unsupported("GG20"));
     }
-    let (labels, props) = filler(e.filler.as_ref())?;
+    let (labels, props) = filler(b, e.filler.as_ref())?;
     let label = match labels.len() {
         1 => labels.into_iter().next().expect("one label"),
         0 => {
@@ -375,7 +380,7 @@ fn edge_type(
                 .map(|(_, i)| *i)
                 .ok_or_else(|| invalid_reference(&format!("no node type is named '{a}'"))),
             ast::NodeTypeRef::Filler(f) => {
-                let (labels, props) = filler(f.as_ref())?;
+                let (labels, props) = filler(b, f.as_ref())?;
                 if labels.is_empty() {
                     return Err(invalid_reference("an endpoint with no label"));
                 }
@@ -398,11 +403,11 @@ fn edge_type(
             }
         }
     };
-    let (a, b) = (endpoint(&e.source)?, endpoint(&e.destination)?);
+    let (from, to) = (endpoint(&e.source)?, endpoint(&e.destination)?);
     drop(endpoint);
     let (src, dst) = match e.direction {
-        ast::EdgeDirection::Right => (a, b),
-        ast::EdgeDirection::Left => (b, a),
+        ast::EdgeDirection::Right => (from, to),
+        ast::EdgeDirection::Left => (to, from),
         ast::EdgeDirection::Undirected => return Err(unsupported("GH02")),
         _ => return Err(unsupported("G043")),
     };
@@ -415,129 +420,13 @@ fn edge_type(
     })
 }
 
-/// The property type of a value type, with its gates.
-fn prop_type(t: &ast::ValueType) -> Result<PropType, Error> {
-    use ast::ValueType as V;
-    let nn = |not_null: bool| -> Result<(), Error> {
-        if not_null {
-            Err(unsupported("GV90"))
-        } else {
-            Ok(())
-        }
-    };
-    Ok(match t {
-        V::Bool { not_null } => {
-            nn(*not_null)?;
-            PropType::Bool
-        }
-        V::CharacterString {
-            kind,
-            min_length,
-            max_length,
-            not_null,
-        } => {
-            match kind {
-                ast::StringTypeKind::Fixed => return Err(unsupported("GV32")),
-                ast::StringTypeKind::VariableMax if max_length.is_some() => {
-                    return Err(unsupported("GV31"));
-                }
-                _ => {}
-            }
-            if min_length.is_some() {
-                return Err(unsupported("GV30"));
-            }
-            if max_length.is_some() {
-                return Err(unsupported("GV31"));
-            }
-            nn(*not_null)?;
-            PropType::String
-        }
-        V::ByteString { .. } => return Err(unsupported("GV35")),
-        V::Numeric {
-            kind,
-            precision,
-            scale,
-            not_null,
-        } => {
-            use ast::IntegerWidth as W;
-            use ast::NumericKind as N;
-            if scale.is_some() {
-                return Err(unsupported("GV17"));
-            }
-            let t = match kind {
-                N::Integer { signed, width } => {
-                    let code = match (signed, width) {
-                        (true, W::Regular) => None,
-                        (true, W::Bits(8)) => Some("GV02"),
-                        (true, W::Bits(16)) => Some("GV04"),
-                        (true, W::Bits(32)) => Some("GV07"),
-                        (true, W::Bits(64)) => Some("GV12"),
-                        (true, W::Bits(128)) => Some("GV14"),
-                        (true, W::Bits(_)) => Some("GV16"),
-                        (true, W::Small) => Some("GV18"),
-                        (true, W::Big) => Some("GV19"),
-                        (false, W::Bits(8)) => Some("GV01"),
-                        (false, W::Bits(16)) => Some("GV03"),
-                        (false, W::Bits(32)) => Some("GV06"),
-                        (false, W::Bits(64)) => Some("GV11"),
-                        (false, W::Bits(128)) => Some("GV13"),
-                        (false, W::Bits(_)) => Some("GV15"),
-                        (false, W::Small) => Some("GV05"),
-                        (false, W::Regular) => Some("GV08"),
-                        (false, W::Big) => Some("GV10"),
-                    };
-                    if let Some(c) = code {
-                        return Err(unsupported(c));
-                    }
-                    if precision.is_some() {
-                        return Err(unsupported("GV09"));
-                    }
-                    PropType::Int
-                }
-                N::Decimal => return Err(unsupported("GV17")),
-                N::FloatBits(16) => return Err(unsupported("GV20")),
-                N::FloatBits(32) => return Err(unsupported("GV21")),
-                N::FloatBits(64) => return Err(unsupported("GV24")),
-                N::FloatBits(128) => return Err(unsupported("GV25")),
-                N::FloatBits(_) => return Err(unsupported("GV26")),
-                N::Float => {
-                    if precision.is_some() {
-                        return Err(unsupported("GV22"));
-                    }
-                    PropType::Float
-                }
-                N::Real | N::Double => return Err(unsupported("GV23")),
-            };
-            nn(*not_null)?;
-            t
-        }
-        V::Temporal { kind, not_null } => {
-            nn(*not_null)?;
-            match kind {
-                ast::TemporalKind::ZonedDatetime => PropType::ZonedDateTime,
-                ast::TemporalKind::LocalDatetime => PropType::LocalDateTime,
-                ast::TemporalKind::Date => PropType::Date,
-                ast::TemporalKind::ZonedTime => PropType::ZonedTime,
-                ast::TemporalKind::LocalTime => PropType::LocalTime,
-                ast::TemporalKind::DurationYearToMonth => PropType::YearToMonth,
-                ast::TemporalKind::DurationDayToSecond => PropType::DayToSecond,
-                ast::TemporalKind::Duration => PropType::Duration,
-            }
-        }
-        V::AnyGraph { .. } | V::Graph { .. } => return Err(unsupported("GV60")),
-        V::BindingTable { .. } => return Err(unsupported("GV61")),
-        V::AnyNode { .. } | V::Node { .. } | V::AnyEdge { .. } | V::Edge { .. } => {
-            return Err(rule(
-                "a node or edge reference type is not a property value type",
-            ));
-        }
-        V::Null => return Err(unsupported("GV71")),
-        V::Empty => return Err(unsupported("GV72")),
-        V::Path { .. } => return Err(unsupported("GV55")),
-        V::List { .. } => return Err(unsupported("GV50")),
-        V::Record { .. } => return Err(unsupported("GV45")),
-        V::AnyValue { .. } => return Err(unsupported("GV66")),
-        V::PropertyValue { .. } => return Err(unsupported("GV68")),
-        V::Union(_) => return Err(unsupported("GV65")),
-    })
+/// The type of a declared property: a type whose values a property can hold
+/// (IV011).
+fn prop_type(b: &mut Binder<'_>, t: &Spanned<ast::ValueType>) -> Result<ValueType, Error> {
+    let v = b.at(t.1, |b| b.value_type(&t.0))?;
+    if v.is_property_type() {
+        Ok(v)
+    } else {
+        Err(b.locate(rule(&format!("{v} is not a property value type")), t.1))
+    }
 }

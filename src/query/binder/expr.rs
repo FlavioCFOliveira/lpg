@@ -180,7 +180,17 @@ impl Binder<'_> {
             A::Predicate(p) => match p {
                 ast::Predicate::Exists(x) => self.bind_exists(x)?,
                 ast::Predicate::Null { expr, not } => Expr::IsNull(self.sub(expr, ctx)?, *not),
-                ast::Predicate::ValueType { .. } => return Err(unsupported("GA06")),
+                ast::Predicate::ValueType {
+                    expr,
+                    not,
+                    value_type,
+                    ..
+                } => {
+                    gate("GA06")?;
+                    let x = self.sub(expr, ctx)?;
+                    let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                    Expr::IsTyped(x, *not, Arc::new(t))
+                }
                 ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
@@ -467,7 +477,13 @@ impl Binder<'_> {
             ast::WhenOperand::Normalized { not, form } => {
                 When::IsNormalized(*not, form.unwrap_or(ast::NormalForm::Nfc))
             }
-            ast::WhenOperand::ValueType { .. } => return Err(unsupported("GA06")),
+            ast::WhenOperand::ValueType {
+                not, value_type, ..
+            } => {
+                gate("GA06")?;
+                let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                When::IsTyped(*not, Arc::new(t))
+            }
             ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
             ast::WhenOperand::Labeled { not, label } => {
                 gate("G111")?;

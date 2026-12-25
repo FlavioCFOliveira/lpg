@@ -448,6 +448,13 @@ fn keyword(word: &str) -> Option<Keyword> {
         .map(|i| keywords::KEYWORDS[i].1)
 }
 
+/// Whether `s` is one `REGULAR_IDENTIFIER` token that no keyword spells.
+pub(crate) fn is_regular_identifier(s: &str) -> bool {
+    s.chars().next().is_some_and(is_identifier_start)
+        && s.chars().all(is_identifier_extend)
+        && keyword(s).is_none()
+}
+
 /// Whether `c` can start a `REGULAR_IDENTIFIER`: `ID_Start` or `Pc`.
 pub(crate) fn is_identifier_start(c: char) -> bool {
     if c.is_ascii() {

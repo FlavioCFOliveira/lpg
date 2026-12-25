@@ -1215,6 +1215,12 @@ impl Env for Cx<'_> {
             _ => None,
         })
     }
+    fn is_directed(&mut self, edge: &Value) -> Result<bool, Error> {
+        self.with_record(edge, |r| match r {
+            ElementRecord::Edge(e) => e.directed,
+            _ => false,
+        })
+    }
 }
 
 impl Cx<'_> {

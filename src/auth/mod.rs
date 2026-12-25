@@ -657,6 +657,9 @@ impl Origins {
                     Expr::Prop(source, _) | Expr::Labels(source, _) => {
                         out.extend(self.of(source));
                     }
+                    Expr::IsTyped(source, _, t) if t.reads_content() => {
+                        out.extend(self.of(source));
+                    }
                     Expr::Graph(op, args) if op.reads_content() => {
                         out.extend(args.iter().flat_map(|a| self.of(a)));
                     }

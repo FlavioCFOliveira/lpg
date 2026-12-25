@@ -1130,6 +1130,7 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
         Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x, f), n, t),
         Expr::IsNull(x, n) => Expr::IsNull(b(x, f), n),
         Expr::IsNormalized(x, n, form) => Expr::IsNormalized(b(x, f), n, form),
+        Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x, f), n, t),
         Expr::Cmp(o, x, y) => {
             let x = b(x, f);
             Expr::Cmp(o, x, b(y, f))
