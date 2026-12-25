@@ -378,6 +378,7 @@ impl Binder<'_> {
             }
         };
         let slot = self.slot(name, kind, of, graph);
+        self.note_graph(slot, &e);
         Ok((name.clone(), slot, e))
     }
 
@@ -1023,6 +1024,7 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
         | Expr::Param(_)
         | Expr::Exists(_)
         | Expr::ValueQuery(..)
+        | Expr::TableQuery(..)
         | Expr::SessionUser) => e,
     }
 }

@@ -38,10 +38,13 @@ mod expr;
 mod graph_ops;
 mod pattern;
 mod projection;
+mod reference;
 mod statements;
 #[cfg(test)]
 mod tests;
 mod types;
+
+use std::collections::HashMap;
 
 use jiff::tz::{Offset, TimeZone};
 
@@ -49,6 +52,7 @@ use super::ast;
 use super::bound::{
     Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
+use super::exec::Params;
 use super::expr::{Expr, Slot};
 use super::features::{gate, unsupported};
 use super::span::{Span, Spanned};
@@ -112,7 +116,9 @@ pub(crate) fn session_zone(text: &str) -> Result<TimeZone, Error> {
     })
 }
 
-/// Binds the parsed program `p` of `text` in `tx` for `session`.
+/// Binds the parsed program `p` of `text` in `tx` for `session` and the
+/// parameters `given`, which it reads only where a plan depends on their
+/// values ([`Query::fixed`]).
 ///
 /// # Errors
 ///
@@ -127,9 +133,10 @@ pub(crate) fn bind(
     p: &ast::Program,
     tx: &mut Transaction,
     session: &SessionCtx,
+    given: &Params,
 ) -> Result<Program, Error> {
     check_text(text, &p.invalid)?;
-    let mut b = Binder::new(text, tx, session);
+    let mut b = Binder::new(text, tx, session, given);
     let mut out = Program {
         session: Vec::new(),
         start: None,
@@ -192,6 +199,14 @@ pub(crate) struct Binder<'a> {
     text: &'a str,
     tx: &'a mut Transaction,
     session: &'a SessionCtx,
+    /// The request's parameters.
+    given: &'a Params,
+    /// The indexes of those whose values the bound form depends on.
+    fixed: Vec<usize>,
+    /// The slots that hold the same graph in every row.
+    known_graphs: HashMap<Slot, u64>,
+    /// Whether a graph or a binding table expression was bound.
+    references: bool,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
@@ -276,16 +291,26 @@ pub(crate) fn bind_external(
 ) -> Result<super::graph_type::GraphType, Error> {
     let (Spanned(spec, span), invalid) = super::parser::parse_graph_type(text)?;
     check_text(text, &invalid)?;
-    let mut b = Binder::new(text, tx, session);
+    let given = Params::new();
+    let mut b = Binder::new(text, tx, session, &given);
     b.at(span, |b| b.graph_type(&spec))
 }
 
 impl<'a> Binder<'a> {
-    fn new(text: &'a str, tx: &'a mut Transaction, session: &'a SessionCtx) -> Self {
+    fn new(
+        text: &'a str,
+        tx: &'a mut Transaction,
+        session: &'a SessionCtx,
+        given: &'a Params,
+    ) -> Self {
         Binder {
             text,
             tx,
             session,
+            given,
+            fixed: Vec::new(),
+            known_graphs: HashMap::new(),
+            references: false,
             current_schema: session.current_schema,
             current_graph: session.current_graph,
             slots: Vec::new(),
@@ -589,7 +614,9 @@ impl<'a> Binder<'a> {
         Query {
             slots: std::mem::take(&mut self.slots),
             params: std::mem::take(&mut self.params),
+            fixed: std::mem::take(&mut self.fixed),
             graphs: std::mem::take(&mut self.graphs),
+            references: self.references,
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

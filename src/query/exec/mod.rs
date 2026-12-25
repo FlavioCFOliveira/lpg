@@ -79,6 +79,7 @@ mod spill_tests;
 mod spill_write_tests;
 #[cfg(test)]
 mod statement_tests;
+pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -289,6 +290,11 @@ pub(crate) struct State {
     pub(crate) spare_args: Vec<Vec<Value>>,
     /// The tables that operands of composite queries read, by index.
     pub(crate) tables: Vec<Option<combine::Table>>,
+    /// The binding tables that the statement's spilled rows hold.
+    pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
+    /// Whether a value of the statement can be a graph or a binding table,
+    /// which no result column may be.
+    pub(crate) references: bool,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Tree>>,
     /// The plan levels on the stack: those of the statement's plan and, in a
@@ -1175,6 +1181,19 @@ impl Env for Cx<'_> {
         Ok(value)
     }
 
+    fn table_query(
+        &mut self,
+        sub: usize,
+        columns: &table::Columns,
+        row: &[Value],
+    ) -> Result<Value, Error> {
+        self.table_of(sub, columns, row)
+    }
+
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        graph_type_of(self.tx, id)
+    }
+
     fn now(&self) -> jiff::Timestamp {
         self.st.now
     }
@@ -1489,7 +1508,23 @@ impl Cursor {
             tx,
             st: &mut self.st,
         };
+        let references = cx.st.references;
         match cx.pull(&mut *self.root.0) {
+            Ok(Some(b))
+                if references
+                    && b.rows().any(|r| {
+                        self.columns
+                            .iter()
+                            .any(|(_, s)| table::holds_reference(&r[*s]))
+                    }) =>
+            {
+                self.done = true;
+                let e = super::expr::invalid_type(
+                    "a result column holds a graph or a binding table, which only a statement can \
+                     use",
+                );
+                Err(fail(cx.tx, e))
+            }
             Ok(Some(b)) => {
                 let mut out = Batch::new(self.columns.len());
                 out.inherit(&b);
@@ -1633,19 +1668,22 @@ fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error
     for name in names {
         match params.get(&**name) {
             Some(v) => values.push(v.clone()),
-            None => {
-                return Err(Error::new(
-                    codes::C42002,
-                    format!("invalid reference: the parameter ${name} is not given"),
-                )
-                .caused_by(Error::new(
-                    codes::C42N81,
-                    format!("expected the parameter ${name}"),
-                )));
-            }
+            None => return Err(not_given(name)),
         }
     }
     Ok(values)
+}
+
+/// The error of parameter `name`, which the request does not give.
+pub(crate) fn not_given(name: &str) -> Error {
+    Error::new(
+        codes::C42002,
+        format!("invalid reference: the parameter ${name} is not given"),
+    )
+    .caused_by(Error::new(
+        codes::C42N81,
+        format!("expected the parameter ${name}"),
+    ))
 }
 
 /// [`prepare`] through the database's plan cache (TS-20 Plan cache; rmp
@@ -1761,7 +1799,7 @@ fn compile(
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
     let ast = super::parser::parse_program(text)?;
-    let program = bind(text, &ast, tx, session)?;
+    let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),
         start: program.start,
@@ -1900,12 +1938,14 @@ fn start_prepared(
         ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
         width: p.plan.width,
         levels: p.plan.levels,
+        references: p.plan.references || p.params.iter().any(table::holds_reference),
         params: p.params,
         graphs,
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
         tables: Vec::new(),
+        pins: crate::sync::Arc::default(),
         once: p.plan.once.clone(),
         sub_values: vec![None; p.plan.subs.len()],
         subs,

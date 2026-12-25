@@ -10,6 +10,7 @@ use super::{Env, admit, internal};
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::query::graph_type::GraphType;
 use crate::types::Value;
 use crate::types::cast::{self, Site};
 use crate::types::record::value_size;
@@ -54,6 +55,15 @@ impl Elements for InGraph<'_> {
     fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64, bool)>, Error> {
         let directed = self.0.is_directed(edge)?;
         Ok(self.0.endpoints(edge)?.map(|(a, b)| (a, b, directed)))
+    }
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        self.0.graph_type(id)
+    }
+    fn passing(&mut self, bytes: u64) -> Result<(), Error> {
+        self.0.charge(bytes)
+    }
+    fn passed(&mut self, bytes: u64) {
+        self.0.uncharge(bytes);
     }
 }
 

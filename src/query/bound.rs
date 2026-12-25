@@ -124,8 +124,12 @@ pub(crate) struct Query {
     pub(crate) slots: Vec<SlotInfo>,
     /// The parameter names, in order of first use.
     pub(crate) params: Vec<Box<str>>,
+    /// The parameters, by index, whose values the bound form depends on.
+    pub(crate) fixed: Vec<usize>,
     /// The graphs used, as catalog object identifiers.
     pub(crate) graphs: Vec<u64>,
+    /// Whether it has a graph or a binding table expression.
+    pub(crate) references: bool,
     /// The pipeline.
     pub(crate) parts: Vec<Part>,
     /// The result columns: name and slot; empty for `FINISH` and for a

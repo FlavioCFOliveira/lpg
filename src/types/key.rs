@@ -270,6 +270,18 @@ pub(crate) fn encode(v: &Value, out: &mut impl Out) {
                 put_f64(out, c);
             }
         }
+        Value::Graph(id) => out.extend_from_slice(&id.to_be_bytes()),
+        Value::Table(t) => {
+            let (len, digest, names) = t.identity();
+            out.extend_from_slice(&len.to_be_bytes());
+            for d in digest {
+                out.extend_from_slice(&d.to_be_bytes());
+            }
+            out.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            for n in names {
+                put_bytes(out, n);
+            }
+        }
     }
 }
 

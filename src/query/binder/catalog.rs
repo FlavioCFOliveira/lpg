@@ -110,6 +110,14 @@ impl Binder<'_> {
         match g {
             ast::GraphExpr::Current => Ok(self.current_graph),
             ast::GraphExpr::Reference(ast::GraphRef::Home) => Ok(self.session.home_graph),
+            ast::GraphExpr::Object(_) => {
+                let x = self.graph_value(g)?;
+                self.static_graph(&x)
+            }
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let x = self.variable(n)?;
+                self.static_graph(&x)
+            }
             _ => {
                 let path = self.graph_path(g)?;
                 self.resolve_path(&path, Kind::Graph)
@@ -137,7 +145,10 @@ impl Binder<'_> {
                 p.push(n.clone());
                 p
             }
-            ast::GraphExpr::Object(_) => return Err(unsupported("GE01")),
+            ast::GraphExpr::Object(_) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
         })
     }
 
