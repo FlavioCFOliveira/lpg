@@ -36,7 +36,6 @@ impl Binder<'_> {
     /// `[PROPERTY] GRAPH <graph expression>` as a value.
     pub(super) fn graph_value(&mut self, g: &ast::GraphExpr) -> Result<Expr, Error> {
         gate("GE01")?;
-        self.references = true;
         let x = match g {
             ast::GraphExpr::Object(o) => self.object_value(o)?,
             ast::GraphExpr::Name(n) if self.names_value(n) => self.variable(n)?,
@@ -51,7 +50,6 @@ impl Binder<'_> {
     /// `[BINDING] TABLE <binding table expression>` as a value.
     pub(super) fn table_value(&mut self, t: &ast::BindingTableExpr) -> Result<Expr, Error> {
         gate("GE02")?;
-        self.references = true;
         let x = match t {
             ast::BindingTableExpr::Nested(p) => {
                 return self.at(p.1, |b| b.table_query(&p.0));

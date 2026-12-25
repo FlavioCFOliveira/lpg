@@ -201,9 +201,8 @@ impl<'a> Encoder<'a> {
                 DURATION,
                 &[d.months(), d.days(), d.seconds(), i64::from(d.nanos())],
             ),
-            Value::Graph(_) | Value::Table(_) => {
-                return Err(WireError::Unsendable("a graph or a binding table"));
-            }
+            Value::Graph(_) => self.unsupported("GRAPH", "a graph reference")?,
+            Value::Table(_) => self.unsupported("BINDING TABLE", "a binding table")?,
             Value::Point(p) => {
                 let (tag, c) = match p.srid() {
                     Srid::Cartesian2D | Srid::Wgs84_2D => (POINT_2D, p.coords()),

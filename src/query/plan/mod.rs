@@ -259,9 +259,6 @@ pub(crate) struct Plan {
     /// Its levels, at most [`MAX_PLAN_DEPTH`], each subplan counted under
     /// the operator that evaluates it.
     pub(crate) levels: usize,
-    /// Whether an expression can give a graph or a binding table, its
-    /// parameters aside.
-    pub(crate) references: bool,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -1767,7 +1764,6 @@ pub(crate) fn plan_with_deps(
                 .map(|i| uncorrelated(q, i))
                 .collect(),
             levels,
-            references: q.references,
         },
         deps,
     ))
@@ -2118,7 +2114,6 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         width: 0,
         names: Vec::new(),
         once: Vec::new(),
-        references: false,
     }
 }
 

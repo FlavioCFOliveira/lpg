@@ -53,7 +53,7 @@ pub(crate) enum Rows {
 }
 
 /// A binding table: named columns and rows. [`Value::Table`] holds one, as a
-/// parameter (GE04) or in a statement; a result column cannot.
+/// parameter (GE04), in a statement or in a result column.
 ///
 /// ```
 /// use lpg::{Table, Value};
@@ -315,6 +315,22 @@ impl Table {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// The rows, in their order, one value per column. A large table reads
+    /// them from a file as the iterator goes on, which blocks the thread.
+    ///
+    /// An item is an error when the file cannot be read or is damaged; no
+    /// row follows it.
+    pub fn rows(self: &Arc<Self>) -> impl Iterator<Item = Result<Vec<Value>, Error>> + use<> {
+        let mut r = Some(Reader::new(self.clone()));
+        std::iter::from_fn(move || {
+            let row = r.as_mut()?.row(&mut |_| Ok(())).transpose();
+            if !matches!(row, Some(Ok(_))) {
+                r = None;
+            }
+            row
+        })
     }
 
     /// Whether a row holds a node, an edge or a path.

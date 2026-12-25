@@ -493,6 +493,15 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    pub(crate) fn new(b: &'a [u8]) -> Reader<'a> {
+        Reader { b, at: 0 }
+    }
+
+    /// Whether every byte is read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.at == self.b.len()
+    }
+
     pub(crate) fn byte(&mut self) -> Option<u8> {
         let b = *self.b.get(self.at)?;
         self.at += 1;

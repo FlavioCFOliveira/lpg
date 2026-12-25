@@ -1069,7 +1069,7 @@ fn database(
             let def = SchemaDef {
                 id: def_ids[&s.id],
                 graph,
-                kind: s.kind,
+                kind: s.kind.clone(),
                 entity: s.entity,
                 token: if s.token == 0 && s.kind == crate::index::SchemaKind::Lookup {
                     0

@@ -243,6 +243,28 @@ impl Decimal {
     }
 }
 
+impl std::str::FromStr for Decimal {
+    type Err = ParseDecimalError;
+
+    /// The number that `text` writes, exactly: `-12.50` has scale 2.
+    fn from_str(text: &str) -> Result<Decimal, ParseDecimalError> {
+        Decimal::parse(text).ok_or(ParseDecimalError(()))
+    }
+}
+
+/// The error of a text that is no number of up to 38 digits, 38 of them after
+/// the point at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseDecimalError(());
+
+impl fmt::Display for ParseDecimalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the text is not a decimal number of up to 38 digits")
+    }
+}
+
+impl std::error::Error for ParseDecimalError {}
+
 impl From<i64> for Decimal {
     fn from(i: i64) -> Decimal {
         Decimal {

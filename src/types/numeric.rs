@@ -31,9 +31,9 @@ use std::fmt;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
-use super::Value;
 use super::decimal::{Decimal, MAX_DIGITS, div_round, pow10};
 use super::wide_float::{Format, Rounded, WideFloat, round};
+use super::{Value, lexical};
 use crate::error::Error;
 use crate::query::expr::{ArithOp, division_by_zero, out_of_range};
 
@@ -98,6 +98,96 @@ impl fmt::Display for Numeric {
             Num::Decimal(d) => write!(f, "{d}"),
             Num::Float(w) => write!(f, "{w}"),
         }
+    }
+}
+
+/// An integer of any 128-bit value.
+impl From<i128> for Value {
+    fn from(n: i128) -> Value {
+        int(n.into()).expect("INT256 holds every 128-bit integer")
+    }
+}
+
+/// An integer of any 128-bit value.
+impl From<u128> for Value {
+    fn from(n: u128) -> Value {
+        int(n.into()).expect("INT256 holds every 128-bit integer")
+    }
+}
+
+/// The error of a [`Value`] that is not an integer of the wanted range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotAnInteger(());
+
+impl fmt::Display for NotAnInteger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the value is not an integer of the range of the type")
+    }
+}
+
+impl std::error::Error for NotAnInteger {}
+
+/// The integer that `v` is: never a rounded decimal or float.
+fn as_integer<T>(v: &Value) -> Result<T, NotAnInteger>
+where
+    T: TryFrom<i64> + for<'a> TryFrom<&'a BigInt>,
+{
+    let bad = NotAnInteger(());
+    match v {
+        Value::Int(i) => T::try_from(*i).map_err(|_| bad),
+        Value::Numeric(n) => match &n.0 {
+            Num::Int(n) => T::try_from(n).map_err(|_| bad),
+            _ => Err(bad),
+        },
+        _ => Err(bad),
+    }
+}
+
+impl TryFrom<&Value> for i128 {
+    type Error = NotAnInteger;
+
+    fn try_from(v: &Value) -> Result<i128, NotAnInteger> {
+        as_integer(v)
+    }
+}
+
+impl TryFrom<&Value> for u128 {
+    type Error = NotAnInteger;
+
+    fn try_from(v: &Value) -> Result<u128, NotAnInteger> {
+        as_integer(v)
+    }
+}
+
+impl Value {
+    /// The integer that `digits` writes in base 10, after an optional sign,
+    /// of up to 256 bits: a value of `INT256` or `UINT256`. `None` for other
+    /// text and for a larger number.
+    ///
+    /// ```
+    /// use lpg::Value;
+    ///
+    /// let wide = Value::integer("340282366920938463463374607431768211456");
+    /// assert!(matches!(wide, Some(Value::Numeric(n)) if n.is_integer()));
+    /// assert_eq!(Value::integer("7"), Some(Value::Int(7)));
+    /// ```
+    #[must_use]
+    pub fn integer(digits: &str) -> Option<Value> {
+        parse_int(digits)
+    }
+
+    /// The FLOAT128 nearest to the number that `text` writes, ties to even.
+    /// `None` for other text and for a number beyond the type's range.
+    #[must_use]
+    pub fn float128(text: &str) -> Option<Value> {
+        lexical::wide_float(text, Format::B128)
+    }
+
+    /// The FLOAT256 nearest to the number that `text` writes, as
+    /// [`Value::float128`].
+    #[must_use]
+    pub fn float256(text: &str) -> Option<Value> {
+        lexical::wide_float(text, Format::B256)
     }
 }
 

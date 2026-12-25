@@ -147,8 +147,6 @@ pub(crate) struct Query {
     /// The slots of its own binding variable definitions, which have one
     /// value for the whole statement.
     pub(crate) constants: Vec<Slot>,
-    /// Whether it has a graph or a binding table expression.
-    pub(crate) references: bool,
     /// The pipeline.
     pub(crate) parts: Vec<Part>,
     /// The result columns: name and slot; empty for `FINISH` and for a

@@ -352,7 +352,7 @@ fn constraint_row(tx: &Transaction, d: &SchemaDef, graph: &str) -> Vec<Value> {
         s(entity_name(d.entity)),
         list(vec![token_name(tx, d.token)]),
         list(d.props.iter().map(|p| token_name(tx, *p)).collect()),
-        match d.kind {
+        match &d.kind {
             SchemaKind::Type(t) => s(&t.describe()),
             _ => Value::Null,
         },

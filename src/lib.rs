@@ -51,7 +51,8 @@ pub use query::exec::profile::ProfileStats;
 pub use query::plan::Description as PlanDescription;
 pub use tx::{AccessMode, Isolation};
 pub use types::{
-    Decimal, IsoDuration, Numeric, Point, Srid, Table, Value, ZonedDateTime, ZonedTime,
+    Decimal, IsoDuration, NotAnInteger, Numeric, ParseDecimalError, Point, Srid, Table, Value,
+    ZonedDateTime, ZonedTime,
 };
 
 #[cfg(test)]
