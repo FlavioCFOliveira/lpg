@@ -470,7 +470,8 @@ fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
 ///   22G0C, "list element error" (PostgreSQL raises SQL's "array subscript
 ///   error" there);
 /// * `CARDINALITY(list)` and `SIZE(list)`: the number of elements, an
-///   `INT64` (ID070).
+///   `INT64` (ID070); `CARDINALITY(path)` too, the nodes and edges of the
+///   path (`<cardinality expression argument>`).
 ///
 /// A value that is not a list (and, for `TRIM`, a count that is not an
 /// `INT64`) raises 22G03.
@@ -482,6 +483,7 @@ fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
         Value::List(l) => l,
         // The number of rows.
         Value::Table(t) if f == Func::Cardinality => return Ok(Value::Int(t.len() as i64)),
+        Value::Path(ids) if f == Func::Cardinality => return Ok(Value::Int(ids.len() as i64)),
         other => {
             return Err(invalid_type(&format!(
                 "{} of {}",
