@@ -216,14 +216,15 @@ pub(crate) enum RemoveItem {
 /// `compositeQueryExpression`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompositeQueryExpr {
-    /// `compositeQueryExpression queryConjunction compositeQueryPrimary`.
+    /// `compositeQueryExpression queryConjunction compositeQueryPrimary`. The
+    /// rule recurses on its left; the operands are in a list, so that a chain
+    /// of any length is one level deep.
     Conjunction {
-        /// The conjunction.
-        conjunction: Spanned<QueryConjunction>,
-        /// The left operand.
-        left: BoxSpanned<CompositeQueryExpr>,
-        /// The right operand.
-        right: BoxSpanned<LinearQueryStatement>,
+        /// The first operand.
+        first: Box<LinearQueryStatement>,
+        /// The others in order, each with the conjunction before it. The
+        /// conjunctions have equal precedence and associate to the left.
+        rest: Vec<(Spanned<QueryConjunction>, Spanned<LinearQueryStatement>)>,
     },
     /// `compositeQueryPrimary`.
     Primary(Box<LinearQueryStatement>),

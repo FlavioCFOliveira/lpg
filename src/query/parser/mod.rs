@@ -14,9 +14,9 @@
 //! tokens that would have been accepted there.
 //!
 //! **Nesting.** Every recursive rule, and every operator of a left-deep
-//! chain (`a + b + c`, `a.b.c`, label and type unions, query
-//! conjunctions), takes one level of [`MAX_DEPTH`], so no AST the parser
-//! returns is deeper than that, and code that walks it recursively
+//! chain (`a + b + c`, `a.b.c`, label and type unions), takes one level of
+//! [`MAX_DEPTH`], so no AST the parser returns is deeper than that (a chain
+//! of query conjunctions is a list and takes none), and code that walks it recursively
 //! (`Drop` included) cannot overflow the stack. The parse itself also
 //! stops when its stack use passes [`STACK_BUDGET`], measured from the
 //! address of a local variable as PostgreSQL's `stack_is_too_deep` does

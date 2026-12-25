@@ -393,11 +393,16 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             items: items.clone(),
         }),
         Op::Table(t) => super::combine::table(*t),
-        Op::Combine { op, columns, table } => {
-            let left = child();
-            let right = child();
-            let input = table.map(|t| (t, child()));
-            super::combine::combine(*op, columns.clone(), left, right, input)
+        Op::Combine {
+            ops,
+            operands,
+            columns,
+            table,
+        } => {
+            let mut inputs = std::mem::take(&mut kids);
+            let input = table.and_then(|t| Some((t, inputs.pop()?)));
+            let operands = inputs.into_iter().zip(operands.iter().cloned()).collect();
+            super::combine::combine(ops, operands, columns.clone(), input)
         }
         Op::Project(items) => Box::new(Project {
             child: child(),

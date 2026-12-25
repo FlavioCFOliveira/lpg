@@ -11,7 +11,7 @@ use crate::query::ast;
 use crate::query::bound::{Degree, Ty, VarKind};
 use crate::query::expr::graph::GraphOp;
 use crate::query::expr::{Expr, LabelTest};
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::span::Spanned;
 
 /// `e`, negated when `not` holds.
@@ -147,8 +147,7 @@ impl Binder<'_> {
                 let e = self.element_ref(edge, Some(VarKind::Edge))?;
                 return Ok(negated(Expr::Graph(GraphOp::Directed, vec![e]), *not));
             }
-            P::ValueType { .. } => return Err(unsupported("GA06")),
-            P::Exists(_) | P::Null { .. } => {
+            P::ValueType { .. } | P::Exists(_) | P::Null { .. } => {
                 return Err(rule("a predicate that is not over element variables"));
             }
         };
