@@ -579,15 +579,14 @@ fn end_type(
     }
 }
 
-fn edge_type(
-    b: &mut Binder<'_>,
-    e: &ast::EdgeTypeSpec,
-    g: &mut GraphType,
-    names: &Names,
-) -> Result<EdgeType, Error> {
-    if e.name.is_some() {
-        gate("GG20")?;
-    }
+/// Whether the edges of the type `e` are directed, by its keyword and its arc:
+/// the rule of edge types of a graph type and of edge reference types.
+///
+/// # Errors
+///
+/// 42000 when the keyword and the arc contradict each other; the gate of
+/// undirected edges (GH02).
+pub(super) fn edge_direction(e: &ast::EdgeTypeSpec) -> Result<bool, Error> {
     let directed = match (e.direction, e.directed) {
         (ast::EdgeDirection::Undirected, Some(true)) => {
             return Err(rule("a DIRECTED edge type whose ends have no direction"));
@@ -607,6 +606,19 @@ fn edge_type(
     if !directed {
         gate("GH02")?;
     }
+    Ok(directed)
+}
+
+fn edge_type(
+    b: &mut Binder<'_>,
+    e: &ast::EdgeTypeSpec,
+    g: &mut GraphType,
+    names: &Names,
+) -> Result<EdgeType, Error> {
+    if e.name.is_some() {
+        gate("GG20")?;
+    }
+    let directed = edge_direction(e)?;
     let Keyed {
         key,
         mut labels,

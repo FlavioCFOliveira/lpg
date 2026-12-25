@@ -57,6 +57,16 @@ pub(crate) const MAX_DEPTH: usize = limits::MAX_DEPTH;
 /// The length of a type without a maximum.
 pub(crate) const UNBOUNDED: u64 = u64::MAX;
 
+/// The most characters, octets or elements a type can declare (IL013,
+/// IL015).
+pub(crate) const MAX_LENGTH: u64 = u32::MAX as u64;
+
+/// The most decimal digits that the precision of an integer type declares
+/// (IL011): those that INT256 or UINT256 holds whatever they are.
+pub(crate) fn max_int_digits(signed: bool) -> u16 {
+    if signed { 76 } else { 77 }
+}
+
 /// A binary exact numeric type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IntType {
@@ -1126,7 +1136,14 @@ fn read_length(r: &mut Reader<'_>) -> Option<Length> {
         _ => return None,
     };
     let (min, max) = (r.varint()?, r.varint()?);
-    (min <= max && (!fixed || min == max)).then_some(Length { min, max, fixed })
+    let valid = min <= MAX_LENGTH && is_maximum(max) && min <= max && (!fixed || min == max);
+    valid.then_some(Length { min, max, fixed })
+}
+
+/// Whether a type can declare the maximum `n`. The arithmetic on lengths and
+/// precisions relies on their limits, so no reader accepts others.
+fn is_maximum(n: u64) -> bool {
+    n <= MAX_LENGTH || n == UNBOUNDED
 }
 
 fn read_u16(r: &mut Reader<'_>) -> Option<u16> {
@@ -1249,7 +1266,9 @@ impl ValueType {
                 };
                 let bits = read_u16(r)?;
                 let precision = Some(read_u16(r)?).filter(|p| *p != 0);
-                if !matches!(bits, 8 | 16 | 32 | 64 | 128 | 256) {
+                if !matches!(bits, 8 | 16 | 32 | 64 | 128 | 256)
+                    || precision.is_some_and(|p| p > max_int_digits(signed))
+                {
                     return None;
                 }
                 K::Int(IntType {
@@ -1260,7 +1279,7 @@ impl ValueType {
             }
             DECIMAL => {
                 let (precision, scale) = (read_u16(r)?, read_u16(r)?);
-                if precision == 0 || scale > precision {
+                if !(1..=MAX_DIGITS).contains(&precision) || scale > precision {
                     return None;
                 }
                 K::Decimal(Some(DecimalType { precision, scale }))
@@ -1273,6 +1292,9 @@ impl ValueType {
             BYTES => K::Bytes(read_length(r)?),
             LIST => {
                 let max = r.varint()?;
+                if !is_maximum(max) {
+                    return None;
+                }
                 K::List(Box::new(ValueType::decode_at(r, depth)?), max)
             }
             ANY_RECORD => K::Record(None),

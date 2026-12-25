@@ -455,7 +455,8 @@ impl GraphType {
                 }
                 v.push((name, t));
             }
-            Some(v)
+            // Sorted by name, each name once, as a type is searched.
+            v.is_sorted_by(|a, b| a.0 < b.0).then_some(v)
         };
         let labels = |r: &mut Reader<'_>| -> Option<BTreeSet<String>> {
             let mut ls = BTreeSet::new();

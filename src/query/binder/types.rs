@@ -5,7 +5,7 @@
 //! [`crate::query::features::SUPPORTED`].
 
 use super::Binder;
-use super::catalog::{filler, invalid_reference};
+use super::catalog::{edge_direction, filler, invalid_reference};
 use super::statements::rule;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -14,20 +14,12 @@ use crate::query::features::gate;
 use crate::query::span::Spanned;
 use crate::types::decimal::MAX_DIGITS;
 use crate::types::value_type::{
-    DecimalType, EdgeRefType, ElementType, Fields, IntType, Invalid, Length, TypeKind, UNBOUNDED,
-    ValueType, fields,
+    DecimalType, EdgeRefType, ElementType, Fields, IntType, Invalid, Length, MAX_LENGTH, TypeKind,
+    UNBOUNDED, ValueType, fields, max_int_digits,
 };
 
-/// The most characters, octets or elements a type can declare (IL013,
-/// IL015).
-const MAX_LENGTH: u64 = u32::MAX as u64;
-
-/// The most digits that a precision declares (IL011): decimal digits that
-/// INT256, UINT256 and DECIMAL hold whatever they are, and significand bits
-/// of FLOAT256.
-const INT_DIGITS: u64 = 76;
-const UINT_DIGITS: u64 = 77;
-const DECIMAL_DIGITS: u64 = MAX_DIGITS as u64;
+/// The most significand bits that a precision declares (IL011): those of
+/// FLOAT256.
 const FLOAT_BITS: u64 = 237;
 
 /// The 42001 error of a type that cannot be declared.
@@ -111,9 +103,8 @@ fn numeric(
     use ast::IntegerWidth as W;
     use ast::NumericKind as N;
     let most = match kind {
-        N::Integer { signed: true, .. } => INT_DIGITS,
-        N::Integer { signed: false, .. } => UINT_DIGITS,
-        N::Decimal => DECIMAL_DIGITS,
+        N::Integer { signed, .. } => u64::from(max_int_digits(signed)),
+        N::Decimal => u64::from(MAX_DIGITS),
         _ => FLOAT_BITS,
     };
     let precision = precision
@@ -418,9 +409,7 @@ impl Binder<'_> {
     }
 
     fn edge_ref_type(&mut self, e: &ast::EdgeTypeSpec) -> Result<EdgeRefType, Error> {
-        if e.directed == Some(false) || e.direction == ast::EdgeDirection::Undirected {
-            gate("GH02")?;
-        }
+        let directed = edge_direction(e)?;
         let edge = self.element_type(e.name.as_ref(), e.filler.as_ref())?;
         let mut end = |r: &Spanned<ast::NodeTypeRef>| match &r.0 {
             // A value type declares no node type that a name could mean.
@@ -429,13 +418,8 @@ impl Binder<'_> {
             }
             ast::NodeTypeRef::Filler(f) => self.element_type(None, f.as_ref()),
         };
-        let (from, to) = (end(&e.source)?, end(&e.destination)?);
-        let (directed, src, dst) = match e.direction {
-            ast::EdgeDirection::Right => (e.directed != Some(false), from, to),
-            // The parser gives the source first, whatever the arrow is.
-            ast::EdgeDirection::Left => (e.directed != Some(false), from, to),
-            _ => (false, from, to),
-        };
+        // The parser gives the source first, whatever the arrow is.
+        let (src, dst) = (end(&e.source)?, end(&e.destination)?);
         Ok(EdgeRefType {
             edge,
             directed,
