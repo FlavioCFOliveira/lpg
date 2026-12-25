@@ -390,12 +390,12 @@ fn no_statement_creates_a_directory() {
             assert!(
                 matches!(
                     op,
-                    CatalogOp::CreateSchema(_)
-                        | CatalogOp::DropSchema(_)
+                    CatalogOp::CreateSchema { .. }
+                        | CatalogOp::DropSchema { .. }
                         | CatalogOp::CreateGraph { .. }
-                        | CatalogOp::DropGraph(_)
+                        | CatalogOp::DropGraph { .. }
                         | CatalogOp::CreateGraphType { .. }
-                        | CatalogOp::DropGraphType(_)
+                        | CatalogOp::DropGraphType { .. }
                 ),
                 "{t}"
             );

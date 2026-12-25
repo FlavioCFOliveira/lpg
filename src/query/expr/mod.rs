@@ -38,6 +38,8 @@
 
 use std::cmp::Ordering;
 
+use jiff::tz::TimeZone;
+
 pub(crate) mod graph;
 pub(crate) mod typed;
 
@@ -47,7 +49,7 @@ use super::ast::NormalForm;
 use super::functions::{self, Func};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
 use crate::types::value_type::ValueType;
 use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
@@ -315,6 +317,15 @@ pub(crate) trait Env {
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
+    /// The session's time zone; `None` where no session runs the
+    /// expression, which then must not depend on it.
+    fn zone(&self) -> Option<&TimeZone> {
+        None
+    }
+    /// Raises the warning `status` (class 01) for the statement's summary.
+    fn warn(&mut self, status: GqlStatus) {
+        let _ = status;
+    }
     /// The session's principal (ID061).
     fn principal(&self) -> &str;
     /// The token of `name` of `kind`, if the token table holds it.
@@ -365,16 +376,6 @@ pub(crate) trait Env {
     fn uncharge(&mut self, bytes: u64) {
         let _ = bytes;
     }
-    /// Notes that a cast cut spaces from a string, or X'00' from a byte
-    /// string: the statement completes with the warning 01004.
-    ///
-    /// # Errors
-    ///
-    /// An environment without a statement has none to warn: the binder
-    /// leaves such a cast to the statement.
-    fn truncated(&mut self) -> Result<(), Error> {
-        Err(internal("a warning without a statement"))
-    }
     /// Counts `bytes` that the evaluation is about to walk without building
     /// a value, for the statement's status check.
     ///
@@ -413,8 +414,15 @@ pub(crate) fn admit(v: Value, env: &dyn Env) -> Result<Value, Error> {
 
 /// An environment without graph, parameters or subqueries: evaluation of
 /// constant expressions (folding) and of the expression tests.
+#[derive(Default)]
 pub(crate) struct NoEnv {
     pub(crate) now: jiff::Timestamp,
+    /// The session's zone; `None` when folding: a plan is kept for sessions
+    /// of any zone, so a value that needs it is not a constant.
+    pub(crate) zone: Option<TimeZone>,
+    /// Whether the evaluation raised a warning. Such an expression is not
+    /// folded, or later runs of the plan would not raise it.
+    pub(crate) warned: bool,
 }
 
 /// The most bytes a constant expression charges at once to be folded.
@@ -447,6 +455,12 @@ impl Env for NoEnv {
             return Err(internal("a constant too large to fold"));
         }
         Ok(())
+    }
+    fn zone(&self) -> Option<&TimeZone> {
+        self.zone.as_ref()
+    }
+    fn warn(&mut self, _: GqlStatus) {
+        self.warned = true;
     }
     fn principal(&self) -> &str {
         ""
@@ -1197,7 +1211,6 @@ impl Expr {
             | Expr::Graph(..)
             | Expr::Labels(..) => constant = false,
             Expr::Call(f, args) if !functions::deterministic(*f, args) => constant = false,
-            Expr::Convert(_, _, t) if t.reads_clock() => constant = false,
             _ => {}
         });
         constant
@@ -1217,14 +1230,15 @@ impl Expr {
 
     /// Folds constant sub-expressions into literals (rmp #44 "constant
     /// folding"). A sub-expression whose evaluation fails is kept, so the
-    /// error is raised when, and only if, a row evaluates it.
+    /// error is raised when, and only if, a row evaluates it. So is one
+    /// that needs the session's time zone ([`NoEnv::zone`]).
     #[must_use]
     pub(crate) fn fold(self) -> Expr {
         if !matches!(self, Expr::Lit(_)) && self.is_constant() {
-            let mut env = NoEnv {
-                now: jiff::Timestamp::UNIX_EPOCH,
-            };
-            if let Ok(v) = eval(&self, &[], &mut env) {
+            let mut env = NoEnv::default();
+            if let Ok(v) = eval(&self, &[], &mut env)
+                && !env.warned
+            {
                 return Expr::Lit(v);
             }
             return self;

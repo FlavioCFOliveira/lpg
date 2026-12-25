@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use super::{Env, admit};
+use super::{Env, admit, internal};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::query::functions::session_zone;
+use crate::gqlstatus::codes;
 use crate::types::Value;
 use crate::types::cast::{self, Site};
 use crate::types::record::value_size;
@@ -61,11 +61,17 @@ impl Site for InGraph<'_> {
     fn charge(&mut self, bytes: u64) -> Result<(), Error> {
         self.0.charge(bytes)
     }
-    fn truncated(&mut self) -> Result<(), Error> {
-        self.0.truncated()
+    fn truncated(&mut self) {
+        self.0.warn(codes::C01004);
     }
-    fn clock(&self) -> (Timestamp, TimeZone) {
-        (self.0.now(), session_zone())
+    fn now(&self) -> Timestamp {
+        self.0.now()
+    }
+    fn zone(&self) -> Result<TimeZone, Error> {
+        self.0
+            .zone()
+            .cloned()
+            .ok_or_else(|| internal("a time zone read without a session"))
     }
 }
 

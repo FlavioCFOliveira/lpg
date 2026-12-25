@@ -29,7 +29,7 @@ use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use crate::tx::cursor::ScanMode;
 use crate::tx::lock::LockTable;
 use crate::tx::status::{Reason, Status};
-use crate::tx::{Isolation, Transaction};
+use crate::tx::{AccessMode, Isolation, Transaction};
 use crate::types::limits::Given;
 use crate::types::{IsoDuration, Value, ZonedDateTime};
 
@@ -798,12 +798,14 @@ impl DbInner {
     pub(crate) fn begin_tx(
         &self,
         principal: &str,
-        isolation: Isolation,
+        (isolation, access): (Isolation, AccessMode),
         limits: &Limits,
         metadata: Given,
         status: &Arc<Status>,
     ) -> Result<Arc<TxShared>, Error> {
-        let shared = Arc::new(TxShared::new(self, principal, limits, metadata, status));
+        let mut shared = TxShared::new(self, principal, limits, metadata, status);
+        shared.access = access;
+        let shared = Arc::new(shared);
         // Registered before it begins: `close` waits for every handle of
         // the engine a transaction holds.
         self.txs.register(&shared, OPEN)?;
@@ -1616,6 +1618,8 @@ pub(crate) struct TxShared {
     /// The text of the statement running or last run.
     pub(crate) current: Mutex<Option<String>>,
     pub(crate) limits: Limits,
+    /// Whether its statements may write (GT02).
+    pub(crate) access: AccessMode,
     deadline: Mutex<Option<threads::Deadline>>,
     /// Whether the transaction list shows it, and a stop of its status gives
     /// back its kernel transaction.
@@ -1645,6 +1649,7 @@ impl TxShared {
             }),
             current: Mutex::new(None),
             limits: *limits,
+            access: AccessMode::default(),
             deadline: Mutex::new(None),
             listed: true,
         }
@@ -1742,7 +1747,7 @@ mod shuttle_tests {
                 let tx = db
                     .begin_tx(
                         OWNER,
-                        Isolation::Serializable,
+                        (Isolation::Serializable, AccessMode::ReadWrite),
                         &Limits::default(),
                         Given(Parameters::new()),
                         &status,

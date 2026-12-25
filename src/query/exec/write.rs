@@ -72,7 +72,7 @@ use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
-    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, RemoveItem, SetItem,
+    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, OnExisting, RemoveItem, SetItem,
     catalog_failure,
 };
 use crate::query::expr::typed::InGraph;
@@ -1479,29 +1479,43 @@ fn drop_named(
     }
 }
 
+/// Whether an object of `kind` is called `name` in `parent`.
+fn is_there(cx: &mut Cx<'_>, parent: u64, name: &str, kind: Kind) -> Result<bool, Error> {
+    Ok(cx.tx.lookup(parent, name)?.is_some_and(|o| o.kind == kind))
+}
+
+/// Runs `op`. One that finds nothing to do because of its `IF [NOT] EXISTS`
+/// succeeds and counts as no catalog update; only the object itself may be
+/// absent, not its parent. An object of another kind with the name is not
+/// the one a `DROP ... IF EXISTS` names, so nothing is dropped.
 fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
     let owner = cx.st.session.principal.clone();
     match op {
-        CatalogOp::CreateSchema(path) => {
+        CatalogOp::CreateSchema { path, existing } => {
             let (parent, name) = in_directory(cx, path)?;
+            if *existing == OnExisting::Keep && is_there(cx, parent, name, Kind::Schema)? {
+                return Ok(());
+            }
             cx.tx.create_schema(parent, name, &owner)?;
         }
-        CatalogOp::DropSchema(path) => {
+        CatalogOp::DropSchema { path, if_exists } => {
             let (parent, name) = in_directory(cx, path)?;
+            // The standard has a warning for a graph and a graph type only.
+            if *if_exists && !is_there(cx, parent, name, Kind::Schema)? {
+                return Ok(());
+            }
             drop_named(cx, parent, name, Kind::Schema, path, "schema")?;
         }
         CatalogOp::CreateGraph {
             path,
-            replace,
+            existing,
             graph_type,
         } => {
             let (schema, name) = in_schema(cx, path)?;
-            if *replace
-                && cx
-                    .tx
-                    .lookup(schema, name)?
-                    .is_some_and(|o| o.kind == Kind::Graph)
-            {
+            if *existing != OnExisting::Fail && is_there(cx, schema, name, Kind::Graph)? {
+                if *existing == OnExisting::Keep {
+                    return Ok(());
+                }
                 drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
             }
             let gt = match graph_type {
@@ -1519,16 +1533,25 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             };
             cx.tx.create_graph(schema, name, &owner, gt)?;
         }
-        CatalogOp::DropGraph(path) => {
+        CatalogOp::DropGraph { path, if_exists } => {
             let (schema, name) = in_schema(cx, path)?;
+            if *if_exists && !is_there(cx, schema, name, Kind::Graph)? {
+                cx.st.warn(codes::C01G03);
+                return Ok(());
+            }
             drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
         }
         CatalogOp::CreateGraphType {
             path,
-            replace,
+            existing,
             source,
         } => {
             let (schema, name) = in_schema(cx, path)?;
+            let there =
+                *existing != OnExisting::Fail && is_there(cx, schema, name, Kind::GraphType)?;
+            if there && *existing == OnExisting::Keep {
+                return Ok(());
+            }
             let bytes = match source {
                 GraphTypeSource::Inline(t) => t.encode(),
                 GraphTypeSource::Copy(p) => {
@@ -1540,18 +1563,17 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
                     }
                 }
             };
-            if *replace
-                && cx
-                    .tx
-                    .lookup(schema, name)?
-                    .is_some_and(|o| o.kind == Kind::GraphType)
-            {
+            if there {
                 drop_named(cx, schema, name, Kind::GraphType, path, "graph type")?;
             }
             cx.tx.create_graph_type(schema, name, &owner, &bytes)?;
         }
-        CatalogOp::DropGraphType(path) => {
+        CatalogOp::DropGraphType { path, if_exists } => {
             let (schema, name) = in_schema(cx, path)?;
+            if *if_exists && !is_there(cx, schema, name, Kind::GraphType)? {
+                cx.st.warn(codes::C01G04);
+                return Ok(());
+            }
             drop_named(cx, schema, name, Kind::GraphType, path, "graph type")?;
         }
     }

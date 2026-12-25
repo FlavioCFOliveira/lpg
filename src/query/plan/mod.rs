@@ -1689,7 +1689,6 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
                 Expr::Call(f, args) if !super::functions::deterministic(*f, args) => {
                     self.pure = false;
                 }
-                Expr::Convert(_, _, t) if t.reads_clock() => self.pure = false,
                 _ => {}
             });
         }

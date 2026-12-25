@@ -63,13 +63,15 @@ pub(crate) trait Site: Elements {
     fn charge(&mut self, bytes: u64) -> Result<(), Error>;
     /// Notes that a cast cut padding from a string: the statement completes
     /// with 01004.
+    fn truncated(&mut self);
+    /// The statement's instant.
+    fn now(&self) -> Timestamp;
+    /// The session's time zone.
     ///
     /// # Errors
     ///
-    /// Where a warning cannot be kept, so that the cast is not done there.
-    fn truncated(&mut self) -> Result<(), Error>;
-    /// The statement's instant and the session's time zone.
-    fn clock(&self) -> (Timestamp, TimeZone);
+    /// Where no session runs the conversion, which is then not done there.
+    fn zone(&self) -> Result<TimeZone, Error>;
 }
 
 /// The bytes of a value in a list or a record.
@@ -162,7 +164,7 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
             };
             let (text, cut) = fit_text(text, *l, true, t, site)?;
             if cut {
-                site.truncated()?;
+                site.truncated();
             }
             Ok(Value::String(text))
         }
@@ -170,7 +172,7 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
             Value::Bytes(b) => {
                 let (b, cut) = fit_bytes(b, *l, true, t, site)?;
                 if cut {
-                    site.truncated()?;
+                    site.truncated();
                 }
                 Ok(Value::Bytes(b))
             }
@@ -614,7 +616,7 @@ fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error
     }
     // The clock reading of the value, and its zone if it has one.
     let zoned = |dt: DateTime| -> Result<Value, Error> {
-        let z: Zoned = dt.to_zoned(site.clock().1).map_err(|_| overflow())?;
+        let z: Zoned = dt.to_zoned(site.zone()?).map_err(|_| overflow())?;
         Ok(Value::ZonedDateTime(Box::new(ZonedDateTime::new(z))))
     };
     Ok(match (v, t.kind()) {
@@ -631,13 +633,10 @@ fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error
         (Value::ZonedDateTime(z), K::LocalTime) => Value::LocalTime(z.zoned().time()),
         (Value::ZonedDateTime(z), K::LocalDateTime) => Value::LocalDateTime(z.zoned().datetime()),
         (Value::ZonedDateTime(z), K::ZonedTime) => zoned_time(z.zoned()),
-        (Value::LocalTime(time), K::ZonedTime) => {
-            let (now, zone) = site.clock();
-            Value::ZonedTime(ZonedTime {
-                time: *time,
-                offset: zone.to_offset(now).seconds(),
-            })
-        }
+        (Value::LocalTime(time), K::ZonedTime) => Value::ZonedTime(ZonedTime {
+            time: *time,
+            offset: site.zone()?.to_offset(site.now()).seconds(),
+        }),
         (Value::ZonedTime(z), K::LocalTime) => Value::LocalTime(z.time),
         _ => return Err(forbidden(v, t)),
     })

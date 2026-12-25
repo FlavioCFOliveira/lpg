@@ -103,13 +103,13 @@ use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::query::ast::EndTransaction;
 use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
-use crate::tx::Transaction;
+use crate::tx::{AccessMode, Transaction};
 use crate::types::Value;
 use crate::types::limits::{self, Refused};
 use charge::{Charges, Ledger};
@@ -309,10 +309,10 @@ pub(crate) struct State {
     pub(crate) scan_rows: u64,
     /// Calls of the closed-graph-type check (FR-GQL-004 checks).
     pub(crate) type_checks: u64,
-    /// Whether a cast cut padding from a string (01004).
-    pub(crate) truncated: bool,
     /// The write counters.
     pub(crate) counters: Counters,
+    /// The first warning the statement raised ([`State::warn`]).
+    pub(crate) warning: Option<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
     /// (the request's `peak_memory_bytes` event field, rmp #51).
     pub(crate) peak_memory: u64,
@@ -326,6 +326,14 @@ pub(crate) struct State {
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
+}
+
+impl State {
+    /// Raises the warning `status` (class 01): the statement goes on, and
+    /// its summary has the first warning it raised as its status.
+    pub(crate) fn warn(&mut self, status: GqlStatus) {
+        self.warning.get_or_insert(status);
+    }
 }
 
 /// The decoded record of an element, or its absence from every graph of
@@ -1164,6 +1172,14 @@ impl Env for Cx<'_> {
         self.st.now
     }
 
+    fn zone(&self) -> Option<&jiff::tz::TimeZone> {
+        Some(&self.st.session.zone)
+    }
+
+    fn warn(&mut self, status: GqlStatus) {
+        self.st.warn(status);
+    }
+
     fn charge(&mut self, bytes: u64) -> Result<(), Error> {
         self.build(bytes)
     }
@@ -1187,11 +1203,6 @@ impl Env for Cx<'_> {
 
     fn token(&self, kind: crate::catalog::TokenKind, name: &str) -> Option<u64> {
         self.tx.engine().token_id(kind, name)
-    }
-
-    fn truncated(&mut self) -> Result<(), Error> {
-        self.st.truncated = true;
-        Ok(())
     }
 
     fn live(&mut self, element: &Value) -> Result<(), Error> {
@@ -1294,7 +1305,7 @@ pub(crate) type Params = BTreeMap<String, Value>;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Control {
     pub(crate) session: Vec<SessionCmd>,
-    pub(crate) start: bool,
+    pub(crate) start: Option<AccessMode>,
     pub(crate) end: Option<EndTransaction>,
     pub(crate) close: bool,
 }
@@ -1395,9 +1406,9 @@ impl Cursor {
         &self.st.graphs
     }
 
-    /// Whether a cast of the statement cut padding from a string.
-    pub(crate) fn truncated(&self) -> bool {
-        self.st.truncated
+    /// The statement's first warning, if it raised one.
+    pub(crate) fn warning(&self) -> Option<GqlStatus> {
+        self.st.warning
     }
 
     /// The statement's write counters.
@@ -1672,7 +1683,7 @@ fn prepare_cached(
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>, bool)> {
+) -> Option<(Option<AccessMode>, Option<EndTransaction>, bool)> {
     engine.core().plans.any(text).map(|e| {
         let c = &e.compiled.control;
         (c.start, c.end, c.close || !c.session.is_empty())
@@ -1863,8 +1874,8 @@ fn start_prepared(
         iterations: 0,
         scan_rows: 0,
         type_checks: 0,
-        truncated: false,
         counters: Counters::default(),
+        warning: None,
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
@@ -2024,7 +2035,7 @@ pub(crate) fn run_nested(
             ),
         ));
     }
-    if p.control.start {
+    if p.control.start.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
