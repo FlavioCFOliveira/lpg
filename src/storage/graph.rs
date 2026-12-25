@@ -32,8 +32,7 @@
 //!   [`Transaction::create_undirected_edge`].
 //! - Expand: [`Transaction::expand`] and its chunked forms with direction
 //!   [`OUT`], [`IN`] or [`UND`]; the three are disjoint.
-//! - Whether an edge is directed: [`EdgeRecord::directed`],
-//!   [`Transaction::edge_is_directed`].
+//! - Whether an edge is directed: [`EdgeRecord::directed`].
 //!
 //! **Identifiers** are drawn from the database's element counter when the
 //! write that needs them enters the write set, and never reused (TS-07,
@@ -1020,22 +1019,6 @@ impl Transaction {
             self.put(g.adj, &adj_key(a), &[])?;
         }
         Ok(id)
-    }
-
-    /// Whether edge `id` of `g`, as the snapshot sees it with this
-    /// transaction's changes, has a source and a target; `None` if there is
-    /// no such edge. Its properties are not decoded.
-    ///
-    /// # Errors
-    ///
-    /// As [`Transaction::edge`].
-    pub(crate) fn edge_is_directed(&mut self, g: &Graph, id: u64) -> Result<Option<bool>> {
-        match self.get(g.edges, &element_key(id))? {
-            None => Ok(None),
-            Some(v) => EdgeEnds::decode(&v)
-                .map(|e| Some(e.directed))
-                .ok_or_else(|| corrupt("malformed edge record")),
-        }
     }
 
     /// Edge `id` of `g` as the snapshot sees it with this transaction's
