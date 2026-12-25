@@ -78,7 +78,7 @@ use crate::query::bound::{
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{GraphType, edge_violation, node_violation, unnamed_violation};
 use crate::storage::error::Error as StorageError;
-use crate::storage::graph::{Graph, IN, OUT};
+use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
 use crate::types::record::encode_row;
@@ -1000,7 +1000,8 @@ fn check_edge(
     let props = named_props(cx, e.props);
     let src = labels_of(cx, g, e.src, near)?;
     let dst = labels_of(cx, g, e.dst, near)?;
-    if !gt.edge_matches(&label, &props, &src, &dst) {
+    // No edge type describes an undirected edge (rmp #577).
+    if !e.directed || !gt.edge_matches(&label, &props, &src, &dst) {
         let named = edge_violation(&label, &src, &dst);
         return Err(violation(cx, g, "edge", named));
     }
@@ -1072,7 +1073,7 @@ fn check_later_edges(
                 .token_name(a.ty)
                 .map(|(_, n)| n)
                 .unwrap_or_default();
-            if !gt.edge_matches(&label, &[], src, dst) {
+            if a.dir == UND || !gt.edge_matches(&label, &[], src, dst) {
                 return Err(StorageError::Serialization.into());
             }
         }
@@ -1104,7 +1105,7 @@ fn labels_of<'a>(
 }
 
 /// Checks the edges at node `id` of `g`, whose labels the statement changed,
-/// in both directions. An edge type names the label sets of both its
+/// in every direction. An edge type names the label sets of both its
 /// endpoints exactly, so the first edge read normally decides; all are read
 /// only when each has a type, as when a change of labels mends edges stored
 /// before this check existed. The edges committed after the snapshot follow
@@ -1128,7 +1129,7 @@ fn check_incident(
     let labels = names(cx, &node.labels);
     drop(node);
     let mut adj = Vec::with_capacity(INCIDENT);
-    for dir in [OUT, IN] {
+    for dir in [OUT, IN, UND] {
         let mut from = None;
         loop {
             adj.clear();

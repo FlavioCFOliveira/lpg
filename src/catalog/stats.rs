@@ -94,7 +94,9 @@ pub(crate) enum StatKey {
         label: u64,
     },
     /// The edges of `graph` of type `ty` whose endpoint on side `dir`
-    /// (0: the source, OUT; 1: the target, IN) has `label`.
+    /// (0: the source, OUT; 1: the target, IN) has `label`; with side 2
+    /// (UND), the endpoints with `label` of undirected edges, so an edge
+    /// between two of them counts twice.
     Edges {
         /// The graph's catalog object identifier.
         graph: u64,

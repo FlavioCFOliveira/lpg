@@ -100,7 +100,7 @@ use crate::storage::btree::node::{ADJ_KEY_LEN, put_varint};
 use crate::storage::btree::{Keys, MAX_KEY, Store, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error as StorageError, Result as StorageResult, Violation};
-use crate::storage::graph::{Adj, IN, OUT, adj_key};
+use crate::storage::graph::{EDGE_ENDS, EdgeEnds, adj_key};
 use crate::storage::sort::{MIN_MEMORY, Records, Sorted, Sorter};
 use crate::sync::Arc;
 use crate::tx::Isolation;
@@ -1307,25 +1307,15 @@ impl SortedEntries for Elements<'_> {
                     Element { tokens, props }
                 }
                 Entity::Edge => {
-                    let be = |i: usize| u64::from_be_bytes(v[i..i + 8].try_into().expect("8"));
-                    let (src, dst, ty) = (be(0), be(8), be(16));
+                    let ends = EdgeEnds::decode(v).expect("encoded by the load");
                     if let Some(a) = self.adj.as_deref_mut() {
-                        for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
-                            a.push(
-                                &adj_key(Adj {
-                                    node,
-                                    dir,
-                                    ty,
-                                    nbr,
-                                    edge: id,
-                                }),
-                                &[],
-                            )?;
+                        for e in ends.entries(id) {
+                            a.push(&adj_key(e), &[])?;
                         }
                     }
-                    let (_, props) = record::decode(&v[24..]).expect("encoded by the load");
+                    let (_, props) = record::decode(&v[EDGE_ENDS..]).expect("encoded by the load");
                     Element {
-                        tokens: vec![ty],
+                        tokens: vec![ends.ty],
                         props,
                     }
                 }
