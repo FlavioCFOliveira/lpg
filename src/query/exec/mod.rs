@@ -315,6 +315,9 @@ pub(crate) struct State {
     pub(crate) type_checks: u64,
     /// The write counters.
     pub(crate) counters: Counters,
+    /// The graph types of the statement's external object references, by URI
+    /// ([`Cursor::resolve`]).
+    pub(crate) external: BTreeMap<Box<str>, GraphType>,
     /// The first warning the statement raised ([`State::warn`]).
     pub(crate) warning: Option<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
@@ -1388,6 +1391,39 @@ impl Cursor {
         )
     }
 
+    /// Asks the application for the graph types that the statement's external
+    /// object references mean (GH01), once each. Call it after every request
+    /// of [`Cursor::requests`] was allowed and before the first batch, when
+    /// the statement holds no lock.
+    ///
+    /// # Errors
+    ///
+    /// 42002 if the application gives none; the error of its resolver; the
+    /// code of what is wrong in the text it gives; 25N14 for a stop.
+    pub(crate) fn resolve(&mut self, tx: &mut Transaction) -> Result<(), Error> {
+        for uri in self.plan.external_types() {
+            if self.st.external.contains_key(uri) {
+                continue;
+            }
+            let session = &self.st.session;
+            let text = match &session.procs.host {
+                Some(h) => h.graph_type(&session.principal, uri, tx.engine().status())?,
+                None => None,
+            };
+            let text = text.ok_or_else(no_external)?;
+            let t = super::binder::bind_external(&text, tx, session).map_err(|e| {
+                Error::new(
+                    e.status(),
+                    "the text that an external object reference means is not a valid graph type \
+                     specification",
+                )
+                .caused_by(e)
+            })?;
+            self.st.external.insert(uri.into(), t);
+        }
+        Ok(())
+    }
+
     /// Whether the statement is catalog-modifying.
     pub(crate) fn is_catalog(&self) -> bool {
         self.catalog
@@ -1880,6 +1916,7 @@ fn start_prepared(
         scan_rows: 0,
         type_checks: 0,
         counters: Counters::default(),
+        external: BTreeMap::new(),
         warning: None,
         peak_memory: 0,
         profile: profiler,
@@ -1958,6 +1995,16 @@ pub(crate) fn profile(
     params: &Params,
 ) -> Result<Cursor, Error> {
     entry(text, tx, session, params, true)
+}
+
+/// The error of an external object reference that no graph type is known for
+/// (GH01). The URI is a value of the statement, so the message has not it.
+pub(super) fn no_external() -> Error {
+    Error::new(
+        codes::C42002,
+        "syntax error or access rule violation, invalid reference: an external object reference \
+         that the application gives no graph type for",
+    )
 }
 
 /// Asks every request of `p` ([`crate::auth::requests`]) through the host
@@ -2066,6 +2113,7 @@ pub(crate) fn run_nested(
     }
     authorise(&p, tx, session)?;
     let mut c = start_prepared(p, tx, session, false)?;
+    c.resolve(tx)?;
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());
     }

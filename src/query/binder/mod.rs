@@ -128,23 +128,7 @@ pub(crate) fn bind(
     tx: &mut Transaction,
     session: &SessionCtx,
 ) -> Result<Program, Error> {
-    for code in super::lexer::comment_features(text) {
-        gate(code)?;
-    }
-    if let Some((invalid, span)) = p.invalid.first() {
-        let e = match invalid {
-            ast::Invalid::Escape => Error::new(
-                codes::C42001,
-                "invalid syntax: an escape that names no Unicode scalar value",
-            ),
-            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
-            ast::Invalid::LeadingZero => Error::new(
-                codes::C42001,
-                "invalid syntax: an integer literal with a leading zero",
-            ),
-        };
-        return Err(e.at(Position::of(text, span.start.offset as usize)));
-    }
+    check_text(text, &p.invalid)?;
     let mut b = Binder::new(text, tx, session);
     let mut out = Program {
         session: Vec::new(),
@@ -253,6 +237,47 @@ struct Watched {
     end: Slot,
     /// The slots of the graph pattern it read, its own element's aside.
     foreign: std::cell::RefCell<Vec<Slot>>,
+}
+
+/// Refuses a text whose comments need a feature lpg has not, or that has an
+/// invalid literal or name.
+fn check_text(text: &str, invalid: &[(ast::Invalid, Span)]) -> Result<(), Error> {
+    for code in super::lexer::comment_features(text) {
+        gate(code)?;
+    }
+    if let Some((invalid, span)) = invalid.first() {
+        let e = match invalid {
+            ast::Invalid::Escape => Error::new(
+                codes::C42001,
+                "invalid syntax: an escape that names no Unicode scalar value",
+            ),
+            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
+            ast::Invalid::LeadingZero => Error::new(
+                codes::C42001,
+                "invalid syntax: an integer literal with a leading zero",
+            ),
+        };
+        return Err(e.at(Position::of(text, span.start.offset as usize)));
+    }
+    Ok(())
+}
+
+/// The graph type that `text`, the text of an external object reference
+/// (GH01), specifies.
+///
+/// # Errors
+///
+/// The errors of [`super::parser::parse_graph_type`] and of a graph type
+/// specification in a statement. Their position is one of `text`.
+pub(crate) fn bind_external(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+) -> Result<super::graph_type::GraphType, Error> {
+    let (Spanned(spec, span), invalid) = super::parser::parse_graph_type(text)?;
+    check_text(text, &invalid)?;
+    let mut b = Binder::new(text, tx, session);
+    b.at(span, |b| b.graph_type(&spec))
 }
 
 impl<'a> Binder<'a> {

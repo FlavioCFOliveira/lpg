@@ -1,11 +1,11 @@
 //! Programs, sessions, transactions, procedure bodies and binding
 //! variable definitions (`GQL.g4` 6 to 10).
 
-use super::{PResult, Parser};
+use super::{Invalids, PResult, Parser};
 use crate::query::ast::{
-    BindingTableVariableDef, BindingVariableDef, EndTransaction, GraphVariableDef, NextStatement,
-    Procedure, Program, ProgramActivity, SessionActivity, SessionReset, SessionResetArgs,
-    SessionSet, SessionSetParameter, SessionSetParameterKind, StartTransaction,
+    BindingTableVariableDef, BindingVariableDef, EndTransaction, GraphVariableDef, NestedGraphType,
+    NextStatement, Procedure, Program, ProgramActivity, SessionActivity, SessionReset,
+    SessionResetArgs, SessionSet, SessionSetParameter, SessionSetParameterKind, StartTransaction,
     TransactionActivity, TransactionMode, TypedBindingTableInitializer, TypedGraphInitializer,
     TypedValueInitializer, ValueVariableDef,
 };
@@ -33,6 +33,14 @@ impl Parser<'_> {
             session_close,
             invalid: std::mem::take(&mut self.invalid),
         })
+    }
+
+    /// A `nestedGraphTypeSpecification` that is a whole text (GH01), and what
+    /// is invalid in it.
+    pub(super) fn graph_type_text(&mut self) -> PResult<(Spanned<NestedGraphType>, Invalids)> {
+        let g = self.nested_graph_type_specification()?;
+        self.expect(T::Eof)?;
+        Ok((g, std::mem::take(&mut self.invalid)))
     }
 
     fn at_session_close(&mut self) -> bool {

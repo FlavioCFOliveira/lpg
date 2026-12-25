@@ -48,7 +48,7 @@ mod query;
 mod tests;
 mod types;
 
-use super::ast::{Ident, Invalid, Program};
+use super::ast::{Ident, Invalid, NestedGraphType, Program};
 use super::lexer::{Keyword, Token, TokenKind, tokenize};
 use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
@@ -94,6 +94,25 @@ fn stack_address() -> usize {
 /// ([`invalid_syntax`]) when `GQL.g4` does not accept `text` (BR-GQL-001),
 /// or when it nests deeper than [`MAX_DEPTH`].
 pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
+    parse_text(text, |p| p.gql_program())
+}
+
+/// Parses `text` as a `nestedGraphTypeSpecification` and nothing else, with
+/// the limits of a program: the text of an external object reference (GH01).
+/// Also returns what is invalid in it, as [`Program::invalid`].
+///
+/// # Errors
+///
+/// As [`parse_program`].
+pub(crate) fn parse_graph_type(text: &str) -> Result<(Spanned<NestedGraphType>, Invalids), Error> {
+    parse_text(text, |p| p.graph_type_text())
+}
+
+/// The literals and names of a text that `GQL.g4` accepts and lpg refuses.
+pub(crate) type Invalids = Vec<(Invalid, Span)>;
+
+/// Parses all of `text` with `rule`.
+fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Result<T, Error> {
     let tokens = match tokenize(text) {
         Ok(t) => t,
         Err(e) => {
@@ -107,7 +126,7 @@ pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
     };
     let stack_base = stack_address();
     let mut p = Parser::new(text, &tokens, stack_base);
-    let error = match p.gql_program() {
+    let error = match rule(&mut p) {
         Ok(program) => return Ok(program),
         Err(Fail) => p.error(),
     };
@@ -138,7 +157,7 @@ pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
                 let mut q = Parser::new(text, &tokens, stack_base);
                 q.forced.clone_from(&forced);
                 q.forced.push((d.pos, d.site, alternative));
-                match q.gql_program() {
+                match rule(&mut q) {
                     Ok(program) => return Ok(program),
                     Err(Fail) if q.furthest > best.as_ref().map_or(furthest, |b| b.1) => {
                         best = Some(((d.pos, d.site, alternative), q.furthest, q.decisions));

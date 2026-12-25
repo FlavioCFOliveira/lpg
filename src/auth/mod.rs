@@ -854,7 +854,9 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
         },
         CatalogOp::CreateGraphType { source, .. } => match source {
             GraphTypeSource::Copy(p) => Some(p),
-            GraphTypeSource::Inline(_) | GraphTypeSource::Like(_) => None,
+            GraphTypeSource::Inline(_)
+            | GraphTypeSource::Like(_)
+            | GraphTypeSource::External(_) => None,
         },
         CatalogOp::CreateSchema { .. }
         | CatalogOp::DropSchema { .. }
@@ -881,7 +883,8 @@ fn graph_read(op: &CatalogOp) -> (Option<&[Box<str>]>, Option<&[Box<str>]>) {
             ..
         } => (Some(h), None),
         CatalogOp::CreateGraphType {
-            source: GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_),
+            source:
+                GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_) | GraphTypeSource::External(_),
             ..
         }
         | CatalogOp::CreateSchema { .. }

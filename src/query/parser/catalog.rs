@@ -865,8 +865,15 @@ impl Parser<'_> {
         }
         self.eat_kw(K::As);
         if self.eat_kw(K::Copy) {
-            // copyOfGraphType: COPY OF graphTypeReference.
+            // copyOfGraphType: COPY OF (graphTypeReference |
+            // externalObjectReference). The second is not in `GQL.g4`: a
+            // text in single quotes, which no reference can start with
+            // (one in double quotes is a delimited name).
             self.expect_kw(K::Of)?;
+            if self.at(T::SingleQuoted) {
+                let uri = self.character_string_literal()?;
+                return Ok(self.spanned(start, GraphTypeSource::External(uri)));
+            }
             let r = self.graph_type_reference(&follows_catalog_statement)?;
             return Ok(self.spanned(start, GraphTypeSource::Copy(r)));
         }

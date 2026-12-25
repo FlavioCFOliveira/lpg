@@ -238,6 +238,10 @@ impl Binder<'_> {
                             GraphTypeSource::Copy(self.at(*span, |b| b.object_path(o))?)
                         }
                     },
+                    ast::GraphTypeSource::External(Spanned(uri, _)) => {
+                        gate("GH01")?;
+                        GraphTypeSource::External(uri.value.clone())
+                    }
                     ast::GraphTypeSource::Like(Spanned(h, span)) => {
                         gate("GG04")?;
                         GraphTypeSource::Like(self.at(*span, |b| b.graph_path(h))?)

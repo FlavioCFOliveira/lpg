@@ -67,7 +67,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use super::charge::Charge;
 use super::copy::copy_graph;
 use super::ops::{corrupt, too_large};
-use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, take, value_bytes};
+use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, no_external, take, value_bytes};
 use crate::auth::{Action, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
@@ -1673,6 +1673,10 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             }
             let bytes = match source {
                 GraphTypeSource::Inline(t) => t.encode(),
+                GraphTypeSource::External(uri) => match cx.st.external.get(uri) {
+                    Some(t) => t.encode(),
+                    None => return Err(no_external()),
+                },
                 GraphTypeSource::Copy(p) => {
                     let id = resolve(cx, p, Kind::GraphType)?
                         .ok_or_else(|| invalid_reference(p, "graph type"))?;
