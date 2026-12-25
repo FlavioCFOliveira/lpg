@@ -441,6 +441,9 @@ pub(crate) enum CatalogOp {
         path: Vec<Box<str>>,
         existing: OnExisting,
         graph_type: GraphTypeOf,
+        /// `AS COPY OF`: the path of the graph whose elements it takes
+        /// (GG05).
+        copy: Option<Vec<Box<str>>>,
     },
     /// `DROP GRAPH [IF EXISTS]`.
     DropGraph {
@@ -506,6 +509,8 @@ pub(crate) enum GraphTypeOf {
     Named(Vec<Box<str>>),
     /// An inline specification (GG02, GG03).
     Inline(super::graph_type::GraphType),
+    /// `LIKE` a graph (GG04): its path. The type of that graph.
+    Like(Vec<Box<str>>),
 }
 
 /// The source of a graph type being created.
@@ -515,4 +520,6 @@ pub(crate) enum GraphTypeSource {
     Copy(Vec<Box<str>>),
     /// An inline specification (GG03).
     Inline(super::graph_type::GraphType),
+    /// `LIKE` a graph (GG04): its path. Fails if that graph is open.
+    Like(Vec<Box<str>>),
 }

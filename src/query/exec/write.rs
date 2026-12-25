@@ -65,6 +65,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::charge::Charge;
+use super::copy::copy_graph;
 use super::ops::{corrupt, too_large};
 use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, take, value_bytes};
 use crate::auth::{Action, on_graph};
@@ -960,7 +961,7 @@ fn violation(cx: &mut Cx<'_>, g: &Graph, what: &str, named: Error) -> Error {
 /// # Errors
 ///
 /// G2000 if no node type describes it.
-fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(), Error> {
+pub(super) fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(), Error> {
     let Some((labels, props)) = cx.tx.node(g, id)? else {
         return Ok(());
     };
@@ -980,7 +981,7 @@ fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(),
 /// # Errors
 ///
 /// G2000 if no edge type describes it.
-fn check_edge(
+pub(super) fn check_edge(
     cx: &mut Cx<'_>,
     g: &Graph,
     gt: &GraphType,
@@ -1372,6 +1373,44 @@ fn is_there(cx: &mut Cx<'_>, parent: u64, name: &str, kind: Kind) -> Result<bool
     Ok(cx.tx.lookup(parent, name)?.is_some_and(|o| o.kind == kind))
 }
 
+/// The graph type of a graph, for `LIKE` (GG04).
+enum TypeLike {
+    /// A graph type of the catalog, by its identifier.
+    Named(u64),
+    /// The type written with the graph, which is a part of it: its encoding.
+    Inline(Vec<u8>),
+}
+
+/// The graph type of the graph at `path`; `None` for an open graph.
+fn type_like(cx: &mut Cx<'_>, path: &[Box<str>]) -> Result<Option<TypeLike>, Error> {
+    let missing = || invalid_reference(path, "graph");
+    let id = resolve(cx, path, Kind::Graph)?.ok_or_else(missing)?;
+    let g = cx.tx.object(id)?.ok_or_else(missing)?;
+    let Definition::Graph(d) = &g.definition else {
+        return Err(missing());
+    };
+    if d.graph_type == 0 {
+        return Ok(None);
+    }
+    let t = cx.tx.object(d.graph_type)?.ok_or_else(corrupt)?;
+    Ok(Some(match t.definition {
+        Definition::GraphType(b) if t.name == inline_type_name(&g.name) => TypeLike::Inline(b),
+        _ => TypeLike::Named(t.id),
+    }))
+}
+
+/// A name that no object of `schema` has.
+fn free_name(cx: &mut Cx<'_>, schema: u64) -> Result<String, Error> {
+    let mut n = 0u64;
+    loop {
+        let name = format!("$copy {n}");
+        if cx.tx.lookup(schema, &name)?.is_none() {
+            return Ok(name);
+        }
+        n += 1;
+    }
+}
+
 /// Runs `op`. One that finds nothing to do because of its `IF [NOT] EXISTS`
 /// succeeds and counts as no catalog update; only the object itself may be
 /// absent, not its parent. An object of another kind with the name is not
@@ -1398,13 +1437,38 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             path,
             existing,
             graph_type,
+            copy,
         } => {
             let (schema, name) = in_schema(cx, path)?;
-            if *existing != OnExisting::Fail && is_there(cx, schema, name, Kind::Graph)? {
+            // What the statement reads is resolved first: it may be the graph
+            // that it replaces.
+            let source = match copy {
+                None => None,
+                Some(h) => Some(
+                    resolve(cx, h, Kind::Graph)?.ok_or_else(|| invalid_reference(h, "graph"))?,
+                ),
+            };
+            let like = match graph_type {
+                GraphTypeOf::Like(h) => type_like(cx, h)?,
+                _ => None,
+            };
+            // The name of the new graph until the graph it replaces, from
+            // which it is copied, is dropped.
+            let mut made = name.to_string();
+            if *existing != OnExisting::Fail
+                && let Some(old) = cx
+                    .tx
+                    .lookup(schema, name)?
+                    .filter(|o| o.kind == Kind::Graph)
+            {
                 if *existing == OnExisting::Keep {
                     return Ok(());
                 }
-                drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                if source == Some(old.id) {
+                    made = free_name(cx, schema)?;
+                } else {
+                    drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                }
             }
             let gt = match graph_type {
                 GraphTypeOf::Open => None,
@@ -1414,12 +1478,34 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
                 ),
                 GraphTypeOf::Inline(t) => Some(cx.tx.create_graph_type(
                     schema,
-                    &inline_type_name(name),
+                    &inline_type_name(&made),
                     &owner,
                     &t.encode(),
                 )?),
+                GraphTypeOf::Like(_) => match like {
+                    None => None,
+                    Some(TypeLike::Named(id)) => Some(id),
+                    Some(TypeLike::Inline(bytes)) => Some(cx.tx.create_graph_type(
+                        schema,
+                        &inline_type_name(&made),
+                        &owner,
+                        &bytes,
+                    )?),
+                },
             };
-            cx.tx.create_graph(schema, name, &owner, gt)?;
+            let new = cx.tx.create_graph(schema, &made, &owner, gt)?;
+            if let Some(h) = source {
+                copy_graph(cx, h, new)?;
+            }
+            if made != name {
+                drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
+                cx.tx.rename_object(schema, &made, name)?;
+                let inline = inline_type_name(&made);
+                if is_there(cx, schema, &inline, Kind::GraphType)? {
+                    cx.tx
+                        .rename_object(schema, &inline, &inline_type_name(name))?;
+                }
+            }
         }
         CatalogOp::DropGraph { path, if_exists } => {
             let (schema, name) = in_schema(cx, path)?;
@@ -1449,6 +1535,25 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
                         Some(Definition::GraphType(b)) => b,
                         _ => return Err(invalid_reference(p, "graph type")),
                     }
+                }
+                GraphTypeSource::Like(h) => {
+                    let bytes = match type_like(cx, h)? {
+                        None => None,
+                        Some(TypeLike::Inline(b)) => Some(b),
+                        Some(TypeLike::Named(id)) => {
+                            match cx.tx.object(id)?.map(|o| o.definition) {
+                                Some(Definition::GraphType(b)) => Some(b),
+                                _ => None,
+                            }
+                        }
+                    };
+                    bytes.ok_or_else(|| {
+                        Error::new(
+                            codes::C42000,
+                            "syntax error or access rule violation: a graph type like a graph \
+                             whose graph type is open",
+                        )
+                    })?
                 }
             };
             if there {

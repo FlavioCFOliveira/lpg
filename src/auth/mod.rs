@@ -792,6 +792,13 @@ fn catalog_requests(
             let mine = created.get(read) == Some(&Kind::GraphType);
             out.extend(type_requests(tx, read, mine.then_some(principal))?);
         }
+        let (like, copy) = graph_read(op);
+        for (read, typed) in [(like, true), (copy, false)] {
+            if let Some(read) = read {
+                let mine = created.get(read) == Some(&Kind::Graph);
+                out.extend(graph_requests(tx, read, typed, mine.then_some(principal))?);
+            }
+        }
         if drop {
             let mine = created.get(path.as_slice()) == Some(&kind);
             let owner = match tx.resolve(&names)? {
@@ -822,17 +829,79 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
     match op {
         CatalogOp::CreateGraph { graph_type, .. } => match graph_type {
             GraphTypeOf::Named(p) => Some(p),
-            GraphTypeOf::Open | GraphTypeOf::Inline(_) => None,
+            GraphTypeOf::Open | GraphTypeOf::Inline(_) | GraphTypeOf::Like(_) => None,
         },
         CatalogOp::CreateGraphType { source, .. } => match source {
             GraphTypeSource::Copy(p) => Some(p),
-            GraphTypeSource::Inline(_) => None,
+            GraphTypeSource::Inline(_) | GraphTypeSource::Like(_) => None,
         },
         CatalogOp::CreateSchema { .. }
         | CatalogOp::DropSchema { .. }
         | CatalogOp::DropGraph { .. }
         | CatalogOp::DropGraphType { .. } => None,
     }
+}
+
+/// The paths of the graphs that `op` reads: the one whose graph type it takes
+/// (`LIKE`, GG04) and the one whose elements it copies (GG05).
+fn graph_read(op: &CatalogOp) -> (Option<&[Box<str>]>, Option<&[Box<str>]>) {
+    match op {
+        CatalogOp::CreateGraph {
+            graph_type, copy, ..
+        } => {
+            let like = match graph_type {
+                GraphTypeOf::Like(h) => Some(h.as_slice()),
+                GraphTypeOf::Open | GraphTypeOf::Inline(_) | GraphTypeOf::Named(_) => None,
+            };
+            (like, copy.as_deref())
+        }
+        CatalogOp::CreateGraphType {
+            source: GraphTypeSource::Like(h),
+            ..
+        } => (Some(h), None),
+        CatalogOp::CreateGraphType {
+            source: GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_),
+            ..
+        }
+        | CatalogOp::CreateSchema { .. }
+        | CatalogOp::DropSchema { .. }
+        | CatalogOp::DropGraph { .. }
+        | CatalogOp::DropGraphType { .. } => (None, None),
+    }
+}
+
+/// The requests of a statement that reads the graph at `path`: `TRAVERSE` and
+/// `READ`, with the graph's owner, or `creator` if an earlier statement of the
+/// list creates it. `typed`: it takes the graph's type, so a graph type of the
+/// catalog that the graph has is asked about too. Nothing is asked for a graph
+/// that does not exist: the statement fails with 42002.
+fn graph_requests(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+    typed: bool,
+    creator: Option<&str>,
+) -> Result<Vec<Request>, Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    let on = |path: &str, owner: &str| {
+        [Action::Traverse, Action::Read]
+            .map(|a| (a, Object::Catalog(path.to_string()), owner.to_string()))
+    };
+    let at = format!("/{}", names.join("/"));
+    if let Some(owner) = creator {
+        return Ok(on(&at, owner).into());
+    }
+    let Some(g) = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::from(on(&at, &g.owner));
+    if let (true, Definition::Graph(d)) = (typed, &g.definition)
+        && d.graph_type != 0
+        && let Some(t) = tx.object(d.graph_type)?
+        && t.name != inline_type_name(&g.name)
+    {
+        out.extend(on(&path_of(tx, t.id)?, &t.owner));
+    }
+    Ok(out)
 }
 
 /// The requests of a statement that takes the content of the graph type at

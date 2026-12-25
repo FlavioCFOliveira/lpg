@@ -2078,6 +2078,33 @@ impl Transaction {
         Ok(true)
     }
 
+    /// Gives the object `name` of `parent` the name `new`, which must be free;
+    /// its identifier and its definition stay. For an object that this
+    /// transaction created, such as a graph that replaces the one it was
+    /// copied from.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CatalogObjectExists`]; [`Error::NotFound`] without the
+    /// object; the errors of [`Transaction::put`].
+    pub(crate) fn rename_object(&mut self, parent: u64, name: &str, new: &str) -> Result<()> {
+        self.check_active()?;
+        let t = self.catalog_tree()?;
+        let (from, to) = (name_key(parent, name), name_key(parent, new));
+        self.lock_key(t, &from, Mode::X)?;
+        self.lock_key(t, &to, Mode::X)?;
+        if self.get(t, &to)?.is_some() {
+            return Err(Error::CatalogObjectExists);
+        }
+        let Some(mut o) = self.lookup(parent, name)? else {
+            return Err(Error::NotFound(Missing::ParentObject));
+        };
+        o.name = new.into();
+        self.delete(t, &from)?;
+        self.put(t, &to, &encode_object(&o))?;
+        self.put(t, &reverse_key(o.id), &reverse_value(parent, new))
+    }
+
     /// Fails unless no graph uses graph type `id`: none the snapshot sees
     /// with this transaction's changes ([`Error::GraphTypeInUse`]), and,
     /// with the X lock on the graph type's name held, none in the latest
