@@ -56,10 +56,15 @@ impl Parser<'_> {
         let start = self.start();
         let g = self.graph_pattern()?;
         let pattern = self.spanned(start, g);
-        let mut yield_clause = Vec::new();
+        let mut yield_clause = None;
         if self.eat_kw(K::Yield) {
-            loop {
-                yield_clause.push(self.regular_identifier()?);
+            let start = self.start();
+            let mut names = Vec::new();
+            // ISO BNF `<graph pattern yield item list>`: NO BINDINGS, which
+            // `GQL.g4` lacks.
+            let none = self.eat_no_bindings();
+            while !none {
+                names.push(self.regular_identifier()?);
                 let more = self.peek() == T::Comma
                     && Self::is_regular_identifier(self.peek_nth(1))
                     && !matches!(
@@ -71,6 +76,7 @@ impl Parser<'_> {
                 }
                 self.bump();
             }
+            yield_clause = Some(self.spanned(start, names));
         }
         Ok(GraphPatternBindingTable {
             pattern,
@@ -82,6 +88,23 @@ impl Parser<'_> {
     /// graphPatternWhereClause?`. The `WHERE` belongs to the graph
     /// pattern (TS-19 ambiguity `graphPattern`, alternative 1).
     pub(super) fn graph_pattern(&mut self) -> PResult<GraphPattern> {
+        let outer = std::mem::take(&mut self.temporary);
+        let r = self.graph_pattern_parts();
+        let temporary = std::mem::replace(&mut self.temporary, outer);
+        Ok(GraphPattern { temporary, ..r? })
+    }
+
+    /// Consumes `NO BINDINGS`, if it comes next. Both words are
+    /// non-reserved; nothing else can follow a name `NO` with another name.
+    pub(super) fn eat_no_bindings(&mut self) -> bool {
+        let at = self.peek() == T::Keyword(K::No) && self.peek_nth(1) == T::Keyword(K::Bindings);
+        if at {
+            self.pos += 2;
+        }
+        at
+    }
+
+    fn graph_pattern_parts(&mut self) -> PResult<GraphPattern> {
         let _guard = self.nest()?;
         let match_mode = self.match_mode()?;
         let patterns = self.path_pattern_list()?;
@@ -103,6 +126,7 @@ impl Parser<'_> {
             patterns,
             keep,
             where_clause,
+            temporary: Vec::new(),
         })
     }
 
@@ -426,10 +450,19 @@ impl Parser<'_> {
     }
 
     /// `elementPatternFiller: elementVariableDeclaration?
-    /// isLabelExpression? elementPatternPredicate?`.
+    /// isLabelExpression? elementPatternPredicate?`. `TEMP` before the
+    /// variable is of the ISO BNF only (`<element variable declaration>`); it
+    /// is non-reserved, and a name when no other name follows it.
     fn element_pattern_filler(&mut self) -> PResult<ElementPatternFiller> {
         let variable = if self.at_regular_identifier() {
-            Some(self.regular_identifier()?)
+            let v = self.regular_identifier()?;
+            if v.0.eq_ignore_ascii_case("TEMP") && Self::is_regular_identifier(self.peek()) {
+                let v = self.regular_identifier()?;
+                self.temporary.push(v.0.clone());
+                Some(v)
+            } else {
+                Some(v)
+            }
         } else {
             None
         };

@@ -608,6 +608,15 @@ impl Parser<'_> {
     fn return_statement(&mut self) -> PResult<ReturnStatement> {
         self.expect_kw(K::Return)?;
         let start = self.start();
+        // ISO BNF `<return statement body>`: NO BINDINGS, which `GQL.g4`
+        // lacks.
+        if self.eat_no_bindings() {
+            return Ok(ReturnStatement {
+                quantifier: None,
+                items: self.spanned(start, ReturnItems::NoBindings),
+                group_by: None,
+            });
+        }
         let quantifier = self.set_quantifier().map(|q| self.spanned(start, q));
         let items = self.return_items()?;
         let group_by = if self.at_kw(K::Group) {

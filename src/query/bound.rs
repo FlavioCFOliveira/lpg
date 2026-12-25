@@ -154,8 +154,34 @@ pub(crate) enum Part {
     /// `ORDER BY`: keys and whether each is descending.
     Sort(Vec<(Expr, bool)>),
     /// `FOR alias IN source` (GQ10, rmp #172): one row per element of the
-    /// list `source`, with the element in `alias`.
-    For { alias: Slot, source: Expr },
+    /// list `source`, with the element in `alias`, and its position in the
+    /// slot `position.0`, counted from `position.1` (GQ11, GQ24).
+    For {
+        alias: Slot,
+        source: Expr,
+        position: Option<(Slot, i64)>,
+    },
+    /// The rows that `parts` gives for each row, run with that row as its
+    /// argument: `CALL { … }` (GP01) and `OPTIONAL` of a call or of several
+    /// `MATCH` statements (GQ21). `optional`: a row for which it gives none
+    /// is kept, with `nulls` set to NULL.
+    Nested {
+        optional: bool,
+        parts: Vec<Part>,
+        nulls: Vec<Slot>,
+    },
+    /// A composite query (GQ02 to GQ07, rmp #552): the rows of `left` and
+    /// `right`, each over the whole incoming table, combined by `op`.
+    Combine {
+        op: Combination,
+        /// Whether equal rows are kept once; [`Combination::Except`] and
+        /// [`Combination::Intersect`] hold it themselves.
+        distinct: bool,
+        left: Vec<Part>,
+        right: Vec<Part>,
+        /// Per result column, its slot and those of the operands' columns.
+        columns: Vec<(Slot, Slot, Slot)>,
+    },
     /// `OFFSET` and `LIMIT` (GQ12, GQ13): each an INT64 literal or a
     /// parameter, checked when the statement runs.
     Page {
@@ -190,6 +216,24 @@ pub(crate) enum Part {
         yields: Vec<(usize, Slot)>,
         graph: usize,
     },
+}
+
+/// How a composite query combines the rows of its operands. Rows are equal
+/// when no column distinguishes them, as for `DISTINCT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Combination {
+    /// The rows of the left operand, then those of the right one.
+    Union,
+    /// The rows of the left operand, or those of the right one when it has
+    /// none.
+    Otherwise,
+    /// The rows of the left operand that the right one lacks: with `true`
+    /// (`ALL`) a row that occurs `m` and `n` times is kept `max(0, m − n)`
+    /// times, else once when `n` is 0.
+    Except(bool),
+    /// The rows both operands have: with `true` (`ALL`) `min(m, n)` times,
+    /// else once.
+    Intersect(bool),
 }
 
 /// A projection. Without aggregates, every item is computed per row.

@@ -76,13 +76,15 @@ use crate::query::bound::{
     CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, OnExisting, RemoveItem, SetItem,
     catalog_failure,
 };
+use crate::query::expr::typed::InGraph;
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{GraphType, edge_violation, node_violation, unnamed_violation};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
-use crate::types::Value;
 use crate::types::record::encode_row;
+use crate::types::value_type::ValueType;
+use crate::types::{Value, cast};
 
 /// What a write operator writes.
 enum Kind_ {
@@ -229,6 +231,85 @@ fn eval_props(
     Ok(out)
 }
 
+/// The element whose properties [`fit_props`] prepares.
+enum Owner<'a> {
+    /// A node with these labels.
+    Node(&'a [u64]),
+    /// An edge of this type, from a node to a node.
+    Edge(u64, u64, u64),
+}
+
+/// Cuts and pads the strings of `props`, those of `owner`, to the lengths
+/// that the closed type of graph `graph` of the statement declares
+/// ([`cast::fit`]). A value or an element of another type is left to the
+/// check at the end of the statement.
+///
+/// # Errors
+///
+/// Those of [`cast::fit`]; storage errors.
+fn fit_props(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    graph: usize,
+    owner: &Owner<'_>,
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
+    let Some(gt) = &cx.st.graph_types[graph] else {
+        return Ok(());
+    };
+    let bounded = |ps: &[(String, ValueType)]| ps.iter().any(|(_, t)| cast::adjusts(t));
+    let declared = match *owner {
+        Owner::Node(labels) => {
+            if !gt.nodes.iter().any(|t| bounded(&t.props)) {
+                return Ok(());
+            }
+            let labels = names(cx, labels);
+            gt.nodes
+                .iter()
+                .find(|t| t.labels == labels)
+                .map(|t| &t.props)
+        }
+        Owner::Edge(ty, src, dst) => {
+            if !gt.edges.iter().any(|t| bounded(&t.props)) {
+                return Ok(());
+            }
+            let Some((_, label)) = cx.tx.engine().token_name(ty) else {
+                return Ok(());
+            };
+            let mut ends = [src, dst].into_iter().map(|id| -> Result<_, Error> {
+                Ok(cx.tx.node(g, id)?.map_or(Vec::new(), |(labels, _)| labels))
+            });
+            let (src, dst) = match (ends.next(), ends.next()) {
+                (Some(a), Some(b)) => (a?, b?),
+                _ => return Ok(()),
+            };
+            let (src, dst) = (names(cx, &src), names(cx, &dst));
+            gt.edges
+                .iter()
+                .find(|t| {
+                    t.label == label
+                        && gt.nodes[t.src].labels == src
+                        && gt.nodes[t.dst].labels == dst
+                })
+                .map(|t| &t.props)
+        }
+    };
+    let Some(declared) = declared.filter(|ps| bounded(ps)).cloned() else {
+        return Ok(());
+    };
+    for (key, v) in props {
+        let Some((_, name)) = cx.tx.engine().token_name(*key) else {
+            continue;
+        };
+        if let Some((_, t)) = declared.iter().find(|(n, _)| *n == name)
+            && !t.accepts(v)
+        {
+            *v = cast::fit(std::mem::replace(v, Value::Null), t, &mut InGraph(cx))?;
+        }
+    }
+    Ok(())
+}
+
 fn null_element() -> Error {
     Error::new(
         codes::C22004,
@@ -271,7 +352,7 @@ fn create_names(cx: &mut Cx<'_>, kind: &Kind_) -> Result<(), Error> {
 fn apply(
     kind: &Kind_,
     cx: &mut Cx<'_>,
-    g: &Graph,
+    (g, graph): (&Graph, usize),
     mut row: Vec<Value>,
     written: &mut Written,
     nodes: &mut Nodes<'_>,
@@ -298,7 +379,8 @@ fn apply(
                 // The record holds a label once, in any order.
                 labels.sort_unstable();
                 labels.dedup();
-                let props = eval_props(cx, &n.props, &row)?;
+                let mut props = eval_props(cx, &n.props, &row)?;
+                fit_props(cx, g, graph, &Owner::Node(&labels), &mut props)?;
                 let id = cx.tx.create_node(g, &labels, &props)?;
                 cx.st.counters.nodes_created += 1;
                 cx.st.counters.labels_added += labels.len() as u64;
@@ -312,7 +394,9 @@ fn apply(
                     Some(t) => t,
                     None => cx.tx.token(TokenKind::EdgeType, &e.ty.name)?,
                 };
-                let props = eval_props(cx, &e.props, &row)?;
+                let mut props = eval_props(cx, &e.props, &row)?;
+                let owner = Owner::Edge(ty, ids[e.src], ids[e.dst]);
+                fit_props(cx, g, graph, &owner, &mut props)?;
                 let id = cx.tx.create_edge(g, ids[e.src], ids[e.dst], ty, &props)?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
@@ -324,7 +408,7 @@ fn apply(
             // The properties this SET has assigned in this row, by
             // element; `None` stands for all of them (`SET n = {…}`).
             let mut assigned: HashSet<(Element, Option<u64>)> = HashSet::new();
-            let mut changes = Changes::default();
+            let mut changes = Changes::of_graph(graph);
             for item in items {
                 cx.st.tick()?;
                 let (SetItem::Prop(s, ..) | SetItem::All(s, _) | SetItem::Label(s, _)) = item;
@@ -383,7 +467,7 @@ fn apply(
             changes.write(cx, g)?;
         }
         Kind_::Remove(items) => {
-            let mut changes = Changes::default();
+            let mut changes = Changes::of_graph(graph);
             for item in items {
                 cx.st.tick()?;
                 let (RemoveItem::Prop(s, _) | RemoveItem::Label(s, _)) = item;
@@ -513,6 +597,8 @@ fn element(el: &Value) -> Option<Element> {
 /// The record of an element that a `SET` or a `REMOVE` is changing.
 struct Change {
     el: Element,
+    /// The type and the ends of an edge.
+    edge: Option<(u64, u64, u64)>,
     labels: BTreeSet<u64>,
     props: BTreeMap<u64, Value>,
     /// Whether an item changed it.
@@ -528,8 +614,11 @@ struct Change {
 /// each and not once per item: a list of `n` items on one element writes
 /// its record once, not `n` records of up to `n` properties (rmp #417). A
 /// constraint is checked on the record the items leave.
-#[derive(Default)]
-struct Changes(Vec<Change>);
+struct Changes {
+    /// The graph, by its index in the statement.
+    graph: usize,
+    list: Vec<Change>,
+}
 
 /// The most records [`Changes`] holds at once: enough for items that
 /// alternate between the variables of a pattern. Each is charged from its
@@ -537,6 +626,13 @@ struct Changes(Vec<Change>);
 const CHANGES: usize = 8;
 
 impl Changes {
+    fn of_graph(graph: usize) -> Changes {
+        Changes {
+            graph,
+            list: Vec::new(),
+        }
+    }
+
     /// The record of `el`, read when no item has touched it yet. `None`
     /// when there is no element to change: a NULL (a write on an optional
     /// match's NULL) is left alone.
@@ -558,27 +654,32 @@ impl Changes {
         let Some(el) = element(value) else {
             return Err(invalid_type(&format!("a write to {}", type_name(value))));
         };
-        if let Some(i) = self.0.iter().position(|c| c.el == el) {
-            return Ok(self.0.get_mut(i));
+        if let Some(i) = self.list.iter().position(|c| c.el == el) {
+            return Ok(self.list.get_mut(i));
         }
         let record = if el.0 {
-            cx.tx.node(g, el.1)?
+            cx.tx
+                .node(g, el.1)?
+                .map(|(labels, props)| (None, labels, props))
         } else {
-            cx.tx.edge(g, el.1)?.map(|e| (Vec::new(), e.props))
+            cx.tx
+                .edge(g, el.1)?
+                .map(|e| (Some((e.ty, e.src, e.dst)), Vec::new(), e.props))
         };
-        let Some((labels, props)) = record else {
+        let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
             return Ok(None);
         };
-        if self.0.len() == CHANGES {
+        if self.list.len() == CHANGES {
             self.write(cx, g)?;
         }
         let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         let mark = cx.mark();
         cx.build(bytes as u64)?;
         let props: BTreeMap<u64, Value> = props.into_iter().collect();
-        self.0.push(Change {
+        self.list.push(Change {
             el,
+            edge,
             bytes: bytes as u64,
             _charge: cx.claim(mark),
             labels: labels.into_iter().collect(),
@@ -587,7 +688,7 @@ impl Changes {
             props,
             dirty: false,
         });
-        Ok(self.0.last_mut())
+        Ok(self.list.last_mut())
     }
 
     /// As [`Changes::of`], for a change of labels.
@@ -618,7 +719,7 @@ impl Changes {
     /// Errors of [`crate::tx::Transaction::set_node`] and `set_edge`, among
     /// them a uniqueness or node key violation (22N79); the status check's.
     fn write(&mut self, cx: &mut Cx<'_>, g: &Graph) -> Result<(), Error> {
-        for c in self.0.drain(..).filter(|c| c.dirty) {
+        for c in self.list.drain(..).filter(|c| c.dirty) {
             for _ in 0..c.props.len() + c.labels.len() {
                 cx.st.tick()?;
             }
@@ -639,11 +740,15 @@ impl Changes {
             {
                 continue;
             }
-            let props: Vec<(u64, Value)> = c.props.into_iter().collect();
+            let mut props: Vec<(u64, Value)> = c.props.into_iter().collect();
             if c.el.0 {
                 let labels: Vec<u64> = c.labels.into_iter().collect();
+                fit_props(cx, g, self.graph, &Owner::Node(&labels), &mut props)?;
                 cx.tx.set_node(g, c.el.1, &labels, &props)?;
             } else {
+                if let Some(owner) = c.edge.map(|(ty, src, dst)| Owner::Edge(ty, src, dst)) {
+                    fit_props(cx, g, self.graph, &owner, &mut props)?;
+                }
                 cx.tx.set_edge(g, c.el.1, &props)?;
             }
         }
@@ -1206,7 +1311,14 @@ impl Write {
                 create_names(cx, &self.kind)?;
                 named = true;
             }
-            let r = apply(&self.kind, cx, &g, row, &mut written, &mut nodes)?;
+            let r = apply(
+                &self.kind,
+                cx,
+                (&g, self.graph),
+                row,
+                &mut written,
+                &mut nodes,
+            )?;
             self.buf.clear();
             cx.scratch(&r)?;
             encode_row(&r, &mut self.buf).map_err(too_large)?;

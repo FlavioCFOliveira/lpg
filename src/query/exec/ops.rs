@@ -385,6 +385,14 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
                 done: false,
             })
         }
+        Op::Eager => super::combine::eager(child()),
+        Op::Table(t) => super::combine::table(*t),
+        Op::Combine { op, columns, table } => {
+            let left = child();
+            let right = child();
+            let input = table.map(|t| (t, child()));
+            super::combine::combine(*op, columns.clone(), left, right, input)
+        }
         Op::Project(items) => Box::new(Project {
             child: child(),
             items: items.clone(),
@@ -442,10 +450,15 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             ws: Workspace::default(),
             out: TopOut::Start,
         }),
-        Op::Unwind { slot, source } => Box::new(Unwind {
+        Op::Unwind {
+            slot,
+            source,
+            position,
+        } => Box::new(Unwind {
             child: child(),
             slot: *slot,
             source: source.clone(),
+            position: *position,
             input: None,
             row: 0,
             list: None,
@@ -1440,7 +1453,7 @@ impl Operator for Project {
 
 /// Whether the tests force the sorted mode at input row `seq`.
 #[cfg(test)]
-fn forced(seq: u64) -> bool {
+pub(super) fn forced(seq: u64) -> bool {
     let f = spy::SPILL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n));
     if f {
         spy::FORCED.with(|c| c.set(c.get() + 1));
@@ -1449,12 +1462,12 @@ fn forced(seq: u64) -> bool {
 }
 
 #[cfg(not(test))]
-fn forced(_: u64) -> bool {
+pub(super) fn forced(_: u64) -> bool {
     false
 }
 
 /// Counts an entry into a sorted mode (tests).
-fn entered_sorted_mode() {
+pub(super) fn entered_sorted_mode() {
     #[cfg(test)]
     spy::SORTED_MODES.with(|c| c.set(c.get() + 1));
 }
@@ -1468,7 +1481,7 @@ pub(super) fn fresh(b: &mut Vec<u8>) {
 
 /// Ends a row: frees the large ones of its encoding buffers `bufs`, then ends
 /// the charge of what was built since `mark`.
-fn end_row<const N: usize>(cx: &mut Cx<'_>, mark: u64, bufs: [&mut Vec<u8>; N]) {
+pub(super) fn end_row<const N: usize>(cx: &mut Cx<'_>, mark: u64, bufs: [&mut Vec<u8>; N]) {
     for b in bufs {
         fresh(b);
     }
@@ -1500,7 +1513,7 @@ fn sort_key(
 
 /// The key encoding of `values` ([`key::encode_all`]), with room for `more`
 /// bytes after it, charged first when it is large.
-fn group_key(values: &[Value], more: u64, cx: &mut Cx<'_>) -> Result<Vec<u8>, Error> {
+pub(super) fn group_key(values: &[Value], more: u64, cx: &mut Cx<'_>) -> Result<Vec<u8>, Error> {
     let bytes = key::size(values) + more;
     cx.exact(bytes)?;
     let mut out = Vec::with_capacity(bytes as usize);
@@ -1527,12 +1540,12 @@ pub(super) fn corrupt() -> Error {
 
 /// A new sorter of a statement's operator, with its workspace of half the
 /// operator quota (TS-20 Memory: two sorters alive at once).
-fn half_sorter(cx: &Cx<'_>) -> (Sorter, Workspace) {
+pub(super) fn half_sorter(cx: &Cx<'_>) -> (Sorter, Workspace) {
     (cx.tx.engine().op_sorter(), Workspace::part(2))
 }
 
 /// Ends the input of `s` and returns its records in key order.
-fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted, Error> {
+pub(super) fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted, Error> {
     #[cfg(test)]
     spy::RUNS.with(|c| c.set(c.get() + s.runs() as u64));
     s.finish_in(&mut ws.budget(cx))
@@ -1541,7 +1554,7 @@ fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted,
 /// Decodes the rows of one batch of `sorted`, whose values are rows of the
 /// row codec, into a batch; `None` when it has no record left, or none
 /// before `end`, for records keyed by a row number.
-fn emit_sorted(
+pub(super) fn emit_sorted(
     sorted: &mut Sorted,
     end: Option<u64>,
     cx: &mut Cx<'_>,
@@ -1569,7 +1582,7 @@ fn emit_sorted(
 /// with the next one. It may hold a large value, so `copies` times its bytes
 /// are charged first, in place of all that was built since `mark`: the copy
 /// it replaces, freed before.
-fn keep_key(
+pub(super) fn keep_key(
     last: &mut Option<Vec<u8>>,
     key: &[u8],
     copies: u64,
@@ -1584,7 +1597,7 @@ fn keep_key(
 }
 
 /// Splits `n` bytes off the front of `b`.
-fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
+pub(super) fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
     if b.len() < n {
         return Err(corrupt());
     }
@@ -2718,6 +2731,8 @@ struct Unwind {
     child: Box<dyn Operator>,
     slot: Slot,
     source: Expr,
+    /// The slot of the element's position, and the first position.
+    position: Option<(Slot, i64)>,
     input: Option<Batch>,
     row: usize,
     /// The current row's list, and the next element to return.
@@ -2746,6 +2761,9 @@ impl Unwind {
                 if self.pos < l.len() {
                     let mut r = b.row(self.row).to_vec();
                     r[self.slot] = l[self.pos].clone();
+                    if let Some((s, first)) = self.position {
+                        r[s] = Value::Int(first + self.pos as i64);
+                    }
                     self.pos += 1;
                     out.push_owned(r);
                     cx.st.tick()?;

@@ -240,6 +240,8 @@ pub(super) struct Parser<'a> {
     decisions: Vec<Decision>,
     /// Decisions to force: token, site, alternative.
     forced: Vec<Forced>,
+    /// The `TEMP` variables of the graph pattern being parsed.
+    temporary: Vec<Ident>,
 }
 
 impl<'a> Parser<'a> {
@@ -256,6 +258,7 @@ impl<'a> Parser<'a> {
             invalid: Vec::new(),
             decisions: Vec::new(),
             forced: Vec::new(),
+            temporary: Vec::new(),
         }
     }
 

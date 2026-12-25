@@ -26,7 +26,7 @@ use jiff::tz::AmbiguousOffset;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Span, Timestamp, Zoned};
 
-use super::ast::NormalForm;
+use super::ast::{NormalForm, TrimSpecification};
 use super::exec::charge::shallow_bytes;
 use super::expr::{ArithOp, Env, Expr, admit, as_f64, invalid_type, type_name};
 use crate::error::Error;
@@ -41,7 +41,15 @@ pub(crate) enum Func {
     Lower,
     Left,
     Right,
+    /// `TRIM(s)`.
     Trim,
+    /// `TRIM([LEADING | TRAILING | BOTH] [c] FROM s)` (GF06, GF07), or with
+    /// `true` `LTRIM`, `RTRIM`, `BTRIM` (GF05), which remove every character
+    /// of a set. Its arguments are the string and, if written, `c` or the
+    /// set.
+    TrimOf(TrimSpecification, bool),
+    /// `BYTE_LENGTH`, `OCTET_LENGTH` (GV35).
+    ByteLength,
     Normalize(NormalForm),
     Abs,
     CurrentDate,
@@ -91,7 +99,8 @@ pub(crate) struct FnRow {
     pub(crate) func: Func,
     /// Its GQL name.
     pub(crate) name: &'static str,
-    /// Its number of arguments; 0 also for the list constructor, which
+    /// Its number of arguments, which the trim functions may exceed by one;
+    /// 0 also for the list constructor, which
     /// takes any number and keeps NULL arguments as elements.
     pub(crate) arity: usize,
     /// Whether equal arguments always give equal results; read it through
@@ -141,7 +150,14 @@ rows! {
     Func::Lower, "LOWER", 1, true, Text, string_kernel;
     Func::Left, "LEFT", 2, true, Part, cut_kernel;
     Func::Right, "RIGHT", 2, true, Part, cut_kernel;
-    Func::Trim, "TRIM", 1, true, Text, string_kernel;
+    Func::Trim, "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Leading, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Trailing, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Both, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Leading, true), "LTRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Trailing, true), "RTRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Both, true), "BTRIM", 1, true, Part, trim_kernel;
+    Func::ByteLength, "OCTET_LENGTH", 1, true, Fixed, byte_length_kernel;
     Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, Text, string_kernel;
@@ -227,6 +243,10 @@ pub(crate) enum Builds {
 /// slice the value keeps.
 fn room(f: Func, args: &[Value]) -> u64 {
     let slots = |n: usize| 16 + size_of::<Value>() as u64 * n as u64;
+    if let (Func::TrimOf(..), [s, set]) = (f, args) {
+        // The characters of the set, 4 bytes each.
+        return 3 * shallow_bytes(s) + 4 * shallow_bytes(set);
+    }
     match (row(f).builds, args.first()) {
         (Builds::Fixed, _) => 0,
         (Builds::Text, Some(Value::String(s))) => text_room(f, s),
@@ -302,8 +322,6 @@ fn string_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error>
         Func::CharLength => Value::Int(s.chars().count() as i64),
         Func::Upper => Value::string(&s.to_uppercase()),
         Func::Lower => Value::string(&s.to_lowercase()),
-        // IV023, "Só U+0020": only U+0020 is trimmed.
-        Func::Trim => Value::string(s.trim_matches(' ')),
         Func::Normalize(form) => Value::string(&super::unicode::normalize(s, form)),
         _ => {
             return Err(super::expr::internal(
@@ -313,10 +331,96 @@ fn string_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error>
     })
 }
 
-/// `LEFT(s, n)`, `RIGHT(s, n)`: the first or last `n` characters; a
-/// negative `n` raises 22011 "substring error".
+/// `BYTE_LENGTH`, `OCTET_LENGTH`: the octets of a byte string, or of a
+/// character string in UTF-8.
+fn byte_length_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
+    Ok(Value::Int(match &args[0] {
+        Value::Bytes(b) => b.len() as i64,
+        s => string_of(f, s)?.len() as i64,
+    }))
+}
+
+/// The trim functions. The default character is U+0020 alone (IV023, "Só
+/// U+0020"), the default octet X'00'.
+// Ported from zu @ a821319 crates/zu-query/src/functions.rs `trim_kernel`,
+// `trim_bytes` (Apache-2.0). Adapted: `TRIM(s)` too, and an operand of
+// another string type than the source fails with 22G03.
+fn trim_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
+    let (side, set) = match f {
+        Func::Trim => (TrimSpecification::Both, false),
+        Func::TrimOf(side, set) => (side, set),
+        _ => return Err(super::expr::internal("a trim kernel for another function")),
+    };
+    let (front, back) = (
+        side != TrimSpecification::Trailing,
+        side != TrimSpecification::Leading,
+    );
+    let one = |n: usize| {
+        if set || n == 1 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                codes::C22027,
+                "trim error: TRIM removes one character or octet",
+            ))
+        }
+    };
+    let mismatch = |v: &Value| {
+        invalid_type(&format!(
+            "{} of {} from {}",
+            row(f).name,
+            type_name(v),
+            type_name(&args[0])
+        ))
+    };
+    if let Value::Bytes(b) = &args[0] {
+        let octets: &[u8] = match args.get(1) {
+            None => &[0],
+            Some(Value::Bytes(o)) => o,
+            Some(other) => return Err(mismatch(other)),
+        };
+        one(octets.len())?;
+        let mut out: &[u8] = b;
+        while front
+            && let [first, rest @ ..] = out
+            && octets.contains(first)
+        {
+            out = rest;
+        }
+        while back
+            && let [rest @ .., last] = out
+            && octets.contains(last)
+        {
+            out = rest;
+        }
+        return Ok(Value::Bytes(out.into()));
+    }
+    let mut out = string_of(f, &args[0])?;
+    let chars: Vec<char> = match args.get(1) {
+        None => vec![' '],
+        Some(Value::String(c)) => {
+            // More than one is refused before they are collected.
+            one(c.chars().take(2).count())?;
+            let mut chars: Vec<char> = c.chars().collect();
+            chars.sort_unstable();
+            chars.dedup();
+            chars
+        }
+        Some(other) => return Err(mismatch(other)),
+    };
+    let trimmed = |c: char| chars.binary_search(&c).is_ok();
+    if front {
+        out = out.trim_start_matches(trimmed);
+    }
+    if back {
+        out = out.trim_end_matches(trimmed);
+    }
+    Ok(Value::string(out))
+}
+
+/// `LEFT(s, n)`, `RIGHT(s, n)`: the first or last `n` characters, or octets
+/// of a byte string; a negative `n` raises 22011 "substring error".
 fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
-    let s = string_of(f, &args[0])?;
     let n = match args[1] {
         Value::Int(n) => n,
         ref other => {
@@ -333,6 +437,14 @@ fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
             "substring error: a negative length",
         ));
     };
+    if let Value::Bytes(b) = &args[0] {
+        let n = n.min(b.len());
+        return Ok(Value::Bytes(match f {
+            Func::Left => b[..n].into(),
+            _ => b[b.len() - n..].into(),
+        }));
+    }
+    let s = string_of(f, &args[0])?;
     let len = s.chars().count();
     let n = n.min(len);
     let out: String = if f == Func::Left {

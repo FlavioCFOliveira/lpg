@@ -531,6 +531,13 @@ impl Binder<'_> {
             };
             return Err(self.locate(unsupported(code), *span));
         }
+        for name in &gp.temporary {
+            if self.lookup(name).is_some() {
+                return Err(rule(&format!(
+                    "the TEMP variable '{name}' is already bound"
+                )));
+            }
+        }
         // Degrees, the conditional-singleton join rule, and the same rule
         // for group variables ([GPML] §4.6: implicit equi-joins on group
         // variables are disallowed).

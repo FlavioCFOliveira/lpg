@@ -51,6 +51,7 @@ pub(crate) mod asserting;
 #[cfg(test)]
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
+mod combine;
 mod copy;
 pub(crate) mod deferred;
 #[cfg(test)]
@@ -286,6 +287,8 @@ pub(crate) struct State {
     /// Emptied argument rows of `EXISTS` and value queries, for the next
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
+    /// The tables that operands of composite queries read, by index.
+    pub(crate) tables: Vec<Option<combine::Table>>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Tree>>,
     /// The plan levels on the stack: those of the statement's plan and, in a
@@ -1866,6 +1869,7 @@ fn start_prepared(
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
+        tables: Vec::new(),
         once: p.plan.once.clone(),
         sub_values: vec![None; p.plan.subs.len()],
         subs,

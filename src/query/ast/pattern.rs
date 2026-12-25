@@ -8,8 +8,9 @@ use crate::query::span::{BoxSpanned, OptSpanned, Spanned, VecSpanned};
 pub(crate) struct GraphPatternBindingTable {
     /// `graphPattern`.
     pub(crate) pattern: Spanned<GraphPattern>,
-    /// `graphPatternYieldClause`: the yielded variables.
-    pub(crate) yield_clause: VecSpanned<Ident>,
+    /// `graphPatternYieldClause`: the yielded variables; none for `NO
+    /// BINDINGS`.
+    pub(crate) yield_clause: OptSpanned<VecSpanned<Ident>>,
 }
 
 /// `graphPattern`.
@@ -23,6 +24,9 @@ pub(crate) struct GraphPattern {
     pub(crate) keep: OptSpanned<PathPatternPrefix>,
     /// `graphPatternWhereClause`.
     pub(crate) where_clause: OptSpanned<Expr>,
+    /// The variables that an element pattern declares with `TEMP` (ISO BNF
+    /// `<element variable declaration>`; `GQL.g4` lacks it).
+    pub(crate) temporary: Vec<Ident>,
 }
 
 /// `matchMode`.

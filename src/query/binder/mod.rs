@@ -33,9 +33,11 @@
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
 mod catalog;
+mod compose;
 mod expr;
 mod graph_ops;
 mod pattern;
+mod projection;
 mod statements;
 #[cfg(test)]
 mod tests;
@@ -212,6 +214,14 @@ pub(crate) struct Binder<'a> {
     params: Vec<Box<str>>,
     graphs: Vec<u64>,
     subqueries: Vec<Vec<Part>>,
+    /// Per subquery, the slots declared outside it that it reads.
+    subquery_slots: Vec<Vec<Slot>>,
+    /// The first slot of the subquery being bound: those below it hold the
+    /// row the subquery is evaluated on.
+    outer: Slot,
+    /// Whether the statement bound last returned rows without a column
+    /// (`RETURN NO BINDINGS`), and not no result.
+    unit_result: bool,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
     /// Its result columns.
@@ -255,6 +265,9 @@ impl<'a> Binder<'a> {
             params: Vec::new(),
             graphs: Vec::new(),
             subqueries: Vec::new(),
+            subquery_slots: Vec::new(),
+            outer: 0,
+            unit_result: false,
             parts: Vec::new(),
             columns: Vec::new(),
             scope: Vec::new(),
@@ -350,6 +363,55 @@ impl<'a> Binder<'a> {
         Ok((bound?, foreign.unwrap_or_default()))
     }
 
+    /// Runs `f` and lists the slots declared before it that it reads.
+    fn watching<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, Vec<Slot>), Error> {
+        self.watched.push(Watched {
+            own: Slot::MAX,
+            first: 0,
+            end: self.slots.len(),
+            foreign: std::cell::RefCell::default(),
+        });
+        let r = f(self);
+        let read = self.watched.pop().map(|w| w.foreign.into_inner());
+        let mut read = read.unwrap_or_default();
+        read.sort_unstable();
+        read.dedup();
+        Ok((r?, read))
+    }
+
+    /// Binds a subquery with `f` and gives its parts and result columns; the
+    /// pipeline, the scope and the columns are then those of before. Records
+    /// the slots declared outside it that it reads.
+    fn subquery(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(usize, Vec<(Box<str>, Slot)>), Error> {
+        let scope = self.scope.clone();
+        let parts = std::mem::take(&mut self.parts);
+        let columns = std::mem::take(&mut self.columns);
+        let unit = self.unit_result;
+        let graph = self.current_graph;
+        let first = self.slots.len();
+        let outer = std::mem::replace(&mut self.outer, first);
+        let r = self.watching(f);
+        self.outer = outer;
+        self.current_graph = graph;
+        self.unit_result = unit;
+        let result = std::mem::replace(&mut self.columns, columns);
+        let sub = std::mem::replace(&mut self.parts, parts);
+        self.scope = scope;
+        let ((), read) = r?;
+        self.reads = true;
+        self.subqueries.push(sub);
+        self.subquery_slots
+            .resize(self.subqueries.len() - 1, Vec::new());
+        self.subquery_slots.push(read);
+        Ok((self.subqueries.len() - 1, result))
+    }
+
     /// The index of graph `id` in the statement's graph list.
     fn graph_index(&mut self, id: u64) -> usize {
         match self.graphs.iter().position(|g| *g == id) {
@@ -439,9 +501,10 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
-        if let Some(Spanned(_, span)) = &p.at {
-            return Err(self.locate(unsupported("GP16"), *span));
-        }
+        self.at_schema(p.at.as_ref(), |b| b.bind_procedure_body(p))
+    }
+
+    fn bind_procedure_body(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
         if let Some(Spanned(d, span)) = p.binding_variable_defs.first() {
             let code = match d {
                 ast::BindingVariableDef::Graph(_) => "GP11",
@@ -452,7 +515,7 @@ impl<'a> Binder<'a> {
         }
         if !p.next_statements.is_empty() {
             // A statement block with `NEXT` (GQ20, rmp #203): one query.
-            self.bind_block(p, false)?;
+            self.bind_block(p, false, true)?;
             return Ok(Body::Query(self.finish()));
         }
         let Spanned(st, span) = &p.statement;
@@ -461,24 +524,10 @@ impl<'a> Binder<'a> {
 
     fn bind_statement(&mut self, st: &ast::Statement) -> Result<Body, Error> {
         match st {
-            ast::Statement::Catalog(list)
-                if list.len() == 1
-                    && matches!(list[0].0, ast::CatalogModifyingStatement::Call(_)) =>
-            {
+            ast::Statement::Catalog(list) if statements::only_calls(list) => {
                 // A lone `CALL`, which the oracle parses as a
-                // catalog-modifying statement (TS-19 Ambiguities): its
-                // result is the columns it yields, as Neo4j's standalone
-                // `CALL` returns the procedure's columns.
-                let Spanned(ast::CatalogModifyingStatement::Call(c), span) = &list[0] else {
-                    unreachable!("matched above");
-                };
-                self.at(*span, |b| b.bind_call(c, false))?;
-                if let Some(Part::Call { yields, .. }) = self.parts.last() {
-                    self.columns = yields
-                        .iter()
-                        .map(|(_, s)| (self.slots[*s].name.clone(), *s))
-                        .collect();
-                }
+                // catalog-modifying statement (TS-19 Ambiguities).
+                self.bind_calls(list)?;
                 Ok(Body::Query(self.finish()))
             }
             ast::Statement::Catalog(list) => {
