@@ -306,7 +306,13 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Link<C> {
         // If this fails, the connection is broken, and `f` is still what the
         // caller must see.
         let _ = self.reset().await;
-        ClientError::Server(f)
+        let unknown = f.commit_unknown();
+        let e = ClientError::Server(f);
+        if unknown {
+            ClientError::CommitUnknown(Box::new(e))
+        } else {
+            e
+        }
     }
 
     /// The answers to `HELLO` and `LOGON`, `n` requests together. After a
@@ -417,7 +423,7 @@ impl<C: AsyncRead + AsyncWrite + Unpin> Link<C> {
         self.finish().await?;
         self.ask(&message::bare(tag::COMMIT));
         let fields = self.success().await.map_err(|e| match e {
-            ClientError::Server(_) => e,
+            ClientError::Server(_) | ClientError::CommitUnknown(_) => e,
             lost => ClientError::CommitUnknown(Box::new(lost)),
         })?;
         self.tx = false;

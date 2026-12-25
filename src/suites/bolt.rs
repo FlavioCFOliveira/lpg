@@ -244,8 +244,11 @@ impl Caller {
 /// or through the Rust API alone. A refused statement wrote nothing, with
 /// one exception: a large commit that failed after its commit point, the
 /// sync of its records (TS-16 Large path, L4), which the next open applies.
+/// Its error, as that of any commit that failed while its record was written,
+/// says that the outcome is unknown (rmp #520).
 async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
     const ROWS: usize = 50;
+    const UNKNOWN: &str = "08007";
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
@@ -256,6 +259,7 @@ async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
     let mut stored = 0;
     let mut failures = 0;
     let mut reappeared = 0;
+    let mut unknown = 0;
     for round in 0..ctx.at_least(12) {
         let server = server(&db);
         let mut c = if bolt {
@@ -294,6 +298,11 @@ async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
                     if !durable && logged > core.wal.published() {
                         durable = true;
                         assert!(core.health.is_unusable(), "{round} {kind:?}: {codes}");
+                        assert!(codes.contains(UNKNOWN), "{round} {kind:?}: {codes}");
+                    }
+                    if codes.contains(UNKNOWN) {
+                        unknown += 1;
+                        assert!(core.health.is_unusable(), "{round} {kind:?}: {codes}");
                         // No code that a driver retries: it would write twice.
                         let class = "Neo.DatabaseError.Transaction.TransactionCommitFailed ";
                         assert!(!bolt || codes.starts_with(class), "{codes}");
@@ -330,7 +339,7 @@ async fn storage_faults(ctx: &mut TestContext, bolt: bool) {
         stored = n;
     }
     assert!(failures > 0 && stored > 0);
-    eprintln!("NOTE: {failures} failures, {reappeared} durable commits refused");
+    eprintln!("NOTE: {failures} failures, {unknown} unknown outcomes, {reappeared} of them stored");
     db.close().await.unwrap();
 }
 

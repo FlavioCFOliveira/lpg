@@ -547,7 +547,9 @@ impl ResultStream {
     /// The statement's errors (its transaction is then aborted); 51N66 for
     /// a row or byte limit, or when no thread can be created; 25N14 when
     /// cancelled, terminated or timed out;
-    /// the commit's errors for an auto-commit statement.
+    /// the commit's errors for an auto-commit statement, 08007 among them if
+    /// its outcome is unknown, as for
+    /// [`Transaction::commit`](super::Transaction::commit).
     pub async fn next(&mut self) -> Result<Option<Vec<Value>>, Error> {
         loop {
             if let Some(r) = self.buffer.pop_front() {

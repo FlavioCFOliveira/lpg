@@ -208,15 +208,6 @@ impl Fault {
         chain(&[(codes::C08N13, what), (codes::C08N13, what)]).into()
     }
 
-    /// `e` ended a commit, or a statement that commits at its end, and left
-    /// the database unusable. The commit may be on stable storage all the
-    /// same, and the next open then keeps it (TS-16 Large path, Failures).
-    /// A driver runs a transaction again after a `TransientError`, which
-    /// would write twice, so the code is Neo4j's for a failed commit.
-    pub(super) fn in_doubt(e: Error) -> Fault {
-        Fault::new("Neo.DatabaseError.Transaction.TransactionCommitFailed", e)
-    }
-
     /// The request was stopped by a `RESET`.
     pub(super) fn reset() -> Fault {
         Reason::Cancelled.error().into()
@@ -233,6 +224,9 @@ pub(super) fn neo4j_code(e: &Error) -> &'static str {
     let timed_out = || *e == Error::from(StorageError::Stopped(Reason::TimedOut));
     let caused_by = |code| e.cause().is_some_and(|c| c.code() == code);
     match e.code() {
+        // The transaction may be stored (TS-16 Unknown outcome): never a
+        // `TransientError`, after which a driver would write it twice.
+        "08007" => "Neo.DatabaseError.Transaction.TransactionCommitFailed",
         "08N03" => "Neo.ClientError.Statement.AccessMode",
         "08N09" => "Neo.TransientError.General.DatabaseUnavailable",
         "08N12" => "Neo.ClientError.Transaction.InvalidBookmark",

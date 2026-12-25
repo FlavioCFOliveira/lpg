@@ -144,6 +144,8 @@ pub(crate) fn run(
         }
         Err(e) => Err(match committed {
             Ok(()) => e,
+            // Its cause tells why the outcome is unknown.
+            Err(_) if e.status() == codes::C08007 => e,
             Err(re) => e.caused_by(re),
         }),
     }

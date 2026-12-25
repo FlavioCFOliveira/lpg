@@ -13,6 +13,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 
 ### Changed
 
+- A commit that fails after its record began to be written fails with 08007, "transaction resolution unknown", and the failure as its cause: the transaction may be stored, so check it before running it again. Before, it failed with 50N00 or 08N09, as a commit that stored nothing. A panic of the application's metrics sink or `tracing` subscriber after a commit also gives 08007, not 50N00.
 - Errors carry the causes that Neo4j sends: 42N45 or 42I06 for a syntax error, 42N62 for an undefined variable, 42N38 for a repeated column name, 42N81 for a missing parameter, 22N27 for a wrong type, 22N28 for a division by zero and 22N80 for a repeated unique value. The GQLSTATUS of the errors is the same as before.
 
 ### Fixed

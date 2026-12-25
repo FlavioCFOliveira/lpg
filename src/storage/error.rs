@@ -97,6 +97,10 @@ pub(crate) enum Error {
     /// The log writer has ended because the database is closing, so the
     /// group waited for is never written (TS-09).
     WriterStopped,
+    /// A commit failed after its commit record began to be written, with the
+    /// error held here: the next open may find the transaction stored (TS-16
+    /// Unknown outcome). GQLSTATUS 08007.
+    CommitUnknown(Box<Error>),
     /// A catalog object or an element that the operation needs is not
     /// visible to the transaction.
     NotFound(Missing),
@@ -188,6 +192,10 @@ impl Violation {
     }
 }
 
+/// The message of [`Error::CommitUnknown`].
+pub(crate) const COMMIT_UNKNOWN: &str = "the outcome of the commit is unknown: the transaction \
+     may be stored; check whether it is before running it again";
+
 /// Result of the storage kernel.
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
@@ -269,6 +277,7 @@ impl fmt::Display for Error {
                 r.text()
             ),
             Error::WriterStopped => f.write_str("database unavailable: the database is closed"),
+            Error::CommitUnknown(_) => f.write_str(COMMIT_UNKNOWN),
             Error::NotFound(what) => write!(f, "{} does not exist", what.text()),
             Error::CatalogObjectExists => {
                 f.write_str("a catalog object of that name already exists in that parent")
@@ -289,6 +298,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(e) => Some(e),
+            Error::CommitUnknown(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -324,6 +334,7 @@ impl Error {
         match self {
             Error::Io(_) | Error::TreeDropped(_) => codes::C50N00,
             Error::Corruption(_) | Error::Unusable | Error::WriterStopped => codes::C08N09,
+            Error::CommitUnknown(_) => codes::C08007,
             Error::DatabaseExists | Error::CatalogObjectExists => codes::C42N11,
             Error::NoDatabase => codes::C22N51,
             Error::Locked
@@ -480,6 +491,7 @@ mod tests {
             (Error::Deadlock, "50N05"),
             (Error::TreeDropped(1), "50N00"),
             (Error::Aborted, "25N05"),
+            (Error::CommitUnknown(Box::new(Error::Unusable)), "08007"),
             (Error::NotFound(Missing::Graph), "22N51"),
             (Error::NotFound(Missing::GraphType), "22N51"),
             (Error::NotFound(Missing::ParentObject), "22N51"),
@@ -510,7 +522,7 @@ mod tests {
             // Every message names what failed, without the code.
             assert!(!kind.to_string().is_empty());
         }
-        // Each top-level kind appears: 27 kinds, with the sub-kinds of
+        // Each top-level kind appears: 29 kinds, with the sub-kinds of
         // `NotFound` and `ConstraintViolation` listed separately.
         let mut names: Vec<String> = kinds
             .iter()
@@ -523,7 +535,7 @@ mod tests {
             })
             .collect();
         names.dedup();
-        assert_eq!(names.len(), 28);
+        assert_eq!(names.len(), 29);
         // The two codes of Sprint 2 are unchanged (TS-15).
         assert_eq!(Error::Serialization.gqlstatus().code(), "25N11");
         assert_eq!(Error::Deadlock.gqlstatus().code(), "50N05");

@@ -754,6 +754,81 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #520: a server that does not know whether a commit is stored, or
+    /// that failed inside it, has not refused it: the client says that the
+    /// outcome is unknown, for `COMMIT` and for a statement outside a
+    /// transaction. The connection is still usable.
+    async fn a_commit_that_failed_inside_the_server_is_unknown(ctx) {
+        const FAILED: &str = "Neo.DatabaseError.Transaction.TransactionCommitFailed";
+        const LOG: &str = "Neo.DatabaseError.Transaction.TransactionLogError";
+        const OTHER: &str = "Neo.DatabaseError.General.UnknownError";
+        for version in Version::SUPPORTED {
+            // The status decides, or the code, the only one before 5.7.
+            for (code, status) in [
+                (FAILED, "08007"),
+                (FAILED, "2DN05"),
+                (LOG, "2DN06"),
+                (OTHER, "40003"),
+            ] {
+                let new = version >= Version::new(5, 7);
+                if code == OTHER && !new {
+                    continue;
+                }
+                for explicit in [true, false] {
+                    let (io, peer, rng) = pair(ctx);
+                    let server = async move {
+                        let mut p = Peer::accept(peer, rng, version).await;
+                        if explicit {
+                            p.expect(tag::BEGIN).await;
+                            p.send(&success(&[])).await;
+                            p.expect(tag::COMMIT).await;
+                        } else {
+                            assert_eq!(p.run().await, "write");
+                            p.send(&running(&[])).await;
+                        }
+                        let fields = if new {
+                            map(&[
+                                ("neo4j_code", s(code)),
+                                ("message", s("no")),
+                                ("gql_status", s(status)),
+                                ("description", s("description")),
+                                ("diagnostic_record", map(&[])),
+                            ])
+                        } else {
+                            map(&[("code", s(code)), ("message", s("no"))])
+                        };
+                        p.send(&message(tag::FAILURE, &[fields])).await;
+                        p.expect(tag::RESET).await;
+                        p.send(&success(&[])).await;
+                        // The write is not sent again.
+                        assert_eq!(p.run().await, "after");
+                        p.send(&running(&[])).await;
+                        p.send(&done("b")).await;
+                        p.goodbye().await;
+                    };
+                    let client = async move {
+                        let mut c = Client::connect(io, auth()).await?;
+                        let r = if explicit {
+                            c.begin(&plain()).await?.commit().await.map(drop)
+                        } else {
+                            let r = c.run("write", &none(), &plain()).await?;
+                            r.summary().await.map(drop)
+                        };
+                        let e = r.expect_err("fails");
+                        assert_eq!(e.failure().and_then(Failure::code), Some(code));
+                        let ClientError::CommitUnknown(why) = e else { panic!("{e:?}") };
+                        assert!(matches!(*why, ClientError::Server(_)), "{why:?}");
+                        c.run("after", &none(), &plain()).await?.summary().await?;
+                        c.close().await
+                    };
+                    both(client, server).await.0.expect("the connection is usable");
+                }
+            }
+        }
+    }
+}
+
+lpg_test! {
     /// The empty chunks that a server sends while a request runs mean
     /// nothing, wherever they are between messages.
     async fn empty_chunks_are_ignored(ctx) {

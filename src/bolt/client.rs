@@ -392,7 +392,8 @@ impl<C: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transaction<'_, C> {
     /// [`ClientError::Server`] when the transaction did not commit, such as
     /// after a conflict with another one: it is not run again.
     /// [`ClientError::CommitUnknown`] when the connection failed before the
-    /// answer. The outcome is not known either when this future is dropped.
+    /// answer, or the server does not know the outcome. The outcome is not
+    /// known either when this future is dropped.
     pub async fn commit(self) -> Result<Option<Arc<str>>, ClientError> {
         self.check()?;
         let mut link = self.client.take()?;

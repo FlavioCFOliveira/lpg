@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::Parameters;
 use super::contents::ContentStream;
 use super::database::{DbInner, Kept, TxShared, Txs, WeakHost, ended};
 use super::stream::{End, How, ResultStream};
 use super::threads::{self, Lane, blocking, blocking_on};
+use super::{Parameters, internal};
 use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
 use crate::error::{Error, Position};
@@ -459,6 +459,25 @@ impl SessionInner {
             .begin_operation(&self.principal, &self.limits(), what, status)?;
         let engine = self.db.engine_handle()?.with_status(status.clone());
         f(&engine)
+    }
+
+    /// [`SessionInner::operation`] for one that commits by itself. A panic once
+    /// its last commit has begun is 08007 with the cause 50N00, since what it
+    /// made may be stored (TS-16 Unknown outcome); it is reported.
+    fn storing<T>(
+        &self,
+        what: &str,
+        status: &Arc<Status>,
+        f: impl FnOnce(&Engine) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        threads::guarded(|| self.operation(what, status, f)).unwrap_or_else(|| {
+            let e = internal("a statement's thread panicked");
+            Err(if status.commit_begun() {
+                Error::commit_unknown(e)
+            } else {
+                e
+            })
+        })
     }
 
     /// Runs `f`, which looks an object up for a request in the active
@@ -1339,7 +1358,8 @@ impl Session {
     /// # Errors
     ///
     /// 22N11 if the properties do not fit the kind; 22N51 if `graph` names
-    /// no graph; 42NFF if the authoriser refuses.
+    /// no graph; 42NFF if the authoriser refuses; 08007 if the index may
+    /// exist although its commit failed, as for [`Transaction::commit`].
     pub async fn create_index(
         &self,
         graph: &str,
@@ -1364,7 +1384,7 @@ impl Session {
         let busy = self.inner.acquire_operation().await?;
         let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
         self.request(busy, move |s, status| {
-            s.operation("create_index", status, |e| {
+            s.storing("create_index", status, |e| {
                 let (id, path, owner) = graph_of(e, &graph)?;
                 s.ask(Action::CreateIndex, path, owner, status)?;
                 let (entity, token) = tokens(e, entity, &label, kind == IndexKind::Lookup)?;
@@ -1394,7 +1414,9 @@ impl Session {
     /// # Errors
     ///
     /// 22N79, 22N77, 22N78 if existing data violates it; 22N11 for an
-    /// empty type union or properties that do not fit; 22N51; 42NFF.
+    /// empty type union or properties that do not fit; 22N51; 42NFF; 08007
+    /// if the constraint may exist although its commit failed, as for
+    /// [`Transaction::commit`].
     pub async fn create_constraint(
         &self,
         graph: &str,
@@ -1406,7 +1428,7 @@ impl Session {
         let busy = self.inner.acquire_operation().await?;
         let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
         self.request(busy, move |s, status| {
-            s.operation("create_constraint", status, |e| {
+            s.storing("create_constraint", status, |e| {
                 let (id, path, owner) = graph_of(e, &graph)?;
                 s.ask(Action::CreateConstraint, path, owner, status)?;
                 let (entity, token) = tokens(e, entity, &label, false)?;
@@ -1790,7 +1812,9 @@ impl Session {
     /// 22N51; 42NFF; the code of the invalid record that aborted the
     /// import; 22N05 for a malformed header or a damaged dump; 51N41 for a
     /// fast load into a graph that is not empty or a database import into
-    /// a catalog that holds other objects; 51N72, 51N73; 50N00.
+    /// a catalog that holds other objects; 51N72, 51N73; 50N00; 08007 if the
+    /// data of the commit that failed may be stored, as for
+    /// [`Transaction::commit`].
     pub async fn import(
         &self,
         request: crate::ops::bulk::ImportRequest,
@@ -1798,7 +1822,7 @@ impl Session {
         let busy = self.inner.acquire_operation().await?;
         let memory = self.limits().memory;
         self.request(busy, move |s, status| {
-            s.operation("import", status, |e| {
+            s.storing("import", status, |e| {
                 crate::ops::bulk::import::run(e, &request, &s.principal, memory, &|r| {
                     s.db.authorise_blocking(&s.principal, r, Some(status))
                 })
@@ -2011,6 +2035,12 @@ impl Transaction {
     /// 2D000 if this is no longer the session's active transaction; 25N14;
     /// 25N05 after a failed statement; the commit's errors (25N11 for a
     /// serialization failure).
+    ///
+    /// 08007 if the commit failed after its record began to be written, with
+    /// the failure as the cause: the transaction may be stored. Look whether
+    /// the data is there before running the transaction again; after an I/O
+    /// failure the database is unusable (08N09) until it is reopened. After any
+    /// other error the transaction is not stored.
     pub async fn commit(self) -> Result<(), Error> {
         self.commit_at().await.map(drop)
     }

@@ -23,6 +23,7 @@ use crate::bolt::{Version, tag};
 use crate::obs::names::bolt as names;
 use crate::obs::recording::RecordingSink;
 use crate::storage::error::Error as StorageError;
+use crate::storage::fault::{Crash, Kind};
 use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::test_support::bolt::{
@@ -68,6 +69,11 @@ async fn serve_within(ctx: &mut TestContext, auth: Accounts, cap: u64) -> Served
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
     ctx.env().cap = ctx.env().cap.max(cap);
+    serve_another(ctx, auth).await
+}
+
+/// Another database with an endpoint, in the environment of the first.
+async fn serve_another(ctx: &mut TestContext, auth: Accounts) -> Served {
     let auth = Arc::new(auth);
     let sink = Arc::new(RecordingSink::default());
     let mut options = Options::new(auth.clone());
@@ -927,9 +933,8 @@ lpg_test! {
         assert_eq!(failed, ["Neo.TransientError.Transaction.Outdated 25N11"]);
         q.leave().await;
 
-        // A commit that finds the database unusable, whose outcome may be
-        // unknown: no code that a driver retries. The next request did
-        // nothing, so it may be retried.
+        // A commit that finds the database unusable stores nothing, so it may
+        // be retried, as the next request.
         p.ask(tag::BEGIN, &[none()]).await.success();
         p.run("INSERT (:W)", &params, none()).await.success();
         p.pull(tag::PULL, -1).await.1.success();
@@ -938,7 +943,7 @@ lpg_test! {
         drop(engine);
         assert_eq!(
             p.ask(tag::COMMIT, &[]).await.codes(),
-            "Neo.DatabaseError.Transaction.TransactionCommitFailed 08N09"
+            "Neo.TransientError.General.DatabaseUnavailable 08N09"
         );
         p.reset().await;
         assert_eq!(
@@ -947,6 +952,56 @@ lpg_test! {
         );
         p.leave().await;
         let _ = s.db.close().await;
+    }
+}
+
+lpg_test! {
+    /// rmp #520: a commit that fails while its record is made durable may be
+    /// stored. The status says so from 5.7, and in every version the code is
+    /// none that a driver retries.
+    async fn a_commit_with_an_unknown_outcome_is_no_transient_error(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap);
+        ctx.env().cap = ctx.env().cap.max(64 << 20);
+        for version in Version::SUPPORTED {
+            for explicit in [true, false] {
+                let s = serve_another(ctx, Accounts::default()).await;
+                s.direct("INSERT (:W)").await;
+                let engine = s.db.engine_handle();
+                crate::tx::tests::pause_gc(&engine);
+                drop(engine);
+                let storage = ctx.life.storages[&s.db.inner.location].clone();
+                let fail = || storage.fail_sync_data(storage.count(Kind::SyncData) + 1);
+                let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+                let params = Parameters::new();
+                let gql = "INSERT (n:W) RETURN 1 AS x";
+                let last = if explicit {
+                    p.ask(tag::BEGIN, &[none()]).await.success();
+                    p.run(gql, &params, none()).await.success();
+                    p.pull(tag::PULL, -1).await.1.success();
+                    fail();
+                    p.ask(tag::COMMIT, &[]).await
+                } else {
+                    p.run(gql, &params, none()).await.success();
+                    fail();
+                    p.pull(tag::PULL, -1).await.1
+                };
+                let code = "Neo.DatabaseError.Transaction.TransactionCommitFailed";
+                let status = if version >= V57 { " 08007>50N00" } else { "" };
+                assert_eq!(last.codes(), format!("{code}{status}"), "{version:?}");
+                p.reset().await;
+                // This statement did nothing.
+                let next = p.run(gql, &params, none()).await.codes();
+                let code = "Neo.TransientError.General.DatabaseUnavailable";
+                assert!(next.starts_with(code), "{version:?}: {next}");
+                p.leave().await;
+                let _ = s.db.close().await;
+                // For the check on close: what a reopen finds.
+                storage.clear_faults();
+                storage.crash(Crash::KeepAll).unwrap();
+            }
+        }
     }
 }
 

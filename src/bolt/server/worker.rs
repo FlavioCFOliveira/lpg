@@ -17,7 +17,6 @@ use crate::bolt::packstream::Limits as Bounds;
 use crate::bolt::{Version, WireError, tag};
 use crate::error::Error;
 use crate::obs::names::bolt as names;
-use crate::storage::engine::Engine;
 use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::types::Value;
@@ -701,8 +700,6 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             Err(e) => {
                 if qid.is_none() {
                     self.io.finish(session.settled()).await;
-                    // The statement commits before its end is told.
-                    return Err(self.shared.commit_failed(e));
                 }
                 return Err(e);
             }
@@ -826,8 +823,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
         self.state = State::Ready;
         drop(t.results);
         let done = t.transaction.commit_at();
-        let at = self.io.wait(&t.session, done).await;
-        let at = at.map_err(|e| self.shared.commit_failed(e.into()))?;
+        let at = self.io.wait(&t.session, done).await?;
         Ok(Answer::Success(vec![("bookmark", self.bookmark(at))]))
     }
 
@@ -964,17 +960,6 @@ fn described(code: &str) -> &'static str {
 }
 
 impl Shared {
-    /// What a request that may have committed fails with for `stop`.
-    fn commit_failed(&self, stop: Stop) -> Stop {
-        let unusable = |e: &Engine| e.core().health.is_unusable();
-        match stop {
-            Stop::Fault(f) if self.db.inner.with_engine(unusable).unwrap_or(true) => {
-                Fault::in_doubt(f.error).into()
-            }
-            s => s,
-        }
-    }
-
     /// The memory of the answer to a `RUN` whose column names take `bytes`,
     /// if it is large.
     ///
