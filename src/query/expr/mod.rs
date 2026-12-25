@@ -38,6 +38,9 @@
 
 use std::cmp::Ordering;
 
+pub(crate) mod graph;
+
+use self::graph::GraphOp;
 use super::ast::NormalForm;
 use super::functions::{self, Func};
 use crate::catalog::TokenKind;
@@ -110,6 +113,8 @@ pub(crate) enum LabelTest {
     And(Box<LabelTest>, Box<LabelTest>),
     Or(Box<LabelTest>, Box<LabelTest>),
     Not(Box<LabelTest>),
+    /// `%`: any label (G074).
+    Any,
 }
 
 impl LabelTest {
@@ -120,6 +125,7 @@ impl LabelTest {
             LabelTest::And(a, b) => a.matches(tokens, env) && b.matches(tokens, env),
             LabelTest::Or(a, b) => a.matches(tokens, env) || b.matches(tokens, env),
             LabelTest::Not(a) => !a.matches(tokens, env),
+            LabelTest::Any => !tokens.is_empty(),
         }
     }
 
@@ -130,6 +136,7 @@ impl LabelTest {
     /// other test is kept whole.
     pub(crate) fn given(&self, label: u64) -> Option<LabelTest> {
         match self {
+            LabelTest::Any => None,
             LabelTest::Label(t) if t.token == Some(label) => None,
             LabelTest::And(a, b) => match (a.given(label), b.given(label)) {
                 (None, None) => None,
@@ -175,6 +182,10 @@ pub(crate) enum Expr {
     And(Box<Expr>, Box<Expr>),
     /// `OR`.
     Or(Box<Expr>, Box<Expr>),
+    /// `XOR` (GE07).
+    Xor(Box<Expr>, Box<Expr>),
+    /// An operator over graph elements ([`graph`]).
+    Graph(GraphOp, Vec<Expr>),
     /// `IS [NOT] TRUE | FALSE | UNKNOWN`.
     IsTruth(Box<Expr>, bool, Truth),
     /// `IS [NOT] NULL`.
@@ -224,6 +235,11 @@ pub(crate) enum When {
     IsNull(bool),
     /// `IS [NOT] [form] NORMALIZED`.
     IsNormalized(bool, NormalForm),
+    /// `IS [NOT] LABELED` (G111).
+    Labels(bool, LabelTest),
+    /// `IS [NOT] SOURCE OF` an edge, or with `false` second `IS [NOT]
+    /// DESTINATION OF` (G112).
+    Endpoint(bool, bool, Expr),
 }
 
 impl When {
@@ -231,7 +247,21 @@ impl When {
     pub(crate) fn map(self, f: impl FnOnce(Expr) -> Expr) -> When {
         match self {
             When::Cmp(op, x) => When::Cmp(op, f(x)),
-            w @ (When::IsNull(_) | When::IsNormalized(..)) => w,
+            When::Endpoint(not, source, x) => When::Endpoint(not, source, f(x)),
+            w @ (When::IsNull(_) | When::IsNormalized(..) | When::Labels(..)) => w,
+        }
+    }
+
+    /// Whether the test reads the content of the case operand, an element.
+    pub(crate) fn reads_content(&self) -> bool {
+        matches!(self, When::Labels(..) | When::Endpoint(..))
+    }
+
+    /// The expression the test evaluates besides the case operand.
+    pub(crate) fn operand(&self) -> Option<&Expr> {
+        match self {
+            When::Cmp(_, x) | When::Endpoint(_, _, x) => Some(x),
+            When::IsNull(_) | When::IsNormalized(..) | When::Labels(..) => None,
         }
     }
 }
@@ -282,6 +312,16 @@ pub(crate) trait Env {
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
         let _ = edge;
         Err(internal("an edge read without a graph"))
+    }
+    /// Fails when the transaction deleted `element` in a graph of the
+    /// statement.
+    ///
+    /// # Errors
+    ///
+    /// 22G11; storage errors.
+    fn live(&mut self, element: &Value) -> Result<(), Error> {
+        let _ = element;
+        Ok(())
     }
     /// Charges `bytes` that the evaluation is about to allocate for a
     /// value it builds (rmp #415): every operator and function whose result
@@ -786,6 +826,29 @@ fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Resu
     }
 }
 
+/// Whether the element `el` satisfies `test`; NULL for NULL.
+fn labeled(el: &Value, test: &LabelTest, env: &mut dyn Env) -> Result<Value, Error> {
+    match el {
+        Value::Null => Ok(Value::Null),
+        Value::Node(_) | Value::Edge(_) => {
+            let tokens = env.tokens(el)?;
+            Ok(Value::Bool(test.matches(&tokens, env)))
+        }
+        other => Err(invalid_type(&format!(
+            "a label test of {}",
+            type_name(other)
+        ))),
+    }
+}
+
+/// The truth value `v`, negated when `not` holds.
+fn negated(v: Value, not: bool) -> Value {
+    match v {
+        Value::Bool(b) => Value::Bool(b != not),
+        v => v,
+    }
+}
+
 /// Evaluates a simple `CASE` ([`Expr::Switch`]), its operand once: the
 /// tests run in the order of the text until one is TRUE.
 #[inline(never)]
@@ -806,6 +869,11 @@ fn switch(
                 }
                 When::IsNull(not) => Value::Bool(v.is_null() != *not),
                 When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
+                When::Labels(not, test) => negated(labeled(&v, test, env)?, *not),
+                When::Endpoint(not, source, x) => {
+                    let args = [v.clone(), eval(x, row, env)?];
+                    negated(graph::eval(&GraphOp::Endpoint(*source), &args, env)?, *not)
+                }
             };
             if is_true(&is) {
                 return eval(result, row, env);
@@ -852,19 +920,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Labels(src, test) => {
             let el = eval(src, row, env)?;
-            match &el {
-                Value::Null => Value::Null,
-                Value::Node(_) | Value::Edge(_) => {
-                    let tokens = env.tokens(&el)?;
-                    Value::Bool(test.matches(&tokens, env))
-                }
-                other => {
-                    return Err(invalid_type(&format!(
-                        "a label test of {}",
-                        type_name(other)
-                    )));
-                }
-            }
+            labeled(&el, test, env)?
         }
         Expr::Not(x) => of_truth(truth(eval(x, row, env)?, "NOT")?.map(|b| !b)),
         Expr::And(a, b) => {
@@ -880,6 +936,18 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
                 return Ok(Value::Bool(true));
             }
             of_truth(or3(l, truth(eval(b, row, env)?, "OR")?))
+        }
+        Expr::Xor(a, b) => {
+            let l = truth(eval(a, row, env)?, "XOR")?;
+            let r = truth(eval(b, row, env)?, "XOR")?;
+            of_truth(l.zip(r).map(|(l, r)| l != r))
+        }
+        Expr::Graph(op, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval(a, row, env)?);
+            }
+            graph::eval(op, &vals, env)?
         }
         Expr::IsTruth(x, not, t) => {
             let v = truth(eval(x, row, env)?, "IS")?;
@@ -999,6 +1067,7 @@ impl Expr {
             | Expr::Pos(x) => x.walk(f),
             Expr::And(a, b)
             | Expr::Or(a, b)
+            | Expr::Xor(a, b)
             | Expr::Cmp(_, a, b)
             | Expr::Arith(_, a, b)
             | Expr::Concat(a, b)
@@ -1006,7 +1075,9 @@ impl Expr {
                 a.walk(f);
                 b.walk(f);
             }
-            Expr::Call(_, xs) | Expr::Coalesce(xs) => xs.iter().for_each(|x| x.walk(f)),
+            Expr::Call(_, xs) | Expr::Graph(_, xs) | Expr::Coalesce(xs) => {
+                xs.iter().for_each(|x| x.walk(f))
+            }
             Expr::Case(ws, e) => {
                 for (c, r) in ws {
                     c.walk(f);
@@ -1018,7 +1089,7 @@ impl Expr {
                 x.walk(f);
                 for (tests, r) in ws {
                     for t in tests {
-                        if let When::Cmp(_, x) = t {
+                        if let Some(x) = t.operand() {
                             x.walk(f);
                         }
                     }
@@ -1061,6 +1132,7 @@ impl Expr {
             | Expr::ValueQuery(..)
             | Expr::SessionUser
             | Expr::Prop(..)
+            | Expr::Graph(..)
             | Expr::Labels(..) => constant = false,
             Expr::Call(f, args) if !functions::deterministic(*f, args) => constant = false,
             _ => {}
@@ -1101,6 +1173,8 @@ impl Expr {
             Expr::Not(x) => Expr::Not(b(x)),
             Expr::And(x, y) => Expr::And(b(x), b(y)),
             Expr::Or(x, y) => Expr::Or(b(x), b(y)),
+            Expr::Xor(x, y) => Expr::Xor(b(x), b(y)),
+            Expr::Graph(o, xs) => Expr::Graph(o, xs.into_iter().map(Expr::fold).collect()),
             Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x), n, t),
             Expr::IsNull(x, n) => Expr::IsNull(b(x), n),
             Expr::IsNormalized(x, n, f) => Expr::IsNormalized(b(x), n, f),

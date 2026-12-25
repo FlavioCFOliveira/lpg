@@ -1187,6 +1187,10 @@ impl Env for Cx<'_> {
         self.tx.engine().token_id(kind, name)
     }
 
+    fn live(&mut self, element: &Value) -> Result<(), Error> {
+        self.referent(element)
+    }
+
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
         self.with_record(edge, |r| match r {
             ElementRecord::Edge(e) => Some((e.src, e.dst)),
