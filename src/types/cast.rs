@@ -41,11 +41,11 @@
 //! (`coerce_character_string_to_type`).
 
 use jiff::civil::{Date, DateTime, Time};
-use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
 use super::decimal::{MAX_DIGITS, coefficient};
 use super::numeric::{self, Exact};
+use super::temporal::Zone;
 use super::value_type::{DecimalType, Elements, Fields, Length, TypeKind, ValueType, field};
 use super::wide_float::Format;
 use super::{Decimal, IsoDuration, Value, ZonedDateTime, ZonedTime, lexical, temporal};
@@ -72,7 +72,7 @@ pub(crate) trait Site: Elements {
     /// # Errors
     ///
     /// Where no session runs the conversion, which is then not done there.
-    fn zone(&self) -> Result<TimeZone, Error>;
+    fn zone(&self) -> Result<Zone, Error>;
 }
 
 /// The bytes of a value in a list or a record.
@@ -593,13 +593,13 @@ fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error
     use TypeKind as K;
     // A local value in the session's zone (GS15).
     let zoned = |dt: DateTime| -> Result<Value, Error> {
-        let z: Zoned = dt.to_zoned(site.zone()?).map_err(|_| overflow())?;
-        Ok(Value::ZonedDateTime(Box::new(ZonedDateTime::new(z))))
+        let z = site.zone()?.local(dt).map_err(|_| overflow())?;
+        Ok(Value::ZonedDateTime(Box::new(z)))
     };
     let with_offset = |time: Time| -> Result<Value, Error> {
         Ok(Value::ZonedTime(ZonedTime {
             time,
-            offset: site.zone()?.to_offset(site.now()).seconds(),
+            offset: site.zone()?.offset(site.now()).seconds(),
         }))
     };
     if let Value::String(s) = v {

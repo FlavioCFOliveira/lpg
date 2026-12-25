@@ -56,10 +56,60 @@ pub(crate) fn zone(name: &str) -> Option<TimeZone> {
     TimeZone::get(name).ok()
 }
 
-/// The zone that `text` states: an IANA name ([`zone`]) or an offset
-/// ([`parse_offset`]), whose zone has no name.
-pub(crate) fn zone_of(text: &str) -> Option<TimeZone> {
-    zone(text).or_else(|| parse_offset(text).map(TimeZone::fixed))
+/// The time zone of a session or of a `timezone` field: a named one, or an
+/// offset. `jiff` gives the offset 0 its zone `UTC`, which has a name, so the
+/// zone alone does not tell `Z` from `UTC` ([`ZonedDateTime::named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Zone {
+    tz: TimeZone,
+    named: bool,
+}
+
+impl Zone {
+    /// The offset 0, the zone of a new session (ID048).
+    pub(crate) const UTC: Zone = Zone {
+        tz: TimeZone::UTC,
+        named: false,
+    };
+
+    /// The zone that `text` states: an IANA name ([`zone`]) or an offset
+    /// ([`parse_offset`]).
+    pub(crate) fn parse(text: &str) -> Option<Zone> {
+        if let Some(tz) = zone(text) {
+            return Some(Zone { tz, named: true });
+        }
+        let tz = TimeZone::fixed(parse_offset(text)?);
+        Some(Zone { tz, named: false })
+    }
+
+    /// The name of a named zone.
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.tz.iana_name().filter(|_| self.named)
+    }
+
+    /// The offset of the zone at `ts`.
+    pub(crate) fn offset(&self, ts: Timestamp) -> Offset {
+        self.tz.to_offset(ts)
+    }
+
+    /// `ts` in this zone.
+    pub(crate) fn at(&self, ts: Timestamp) -> ZonedDateTime {
+        if self.named {
+            ZonedDateTime::new(ts.to_zoned(self.tz.clone()))
+        } else {
+            ZonedDateTime::with_offset(ts, self.offset(ts))
+        }
+    }
+
+    /// The local date-time `dt` in this zone; one that the zone skips or
+    /// repeats is read as [`parse_datetime`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// Those of `jiff`, for an instant outside its range.
+    pub(crate) fn local(&self, dt: DateTime) -> Result<ZonedDateTime, jiff::Error> {
+        Ok(self.at(dt.to_zoned(self.tz.clone())?.timestamp()))
+    }
 }
 
 /// The current instant from the system clock (FR-TYPE-006).

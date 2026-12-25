@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
 
 use super::{Env, admit, internal};
 use crate::catalog::TokenKind;
@@ -77,7 +76,7 @@ impl Site for InGraph<'_> {
     fn now(&self) -> Timestamp {
         self.0.now()
     }
-    fn zone(&self) -> Result<TimeZone, Error> {
+    fn zone(&self) -> Result<crate::types::temporal::Zone, Error> {
         self.0
             .zone()
             .cloned()

@@ -1,0 +1,1195 @@
+//! Tests of the features of GQL that combine rows (rmp #544 to #569, #581,
+//! #584, #589): composite queries, grouping and sort keys, percentiles,
+//! binding tables, nested calls, definitions and group variables.
+//!
+//! A case is a text and its rows, worked out by hand from the rule of the
+//! task. [`check`] runs each one in memory, with a quota that no operator
+//! can work in, and with a switch to the sorted mode before the first and
+//! the second row: the four must give those rows.
+
+use rand::RngExt;
+
+use super::bounds_tests::isolated;
+use super::spill_ops_tests::support_spill::{MEMORY, Mode, at, install, quota, spied, tmp_names};
+use super::tests::support::{rows, session};
+use super::{Params, collect, explain, run};
+use crate::storage::engine::Engine;
+use crate::test_support::{child, lpg_test};
+use crate::tx::Isolation;
+use crate::tx::tests::db;
+use crate::types::Value;
+use crate::types::lexical::lexical;
+
+const PEOPLE: &str = "INSERT (a:P {name: 'a', x: 1, city: 'L'}), (b:P {name: 'b', x: 2, \
+     city: 'L'}), (c:P {name: 'c', x: 3, city: 'M'}), (d:P {name: 'd', x: 4}), \
+     (a)-[:KNOWS {w: 1}]->(b), (a)-[:KNOWS {w: 2}]->(c), (b)-[:KNOWS {w: 3}]->(c), \
+     (c)-[:LIVES]->(:T {name: 't'})";
+
+const CHAIN: &str = "INSERT (:Step {step: 0})-[:LINK {k: 1}]->(:Step {step: 1})-[:LINK {k: 2}]->\
+     (:Step {step: 2})-[:LINK {k: 3}]->(:Step {step: 3})-[:LINK {k: 4}]->(:Step {step: 4})\
+     -[:LINK {k: 5}]->(:Step {step: 5})";
+
+/// The rows of the last of `texts` (separated by ` ;; `), run in one
+/// transaction that is rolled back, or its GQLSTATUS.
+pub(super) fn outcome(
+    e: &Engine,
+    texts: &str,
+    params: &Params,
+    mode: Mode,
+    ordered: bool,
+) -> String {
+    install(e, mode);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut last = Ok(Vec::new());
+    for text in texts.split(" ;; ") {
+        last = run(text, &mut tx, &session(), params).and_then(|mut c| collect(&mut c, &mut tx));
+        if last.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    spied();
+    let shown = match last {
+        Err(err) => err.code().to_string(),
+        Ok(rows) => {
+            let mut rows: Vec<String> = rows
+                .iter()
+                .map(|r| r.iter().map(lexical).collect::<Vec<_>>().join(", "))
+                .map(|r| if r.is_empty() { "()".to_string() } else { r })
+                .collect();
+            if !ordered {
+                rows.sort();
+            }
+            rows.join("; ")
+        }
+    };
+    // A binding table in a result keeps its file until it is dropped.
+    assert!(
+        tmp_names(e).is_empty(),
+        "{texts} {mode:?}: spill files left"
+    );
+    shown
+}
+
+/// Fails with every case whose rows differ from the expected ones in some
+/// mode. Rows are compared in order when the text's last clause sorts them.
+pub(super) fn check_with(e: &Engine, params: &Params, cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (text, want) in cases {
+        let ordered = want.starts_with('>');
+        let want = want.trim_start_matches('>').trim();
+        for mode in [MEMORY, quota(0), at(1), at(2)] {
+            let got = outcome(e, text, params, mode, ordered);
+            if got != want {
+                wrong.push(format!("{text}\n  {mode:?}\n  got  {got}\n  want {want}"));
+                break;
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} cases:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+pub(super) fn check(e: &Engine, cases: &[(&str, &str)]) {
+    check_with(e, &Params::new(), cases);
+}
+
+fn ints(n: impl IntoIterator<Item = i64>) -> Value {
+    Value::List(n.into_iter().map(Value::Int).collect::<Vec<_>>().into())
+}
+
+/// rmp #552: the multisets of the task, columns by name, equal rows, scope
+/// and place of a composite query.
+#[test]
+fn composite_queries() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    let l = "FOR x IN [1, 1, 2] RETURN x";
+    let r = "FOR x IN [1, 3] RETURN x";
+    let none = "FOR x IN [] RETURN x";
+    let of = |op: &str, a: &str, b: &str| format!("{a} {op} {b}");
+    for (op, want) in [
+        ("UNION", "1; 2; 3"),
+        ("UNION DISTINCT", "1; 2; 3"),
+        ("UNION ALL", "1; 1; 1; 2; 3"),
+        ("EXCEPT", "2"),
+        ("EXCEPT DISTINCT", "2"),
+        ("EXCEPT ALL", "1; 2"),
+        ("INTERSECT", "1"),
+        ("INTERSECT DISTINCT", "1"),
+        ("INTERSECT ALL", "1"),
+        ("OTHERWISE", "1; 1; 2"),
+    ] {
+        check(&e, &[(&of(op, l, r), want)]);
+    }
+    check(
+        &e,
+        &[
+            (&of("OTHERWISE", none, r), "1; 3"),
+            (&of("EXCEPT", none, r), ""),
+            (&of("UNION", none, l), "1; 2"),
+            (&of("INTERSECT ALL", l, l), "1; 1; 2"),
+            (
+                "RETURN 1 AS a, 2 AS b UNION ALL RETURN 3 AS b, 4 AS a",
+                "1, 2; 4, 3",
+            ),
+            ("RETURN 1 AS a UNION RETURN 1 AS b", "42000"),
+            ("RETURN 1 AS a UNION RETURN 1 AS a, 2 AS b", "42000"),
+            // Equal precedence, from the left.
+            (
+                "RETURN 1 AS a UNION ALL RETURN 1 AS a EXCEPT RETURN 1 AS a",
+                "",
+            ),
+            (
+                "RETURN 1 AS a EXCEPT RETURN 1 AS a UNION ALL RETURN 1 AS a",
+                "1",
+            ),
+            (
+                "RETURN 1 AS a UNION RETURN 1 AS a UNION ALL RETURN 1 AS a",
+                "1; 1",
+            ),
+            // Not distinct: null is null, and 1 is 1.0.
+            ("RETURN NULL AS a UNION RETURN NULL AS a", "NULL"),
+            ("RETURN 1 AS a INTERSECT RETURN 1.0 AS a", "1"),
+            ("RETURN 1 AS a EXCEPT ALL RETURN 1E0 AS a", ""),
+            // The page belongs to its operand.
+            (
+                "FOR x IN [1, 2, 3] RETURN x ORDER BY x LIMIT 1 UNION ALL \
+                 FOR x IN [1, 2, 3] RETURN x ORDER BY x DESC LIMIT 1",
+                "1; 3",
+            ),
+            // The error of an operand after rows were read.
+            (
+                "FOR x IN [1, 2, 3] RETURN x EXCEPT FOR x IN [1, 0] RETURN 1 / x AS x",
+                "22012",
+            ),
+            (
+                "FOR x IN [1, 0] RETURN 1 / x AS x UNION FOR x IN [1, 2, 3] RETURN x",
+                "22012",
+            ),
+            // Where a query can stand.
+            (
+                "MATCH (p:P) CALL (p) { MATCH (p)-[:KNOWS]->(q) RETURN q.x AS y UNION ALL \
+                 RETURN p.x * 10 AS y } RETURN p.x AS x, y",
+                "1, 10; 1, 2; 1, 3; 2, 20; 2, 3; 3, 30; 4, 40",
+            ),
+            (
+                "MATCH (p:P) WHERE EXISTS { MATCH (p)-[:KNOWS]->(q) RETURN q.x AS y INTERSECT \
+                 RETURN 2 AS y } RETURN p.x AS x",
+                "1",
+            ),
+            (
+                "FOR i IN [1, 2] RETURN i, VALUE { FOR x IN [1] RETURN x EXCEPT RETURN i AS x } \
+                 AS v",
+                "1, NULL; 2, 1",
+            ),
+            (
+                "FOR i IN [1, 2] RETURN i NEXT RETURN i UNION ALL RETURN i * 10 AS i",
+                "1; 10; 2; 20",
+            ),
+            (
+                "FOR i IN [1, 2] RETURN i NEXT RETURN SUM(i) AS s UNION ALL RETURN COUNT(*) AS s",
+                "2; 3",
+            ),
+        ],
+    );
+}
+
+lpg_test! {
+    /// rmp #552: chains of any set operators, against counts of each row.
+    fn chains_of_set_operators_follow_the_counts(ctx) {
+        let (_d, e) = db();
+        let mut rng = ctx.stream("chains");
+        // The rows of one place are not distinct.
+        let texts = [&["NULL"][..], &["1", "1E0", "1.0"], &["2", "2E0"], &["'a'"], &["[1]", "[1E0]"]];
+        for _ in 0..150 {
+            let mut text = String::new();
+            let mut have = [0u32; 5];
+            for i in 0..rng.random_range(2..7) {
+                let mut right = [0u32; 5];
+                let mut list = Vec::new();
+                for _ in 0..rng.random_range(0..7) {
+                    let k = rng.random_range(0..5);
+                    right[k] += 1;
+                    list.push(texts[k][rng.random_range(0..texts[k].len())]);
+                }
+                let op = rng.random_range(0..7);
+                if i > 0 {
+                    text += [
+                        " UNION ", " UNION ALL ", " EXCEPT ", " EXCEPT ALL ", " INTERSECT ",
+                        " INTERSECT ALL ", " OTHERWISE ",
+                    ][op];
+                }
+                text += &format!("FOR x IN [{}] RETURN x", list.join(", "));
+                let empty = have == [0; 5];
+                for (m, n) in have.iter_mut().zip(right) {
+                    *m = match op {
+                        _ if i == 0 => n,
+                        0 => (*m + n).min(1),
+                        1 => *m + n,
+                        2 => u32::from(*m > 0 && n == 0),
+                        3 => m.saturating_sub(n),
+                        4 => u32::from(*m > 0 && n > 0),
+                        5 => (*m).min(n),
+                        _ if empty => n,
+                        _ => *m,
+                    };
+                }
+            }
+            for mode in [MEMORY, quota(0), at(1), at(3)] {
+                let got = outcome(&e, &text, &Params::new(), mode, false);
+                let mut counts = [0u32; 5];
+                for v in got.split("; ").filter(|v| !v.is_empty()) {
+                    counts[match v {
+                        "NULL" => 0,
+                        "1" | "1.0" => 1,
+                        "2" | "2.0" => 2,
+                        "'a'" => 3,
+                        v if v.starts_with('[') => 4,
+                        v => panic!("{text} {mode:?}: {v}"),
+                    }] += 1;
+                }
+                assert_eq!(counts, have, "{text}\n{mode:?}: {got}");
+            }
+        }
+    }
+}
+
+/// rmp #552: a chain of 1 000 operands of each operator, and of all of them,
+/// in memory and spilled, on the stack of a request; the limit of a chain.
+#[test]
+fn chains_of_a_thousand_operands() {
+    let test = child::test_path(module_path!(), "chains_of_a_thousand_operands");
+    isolated(&test, || {
+        let (_d, e) = db();
+        let chain = |ops: &[&str], first: &str, next: &str, n: usize| {
+            let mut t = first.to_string();
+            for i in 1..n {
+                t += &format!(" {} {next}", ops[i % ops.len()]);
+            }
+            t
+        };
+        let one = "RETURN 1 AS x";
+        let many = "FOR x IN $many RETURN 1 AS x";
+        let none = "FOR x IN [] RETURN x";
+        let mut params = Params::new();
+        params.insert("many".into(), ints(0..2_000));
+        let count = |text: &str, mode| {
+            let got = outcome(&e, text, &params, mode, false);
+            let rows: Vec<&str> = got.split("; ").filter(|r| !r.is_empty()).collect();
+            assert!(rows.iter().all(|r| *r == "1"), "{got}");
+            rows.len()
+        };
+        for mode in [MEMORY, quota(0), at(1)] {
+            for (ops, first, next, want) in [
+                (&["UNION ALL"][..], one, one, 1_000),
+                (&["UNION"], one, one, 1),
+                (&["EXCEPT ALL"], many, one, 1_001),
+                (&["EXCEPT"], many, none, 1),
+                (&["INTERSECT ALL"], many, many, 2_000),
+                (&["INTERSECT"], many, one, 1),
+                (&["OTHERWISE"], none, none, 0),
+                // Each pair adds a row and takes it away.
+                (&["EXCEPT ALL", "UNION ALL"], many, one, 2_000),
+                (&["OTHERWISE", "UNION ALL"], one, one, 501),
+            ] {
+                let mut want = want;
+                if ops.len() == 2 && ops[0] == "EXCEPT ALL" {
+                    // Operands 1 to 999: 500 of UNION ALL, 499 of EXCEPT ALL.
+                    want = 2_000 + 500 - 499;
+                }
+                assert_eq!(
+                    count(&chain(ops, first, next, 1_000), mode),
+                    want,
+                    "{ops:?} {mode:?}"
+                );
+            }
+        }
+        assert_eq!(
+            count(&chain(&["UNION ALL"], one, one, 4_096), MEMORY),
+            4_096
+        );
+        let over = chain(&["UNION ALL"], one, one, 4_097);
+        assert_eq!(outcome(&e, &over, &params, MEMORY, false), "42001");
+    });
+}
+
+/// The operators of the plan of `text`.
+fn operators(e: &Engine, text: &str) -> Vec<String> {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let d = explain(text, &mut tx, &session(), &Params::new()).unwrap();
+    let mut out = Vec::new();
+    let mut stack = vec![&d];
+    while let Some(x) = stack.pop() {
+        out.push(x.name.clone());
+        stack.extend(x.children.iter());
+    }
+    out
+}
+
+/// rmp #552: the names of the set operators in a plan (TS-20).
+#[test]
+fn explain_names_the_set_operators() {
+    let (_d, e) = db();
+    for (op, name) in [
+        ("UNION ALL", "Union"),
+        ("EXCEPT", "Except"),
+        ("EXCEPT ALL", "ExceptAll"),
+        ("INTERSECT", "Intersect"),
+        ("INTERSECT ALL", "IntersectAll"),
+        ("OTHERWISE", "Otherwise"),
+        ("EXCEPT RETURN 1 AS a UNION ALL", "Composite"),
+    ] {
+        let names = operators(&e, &format!("RETURN 1 AS a {op} RETURN 2 AS a"));
+        assert!(names.iter().any(|n| n == name), "{op}: {names:?}");
+        assert!(!names.iter().any(|n| n == "Distinct"), "{op}: {names:?}");
+    }
+    let names = operators(&e, "RETURN 1 AS a UNION RETURN 2 AS a");
+    for name in ["Union", "Distinct"] {
+        assert!(names.iter().any(|n| n == name), "{names:?}");
+    }
+}
+
+/// rmp #547: `GROUP BY`, sort keys, and the place of null.
+#[test]
+fn groups_and_sort_keys() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    check(
+        &e,
+        &[
+            // GQ15.
+            (
+                "FOR x IN [1, 2, 1, NULL, NULL] RETURN x, COUNT(*) AS k GROUP BY x",
+                "1, 2; 2, 1; NULL, 2",
+            ),
+            (
+                "FOR x IN [1, 2, 1] RETURN x + 1 AS y, COUNT(*) AS k GROUP BY x",
+                "2, 2; 3, 1",
+            ),
+            ("FOR x IN [1, 2, 1] RETURN COUNT(*) AS k GROUP BY x", "1; 2"),
+            (
+                "FOR x IN [1, 2] LET y = 1 RETURN x, COUNT(*) AS k GROUP BY y",
+                "42000",
+            ),
+            (
+                "MATCH (p:P) LET c = p.city RETURN c, COUNT(*) AS k GROUP BY c",
+                "'L', 2; 'M', 1; NULL, 1",
+            ),
+            (
+                "MATCH (p:P) RETURN p.city AS c, SUM(p.x) AS k GROUP BY c",
+                "'L', 3; 'M', 3; NULL, 4",
+            ),
+            (
+                "MATCH (p:P) RETURN p.city AS c, COUNT(*) AS k GROUP BY p.city",
+                "42001",
+            ),
+            ("MATCH (x:None) RETURN COUNT(*) AS k GROUP BY ()", "0"),
+            ("MATCH (x:None) RETURN 1 AS a GROUP BY ()", "1"),
+            ("FOR x IN [1, 2] RETURN 1 AS a GROUP BY ()", "1"),
+            (
+                "FOR x IN [1, 2] RETURN x, COUNT(*) AS k GROUP BY ()",
+                "42000",
+            ),
+            ("MATCH (x:None) RETURN x, COUNT(*) AS k GROUP BY x", ""),
+            // Equal numbers and equal lists are one group.
+            (
+                "FOR x IN [1, 1.0, 1E0, 2] LET y = [x] RETURN COUNT(*) AS k GROUP BY y",
+                "1; 3",
+            ),
+            // GA03, and the defaults of IS001.
+            ("FOR x IN [3, NULL, 1] RETURN x ORDER BY x", "> 1; 3; NULL"),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x DESC",
+                "> NULL; 3; 1",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x NULLS FIRST",
+                "> NULL; 1; 3",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x DESC NULLS LAST",
+                "> 3; 1; NULL",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x NULLS LAST",
+                "> 1; 3; NULL",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x NULLS FIRST LIMIT 1",
+                "> NULL",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x DESC NULLS LAST LIMIT 2",
+                "> 3; 1",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] RETURN x ORDER BY x DESC OFFSET 1 LIMIT 1",
+                "> 3",
+            ),
+            (
+                "FOR x IN [3, NULL, 1] ORDER BY x NULLS FIRST LIMIT 2 RETURN x ORDER BY x NULLS FIRST",
+                "> NULL; 1",
+            ),
+            (
+                "FOR x IN [2, 1] FOR y IN [NULL, 5] RETURN x, y ORDER BY x, y DESC NULLS LAST",
+                "> 1, 5; 1, NULL; 2, 5; 2, NULL",
+            ),
+            (
+                "MATCH (p:P) RETURN p.name AS n ORDER BY p.city NULLS FIRST, p.x DESC",
+                "> 'd'; 'b'; 'a'; 'c'",
+            ),
+            // GQ14, GQ16 and GA07.
+            (
+                "MATCH (p:P) ORDER BY p.city DESC NULLS LAST, p.name LIMIT 2 RETURN p.name AS n ORDER BY n",
+                "> 'a'; 'c'",
+            ),
+            ("FOR x IN [1, 3, 2] RETURN x ORDER BY 0 - x", "> 3; 2; 1"),
+            (
+                "FOR x IN [1, 3, 2] RETURN 0 - x AS y ORDER BY x",
+                "> -1; -2; -3",
+            ),
+            (
+                "FOR x IN [1, 3, 2] LET z = 10 - x RETURN x ORDER BY z",
+                "> 3; 2; 1",
+            ),
+            // A result column hides a variable of its name.
+            (
+                "FOR x IN [1, 3, 2] RETURN 0 - x AS x ORDER BY x",
+                "> -3; -2; -1",
+            ),
+            (
+                "MATCH (p:P) RETURN DISTINCT p.city AS c ORDER BY p.x",
+                "42000",
+            ),
+            (
+                "MATCH (p:P) RETURN DISTINCT p.city AS c ORDER BY c DESC NULLS LAST",
+                "> 'M'; 'L'; NULL",
+            ),
+            (
+                "FOR x IN [1, 3, 1, 2] RETURN DISTINCT x ORDER BY 0 - x",
+                "> 3; 2; 1",
+            ),
+            (
+                "FOR x IN [1, 3, 1, 2] RETURN DISTINCT x ORDER BY 0 - x LIMIT 1",
+                "> 3",
+            ),
+            // GF20, and keys of groups.
+            (
+                "MATCH (p:P) RETURN p.city AS c, COUNT(*) AS k ORDER BY COUNT(*) DESC, c",
+                "> 'L', 2; 'M', 1; NULL, 1",
+            ),
+            (
+                "MATCH (p:P) RETURN p.city AS c ORDER BY SUM(p.x) DESC, c",
+                "> NULL; 'L'; 'M'",
+            ),
+            (
+                "MATCH (p:P) RETURN p.city AS c, COUNT(*) AS k ORDER BY p.x",
+                "42000",
+            ),
+            (
+                "FOR x IN [1, 2, 1, 2, 2] RETURN x, COUNT(*) AS k GROUP BY x ORDER BY 0 - x",
+                "> 2, 3; 1, 2",
+            ),
+            (
+                "FOR x IN [1, 2, 1, 2, 2] RETURN COUNT(*) AS k GROUP BY x ORDER BY x DESC",
+                "> 3; 2",
+            ),
+            ("FOR x IN [1, 2] ORDER BY COUNT(*) RETURN x", "42000"),
+            // A key may hold a query.
+            (
+                "MATCH (p:P) RETURN p.name AS n ORDER BY VALUE { MATCH (p)-[:KNOWS]->(q) \
+                 RETURN COUNT(q) AS k } DESC, n",
+                "> 'a'; 'b'; 'c'; 'd'",
+            ),
+            // SELECT.
+            (
+                "SELECT p.city AS c, COUNT(*) AS k FROM CURRENT_GRAPH MATCH (p:P) GROUP BY c ORDER BY COUNT(*) DESC, c DESC NULLS LAST",
+                "> 'L', 2; 'M', 1; NULL, 1",
+            ),
+        ],
+    );
+}
+
+/// rmp #563: both percentiles, `DISTINCT`, groups, null, and a `p` that
+/// varies in a row that is not ranked.
+#[test]
+fn percentiles() {
+    let (_d, e) = db();
+    check(
+        &e,
+        &[
+            (
+                "FOR x IN [4, 1, 3, 2] RETURN PERCENTILE_CONT(x, 0.5E0) AS c, PERCENTILE_DISC(x, 0.5E0) AS d",
+                "2.5, 2",
+            ),
+            (
+                "FOR x IN [4, 1, 3, 2] RETURN PERCENTILE_CONT(x, 0) AS c, PERCENTILE_DISC(x, 0) AS d",
+                "1.0, 1",
+            ),
+            (
+                "FOR x IN [4, 1, 3, 2] RETURN PERCENTILE_CONT(x, 1) AS c, PERCENTILE_DISC(x, 1) AS d",
+                "4.0, 4",
+            ),
+            // The smallest value whose share is 0.51 is the third of four.
+            (
+                "FOR x IN [4, 1, 3, 2] RETURN PERCENTILE_DISC(x, 0.51) AS d",
+                "3",
+            ),
+            (
+                "FOR x IN [1, 1, 1, 5] RETURN PERCENTILE_CONT(DISTINCT x, 0.5) AS c, PERCENTILE_CONT(x, 0.5) AS d",
+                "3.0, 1.0",
+            ),
+            (
+                "FOR x IN [NULL, 7, NULL] RETURN PERCENTILE_DISC(x, 0.5) AS d",
+                "7",
+            ),
+            (
+                "FOR x IN [NULL, NULL] RETURN PERCENTILE_DISC(x, 0.5) AS c, PERCENTILE_CONT(x, 0.5) AS d",
+                "NULL, NULL",
+            ),
+            ("FOR x IN [] RETURN PERCENTILE_DISC(x, 0.5) AS d", "NULL"),
+            (
+                "FOR x IN [1, 2] RETURN PERCENTILE_CONT(x, 1.5) AS c",
+                "22003",
+            ),
+            (
+                "FOR x IN [1, 2] RETURN PERCENTILE_CONT(x, -0.5) AS c",
+                "22003",
+            ),
+            (
+                "FOR x IN [1, 2] RETURN PERCENTILE_CONT(x, 'a') AS c",
+                "22G03",
+            ),
+            (
+                "FOR x IN ['a', 'b'] RETURN PERCENTILE_CONT(x, 0.5) AS c",
+                "22G03",
+            ),
+            (
+                "FOR x IN [5, 1, 9] FOR g IN ['u', 'v'] RETURN g, PERCENTILE_DISC(x, 0.5) AS d GROUP BY g",
+                "'u', 5; 'v', 5",
+            ),
+            (
+                "FOR x IN [1, 2] LET p = 0.5 RETURN PERCENTILE_DISC(x, p) AS d",
+                "1",
+            ),
+            // A `p` that varies: in a ranked row, a null one, a duplicate.
+            (
+                "FOR x IN [1, 2] RETURN PERCENTILE_DISC(x, x / 2E0) AS d",
+                "22000",
+            ),
+            (
+                "FOR p IN [0.5, 0.7] LET x = CASE WHEN p > 0.6 THEN NULL ELSE 1 END RETURN PERCENTILE_DISC(x, p) AS d",
+                "22000",
+            ),
+            (
+                "FOR p IN [0.5, 0.7] RETURN PERCENTILE_DISC(DISTINCT 1, p) AS d",
+                "22000",
+            ),
+            (
+                "FOR p IN [0E0, -0E0] RETURN PERCENTILE_DISC(1, p) AS d",
+                "1",
+            ),
+        ],
+    );
+}
+
+lpg_test! {
+    /// rmp #563: percentiles of random groups against the sorted values.
+    fn percentiles_of_random_groups(ctx) {
+        let (_d, e) = db();
+        let mut rng = ctx.stream("groups");
+        for _ in 0..40 {
+            let (mut text, mut groups) = (Vec::new(), vec![Vec::new(); 3]);
+            for _ in 0..rng.random_range(1..60) {
+                let (g, x) = (rng.random_range(0..3usize), rng.random_range(-9..9i64));
+                if rng.random_range(0..5) == 0 {
+                    text.push(format!("[{g}, NULL]"));
+                    groups[g].push(None);
+                } else {
+                    text.push(format!("[{g}, {x}]"));
+                    groups[g].push(Some(x));
+                }
+            }
+            let cents = rng.random_range(0..=100u32);
+            let p = f64::from(cents) / 100.0;
+            for distinct in [false, true] {
+                let word = if distinct { "DISTINCT " } else { "" };
+                let text = format!(
+                    "FOR r IN [{}] LET g = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 0 RETURN v }}, \
+                     x = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 1 RETURN v }} \
+                     RETURN g, PERCENTILE_CONT({word}x, {p:?}E0) AS c, PERCENTILE_DISC({word}x, {p:?}E0) AS d GROUP BY g",
+                    text.join(", ")
+                );
+                let mut want = Vec::new();
+                for (g, xs) in groups.iter().enumerate().filter(|(_, xs)| !xs.is_empty()) {
+                    let mut xs: Vec<i64> = xs.iter().copied().flatten().collect();
+                    xs.sort_unstable();
+                    if distinct {
+                        xs.dedup();
+                    }
+                    let Some(last) = xs.len().checked_sub(1) else {
+                        want.push(format!("{g}, NULL, NULL"));
+                        continue;
+                    };
+                    let at = p * last as f64;
+                    let (lo, hi) = (xs[at.floor() as usize] as f64, xs[at.ceil() as usize] as f64);
+                    let cont = lo + (hi - lo) * at.fract();
+                    // The first whose share, in hundredths, is not below p.
+                    let disc = xs.iter().enumerate()
+                        .find(|(i, _)| (i + 1) * 100 >= cents as usize * xs.len())
+                        .unwrap().1;
+                    want.push(format!("{g}, {cont}, {disc}"));
+                }
+                for mode in [MEMORY, quota(0), at(1), at(7)] {
+                    let got = outcome(&e, &text, &Params::new(), mode, false);
+                    let got: Vec<&str> = got.split("; ").collect();
+                    assert_eq!(got.len(), want.len(), "{text} {mode:?}");
+                    for (g, w) in got.iter().zip(&want) {
+                        let f = |s: &str| -> Vec<Option<f64>> {
+                            s.split(", ").map(|x| x.parse().ok()).collect()
+                        };
+                        let near = f(g).iter().zip(f(w)).all(|(a, b)| match (a, b) {
+                            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                            (a, b) => a.is_none() && b.is_none(),
+                        });
+                        assert!(near, "{text}\n{mode:?}: {g}, not {w}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// rmp #581: binding tables: their rows, positions, equality, nesting, and
+/// where one may not stand.
+#[test]
+fn binding_tables() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    let mut params = Params::new();
+    params.insert("n".into(), ints(0..3_000));
+    check_with(
+        &e,
+        &params,
+        &[
+            (
+                "FOR r IN TABLE { MATCH (p:P) RETURN p.x AS x } RETURN SUM(r.x) AS s",
+                "10",
+            ),
+            (
+                "FOR r IN TABLE { FOR x IN $n RETURN x } RETURN COUNT(*) AS k, SUM(r.x) AS s",
+                "3000, 4498500",
+            ),
+            (
+                "FOR r IN TABLE { FOR x IN $n RETURN x ORDER BY x DESC } WITH ORDINALITY i \
+                 RETURN SUM(CASE WHEN r.x + i = 3000 THEN 0 ELSE 1 END) AS wrong",
+                "0",
+            ),
+            (
+                "FOR r IN TABLE { RETURN 1 AS b, 2 AS a } RETURN r",
+                "RECORD {b: 1, a: 2}",
+            ),
+            ("FOR r IN TABLE { FOR x IN [] RETURN x } RETURN r", ""),
+            (
+                "LET t = TABLE { FOR x IN [1, 2, 2] RETURN x } RETURN CARDINALITY(t) AS k",
+                "3",
+            ),
+            // Content decides, and not the order of the rows or columns.
+            (
+                "RETURN TABLE { FOR x IN [1, 2, 2] RETURN x } = TABLE { FOR x IN [2, 1, 2] RETURN x } AS q",
+                "TRUE",
+            ),
+            (
+                "RETURN TABLE { FOR x IN [1, 2, 2] RETURN x } = TABLE { FOR x IN [2, 1, 1] RETURN x } AS q",
+                "FALSE",
+            ),
+            (
+                "RETURN TABLE { FOR x IN [1, 2] RETURN x } = TABLE { FOR x IN [1, 2] RETURN x AS y } AS q",
+                "FALSE",
+            ),
+            (
+                "RETURN TABLE { RETURN 1 AS a, 2 AS b } = TABLE { RETURN 2 AS b, 1 AS a } AS q",
+                "TRUE",
+            ),
+            (
+                "RETURN TABLE { RETURN 1 AS a } = TABLE { RETURN 1E0 AS a } AS q",
+                "TRUE",
+            ),
+            (
+                "RETURN (TABLE { RETURN 1 AS a }) < (TABLE { RETURN 2 AS a }) AS q",
+                "NULL",
+            ),
+            // Through the operators that keep rows.
+            (
+                "FOR x IN [1, 2, 1] LET t = TABLE { FOR y IN [1, 2] RETURN x * y AS z } \
+                 RETURN DISTINCT t NEXT RETURN COUNT(*) AS k",
+                "2",
+            ),
+            (
+                "FOR x IN [2, 1, 3] LET t = TABLE { FOR y IN [1, 2] RETURN x * y AS z } \
+                 ORDER BY x FOR r IN t RETURN x, r.z AS z",
+                "1, 1; 1, 2; 2, 2; 2, 4; 3, 3; 3, 6",
+            ),
+            (
+                "FOR x IN [1, 2, 1] LET t = TABLE { RETURN x AS z } RETURN t, COUNT(*) AS k \
+                 GROUP BY t NEXT FOR r IN t RETURN r.z AS z, k",
+                "1, 2; 2, 1",
+            ),
+            (
+                "FOR r IN TABLE { FOR x IN [1, 2] RETURN x, TABLE { FOR y IN [x, 5] RETURN y } AS t } \
+                 FOR s IN r.t RETURN r.x AS x, s.y AS y",
+                "1, 1; 1, 5; 2, 2; 2, 5",
+            ),
+            (
+                "RETURN (TABLE { RETURN 1 AS a }) IS TYPED TABLE {a INT} AS x",
+                "TRUE",
+            ),
+            (
+                "RETURN (TABLE { RETURN 'x' AS a }) IS TYPED TABLE {a INT} AS x",
+                "FALSE",
+            ),
+            // A result may hold one (rmp #592), and a property may not.
+            ("RETURN TABLE { RETURN 1 AS a } AS t", "BINDING TABLE"),
+            ("INSERT (:Q {x: TABLE { RETURN 1 AS a }})", "22G03"),
+            // Graph references (GE01).
+            (
+                "RETURN (GRAPH CURRENT_GRAPH) = (GRAPH HOME_GRAPH) AS q",
+                "TRUE",
+            ),
+            (
+                "RETURN (GRAPH CURRENT_GRAPH) < (GRAPH HOME_GRAPH) AS x",
+                "NULL",
+            ),
+            (
+                "RETURN (GRAPH CURRENT_GRAPH) IS TYPED ANY GRAPH AS x",
+                "TRUE",
+            ),
+            ("RETURN GRAPH CURRENT_GRAPH AS g", "GRAPH"),
+            (
+                "FOR i IN [1, 2] LET g = CASE i WHEN 1 THEN GRAPH CURRENT_GRAPH ELSE NULL END USE g MATCH (n) RETURN n",
+                "42001",
+            ),
+        ],
+    );
+}
+
+/// rmp #554: the scope of a nested call, `OPTIONAL CALL`, one aggregate and
+/// one page per row, and writes per row.
+#[test]
+fn nested_calls() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    check(
+        &e,
+        &[
+            (
+                "MATCH (p:P) CALL { MATCH (p)-[:KNOWS]->(f) RETURN COUNT(f) AS k } RETURN p.name AS n, k",
+                "'a', 2; 'b', 1; 'c', 0; 'd', 0",
+            ),
+            (
+                "MATCH (p:P) CALL { MATCH (p)-[:KNOWS]->(f) RETURN f.name AS n ORDER BY n LIMIT 1 } \
+                 RETURN p.name AS p, n",
+                "'a', 'b'; 'b', 'c'",
+            ),
+            (
+                "MATCH (p:P) OPTIONAL CALL { MATCH (p)-[:KNOWS]->(f) RETURN f.name AS n ORDER BY n LIMIT 1 } \
+                 RETURN p.name AS p, n",
+                "'a', 'b'; 'b', 'c'; 'c', NULL; 'd', NULL",
+            ),
+            (
+                "MATCH (p:P) CALL { MATCH (p)-[:KNOWS]->(f) RETURN DISTINCT p.city AS c } RETURN p.name AS n, c",
+                "'a', 'L'; 'b', 'L'",
+            ),
+            (
+                "FOR x IN [1, 2] LET q = 5 CALL (x) { RETURN x + q AS y } RETURN y",
+                "42002",
+            ),
+            (
+                "FOR x IN [1, 2] LET q = 5 CALL (x, q) { RETURN x + q AS y } RETURN y",
+                "6; 7",
+            ),
+            (
+                "FOR x IN [1, 2] CALL () { RETURN x AS y } RETURN y",
+                "42002",
+            ),
+            (
+                "FOR x IN [1, 2] CALL () { RETURN 7 AS y } RETURN x, y",
+                "1, 7; 2, 7",
+            ),
+            (
+                "FOR x IN [1, 2] CALL (z) { RETURN 7 AS y } RETURN x, y",
+                "42002",
+            ),
+            ("FOR x IN [1, 2] CALL { RETURN 7 AS x } RETURN x", "42000"),
+            ("FOR x IN [1, 2] CALL { FOR y IN [] RETURN y } RETURN x", ""),
+            (
+                "FOR x IN [1, 2] CALL { CALL { RETURN x * 10 AS y } RETURN y + x AS z } RETURN z",
+                "11; 22",
+            ),
+            (
+                "FOR x IN [1, 2] CALL { FOR y IN [x, 9] RETURN y NEXT RETURN SUM(y) AS s } RETURN x, s",
+                "1, 10; 2, 11",
+            ),
+            // Writes: once per row, read after the whole statement before.
+            (
+                "FOR i IN [1, 2, 3] CALL { INSERT (:Lg) } RETURN i ;; MATCH (l:Lg) RETURN COUNT(*) AS k",
+                "3",
+            ),
+            (
+                "FOR i IN [3, 1, 2] CALL (i) { INSERT (:Lg {i: i}) } FINISH ;; \
+                 MATCH (l:Lg) RETURN l.i AS i",
+                "1; 2; 3",
+            ),
+            (
+                "MATCH (p:P) CALL { INSERT (:P {x: 100}) } RETURN COUNT(*) AS k",
+                "4",
+            ),
+            (
+                "MATCH (p:P) CALL { INSERT (:P {x: 100}) } FINISH ;; MATCH (p:P) RETURN COUNT(*) AS k",
+                "8",
+            ),
+            (
+                "MATCH (p:P) CALL (p) { SET p.x = p.x * 2 } RETURN p.x AS x",
+                "2; 4; 6; 8",
+            ),
+            (
+                "MATCH (p:P) WHERE p.x > 2 CALL (p) { DETACH DELETE p } FINISH ;; \
+                 MATCH (p:P) RETURN p.x AS x",
+                "1; 2",
+            ),
+            (
+                "FOR i IN [] CALL { INSERT (:Lg) } FINISH ;; MATCH (l:Lg) RETURN COUNT(*) AS k",
+                "0",
+            ),
+            (
+                "FOR i IN [1, 2, 3] CALL (i) { FILTER i > 1 INSERT (l:Lg {i: i}) RETURN l.i AS j } RETURN i, j",
+                "2, 2; 3, 3",
+            ),
+        ],
+    );
+}
+
+/// rmp #553 and #544: `YIELD`, blocks of `MATCH` statements, `NO BINDINGS`
+/// and `TEMP`.
+#[test]
+fn matches_that_nest_and_hide() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    check(
+        &e,
+        &[
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD a RETURN a.x AS x",
+                "1; 1; 2",
+            ),
+            ("MATCH (a:P)-[e:KNOWS]->(b) YIELD a, e RETURN b", "42002"),
+            ("MATCH (a:P)-[e:KNOWS]->(b) YIELD z RETURN 1 AS x", "42002"),
+            (
+                "MATCH (a:P) MATCH (a)-[e:KNOWS]->(b) YIELD b RETURN a.x AS a, b.x AS b",
+                "1, 2; 1, 3; 2, 3",
+            ),
+            (
+                "MATCH (a:P) OPTIONAL MATCH (a)-[e:KNOWS]->(b) YIELD b RETURN a.x AS a, b.x AS b",
+                "1, 2; 1, 3; 2, 3; 3, NULL; 4, NULL",
+            ),
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD NO BINDINGS RETURN COUNT(*) AS k",
+                "3",
+            ),
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD NO BINDINGS RETURN a",
+                "42002",
+            ),
+            ("MATCH (a:P) RETURN NO BINDINGS", "(); (); (); ()"),
+            ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN b.x AS x", "2; 3; 3"),
+            ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN a", "42002"),
+            ("MATCH (temp:P) RETURN temp.x AS x", "1; 2; 3; 4"),
+            (
+                "MATCH (TEMP temp:P)-[e:KNOWS]->(b) RETURN e.w AS w",
+                "1; 2; 3",
+            ),
+            (
+                "MATCH (p:P) OPTIONAL { MATCH (p)-[:KNOWS]->(f) MATCH (f)-[:LIVES]->(c) } \
+                 RETURN p.x AS p, f.x AS f, c.name AS c",
+                "1, 3, 't'; 2, 3, 't'; 3, NULL, NULL; 4, NULL, NULL",
+            ),
+            (
+                "MATCH (p:P) OPTIONAL ( MATCH (p)-[:KNOWS]->(f) MATCH (f)-[:LIVES]->(c) ) \
+                 RETURN p.x AS p, f.x AS f",
+                "1, 3; 2, 3; 3, NULL; 4, NULL",
+            ),
+            (
+                "MATCH (p:P) OPTIONAL { MATCH (p)-[:KNOWS]->(f) OPTIONAL { MATCH (f)-[:LIVES]->(c) } } \
+                 RETURN p.x AS p, f.x AS f, c.name AS c",
+                "1, 2, NULL; 1, 3, 't'; 2, 3, 't'; 3, NULL, NULL; 4, NULL, NULL",
+            ),
+            (
+                "MATCH (p:P) WHERE EXISTS { MATCH (p)-[:KNOWS]->(f) MATCH (f)-[:LIVES]->(c) } RETURN p.x AS x",
+                "1; 2",
+            ),
+            (
+                "MATCH (p:P) WHERE EXISTS { MATCH (p)-[:KNOWS]->(f), (f)-[:LIVES]->(c) } RETURN p.x AS x",
+                "1; 2",
+            ),
+            (
+                "MATCH (p:P) WHERE EXISTS { OPTIONAL MATCH (p)-[:KNOWS]->(f) MATCH (p) } RETURN p.x AS x",
+                "1; 2; 3; 4",
+            ),
+        ],
+    );
+}
+
+/// rmp #569: an aggregate over a group variable folds each row's list, and
+/// an expression over one gives the list of its values.
+#[test]
+fn group_variables() {
+    let (_d, e) = db();
+    rows(&e, CHAIN);
+    let two = "MATCH (a:Step) ((x:Step)-[e:LINK]->(y:Step)){2} (b:Step) WHERE a.step = 0";
+    let up = "MATCH (a:Step {step: 0}) ((x)-[e:LINK]->(y)){0,3} (b:Step)";
+    let of = |m: &str, r: &str| format!("{m} {r}");
+    check(
+        &e,
+        &[
+            (&of(two, "RETURN SUM(y.step) AS t"), "3"),
+            (&of(two, "RETURN y.step AS s"), "[1, 2]"),
+            (&of(two, "RETURN y.step + 1 AS s"), "[2, 3]"),
+            (&of(two, "RETURN y.step - x.step AS s"), "[1, 1]"),
+            (&of(two, "RETURN SUM(y.step * b.step) AS t"), "6"),
+            (
+                &of(
+                    two,
+                    "RETURN COLLECT_LIST(e.k) AS l, AVG(e.k) AS a, MIN(e.k) AS i, MAX(e.k) AS m",
+                ),
+                "[1, 2], 1.5, 1, 2",
+            ),
+            (
+                &of(
+                    two,
+                    "RETURN PERCENTILE_DISC(e.k, 0.5) AS l, PERCENTILE_CONT(e.k, 0.5) AS c",
+                ),
+                "1, 1.5",
+            ),
+            (&of(two, "RETURN COUNT(DISTINCT e.k / e.k) AS c"), "1"),
+            (&of(two, "RETURN y = 1 AS s"), "22G13"),
+            (
+                &of(up, "RETURN COUNT(e) AS c, SUM(e.k) AS s, e.k AS l"),
+                "0, NULL, []; 1, 1, [1]; 2, 3, [1, 2]; 3, 6, [1, 2, 3]",
+            ),
+            (&of(up, "WHERE COUNT(e) = 2 RETURN b.step AS s"), "2"),
+            (&of(up, "LET n = SUM(e.k) FILTER n > 1 RETURN n"), "3; 6"),
+            (
+                &of(up, "RETURN SUM(e.k) AS s ORDER BY COUNT(e) DESC"),
+                "> 6; 3; 1; NULL",
+            ),
+            // Beside an aggregate of the rows.
+            (&of(up, "RETURN SUM(SUM(e.k)) AS s"), "10"),
+            (
+                &of(up, "LET n = COUNT(e) RETURN n, COUNT(*) AS k GROUP BY n"),
+                "0, 1; 1, 1; 2, 1; 3, 1",
+            ),
+            (
+                "MATCH (a:Step {step: 0})-[e:LINK]->{1}(b)-[f:LINK]->{1}(c) RETURN SUM(e.k + f.k) AS s",
+                "42000",
+            ),
+        ],
+    );
+}
+
+/// rmp #584 and #568: definitions are evaluated in order, once for a body;
+/// `LET … IN … END` is evaluated when its value is needed.
+#[test]
+fn definitions_and_let_expressions() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    let mut params = Params::new();
+    params.insert("n".into(), ints(0..3_000));
+    check_with(
+        &e,
+        &params,
+        &[
+            ("VALUE x = 2 VALUE y = x * 3 RETURN y", "6"),
+            ("VALUE y = x VALUE x = 1 RETURN y", "42002"),
+            ("VALUE x = 1 VALUE x = 2 RETURN x", "42000"),
+            ("VALUE x = 1 RETURN *", "42000"),
+            ("VALUE x = 1 RETURN 2 AS a NEXT RETURN a + x AS b", "3"),
+            (
+                "VALUE v = VALUE { MATCH (p:P) RETURN MAX(p.x) AS m } MATCH (p:P) WHERE p.x = v RETURN p.name AS n",
+                "'d'",
+            ),
+            (
+                "TABLE t = { MATCH (p:P) RETURN p.x AS x } FOR r IN TABLE t RETURN SUM(r.x) AS s",
+                "10",
+            ),
+            (
+                "TABLE t = { MATCH (p:P) RETURN p.x AS x } FOR r IN t FOR s IN t RETURN COUNT(*) AS k",
+                "16",
+            ),
+            (
+                "GRAPH g = CURRENT_GRAPH USE g MATCH (p:P) RETURN COUNT(*) AS k",
+                "4",
+            ),
+            ("VALUE x :: INT8 = 5 RETURN x", "5"),
+            ("VALUE x :: INT8 = 300 RETURN x", "22G03"),
+            ("VALUE x :: INT8 = 'a' RETURN x", "22G03"),
+            ("VALUE x :: INT NOT NULL = NULL RETURN x", "22004"),
+            (
+                "TABLE t :: TABLE {x INT} = { RETURN 'a' AS x } FOR r IN t RETURN r.x AS x",
+                "22G03",
+            ),
+            (
+                "FOR i IN [1, 2] CALL { VALUE x = i * 10 RETURN x + i AS y } RETURN y",
+                "11; 22",
+            ),
+            // A body after NEXT runs once, with no, one and many rows; `x`
+            // groups the rows, of which none gives no group.
+            (
+                "FOR i IN [1, 2, 3] RETURN i NEXT { VALUE x = i RETURN x }",
+                "42002",
+            ),
+            (
+                "FOR i IN [] RETURN i NEXT { VALUE x = 7 RETURN COUNT(*) AS k, x }",
+                "",
+            ),
+            (
+                "RETURN 1 AS i NEXT { VALUE x = 7 RETURN COUNT(*) AS k, x }",
+                "1, 7",
+            ),
+            (
+                "FOR i IN $n RETURN i NEXT { VALUE x = 7 RETURN COUNT(*) AS k, x }",
+                "3000, 7",
+            ),
+            (
+                "FOR i IN $n RETURN i NEXT { VALUE x = 7 RETURN i + x AS y } NEXT RETURN SUM(y) AS s",
+                "4519500",
+            ),
+            (
+                "FOR i IN [1, 2] RETURN i NEXT { VALUE x = 5 RETURN i + x AS y } UNION ALL { VALUE x = 9 RETURN i + x AS y }",
+                "10; 11; 6; 7",
+            ),
+            // LET … IN … END.
+            ("RETURN LET a = 2, b = 3 IN a * b END AS v", "6"),
+            (
+                "FOR x IN [1, 2] RETURN LET a = x * 2 IN a + a END AS v",
+                "4; 8",
+            ),
+            (
+                "RETURN CASE WHEN FALSE THEN LET a = 1 / 0 IN a END ELSE 7 END AS v",
+                "7",
+            ),
+            (
+                "RETURN CASE WHEN TRUE THEN LET a = 1 / 0 IN a END ELSE 7 END AS v",
+                "22012",
+            ),
+            (
+                "RETURN FALSE AND (LET a = 1 / 0 IN a = 1 END) AS v",
+                "FALSE",
+            ),
+            ("LET a = 1 RETURN LET a = 2 IN a END AS v", "42000"),
+            (
+                "RETURN LET a = 2 IN VALUE { FOR y IN [a, 5] RETURN SUM(y) AS s } END AS v",
+                "7",
+            ),
+            (
+                "MATCH (p:P WHERE LET a = p.x IN a * a > 5 END) RETURN p.x AS x",
+                "3; 4",
+            ),
+            ("LET VALUE x :: INT8 = 5 RETURN x", "5"),
+            ("LET VALUE x TYPED INT8 = 300 RETURN x", "22G03"),
+        ],
+    );
+}
+
+/// rmp #546 and #589: predicates over elements, `XOR`, and the order of
+/// paths.
+#[test]
+fn element_predicates_and_paths() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    rows(&e, "INSERT (s:S)-[:LOOP]->(s), (u)");
+    rows(&e, CHAIN);
+    check(
+        &e,
+        &[
+            (
+                "RETURN TRUE XOR FALSE AS a, TRUE XOR TRUE AS b, TRUE XOR UNKNOWN AS c, NULL XOR NULL AS d",
+                "TRUE, FALSE, NULL, NULL",
+            ),
+            ("MATCH (n:%) RETURN COUNT(*) AS k", "12"),
+            ("MATCH (n:!%) RETURN COUNT(*) AS k", "1"),
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) RETURN DISTINCT a IS SOURCE OF e AS s, b IS SOURCE OF e AS t, a IS DESTINATION OF e AS u, b IS NOT DESTINATION OF e AS v",
+                "TRUE, FALSE, FALSE, FALSE",
+            ),
+            (
+                "MATCH (a:S)-[e]->(b) RETURN a IS SOURCE OF e AS s, b IS SOURCE OF e AS t, a IS DESTINATION OF e AS u",
+                "TRUE, TRUE, TRUE",
+            ),
+            (
+                "MATCH (a:P {x: 4}) OPTIONAL MATCH (a)-[e:KNOWS]->(b) RETURN a IS SOURCE OF e AS s, b IS LABELED P AS l, ELEMENT_ID(b) AS i, PROPERTY_EXISTS(b, x) AS p, SAME(a, b) AS m, ALL_DIFFERENT(a, b) AS d",
+                "NULL, NULL, NULL, NULL, NULL, NULL",
+            ),
+            (
+                "MATCH (a:P {x: 1}), (b:P {x: 2}) RETURN SAME(a, a) AS a, SAME(a, b) AS b, ALL_DIFFERENT(a, b) AS c, ALL_DIFFERENT(a, b, a) AS d",
+                "TRUE, FALSE, TRUE, FALSE",
+            ),
+            (
+                "MATCH (a:P {x: 4}) RETURN PROPERTY_EXISTS(a, x) AS x, PROPERTY_EXISTS(a, city) AS c, a IS LABELED P AS l, a IS NOT LABELED P AS n, a IS LABELED % AS w",
+                "TRUE, FALSE, TRUE, FALSE, TRUE",
+            ),
+            (
+                "MATCH (a:P {x: 1}), (b:P {x: 1}) RETURN ELEMENT_ID(a) = ELEMENT_ID(b) AS s",
+                "TRUE",
+            ),
+            (
+                "MATCH (a:P {x: 4}) DELETE a RETURN a IS LABELED P AS l",
+                "22G11",
+            ),
+            ("LET x = 1 RETURN SAME(x, x) AS s", "22G03"),
+            // GA09: element by element, a proper prefix first.
+            (
+                "MATCH p = (a:P)-[:KNOWS]->(b) RETURN DISTINCT p = p AS e, p < p AS l, p <= p AS q",
+                "TRUE, FALSE, TRUE",
+            ),
+            (
+                "MATCH p = (a:Step {step: 0})-[:LINK]->{1}(b) MATCH q = (a)-[:LINK]->{2}(c) RETURN p < q AS l, q < p AS g, p = q AS e, q >= p AS h",
+                "TRUE, FALSE, FALSE, TRUE",
+            ),
+            // The order of paths and ORDER BY agree.
+            (
+                "MATCH p = (a:Step)-[:LINK]->{0,3}(b) MATCH q = (c:Step)-[:LINK]->{0,3}(d) \
+                 RETURN COUNT(*) AS n, SUM(CASE WHEN p < q THEN 1 ELSE 0 END) AS l, \
+                 SUM(CASE WHEN p = q THEN 1 ELSE 0 END) AS e, SUM(CASE WHEN q < p THEN 1 ELSE 0 END) AS g",
+                "324, 153, 18, 153",
+            ),
+            (
+                "MATCH p = (a:Step)-[:LINK]->{0,3}(b) RETURN p ORDER BY p NEXT RETURN COLLECT_LIST(p) AS l \
+                 NEXT FOR p IN l WITH OFFSET i FOR q IN l WITH OFFSET j \
+                 RETURN SUM(CASE WHEN (p < q) = (i < j) THEN 0 ELSE 1 END) AS wrong",
+                "0",
+            ),
+            // #496.
+            (
+                "MATCH p = (a:Step {step: 0})-[:LINK]->{0,2}(b) RETURN CARDINALITY(p) AS k",
+                "1; 3; 5",
+            ),
+            (
+                "MATCH p = (a:Step {step: 0})-[:LINK]->(b) RETURN SIZE(p) AS k",
+                "22G03",
+            ),
+            (
+                "MATCH (a:Step {step: 5}) OPTIONAL MATCH p = (a)-[:LINK]->(b) RETURN CARDINALITY(p) AS k",
+                "NULL",
+            ),
+            (
+                "RETURN CARDINALITY({a: 1, b: 2}) AS r, CARDINALITY([1, 2, 3]) AS l",
+                "2, 3",
+            ),
+        ],
+    );
+}

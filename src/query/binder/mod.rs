@@ -50,8 +50,6 @@ mod types;
 
 use std::collections::HashMap;
 
-use jiff::tz::{Offset, TimeZone};
-
 use super::ast;
 use super::bound::{
     Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
@@ -66,6 +64,7 @@ use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
+use crate::types::temporal::Zone;
 
 /// The parameters of a session (GS01-GS03), shared with the requests that
 /// read them: a command replaces the map.
@@ -103,7 +102,7 @@ pub(crate) struct SessionCtx {
     pub(crate) current_graph: u64,
     /// The session's time zone. No plan depends on it: the plan cache does
     /// not tell sessions of different zones apart ([`super::cache::Scope`]).
-    pub(crate) zone: TimeZone,
+    pub(crate) zone: Zone,
     /// The session's parameters. One of the request hides that of its name.
     pub(crate) params: SessionParams,
     /// The database handle's procedures and functions, and the API host
@@ -122,7 +121,7 @@ impl SessionCtx {
             home_graph: DEFAULT_GRAPH_ID,
             current_schema: DEFAULT_SCHEMA_ID,
             current_graph: DEFAULT_GRAPH_ID,
-            zone: TimeZone::fixed(Offset::UTC),
+            zone: Zone::UTC,
             params: SessionParams::default(),
             procs: crate::proc::Procs::builtins(),
         }
@@ -134,8 +133,8 @@ impl SessionCtx {
 /// # Errors
 ///
 /// 22007 for any other text.
-pub(crate) fn session_zone(text: &str) -> Result<TimeZone, Error> {
-    crate::types::temporal::zone_of(text).ok_or_else(|| {
+pub(crate) fn session_zone(text: &str) -> Result<Zone, Error> {
+    Zone::parse(text).ok_or_else(|| {
         Error::new(
             codes::C22007,
             "invalid date, time, or datetime format: the text is neither an offset nor the name \
@@ -598,7 +597,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(), Error> {
         let schema = SessionCmd::Schema(self.session.home_schema);
         let graph = SessionCmd::Graph(self.session.home_graph);
-        let zone = SessionCmd::TimeZone(TimeZone::fixed(Offset::UTC));
+        let zone = SessionCmd::TimeZone(Zone::UTC);
         match reset.0.as_ref().map(|Spanned(a, _)| a) {
             // Every characteristic.
             None | Some(ast::SessionResetArgs::Characteristics) => {

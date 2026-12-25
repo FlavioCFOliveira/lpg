@@ -785,7 +785,11 @@ impl Reader<'_> {
         match tag {
             NULL if class == 0 => {}
             BOOL if class <= 1 => {}
-            INT | NODE | EDGE | GRAPH | TABLE => {
+            INT | NODE | EDGE | GRAPH => {
+                self.uint(class)?;
+            }
+            // `payload` accepts the number of a table that is held now.
+            TABLE if !check => {
                 self.uint(class)?;
             }
             FLOAT if class == 3 => {

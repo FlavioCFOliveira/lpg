@@ -124,7 +124,7 @@ impl Site for Record {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
-    fn zone(&self) -> Result<jiff::tz::TimeZone, Error> {
+    fn zone(&self) -> Result<crate::types::temporal::Zone, Error> {
         Err(crate::api::internal("a time zone read by an import"))
     }
 }
