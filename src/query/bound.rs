@@ -196,17 +196,17 @@ pub(crate) enum Part {
         parts: Vec<Part>,
         nulls: Vec<Slot>,
     },
-    /// A composite query (GQ02 to GQ07, rmp #552): the rows of `left` and
-    /// `right`, each over the whole incoming table, combined by `op`.
+    /// A composite query (GQ02 to GQ07, rmp #552): the rows of the operands,
+    /// each over the whole incoming table, combined from the left.
     Combine {
-        op: Combination,
-        /// Whether equal rows are kept once; [`Combination::Except`] and
-        /// [`Combination::Intersect`] hold it themselves.
-        distinct: bool,
-        left: Vec<Part>,
-        right: Vec<Part>,
-        /// Per result column, its slot and those of the operands' columns.
-        columns: Vec<(Slot, Slot, Slot)>,
+        /// The operator before each operand after the first, and whether equal
+        /// rows of its result are kept once ([`Combination::Except`] and
+        /// [`Combination::Intersect`] hold it themselves).
+        ops: Vec<(Combination, bool)>,
+        /// Per operand, its parts and the slots of its columns.
+        operands: Vec<(Vec<Part>, Vec<Slot>)>,
+        /// The slots of the result's columns.
+        columns: Vec<Slot>,
     },
     /// `OFFSET` and `LIMIT` (GQ12, GQ13): each an INT64 literal or a
     /// parameter, checked when the statement runs.

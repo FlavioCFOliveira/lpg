@@ -179,13 +179,18 @@ pub(crate) enum Op {
     Eager,
     /// The rows of table `.0`, which the [`Op::Combine`] above fills.
     Table(usize),
-    /// The rows of its first two inputs combined, with those of each input's
-    /// columns copied into the result's: per column, the slot of the result,
-    /// of the first and of the second input. `table`: the third input fills
-    /// that table first, which the others read ([`Op::Table`]).
+    /// The rows of its operands combined from the left, with the columns of
+    /// each copied into the result's.
     Combine {
-        op: Combination,
-        columns: Vec<(Slot, Slot, Slot)>,
+        /// The operator before each operand after the first, and whether equal
+        /// rows of its result are kept once.
+        ops: Vec<(Combination, bool)>,
+        /// Per operand, which are the first inputs, the slots of its columns.
+        operands: Vec<Vec<Slot>>,
+        /// The slots of the result's columns.
+        columns: Vec<Slot>,
+        /// The last input fills this table first, which the operands read
+        /// ([`Op::Table`]).
         table: Option<usize>,
     },
     /// `OFFSET` and `LIMIT` (rmp #164): skips `offset` rows, returns at
@@ -1389,7 +1394,11 @@ impl Planner<'_> {
                     parts,
                     nulls,
                 } => self.nested(cur, *optional, parts, nulls, bound)?,
-                Part::Combine { .. } => self.combine(cur, part, bound)?,
+                Part::Combine {
+                    ops,
+                    operands,
+                    columns,
+                } => self.combine(cur, ops, operands, columns, bound)?,
                 Part::Insert { graph, pattern } => {
                     for n in &pattern.nodes {
                         bound.insert(n.slot);
@@ -1507,13 +1516,31 @@ impl Planner<'_> {
         Ok(if eager { over(Op::Eager, n, est) } else { n })
     }
 
-    /// Plans the composite query `part` ([`Part::Combine`]). Its operands
-    /// read the same rows: the argument row, or a table that holds the rows of
-    /// `cur`. A chain of operands takes one loop, not one level of recursion
-    /// each.
+    /// Plans a composite query ([`Part::Combine`]) as one operator. Its
+    /// operands read the same rows: the argument row, or a table that holds the
+    /// rows of `cur`.
+    ///
+    /// The equal rows of a last `UNION DISTINCT` are removed above it, by a
+    /// `Distinct` as Neo4j plans it. Those of an earlier one stay where a
+    /// later operator keeps equal rows once: the result is the same.
+    ///
+    /// # Errors
+    ///
+    /// Those of the operands; [`too_complex`] for more than
+    /// [`MAX_PLAN_DEPTH`] of them, as each adds slots to every row.
     #[inline(never)]
-    fn combine(&self, cur: Node, part: &Part, bound: &mut BTreeSet<Slot>) -> Result<Node, Error> {
-        let (mut input, start) = match cur.op {
+    fn combine(
+        &self,
+        cur: Node,
+        ops: &[(Combination, bool)],
+        operands: &[(Vec<Part>, Vec<Slot>)],
+        columns: &[Slot],
+        bound: &mut BTreeSet<Slot>,
+    ) -> Result<Node, Error> {
+        if operands.len() > MAX_PLAN_DEPTH {
+            return Err(too_complex());
+        }
+        let (input, start) = match cur.op {
             Op::Argument | Op::Table(_) => (None, cur),
             _ => {
                 let t = self.tables.get();
@@ -1522,53 +1549,53 @@ impl Planner<'_> {
                 (Some((t, cur)), leaf(Op::Table(t), est))
             }
         };
-        let mut chain = Vec::new();
-        let mut first: &[Part] = std::slice::from_ref(part);
-        while let [
-            Part::Combine {
-                op,
-                distinct,
-                left,
-                right,
-                columns,
-            },
-        ] = first
-        {
-            chain.push((*op, *distinct, right, columns));
-            first = left;
+        let mut inputs = Vec::with_capacity(operands.len() + 1);
+        let mut est = 0.0f64;
+        for (i, (parts, _)) in operands.iter().enumerate() {
+            self.check()?;
+            let n = self.parts(start.clone(), parts, &mut bound.clone())?;
+            est = match i.checked_sub(1).map(|i| ops[i].0) {
+                None => n.est,
+                Some(Combination::Union) => est + n.est,
+                Some(Combination::Otherwise) => est.max(n.est),
+                Some(Combination::Except(_)) => est,
+                Some(Combination::Intersect(_)) => est.min(n.est),
+            };
+            inputs.push(n);
         }
-        let mut node = self.parts(start.clone(), first, &mut bound.clone())?;
-        while let Some((op, distinct, right, columns)) = chain.pop() {
-            let right = self.parts(start.clone(), right, &mut bound.clone())?;
-            let est = match op {
-                Combination::Union => node.est + right.est,
-                Combination::Otherwise => node.est.max(right.est),
-                Combination::Except(_) => node.est,
-                Combination::Intersect(_) => node.est.min(right.est),
-            };
-            let mut inputs = vec![node, right];
-            // The outermost one runs first, and fills the table.
-            let input = if chain.is_empty() { input.take() } else { None };
-            let table = input.map(|(t, n)| {
-                inputs.push(n);
-                t
-            });
-            let op = Op::Combine {
-                op,
-                columns: columns.clone(),
-                table,
-            };
-            node = Node::new(op, inputs, est);
-            if distinct {
-                let slots = columns.iter().map(|c| c.0).collect();
-                node = over(Op::Distinct(slots), node, est);
-            }
-            node = node.bounded()?;
-            if chain.is_empty() {
-                bound.extend(columns.iter().map(|c| c.0));
+        let table = input.map(|(t, n)| {
+            inputs.push(n);
+            t
+        });
+        let last = ops.last().is_some_and(|(_, distinct)| *distinct);
+        let mut ops = ops.to_vec();
+        // Whether what follows gives the same rows without the `DISTINCT`.
+        let mut later = last;
+        if let Some((_, distinct)) = ops.last_mut() {
+            *distinct = false;
+        }
+        for (op, distinct) in ops.iter_mut().rev() {
+            match op {
+                Combination::Union | Combination::Otherwise => {
+                    let own = *distinct;
+                    *distinct &= !later;
+                    later |= own;
+                }
+                Combination::Except(all) | Combination::Intersect(all) => later = !*all,
             }
         }
-        Ok(node)
+        let op = Op::Combine {
+            ops,
+            operands: operands.iter().map(|(_, s)| s.clone()).collect(),
+            columns: columns.to_vec(),
+            table,
+        };
+        let mut node = Node::new(op, inputs, est);
+        if last {
+            node = over(Op::Distinct(columns.to_vec()), node, est);
+        }
+        bound.extend(columns);
+        node.bounded()
     }
 
     /// The status check of the planner, at every clause and every pattern
@@ -1956,32 +1983,16 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
                     r.slots.push((s, false));
                 }
             }
-            Part::Combine { .. } => {
-                let mut first = std::slice::from_ref(part);
-                while let [
-                    Part::Combine {
-                        left,
-                        right,
-                        columns,
-                        ..
-                    },
-                ] = first
-                {
-                    for s in free_of(q, right, depth)? {
+            Part::Combine { operands, .. } => {
+                for (parts, columns) in operands {
+                    for s in free_of(q, parts, depth)? {
                         r.slots.push((s, false));
                     }
-                    for (_, a, b) in columns {
-                        if !sub_declares(left, *a) {
-                            r.slots.push((*a, false));
-                        }
-                        if !sub_declares(right, *b) {
-                            r.slots.push((*b, false));
+                    for s in columns {
+                        if !sub_declares(parts, *s) {
+                            r.slots.push((*s, false));
                         }
                     }
-                    first = left;
-                }
-                for s in free_of(q, first, depth)? {
-                    r.slots.push((s, false));
                 }
             }
             Part::Insert { .. }
@@ -2045,24 +2056,9 @@ fn sub_declares(parts: &[Part], slot: Slot) -> bool {
         } => *alias == slot || position.is_some_and(|(s, _)| s == slot),
         Part::Call { yields, .. } => yields.iter().any(|(_, s)| *s == slot),
         Part::Nested { parts, .. } => sub_declares(parts, slot),
-        Part::Combine { .. } => {
-            let mut first = std::slice::from_ref(p);
-            while let [
-                Part::Combine {
-                    left,
-                    right,
-                    columns,
-                    ..
-                },
-            ] = first
-            {
-                if columns.iter().any(|c| c.0 == slot) || sub_declares(right, slot) {
-                    return true;
-                }
-                first = left;
-            }
-            sub_declares(first, slot)
-        }
+        Part::Combine {
+            operands, columns, ..
+        } => columns.contains(&slot) || operands.iter().any(|(p, _)| sub_declares(p, slot)),
         _ => false,
     })
 }
@@ -2434,6 +2430,18 @@ fn name_of(names: &[Box<str>], s: Slot) -> String {
         .map_or_else(|| format!("${s}"), |n| n.to_string())
 }
 
+/// The name of an operator of a composite query (TS-20 "Operator names").
+fn combination_name(op: Combination) -> &'static str {
+    match op {
+        Combination::Union => "Union",
+        Combination::Otherwise => "Otherwise",
+        Combination::Except(false) => "Except",
+        Combination::Except(true) => "ExceptAll",
+        Combination::Intersect(false) => "Intersect",
+        Combination::Intersect(true) => "IntersectAll",
+    }
+}
+
 /// The operator name of `op` (TS-20 "Operator names").
 pub(crate) fn op_name(n: &Node) -> &'static str {
     match &n.op {
@@ -2469,13 +2477,9 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Eager => "Eager",
         Op::Define(_) => "Define",
         Op::Table(_) => "Table",
-        Op::Combine { op, .. } => match op {
-            Combination::Union => "Union",
-            Combination::Otherwise => "Otherwise",
-            Combination::Except(false) => "Except",
-            Combination::Except(true) => "ExceptAll",
-            Combination::Intersect(false) => "Intersect",
-            Combination::Intersect(true) => "IntersectAll",
+        Op::Combine { ops, .. } => match ops.split_first() {
+            Some(((op, _), rest)) if rest.iter().all(|(o, _)| o == op) => combination_name(*op),
+            _ => "Composite",
         },
         Op::Limit { limit: None, .. } => "Skip",
         Op::Limit {
@@ -2683,9 +2687,23 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 .map(slot)
                 .collect(),
         ),
-        Op::Combine { columns, .. } => (
-            String::new(),
-            columns.iter().map(|(s, _, _)| slot(s)).collect(),
+        Op::Combine { ops, columns, .. } => (
+            // A chain of one operator is named after it.
+            if op_name(n) == "Composite" || ops.iter().any(|(_, d)| *d) {
+                ops.iter()
+                    .map(|(op, d)| {
+                        format!(
+                            "{}{}",
+                            combination_name(*op),
+                            if *d { " DISTINCT" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                String::new()
+            },
+            columns.iter().map(slot).collect(),
         ),
         Op::Insert { pattern, .. } => (
             format!(

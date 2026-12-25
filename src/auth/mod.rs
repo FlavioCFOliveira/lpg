@@ -618,9 +618,11 @@ impl Origins {
                 bound.extend(keys.iter().chain(post).map(|(s, e)| (*s, self.of(e))));
                 bound.extend(aggs.iter().map(|(s, _, _, e)| (*s, self.of(e))));
             }
-            Op::Combine { columns, .. } => bound.extend(columns.iter().map(|(s, a, b)| {
-                let from = |x: &Slot| self.slots.get(*x).into_iter().flatten().copied();
-                (*s, from(a).chain(from(b)).collect())
+            Op::Combine {
+                operands, columns, ..
+            } => bound.extend(columns.iter().enumerate().map(|(i, s)| {
+                let from = |x: Slot| self.slots.get(x).into_iter().flatten().copied();
+                (*s, operands.iter().flat_map(|o| from(o[i])).collect())
             })),
             Op::Unwind { slot, source, .. } => bound.push((*slot, self.of(source))),
             Op::Argument

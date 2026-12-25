@@ -3,6 +3,7 @@
 //! (rmp #43).
 
 use super::Binder;
+use super::compose::Chain;
 use super::expr::ExprCtx;
 use super::projection::Clauses;
 use crate::error::Error;
@@ -33,32 +34,18 @@ impl Binder<'_> {
     }
 
     fn bind_composite_inner(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
-        // The operators have the same precedence and associate to the left.
-        let mut chain = Vec::new();
-        let mut first = q;
-        while let ast::CompositeQueryExpr::Conjunction {
-            conjunction,
-            left,
-            right,
-        } = first
-        {
-            chain.push((conjunction, right));
-            first = &left.0;
-        }
-        let ast::CompositeQueryExpr::Primary(lq) = first else {
-            unreachable!("the loop ends at a primary");
+        let (first, rest) = match q {
+            ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
+            ast::CompositeQueryExpr::Conjunction { first, rest } => (first, rest),
         };
-        if chain.is_empty() {
-            return self.bind_linear_query(lq);
-        }
         let scope = self.scope.clone();
-        let mut done = self.operand(|b| b.bind_linear_query(lq))?;
-        for (conjunction, right) in chain.into_iter().rev() {
+        let mut chain = Chain::new(self.operand(|b| b.bind_linear_query(first))?);
+        for (conjunction, right) in rest {
             self.scope.clone_from(&scope);
             let right = self.operand(|b| b.at(right.1, |b| b.bind_linear_query(&right.0)))?;
-            done = self.bind_conjunction(conjunction, done, right)?;
+            self.bind_conjunction(conjunction, &mut chain, right)?;
         }
-        self.composed(done);
+        self.composed(chain);
         Ok(())
     }
 

@@ -155,16 +155,10 @@ impl Parser<'_> {
         let start = self.start();
         let mut items = Vec::new();
         let mut starts = Vec::new();
-        // Each query conjunction nests the composite query one level
-        // deeper (`build_query`): it counts against `MAX_DEPTH`.
-        let mut chain = Vec::new();
         loop {
             let at = self.pos;
             match self.statement_item()? {
                 Some(item) => {
-                    if matches!(item, Item::Conjunction(_)) {
-                        chain.push(self.nest()?);
-                    }
                     starts.push(at);
                     items.push(item);
                 }
@@ -1102,18 +1096,15 @@ fn build_query(items: Vec<Item>) -> CompositeQueryExpr {
             Default::default(),
         )
     });
-    let mut expr = CompositeQueryExpr::Primary(Box::new(first.0));
-    let mut span = first.1;
-    for (conjunction, right) in conjunctions.into_iter().zip(parts) {
-        let left_span = span;
-        span = left_span.union(&right.1).union(&conjunction.1);
-        expr = CompositeQueryExpr::Conjunction {
-            conjunction,
-            left: Box::new(Spanned(expr, left_span)),
-            right: Box::new(right),
-        };
+    let first = Box::new(first.0);
+    if conjunctions.is_empty() {
+        CompositeQueryExpr::Primary(first)
+    } else {
+        CompositeQueryExpr::Conjunction {
+            first,
+            rest: conjunctions.into_iter().zip(parts).collect(),
+        }
     }
-    expr
 }
 
 fn build_linear_query(part: Vec<Item>) -> Spanned<LinearQueryStatement> {
