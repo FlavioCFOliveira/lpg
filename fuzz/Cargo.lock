@@ -355,6 +355,7 @@ dependencies = [
  "csv",
  "jiff",
  "nalgebra",
+ "num-bigint",
  "petgraph",
  "quick-xml",
  "rand",
