@@ -167,14 +167,15 @@ impl AggKind {
                 "numeric value out of range: a percentile is from 0 to 1",
             ));
         }
+        // The two zeros are one percentile.
+        let p = p + 0.0;
         if x.is_null() {
             return Ok((p, None));
         }
         if x.group() != Group::Number {
             return Err(wrong(x));
         }
-        // The two zeros are one percentile.
-        Ok((p + 0.0, Some(x)))
+        Ok((p, Some(x)))
     }
 
     /// The two ranks, from 0, of the `n` ordered values that the percentile
@@ -416,10 +417,11 @@ impl Accumulator {
     }
 
     /// The percentile and the values of a percentile kept so far, in input
-    /// order: what a spilling aggregation sorts itself.
+    /// order: what a spilling aggregation sorts itself. There are no values
+    /// when every one was null.
     pub(crate) fn unranked(&self) -> Option<(f64, &[Value])> {
         match self.p {
-            Some(p) if self.kind.ranks() && !self.items.is_empty() => Some((p, &self.items)),
+            Some(p) if self.kind.ranks() => Some((p, &self.items)),
             _ => None,
         }
     }

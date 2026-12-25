@@ -1685,8 +1685,8 @@ fn rank_key(prefix: &[u8], klen: usize, seq: u64, k: &mut Vec<u8>) -> Result<(),
 }
 
 /// Writes to sorter B, before the values of a percentile, the percentile and
-/// the number of values: `len` is the length of its part of `prev`, the last
-/// key read of it.
+/// the number of values, unless there are none: `len` is the length of its
+/// part of `prev`, the last key read of it.
 fn put_count(
     prev: &[u8],
     (len, p, n): (usize, [u8; 8], u64),
@@ -1695,6 +1695,9 @@ fn put_count(
     wb: &mut Workspace,
     cx: &mut Cx<'_>,
 ) -> Result<(), Error> {
+    if n == 0 {
+        return Ok(());
+    }
     rank_key(prev, len.checked_sub(4).ok_or_else(corrupt)?, 0, k)?;
     let mut v = [0; 16];
     v[..8].copy_from_slice(&p);
@@ -2054,6 +2057,12 @@ impl Aggregate {
                 if let Some((p, values)) = acc.unranked() {
                     // Not markers: the sorted mode ranks them with the later
                     // ones. Their places are before those of later rows.
+                    // Without a value, a null one keeps the percentile.
+                    let values = if values.is_empty() {
+                        &[Value::Null]
+                    } else {
+                        values
+                    };
                     for (n, x) in (1u64..).zip(values) {
                         cx.st.tick()?;
                         k.clear();
@@ -2089,7 +2098,9 @@ impl Aggregate {
     /// Writes input row `seq` of the sorted mode, from aggregate `from`
     /// on (the earlier ones took this row in the hash table): its key
     /// values and the inputs of the aggregates without a distinct set to
-    /// B, each non-null input of a `DISTINCT` aggregate to A.
+    /// B, each non-null input of a `DISTINCT` aggregate to A, and each pair
+    /// of a percentile, also one of a null value, whose `p` must be that of
+    /// the others.
     #[expect(
         clippy::too_many_arguments,
         reason = "the row, its group key and values, and the sorted mode"
@@ -2121,10 +2132,8 @@ impl Aggregate {
                     continue;
                 }
                 let (p, v) = if kind.ranks() {
-                    match kind.ranked(&v)? {
-                        (p, Some(x)) => (Some(p), x),
-                        (_, None) => continue,
-                    }
+                    let (p, x) = kind.ranked(&v)?;
+                    (Some(p), x.unwrap_or(&Value::Null))
                 } else {
                     (None, &v)
                 };
@@ -2222,6 +2231,8 @@ impl Aggregate {
         // The percentile whose values are being read: the length of its part
         // of `prev`, its `p` and the values so far.
         let mut ranks: Option<(usize, [u8; 8], u64)> = None;
+        let mut null = Vec::new();
+        key::encode(&Value::Null, &mut null);
         let mark = cx.mark();
         while let Some((key, val)) = sa.next_record()? {
             cx.st.tick()?;
@@ -2231,7 +2242,7 @@ impl Aggregate {
             let i = rank_of(prefix, klen)?;
             let (_, kind, distinct, _) = self.aggs.get(i).ok_or_else(corrupt)?;
             let ranked = kind.ranks();
-            if same && (*distinct || !ranked) {
+            if same && !ranked {
                 continue;
             }
             if let (Some(r), Some(old)) = (&ranks, &prev)
@@ -2250,6 +2261,9 @@ impl Aggregate {
                 let r = ranks.get_or_insert((klen + 4, p, 0));
                 if r.1 != p {
                     return Err(varying_percentile());
+                }
+                if same && *distinct || prefix.get(klen + 4..) == Some(&null[..]) {
+                    continue;
                 }
                 r.2 += 1;
                 rank_key(prefix, klen, r.2, &mut k)?;
