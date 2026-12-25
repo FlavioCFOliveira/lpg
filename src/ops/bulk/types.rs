@@ -177,18 +177,24 @@ impl TypeCheck {
         }
     }
 
-    /// Checks the edge `el` from `src` to `dst`.
+    /// Checks the edge `el`, `directed` from `src` to `dst` or between them.
     ///
     /// # Errors
     ///
     /// G2000 if no edge type describes it.
-    pub(super) fn edge(&self, el: &Element, src: End, dst: End) -> Result<(), Error> {
+    pub(super) fn edge(
+        &self,
+        el: &Element,
+        directed: bool,
+        src: End,
+        dst: End,
+    ) -> Result<(), Error> {
         let Some(t) = &self.closed else {
             return Ok(());
         };
         let (src, dst) = (self.labels_of(t, src), self.labels_of(t, dst));
         let ty = el.tokens[0];
-        if t.edge_matches(&ty, &el.props, true, (&src, &dst)) {
+        if t.edge_matches(&ty, &el.props, directed, (&src, &dst)) {
             return Ok(());
         }
         Err(edge_violation(

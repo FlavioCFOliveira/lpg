@@ -14,7 +14,8 @@
 //! trailer; nothing follows it. A node or edge block starts with the
 //! dump's identifier of its graph (varint; 0 in a graph-scope dump) and
 //! holds records of one graph, each the element's identifier and, for an
-//! edge, its source, target and type token, then the TS-21 record
+//! edge, its source, target and type token, whose bit 63 is set for an
+//! undirected edge ([`UNDIRECTED`], crate format version 5), then the TS-21 record
 //! encoding of its labels and properties (`src/types/record.rs`), with the
 //! dump's own token identifiers, which the catalog block names.
 //!
@@ -41,6 +42,7 @@ use crate::query::graph_type::GraphType;
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
+use crate::storage::graph::UNDIRECTED;
 use crate::storage::memory::Reservation;
 use crate::storage::pool::Pool;
 use crate::sync::Arc;
@@ -1178,7 +1180,9 @@ impl Source for GraphSource<'_, '_> {
                     return Err(damaged("a block changed since it was checked"));
                 };
                 let id = v[0].to_string();
-                let ty = d.token(v[3], TokenKind::EdgeType).map(str::to_owned);
+                let directed = v[3] & UNDIRECTED == 0;
+                let ty = d.token(v[3] & !UNDIRECTED, TokenKind::EdgeType);
+                let ty = ty.map(str::to_owned);
                 let item = match (ty, d.decode_record(rec, TokenKind::EdgeType, &mut mem)?) {
                     (Some(ty), Some((labels, props))) if labels.is_empty() => Ok(EdgeIn {
                         file: d.name.clone(),
@@ -1186,6 +1190,7 @@ impl Source for GraphSource<'_, '_> {
                         id: Some(id),
                         start: (String::new(), v[1].to_string()),
                         end: (String::new(), v[2].to_string()),
+                        directed,
                         ty,
                         props,
                     }),

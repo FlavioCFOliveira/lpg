@@ -83,6 +83,7 @@ fn name(op: &Op) -> &'static str {
         Op::Expand { .. } => "Expand",
         Op::Repeat(_) => "Repeat",
         Op::Select { .. } => "Select",
+        Op::Product(_) => "Product",
         Op::Filter(_) => "Filter",
         Op::Apply { .. } => "Apply",
         Op::Project(_) => "Project",

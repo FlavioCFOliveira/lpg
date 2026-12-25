@@ -32,6 +32,7 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+mod automaton;
 mod catalog;
 mod compose;
 mod definitions;
@@ -40,6 +41,7 @@ mod graph_ops;
 mod pattern;
 mod projection;
 mod reference;
+mod simplified;
 mod statements;
 #[cfg(test)]
 mod tests;

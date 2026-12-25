@@ -51,6 +51,7 @@ pub(crate) struct EdgeOut {
     pub(crate) id: u64,
     pub(crate) src: u64,
     pub(crate) dst: u64,
+    pub(crate) directed: bool,
     pub(crate) ty: String,
     pub(crate) props: Vec<(String, Value)>,
 }
@@ -158,6 +159,7 @@ pub(crate) fn each_edge_tx(
                 id,
                 src: e.src,
                 dst: e.dst,
+                directed: e.directed,
                 ty: token_name(engine, e.ty)?,
                 props: named(engine, e.props)?,
             },
@@ -226,6 +228,9 @@ pub(crate) struct Analysis {
     /// A node label is empty or holds `;`: a CSV `:LABEL` field cannot
     /// hold it.
     pub(crate) typed_labels: bool,
+    /// Whether an edge is directed, and whether one is undirected.
+    pub(crate) directed: bool,
+    pub(crate) undirected: bool,
 }
 
 impl Analysis {
@@ -237,6 +242,8 @@ impl Analysis {
     }
 
     pub(crate) fn edge(&mut self, e: &EdgeOut) {
+        self.directed |= e.directed;
+        self.undirected |= !e.directed;
         for (k, v) in &e.props {
             self.edge.entry(k.clone()).or_default().add(v);
         }
@@ -294,8 +301,9 @@ type Named = Vec<(Arc<str>, Value)>;
 /// A node's labels and properties.
 pub(crate) type NodeContents = (Vec<Arc<str>>, Named);
 
-/// An edge's type, start, end and properties.
-pub(crate) type EdgeContents = (Arc<str>, u64, u64, Named);
+/// An edge's type, start, end, whether it is directed, and its properties.
+/// The start and end of an undirected edge are its ends in the order stored.
+pub(crate) type EdgeContents = (Arc<str>, u64, u64, bool, Named);
 
 /// Copies of the names of `props`.
 pub(super) fn with_names(props: &[(Arc<str>, Value)]) -> Vec<(String, Value)> {
@@ -313,9 +321,13 @@ impl Contents for ContentsMap {
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>) {
         self.edges
             .get(&id)
-            .map_or_else(Default::default, |(ty, src, dst, p)| {
+            .map_or_else(Default::default, |(ty, src, dst, _, p)| {
                 (ty.to_string(), *src, *dst, with_names(p))
             })
+    }
+
+    fn directed(&self, id: u64) -> bool {
+        self.edges.get(&id).is_none_or(|e| e.3)
     }
 }
 
@@ -527,7 +539,7 @@ pub(crate) fn read_contents(
             let ty = shared_name(how.engine, e.ty)?;
             let props = shared_names(how.engine, e.props)?;
             how.charge::<EdgeContents>(tx, || props_heap(&props))?;
-            into.edges.insert(id, (ty, e.src, e.dst, props));
+            into.edges.insert(id, (ty, e.src, e.dst, e.directed, props));
         }
     }
     Ok(())

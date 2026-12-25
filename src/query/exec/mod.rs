@@ -68,6 +68,7 @@ mod ops;
 mod path;
 #[cfg(test)]
 mod path_tests;
+mod product;
 pub(crate) mod profile;
 #[cfg(test)]
 mod row_error_tests;

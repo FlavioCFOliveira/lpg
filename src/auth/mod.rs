@@ -416,6 +416,10 @@ pub(crate) fn requests(
                 acts.insert((Action::Traverse, r.graph));
                 acts.insert((Action::Read, r.graph));
             }
+            Op::Product(p) => {
+                acts.insert((Action::Traverse, p.graph));
+                acts.insert((Action::Read, p.graph));
+            }
             Op::Insert { graph, .. } => {
                 acts.insert((Action::Create, *graph));
             }
@@ -589,6 +593,10 @@ impl Origins {
                     bound.extend([(*a, one(&r.graph)), (*b, one(&r.graph))]);
                 }
             }
+            Op::Product(p) => {
+                bound.extend(p.slots.iter().map(|s| (*s, one(&p.graph))));
+                bound.extend([p.path, p.to].map(|s| (s, one(&p.graph))));
+            }
             Op::Insert { graph, pattern } => {
                 let new = pattern.nodes.iter().filter(|n| !n.existing);
                 bound.extend(new.map(|n| (n.slot, one(graph))));
@@ -718,8 +726,9 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
         },
         Op::Select { selector, .. } => match selector {
             Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
-            Selector::AllShortest | Selector::AnyShortest => {}
+            Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
         },
+        Op::Product(p) => p.exprs(f),
         Op::Filter(es) => es.iter().for_each(f),
         Op::Delete { items, .. } => items.iter().for_each(f),
         Op::Project(items) | Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),

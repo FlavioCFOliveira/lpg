@@ -8,7 +8,9 @@
 //! `{"type": "relationship", "id", "label", "properties", "start",
 //! "end"}`; `id` is a JSON string; `start` and `end` are `{"id",
 //! "labels"}`; `labels` and `properties` are left out when empty, as
-//! APOC does. Import reads only the `id` of `start` and `end`; APOC also
+//! APOC does. The object of an undirected edge also has `"directed":
+//! false`, which APOC's layout has not; an edge without the key is
+//! directed. Import reads only the `id` of `start` and `end`; APOC also
 //! writes the `properties` of those nodes there. Any other key at one of
 //! these places makes the line invalid (22N05; rmp #457).
 //!
@@ -200,6 +202,9 @@ pub(crate) fn edge_object(e: &EdgeOut, start: &[String], end: &[String]) -> Json
     m.insert("label".into(), Json::String(e.ty.clone()));
     if !e.props.is_empty() {
         m.insert("properties".into(), properties(&e.props, &NoContents));
+    }
+    if !e.directed {
+        m.insert("directed".into(), Json::Bool(false));
     }
     m.insert("start".into(), end_point(e.src, start));
     m.insert("end".into(), end_point(e.dst, end));
@@ -620,7 +625,15 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         space: String::new(),
         error: Box::new(e),
     };
-    let keys = ["type", "id", "label", "properties", "start", "end"];
+    let keys = [
+        "type",
+        "id",
+        "label",
+        "directed",
+        "properties",
+        "start",
+        "end",
+    ];
     check_keys(m, &keys).map_err(bad)?;
     for end in ["start", "end"] {
         if let Some(Json::Object(o)) = m.get(end) {
@@ -639,6 +652,15 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
     let Some(Json::String(ty)) = m.get("label") else {
         return Err(bad(super::invalid_input("an edge without a type")));
     };
+    let directed = match m.get("directed") {
+        None => true,
+        Some(Json::Bool(d)) => *d,
+        Some(_) => {
+            return Err(bad(super::invalid_input(
+                "an edge whose directed key is no boolean",
+            )));
+        }
+    };
     let props = props_of(m).map_err(bad)?;
     Ok(EdgeIn {
         file: name.clone(),
@@ -646,6 +668,7 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         id: id.clone(),
         start: (String::new(), start),
         end: (String::new(), stop),
+        directed,
         ty: ty.clone(),
         props,
     })

@@ -47,21 +47,24 @@ pub(crate) struct Feature {
 /// GE06 (`PATH [ … ]`) and GF04 (`PATH_LENGTH`, `ELEMENTS`) by rmp #201,
 /// and G043 (edge patterns pointing left or in either direction, which
 /// the acceptance criteria of rmp #200 use), same requirement; every other
-/// one by the user's goal of 2026-12-25, full GQL support (sprint 14).
+/// one by the user's goal of 2026-12-25, full GQL support (sprint 14), the
+/// path pattern ones by rmp #570–#574 and #579.
 pub(crate) const SUPPORTED: &[&str] = &[
-    "G004", "G005", "G015", "G016", "G017", "G018", "G019", "G020", "G035", "G036", "G038", "G043",
-    "G060", "G061", "G074", "G100", "G111", "G112", "G113", "G114", "G115", "GA03", "GA05", "GA06",
-    "GA07", "GC01", "GC02", "GC03", "GC04", "GC05", "GD01", "GD02", "GD03", "GD04", "GE01", "GE02",
-    "GE03", "GE04", "GE05", "GE06", "GE07", "GE08", "GF04", "GF05", "GF06", "GF07", "GF10", "GF11",
-    "GF12", "GF13", "GF20", "GG01", "GG02", "GG03", "GG04", "GG05", "GG20", "GG21", "GG22", "GG23",
-    "GG24", "GG25", "GG26", "GH01", "GP01", "GP02", "GP03", "GP04", "GP05", "GP06", "GP07", "GP08",
-    "GP09", "GP10", "GP11", "GP12", "GP13", "GP16", "GP17", "GP18", "GQ01", "GQ02", "GQ03", "GQ04",
-    "GQ05", "GQ06", "GQ07", "GQ08", "GQ09", "GQ10", "GQ11", "GQ12", "GQ13", "GQ14", "GQ15", "GQ16",
-    "GQ18", "GQ19", "GQ20", "GQ21", "GQ22", "GQ23", "GQ24", "GS01", "GS02", "GS03", "GS04", "GS05",
-    "GS06", "GS07", "GS08", "GS10", "GS11", "GS12", "GS13", "GS14", "GS15", "GS16", "GT01", "GT02",
-    "GT03", "GV30", "GV31", "GV32", "GV35", "GV36", "GV37", "GV38", "GV39", "GV40", "GV41", "GV45",
-    "GV46", "GV47", "GV48", "GV50", "GV55", "GV60", "GV61", "GV65", "GV66", "GV67", "GV68", "GV70",
-    "GV71", "GV72", "GV90",
+    "G002", "G003", "G004", "G005", "G006", "G007", "G010", "G011", "G012", "G013", "G014", "G015",
+    "G016", "G017", "G018", "G019", "G020", "G030", "G031", "G032", "G033", "G035", "G036", "G037",
+    "G038", "G039", "G041", "G043", "G044", "G045", "G046", "G047", "G048", "G049", "G050", "G051",
+    "G060", "G061", "G074", "G080", "G081", "G082", "G100", "G111", "G112", "G113", "G114", "G115",
+    "GA03", "GA05", "GA06", "GA07", "GC01", "GC02", "GC03", "GC04", "GC05", "GD01", "GD02", "GD03",
+    "GD04", "GE01", "GE02", "GE03", "GE04", "GE05", "GE06", "GE07", "GE08", "GF04", "GF05", "GF06",
+    "GF07", "GF10", "GF11", "GF12", "GF13", "GF20", "GG01", "GG02", "GG03", "GG04", "GG05", "GG20",
+    "GG21", "GG22", "GG23", "GG24", "GG25", "GG26", "GH01", "GP01", "GP02", "GP03", "GP04", "GP05",
+    "GP06", "GP07", "GP08", "GP09", "GP10", "GP11", "GP12", "GP13", "GP16", "GP17", "GP18", "GQ01",
+    "GQ02", "GQ03", "GQ04", "GQ05", "GQ06", "GQ07", "GQ08", "GQ09", "GQ10", "GQ11", "GQ12", "GQ13",
+    "GQ14", "GQ15", "GQ16", "GQ18", "GQ19", "GQ20", "GQ21", "GQ22", "GQ23", "GQ24", "GS01", "GS02",
+    "GS03", "GS04", "GS05", "GS06", "GS07", "GS08", "GS10", "GS11", "GS12", "GS13", "GS14", "GS15",
+    "GS16", "GT01", "GT02", "GT03", "GV30", "GV31", "GV32", "GV35", "GV36", "GV37", "GV38", "GV39",
+    "GV40", "GV41", "GV45", "GV46", "GV47", "GV48", "GV50", "GV55", "GV60", "GV61", "GV65", "GV66",
+    "GV67", "GV68", "GV70", "GV71", "GV72", "GV90",
 ];
 
 /// Every feature of the insert, in code order.

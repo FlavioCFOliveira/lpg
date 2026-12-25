@@ -31,14 +31,11 @@ use std::collections::BTreeSet;
 
 use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, filter, leaf, over, prop_cmp};
 use crate::error::Error;
-use crate::query::bound::{Pattern, Repeat, SearchPattern, Selector};
+use crate::query::bound::{Dirs, Pattern, Repeat, SearchPattern, Selector};
 use crate::query::expr::{CmpOp, Expr, Slot};
 use crate::query::functions::Func;
-use crate::storage::graph::OUT;
+use crate::storage::graph::{OUT, UND};
 use crate::types::Value;
-
-/// The direction of an expansion over edges of either direction (G043).
-pub(crate) const BOTH: u8 = 2;
 
 /// A quantified step's operator (rmp #199): from the node in slot `from`
 /// to the node in slot `to` (checked when `into`), forward when `from` is
@@ -78,13 +75,9 @@ impl Planner<'_> {
             .body
             .edges
             .iter()
-            .map(|e| {
-                let count = match e.ty {
-                    Some(None) => 0.0,
-                    Some(Some(t)) => self.est.edges(g, None, Some(t), OUT),
-                    None => self.est.edges(g, None, None, OUT),
-                };
-                count / n * if e.both { 2.0 } else { 1.0 }
+            .map(|e| match e.ty {
+                Some(None) => 0.0,
+                ty => self.degree(g, ty.flatten(), e.dirs),
             })
             .product();
         let hi = rep.max.unwrap_or(rep.min + 2).min(rep.min + 2);
@@ -95,6 +88,19 @@ impl Planner<'_> {
             return (rows.min(n) / n).clamp(0.0, 1.0);
         }
         (rows / n).clamp(0.0, 1.0)
+    }
+
+    /// The average number of edges of type `ty` a node has in the
+    /// directions `dirs`.
+    pub(super) fn degree(&self, g: usize, ty: Option<u64>, dirs: Dirs) -> f64 {
+        let mut count = 0.0;
+        if dirs.directed() > 0 {
+            count += self.est.edges(g, None, ty, OUT) * f64::from(dirs.directed());
+        }
+        if dirs.has(UND) {
+            count += self.est.edges(g, None, ty, UND);
+        }
+        count / self.est.all_nodes(g)
     }
 
     /// The operator of quantified step `rep` (edge slot `walk`) over
@@ -175,6 +181,9 @@ impl Planner<'_> {
     /// search (module documentation), and whether it keeps every shortest
     /// path.
     fn bfs_shape(sp: &SearchPattern) -> Option<bool> {
+        if !sp.plain {
+            return None;
+        }
         let p = &sp.pattern;
         let [e] = p.edges.as_slice() else {
             return None;
@@ -197,7 +206,13 @@ impl Planner<'_> {
     /// worth binding before a search (module documentation): an equality
     /// on one of its properties with a value that reads only `bound` slots,
     /// or an estimate of at most one row.
-    fn pinned(&self, g: usize, slot: Slot, preds: &[Expr], bound: &BTreeSet<Slot>) -> bool {
+    pub(super) fn pinned(
+        &self,
+        g: usize,
+        slot: Slot,
+        preds: &[Expr],
+        bound: &BTreeSet<Slot>,
+    ) -> bool {
         preds.iter().any(
             |p| matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if Self::independent(e, bound)),
         ) || self.node_estimate(g, slot, preds, bound) <= 1.0
@@ -213,9 +228,10 @@ impl Planner<'_> {
         bound: &mut BTreeSet<Slot>,
     ) -> Result<Node, Error> {
         for sp in &p.searches {
-            cur = match Self::bfs_shape(sp) {
-                Some(all) => self.search_bfs(cur, g, sp, all, bound)?,
-                None => self.search_select(cur, g, sp, bound)?,
+            cur = match (&sp.product, Self::bfs_shape(sp)) {
+                (Some(p), _) => self.product(cur, g, sp, p, bound)?,
+                (None, Some(all)) => self.search_bfs(cur, g, sp, all, bound)?,
+                (None, None) => self.search_select(cur, g, sp, bound)?,
             };
         }
         Ok(cur)
