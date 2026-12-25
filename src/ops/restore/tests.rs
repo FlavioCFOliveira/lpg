@@ -670,3 +670,208 @@ fn audit_a_restore_meeting_a_database_created_and_still_open_leaves_it_intact() 
     assert!(c.is_ok(), "{:?}", c.problems);
     e.close().unwrap();
 }
+
+/// Whether a WAL file in `dir` holds the bytes of `uuid` among its frames:
+/// only an image of page 0 has them. A trailer, after the frames, does not
+/// count.
+pub(crate) fn wal_names(dir: &Path, uuid: &[u8; 16]) -> bool {
+    FsStorage.list(dir).unwrap().iter().any(|name| {
+        let mut b = std::fs::read(dir.join(name)).unwrap();
+        b.truncate(SEGMENT_SPAN as usize);
+        parse_segment_name(name).is_some() && b.windows(16).any(|w| w == uuid)
+    })
+}
+
+/// A database in `dir` with commits, and a backup of it in `artefact` whose
+/// WAL holds an image of page 0: commits, one of which creates a tree, run
+/// while the backup waits after its checkpoint. Returns the first tree and
+/// its entries, all of which the backup holds.
+fn backed_up_with_page_0_in_the_wal(dir: &Path, artefact: &Path) -> (Tree, Model) {
+    use crate::sync::Mutex;
+    use crate::sync::mpsc::channel;
+    let e = Engine::create(dir, no_flush(), CAP, crate::test_support::OWNER, sink()).unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    let (tx, rx) = channel::<()>();
+    let (go_tx, go) = channel::<()>();
+    let (tx, go) = (Mutex::new(tx), Mutex::new(go));
+    *e.wal().points.backup_started.lock().unwrap() = Some(Box::new(move || {
+        tx.lock().unwrap().send(()).unwrap();
+        // An error means the test is unwinding: go on.
+        let _ = go.lock().unwrap().recv();
+    }));
+    let uuid = std::thread::scope(|s| {
+        let go_tx = go_tx;
+        let b = s.spawn(|| e.backup(artefact).unwrap());
+        rx.recv().unwrap();
+        for i in 0..20u32 {
+            put(&e, tree, &i.to_be_bytes());
+        }
+        e.create_trees(1).unwrap();
+        go_tx.send(()).unwrap();
+        b.join().unwrap().manifest.uuid
+    });
+    *e.wal().points.backup_started.lock().unwrap() = None;
+    assert!(
+        wal_names(artefact, &uuid),
+        "precondition: page 0 in the WAL"
+    );
+    let m = entries(&e, tree);
+    e.close().unwrap();
+    (tree, m)
+}
+
+fn put(e: &Engine, tree: Tree, key: &[u8]) {
+    let w = Write {
+        tree,
+        key,
+        value: Some(&[5; 100]),
+        stamp: 0,
+    };
+    e.commit(&[w], Ids::default()).unwrap();
+}
+
+/// The UUID that every file of the closed database in `dir` holds.
+fn identity(dir: &Path) -> [u8; 16] {
+    let raw = std::fs::read(dir.join(CONTROL)).unwrap();
+    let slots = raw.chunks(SLOT_SIZE).filter_map(control::decode);
+    let ids: Vec<_> = slots.map(|(c, _)| c.uuid).collect();
+    let uuid = ids[0];
+    assert!(ids.iter().all(|i| *i == uuid), "CONTROL: {ids:?}");
+    let mut page0 = vec![0u8; PAGE_SIZE];
+    let data = FsStorage.open(&dir.join(data_name(1))).unwrap();
+    data.read_at(&mut page0, 0).unwrap();
+    assert!(page::verify(&page0, 0), "page 0 fails its checksum");
+    assert_eq!(datafile::database(&page0), Some(uuid), "page 0");
+    for name in FsStorage.list(dir).unwrap() {
+        if parse_segment_name(&name).is_some() {
+            let f = FsStorage.open(&dir.join(&name)).unwrap();
+            crate::storage::wal::check_database(&*f, &name.to_string_lossy(), &uuid).unwrap();
+        }
+    }
+    uuid
+}
+
+/// rmp #528: a restore gives the copy a UUID of its own, which every file
+/// holds after the replay of a log with an image of the source's page 0, and
+/// which later opens keep, after a close and without one. The source and the
+/// backup keep theirs, and a backup of the copy restores, with a third one.
+#[test]
+fn every_restore_gives_the_database_an_identity_of_its_own() {
+    let dir = test_dirs().remove(0);
+    let sub = || tempfile::tempdir_in(dir.path()).unwrap();
+    let (src, artefact, again, copied) = (sub(), sub(), sub(), sub());
+    let (tree, m) = backed_up_with_page_0_in_the_wal(src.path(), artefact.path());
+    let manifest = || std::fs::read(artefact.path().join(MANIFEST)).unwrap();
+    let before = manifest();
+    let source = identity(src.path());
+    assert_eq!(Manifest::decode(&before).unwrap().uuid, source);
+    let mut ids = vec![source];
+    for close in [false, true] {
+        let to = sub();
+        let mut e = restore(artefact.path(), to.path(), no_flush(), CAP, sink()).unwrap();
+        assert!(e.recovered().groups > 0, "precondition: a replay");
+        let id = e.wal().database_uuid();
+        for _ in 0..2 {
+            assert_eq!(e.wal().database_uuid(), id);
+            assert!(entries(&e, tree) == m);
+            let c = e.store().check().unwrap();
+            assert!(c.is_ok(), "{:?}", c.problems);
+            // Changes page 0, and logs its image.
+            e.create_trees(1).unwrap();
+            if close {
+                e.close().unwrap();
+            } else {
+                drop(e);
+            }
+            assert_eq!(identity(to.path()), id);
+            e = Engine::open(to.path(), no_flush(), CAP, sink()).unwrap();
+        }
+        ids.push(id);
+        if close {
+            e.backup(again.path()).unwrap();
+            e.close().unwrap();
+            let e = restore(again.path(), copied.path(), no_flush(), CAP, sink()).unwrap();
+            assert!(entries(&e, tree) == m);
+            ids.push(e.wal().database_uuid());
+            e.close().unwrap();
+            assert_eq!(identity(copied.path()), ids[3]);
+        }
+    }
+    let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), 4, "{ids:?}");
+    assert!(manifest() == before, "the restores changed the backup");
+    let e = Engine::open(src.path(), no_flush(), CAP, sink()).unwrap();
+    assert_eq!(e.wal().database_uuid(), source);
+    e.close().unwrap();
+    assert_eq!(identity(src.path()), source);
+    // The source does not open with the data file of a copy.
+    std::fs::copy(copied.path().join("data-1"), src.path().join("data-1")).unwrap();
+    let r = Engine::open(src.path(), no_flush(), CAP, sink());
+    assert!(
+        matches!(&r, Err(Error::Corruption(w)) if w.contains("another database")),
+        "{:?}",
+        r.err()
+    );
+}
+
+/// Changes page 0 of the artefact's data file with `f`, and its entry in
+/// `MANIFEST` to match.
+fn patch_page_0(artefact: &Path, f: impl FnOnce(&mut [u8])) {
+    let name = data_name(1);
+    let data = FsStorage.open(&artefact.join(&name)).unwrap();
+    let mut page0 = vec![0u8; PAGE_SIZE];
+    data.read_at(&mut page0, 0).unwrap();
+    f(&mut page0);
+    data.write_at(&page0, 0).unwrap();
+    let (_, crc) = len_and_crc(&*data, &mut vec![0u8; COPY_BUFFER]).unwrap();
+    patch_manifest(artefact, |m| {
+        let entry = m.files.iter_mut().find(|f| f.name == name).unwrap();
+        entry.crc = crc;
+    });
+}
+
+/// rmp #528: a page 0 that the backup copied torn is restored when its WAL
+/// holds the image, and fails the open when it does not: the new UUID gives
+/// a damaged page no valid checksum.
+#[test]
+fn a_damaged_page_0_is_repaired_by_the_wal_or_refused() {
+    for logged in [true, false] {
+        let dir = test_dirs().remove(0);
+        let sub = || tempfile::tempdir_in(dir.path()).unwrap();
+        let (src, artefact, target) = (sub(), sub(), sub());
+        let (tree, m) = if logged {
+            backed_up_with_page_0_in_the_wal(src.path(), artefact.path())
+        } else {
+            backed_up(src.path(), artefact.path())
+        };
+        patch_page_0(artefact.path(), |p| p[5000] ^= 1);
+        let r = restore(artefact.path(), target.path(), no_flush(), CAP, sink());
+        if logged {
+            assert!(entries(&r.unwrap(), tree) == m);
+        } else {
+            assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
+        }
+    }
+}
+
+/// rmp #528: a restore writes a new UUID into page 0, so it checks first
+/// that the page named the database of `MANIFEST`: the data file of another
+/// database is refused before anything is written, as open refuses it.
+#[test]
+fn a_backup_with_the_data_file_of_another_database_is_refused() {
+    let dir = test_dirs().remove(0);
+    let sub = || tempfile::tempdir_in(dir.path()).unwrap();
+    let (src, artefact, target) = (sub(), sub(), sub());
+    backed_up(src.path(), artefact.path());
+    patch_page_0(artefact.path(), |p| {
+        datafile::set_database(p, &new_uuid());
+        page::seal(p, 0);
+    });
+    let r = restore(artefact.path(), target.path(), no_flush(), CAP, sink());
+    assert!(
+        matches!(&r, Err(Error::Corruption(w)) if w.contains("another database")),
+        "{:?}",
+        r.err()
+    );
+    assert!(FsStorage.list(target.path()).unwrap().is_empty());
+}

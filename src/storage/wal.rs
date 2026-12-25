@@ -44,13 +44,14 @@
 //! | + 28 | 228 | zero |
 //!
 //! The trailer is written once, when the segment is created, and stays when
-//! the segment is recycled. Without it, recovery would replay the log of
-//! another database whose positions and salts, which are small counters,
-//! fit (rmp #489). PostgreSQL writes the system identifier into the header
-//! of each segment and checks it as it reads (R-PG @ `9d8a5ab`
-//! `src/backend/access/transam/xlogreader.c:1384-1391`). A segment exists before any group writes into it or
-//! ends in it, and it is made durable (`sync_data`, then `sync_dir`) before
-//! it is used (TS-09 creation order).
+//! the segment is recycled. A restore creates the segments of the copy, with
+//! the UUID of the copy (rmp #528). Without the trailer, recovery would
+//! replay the log of another database whose positions and salts, which are
+//! small counters, fit (rmp #489). PostgreSQL writes the system identifier
+//! into the header of each segment and checks it as it reads (R-PG @
+//! `9d8a5ab` `src/backend/access/transam/xlogreader.c:1384-1391`). A segment
+//! exists before any group writes into it or ends in it, and it is made
+//! durable (`sync_data`, then `sync_dir`) before it is used (TS-09 creation order).
 //!
 //! **Group commit.** A committer, under the commit latch, appends the
 //! records of its changes to the open group's buffer, a fixed number of

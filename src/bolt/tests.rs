@@ -703,7 +703,7 @@ lpg_test! {
 #[test]
 fn malformed_values_are_refused() {
     let hour = "CB 00 00 03 46 30 B8 A0 00"; // 3 600 000 000 000
-    let cases: [(&str, &str); 27] = [
+    let cases: [(&str, &str); 29] = [
         ("", "08N06>22G03"),
         // Go driver, lines 714 to 718: cut short, and sizes over the input.
         ("D0 03 61 62", "08N06>22G03"),
@@ -733,6 +733,15 @@ fn malformed_values_are_refused() {
         ("B1 74 FF", "22007>22N11"),
         ("B2 54 00 CA 00 01 86 A0", "08N06>08N06>22N15"),
         ("B3 69 00 00 85 4D 61 72 73 21", "08N06>08N06>22NB5"),
+        // The zones `localtime` and `posixrules` of the host (rmp #519).
+        (
+            "B3 69 00 00 89 6C 6F 63 61 6C 74 69 6D 65",
+            "08N06>08N06>22NB5",
+        ),
+        (
+            "B3 69 00 00 8A 70 6F 73 69 78 72 75 6C 65 73",
+            "08N06>08N06>22NB5",
+        ),
         ("B4 45 CB 7F FF FF FF FF FF FF FF 00 00 00", "22015>22N28"),
         (
             "B3 58 01 C1 00 00 00 00 00 00 00 00 C1 00 00 00 00 00 00 00 00",

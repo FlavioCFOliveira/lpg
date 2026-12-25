@@ -1112,20 +1112,49 @@ lpg_test! {
         }
         p.leave().await;
 
-        // The database restored from the backup has the first commit, and
-        // not the second.
-        let restored = ctx.restore_database(&target).await;
-        let server = Server::new(restored.clone(), ADDRESS, Limits::default(), s.auth.clone());
-        let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
-        let r = p.ask(tag::BEGIN, &[with(&second)]).await;
-        if restored.uuid().unwrap() == s.db.uuid().unwrap() {
-            assert_eq!(r.codes(), missing);
-        } else {
-            assert_eq!(r.codes(), unknown);
+        // The database restored from the backup is another one (rmp #528): it
+        // refuses the bookmarks of the source, also once it has made as many
+        // commits as the source, and takes its own, also after a reopen.
+        let mut db = ctx.restore_database(&target).await;
+        assert_ne!(db.uuid().unwrap(), s.db.uuid().unwrap());
+        let location = db.engine_handle().core().location.clone();
+        let mut own: Option<Value> = None;
+        for reopened in [false, true] {
+            let server = Server::new(db.clone(), ADDRESS, Limits::default(), s.auth.clone());
+            let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
+            if let Some(own) = &own {
+                p.ask(tag::BEGIN, &[with(own)]).await.success();
+                p.ask(tag::ROLLBACK, &[]).await.success();
+            }
+            for b in [&first, &second] {
+                assert_eq!(p.ask(tag::BEGIN, &[with(b)]).await.codes(), unknown, "{b:?}");
+                p.reset().await;
+            }
+            loop {
+                let o = p.query("INSERT (:C)", &params, none()).await.unwrap();
+                let mark = at(&o.summary, "bookmark").unwrap().clone();
+                let Value::String(m) = &mark else { panic!() };
+                let at: u64 = m.rsplit_once(':').unwrap().1.parse().unwrap();
+                own = Some(mark);
+                if at > stamp.parse().unwrap() {
+                    break;
+                }
+            }
+            for b in [&first, &second] {
+                assert_eq!(p.ask(tag::BEGIN, &[with(b)]).await.codes(), unknown, "{b:?}");
+                p.reset().await;
+                assert_eq!(p.run(count, &params, with(b)).await.codes(), unknown, "{b:?}");
+                p.reset().await;
+            }
+            let own = own.as_ref().unwrap();
+            p.query(count, &params, with(own)).await.unwrap();
+            p.leave().await;
+            drop(server);
+            db.close().await.unwrap();
+            if !reopened {
+                db = ctx.open_database(&location).await;
+            }
         }
-        p.leave().await;
-        drop(server);
-        restored.close().await.unwrap();
         s.close().await;
     }
 }

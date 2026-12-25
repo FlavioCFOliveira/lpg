@@ -21,6 +21,8 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 - A row that `OFFSET` or `LIMIT` leaves out can no longer fail the statement through an expression of `RETURN`.
 - A node that the pattern excludes can no longer fail the statement through a predicate inside a quantified step.
 - A duration plus or minus a duration, or times an integer, fails with 22015 only when the result is out of range. Before, `DURATION 'PT1.5S' * 9007199254740992` failed.
+- A restored database has an identity of its own. Before, it shared that of its source, so files of the two could be exchanged without an error at open. If a crash interrupts the first open of a restored database, do not open it with version 0.1.0 afterwards.
+- The time zones `localtime` and `posixrules`, whose rules depend on the host, are refused as unknown zones. A value already stored with one keeps its name and offset.
 
 ## [0.1.0] - 2026-12-24
 
