@@ -1,11 +1,29 @@
 //! Entry points of the fuzz targets in `fuzz/` (`cargo +nightly fuzz run
 //! <target>`). Compiled only under `cfg(fuzzing)`, which cargo-fuzz sets.
 
-/// Decodes `data` as a record, and its labels alone; both must return
-/// `None` on malformed bytes, never panic.
+/// Decodes `data` as a record, its labels alone, a row and a value; each
+/// must return `None` on malformed bytes, never panic. A value that is read
+/// is measured as it is built, and is written and read back unchanged.
 pub fn record_decode(data: &[u8]) {
-    let _ = crate::types::record::decode(data);
-    let _ = crate::types::record::decode_labels(data);
+    use crate::types::record;
+    let _ = record::decode(data);
+    let _ = record::decode_labels(data);
+    let _ = (record::decode_row(data), record::row_built(data));
+    if let Some((v, n)) = record::decode_value(data) {
+        let (_, measured) = record::value_built(data).expect("the bytes of a value");
+        assert_eq!(n, measured);
+        stored(&v);
+    }
+}
+
+/// Writes `v` in the record encoding and reads it back: an equal value (bit
+/// equality, NaN for NaN).
+fn stored(v: &crate::types::Value) {
+    let mut bytes = Vec::new();
+    crate::types::record::encode_value(v, &mut bytes).expect("a value that was read is written");
+    let (back, n) = crate::types::record::decode_value(&bytes).expect("the bytes just written");
+    assert_eq!(n, bytes.len());
+    assert!(crate::types::lexical::bit_eq(v, &back), "{v:?} -> {back:?}");
 }
 
 /// Tokenizes `data` (invalid UTF-8 replaced by U+FFFD) and checks that
@@ -87,7 +105,7 @@ impl crate::obs::MetricsSink for NoMetrics {
 
 /// The type names the `lexical_parse` target picks from by its first
 /// byte when its input holds no line feed.
-const TYPE_NAMES: [&str; 23] = [
+const TYPE_NAMES: [&str; 27] = [
     "NULL",
     "BOOLEAN",
     "INTEGER",
@@ -111,13 +129,18 @@ const TYPE_NAMES: [&str; 23] = [
     "PATH",
     "LIST<DATE>",
     "DURATION",
+    "DECIMAL",
+    "FLOAT128",
+    "FLOAT256",
+    "LIST<DECIMAL>",
 ];
 
 /// Reads `data` as a type name and a lexical form (rmp #56): the text
 /// before the first line feed is the type name, the rest the form; without
 /// a line feed the first byte picks a type name and the rest is the form.
-/// The reader never panics, and a form it accepts is written again and
-/// reads back to an equal value (bit equality, NaN for NaN).
+/// The reader never panics, and a form it accepts is written again, in text
+/// and in the record encoding, and reads back to an equal value (bit
+/// equality, NaN for NaN).
 pub fn lexical_parse(data: &[u8]) {
     use crate::types::lexical::{TypeName, bit_eq, lexical, parse};
     let (t, text) = match data.iter().position(|&b| b == b'\n') {
@@ -138,8 +161,11 @@ pub fn lexical_parse(data: &[u8]) {
     };
     if let Some(v) = parse(&t, &text) {
         let again = lexical(&v);
-        let back = parse(&t, &again).expect("a written form reads back");
+        // A text of FLOAT256 may be a FLOAT: a form is read as its value's
+        // own type, which is the one that is written beside it.
+        let back = parse(&TypeName::of(&v), &again).expect("a written form reads back");
         assert!(bit_eq(&v, &back), "{text:?} -> {again:?}");
+        stored(&v);
     }
 }
 

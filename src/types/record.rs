@@ -1218,7 +1218,8 @@ pub(crate) fn row_built(b: &[u8]) -> Option<Built> {
     let n = usize::try_from(r.varint()?).ok()?;
     let mut s = Built::default();
     if n > ROW_SLOTS {
-        s.copied = size_of::<Value>() as u64 * n as u64;
+        // A damaged count: the row ends before its slots do.
+        s.copied = (size_of::<Value>() as u64).saturating_mul(n as u64);
     }
     for _ in 0..n {
         let h = r.byte()?;
