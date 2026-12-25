@@ -66,7 +66,14 @@ fn ts21_boolean() {
 fn ts21_integer() {
     row(&Value::Int(i64::MIN), "INTEGER", "-9223372036854775808");
     assert_eq!(parse(&TypeName::Integer, "+5"), Some(Value::Int(5)));
-    assert_eq!(parse(&TypeName::Integer, "9223372036854775808"), None);
+    // Beyond INT64, up to UINT256 and down to INT256 (rmp #560).
+    let wide = "9223372036854775808";
+    row(&Value::from(1u128 << 63), "INTEGER", wide);
+    let power = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+    let most = format!("{}5", &power[..power.len() - 1]);
+    row(&Value::integer(&most).unwrap(), "INTEGER", &most);
+    assert_eq!(parse(&TypeName::Integer, power), None);
+    assert_eq!(parse(&TypeName::Integer, &format!("-{power}")), None);
 }
 
 #[test]
