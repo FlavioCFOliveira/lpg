@@ -1,0 +1,2 @@
+MATCH (`odd name`:Solo)
+RETURN 1 AS v

@@ -1,0 +1,1 @@
+RETURN {k: -.1e-5} AS literal

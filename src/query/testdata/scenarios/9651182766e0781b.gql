@@ -1,0 +1,3 @@
+CREATE GRAPH TYPE mygraphtype {
+  (p:Person&Student&Happy {name STRING NOT NULL, age INT, studentID STRING})
+}

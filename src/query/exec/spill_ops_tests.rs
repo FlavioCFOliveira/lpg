@@ -40,28 +40,28 @@ use crate::types::{Value, record};
 use support_spill::*;
 
 /// Helpers of the spill tests.
-mod support_spill {
+pub(super) mod support_spill {
     use super::*;
 
     /// An operator quota no test input reaches: the in-memory path.
-    pub(super) const INF: u64 = 1 << 40;
+    pub(in crate::query::exec) const INF: u64 = 1 << 40;
 
     /// How a statement runs: the operator quota and the input row before
     /// which aggregation and distinct switch to their sorted mode.
     #[derive(Debug, Clone, Copy)]
-    pub(super) struct Mode {
-        pub(super) quota: u64,
-        pub(super) at: Option<u64>,
+    pub(in crate::query::exec) struct Mode {
+        pub(in crate::query::exec) quota: u64,
+        pub(in crate::query::exec) at: Option<u64>,
     }
 
     /// The reference mode: everything in memory.
-    pub(super) const MEMORY: Mode = Mode {
+    pub(in crate::query::exec) const MEMORY: Mode = Mode {
         quota: INF,
         at: None,
     };
 
     /// Mode with quota `quota` and no forced switch.
-    pub(super) fn quota(quota: u64) -> Mode {
+    pub(in crate::query::exec) fn quota(quota: u64) -> Mode {
         Mode { quota, at: None }
     }
 
@@ -75,10 +75,10 @@ mod support_spill {
     /// refuses them, and the reservations that cannot spill, such as a
     /// cursor's read-ahead, then fail with 51N72 (rmp #90). The product's
     /// quota, min(64 MiB, cap / 16), never allows that.
-    pub(super) const FORCED_QUOTA: u64 = crate::tx::tests::CAP / 2;
+    pub(in crate::query::exec) const FORCED_QUOTA: u64 = crate::tx::tests::CAP / 2;
 
     /// Mode with [`FORCED_QUOTA`] and the switch before row `at`.
-    pub(super) fn at(at: u64) -> Mode {
+    pub(in crate::query::exec) fn at(at: u64) -> Mode {
         Mode {
             quota: FORCED_QUOTA,
             at: Some(at),
@@ -88,14 +88,14 @@ mod support_spill {
     /// What the operators did during a run: sorted modes entered, of
     /// them those the switch hook forced, and runs written.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct Spied {
-        pub(super) sorted_modes: u64,
-        pub(super) forced: u64,
-        pub(super) runs: u64,
+    pub(in crate::query::exec) struct Spied {
+        pub(in crate::query::exec) sorted_modes: u64,
+        pub(in crate::query::exec) forced: u64,
+        pub(in crate::query::exec) runs: u64,
     }
 
     /// Installs `m` on `e` and clears the counters.
-    pub(super) fn install(e: &Engine, m: Mode) {
+    pub(in crate::query::exec) fn install(e: &Engine, m: Mode) {
         *e.core().spill_quota_override.lock().unwrap() = Some(m.quota);
         spy::SPILL_AT_ROW.with(|c| c.set(m.at));
         spy::SORTED_MODES.with(|c| c.set(0));
@@ -104,7 +104,7 @@ mod support_spill {
     }
 
     /// The counters since [`install`]; removes the switch hook.
-    pub(super) fn spied() -> Spied {
+    pub(in crate::query::exec) fn spied() -> Spied {
         spy::SPILL_AT_ROW.with(|c| c.set(None));
         Spied {
             sorted_modes: spy::SORTED_MODES.with(std::cell::Cell::get),
@@ -114,7 +114,7 @@ mod support_spill {
     }
 
     /// The names in the database's `tmp/`.
-    pub(super) fn tmp_names(e: &Engine) -> Vec<String> {
+    pub(in crate::query::exec) fn tmp_names(e: &Engine) -> Vec<String> {
         let core = e.core();
         core.storage
             .list(&core.location.join(TMP))
@@ -127,7 +127,7 @@ mod support_spill {
     /// Runs `text` in `m` in a transaction of its own, committed on
     /// success, and returns its rows (or its error) and the counters. The
     /// database's `tmp/` must be empty afterwards.
-    pub(super) fn try_run_in(
+    pub(in crate::query::exec) fn try_run_in(
         e: &Engine,
         text: &str,
         m: Mode,
@@ -148,7 +148,7 @@ mod support_spill {
 
     /// The rows as row-codec encodings: equal encodings are the same
     /// values bit for bit.
-    pub(super) fn encoded(rows: &[Vec<Value>]) -> Vec<Vec<u8>> {
+    pub(in crate::query::exec) fn encoded(rows: &[Vec<Value>]) -> Vec<Vec<u8>> {
         rows.iter()
             .map(|r| {
                 let mut b = Vec::new();
@@ -163,7 +163,7 @@ mod support_spill {
     /// mode with a forced switch or a zero quota must enter a sorted mode;
     /// `files`: a mode with a zero quota must write runs. Returns the
     /// reference rows.
-    pub(super) fn differential(
+    pub(in crate::query::exec) fn differential(
         e: &Engine,
         text: &str,
         modes: &[Mode],
@@ -213,7 +213,7 @@ mod support_spill {
 
     /// Creates one node of `label` per row, with the row's non-null
     /// properties.
-    pub(super) fn insert(e: &Engine, label: &str, rows: &[Vec<(&str, Value)>]) {
+    pub(in crate::query::exec) fn insert(e: &Engine, label: &str, rows: &[Vec<(&str, Value)>]) {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
         let l = e.token(TokenKind::Label, label).unwrap();
@@ -231,14 +231,17 @@ mod support_spill {
     }
 
     /// A string of about 100 KiB ending with `tag`.
-    pub(super) fn big(tag: u32) -> Value {
+    pub(in crate::query::exec) fn big(tag: u32) -> Value {
         let mut s = "x".repeat(100 << 10);
         s.push_str(&format!("{tag:08}"));
         Value::string(&s)
     }
 
     /// A database with the memory cap `cap` on fault-injecting storage.
-    pub(super) fn fault_engine(dir: &Path, cap: u64) -> (Arc<FaultStorage>, Engine) {
+    pub(in crate::query::exec) fn fault_engine(
+        dir: &Path,
+        cap: u64,
+    ) -> (Arc<FaultStorage>, Engine) {
         let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
         fault.skip_device_sync();
         let e = Engine::create(

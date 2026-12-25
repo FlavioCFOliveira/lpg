@@ -1,0 +1,4 @@
+MATCH (p:Person)
+WHERE p.name = 'Bob'
+LET twice = p.age * 2
+RETURN twice AS v

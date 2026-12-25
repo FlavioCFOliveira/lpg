@@ -1,0 +1,3 @@
+MATCH (a:Step)-[:LINK]->+(b:Step), (a)-[:LINK]->+(c:Step) KEEP ANY SHORTEST
+WHERE b.step = 6 AND c.step = 6 AND a.step = 0
+RETURN COUNT(*) AS n

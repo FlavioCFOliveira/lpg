@@ -99,14 +99,15 @@ impl Binder<'_> {
         self.bind_body(p, false)
     }
 
-    /// The body of a nested procedure. `lone_call`: its first statement may
-    /// be a `CALL` alone ([`Binder::bind_block_statement`]).
-    pub(super) fn bind_body(&mut self, p: &ast::Procedure, lone_call: bool) -> Result<(), Error> {
+    /// The body of a nested procedure. `called`: it is the body of a `CALL`,
+    /// whose statements may be a `CALL` alone and catalog-modifying ones
+    /// ([`Binder::bind_block_statement`]).
+    pub(super) fn bind_body(&mut self, p: &ast::Procedure, called: bool) -> Result<(), Error> {
         self.at_schema(p.at.as_ref(), |b| {
             let outside = b.constants.len();
             let r = b
                 .bind_definitions(&p.binding_variable_defs)
-                .and_then(|()| b.bind_block(p, true, lone_call));
+                .and_then(|()| b.bind_block(p, called));
             b.constants.truncate(outside);
             r
         })
@@ -162,22 +163,22 @@ impl Binder<'_> {
     /// nextStatement*`; GQ20, rmp #203): the statements continue one
     /// pipeline over one frame, as linear composition does. After each
     /// statement, its result columns become the only visible variables of
-    /// the next ([`Binder::next_scope`]). `nested` is a block inside a
-    /// nested procedure, whose first statement may not be a
-    /// catalog-modifying statement.
-    pub(super) fn bind_block(
-        &mut self,
-        p: &ast::Procedure,
-        nested: bool,
-        lone_call: bool,
-    ) -> Result<(), Error> {
-        self.bind_block_statement(&p.statement, nested, lone_call)?;
+    /// the next ([`Binder::next_scope`]). `procedure`: the block is the
+    /// program or the body of a `CALL`, not a nested query or data-modifying
+    /// procedure, so its first statement may be a catalog-modifying one.
+    pub(super) fn bind_block(&mut self, p: &ast::Procedure, procedure: bool) -> Result<(), Error> {
+        self.bind_block_statement(&p.statement, procedure, procedure)?;
+        let mut last = &p.statement;
         for Spanned(n, span) in &p.next_statements {
             self.at(*span, |b| {
                 gate("GQ20")?;
+                if modifies_catalog(last) && modifies_catalog(&n.statement) {
+                    return Err(rule("two catalog-modifying statements joined by NEXT"));
+                }
                 b.next_scope(n.yield_clause.as_ref())?;
-                b.bind_block_statement(&n.statement, nested, true)
+                b.bind_block_statement(&n.statement, true, procedure)
             })?;
+            last = &n.statement;
         }
         Ok(())
     }
@@ -185,16 +186,21 @@ impl Binder<'_> {
     /// One statement of a block. A lone `CALL`, which the parser reads as
     /// a catalog-modifying statement (TS-19 Ambiguities), is bound as a
     /// procedure call whose result is the columns it yields when
-    /// `lone_call` holds (the top-level statement and every statement after
-    /// `NEXT`). Any other catalog-modifying statement fails with 42000,
-    /// inside a nested procedure or in a block with `NEXT`: opengql/tck
-    /// `Create1.feature` [9] expects 42000 for `CREATE SCHEMA /foo NEXT
-    /// CREATE SCHEMA /fee` (DECISION 1707 on rmp #203).
+    /// `lone_call` holds (the first statement of the program or of the body
+    /// of a `CALL`, and every statement after `NEXT`).
+    ///
+    /// Another catalog-modifying statement stands in the program and in the
+    /// body of a `CALL` (`catalog`), alone or joined by `NEXT` to statements
+    /// that read or modify data (GP18), and fails with 42000 in any other
+    /// nested procedure. `NEXT` does not join two of them, which are written
+    /// one after the other: opengql/tck `Create1.feature` [9] expects 42000
+    /// for `CREATE SCHEMA /foo NEXT CREATE SCHEMA /fee` (DECISION 1707 on
+    /// rmp #203).
     fn bind_block_statement(
         &mut self,
         Spanned(st, span): &Spanned<ast::Statement>,
-        nested: bool,
         lone_call: bool,
+        catalog: bool,
     ) -> Result<(), Error> {
         self.unit_result = false;
         self.at(*span, |b| match st {
@@ -203,13 +209,34 @@ impl Binder<'_> {
             ast::Statement::Catalog(list) if (lone_call || list.len() > 1) && only_calls(list) => {
                 b.bind_calls(list)
             }
-            ast::Statement::Catalog(_) if nested => Err(rule(
+            ast::Statement::Catalog(list) if catalog => b.bind_catalog_list(list),
+            ast::Statement::Catalog(_) => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
-            ast::Statement::Catalog(_) => Err(rule(
-                "a catalog-modifying statement in a statement block with NEXT",
-            )),
         })
+    }
+
+    /// Catalog-modifying statements as parts of a pipeline: they and the
+    /// procedures called among them run in order and give no result.
+    pub(super) fn bind_catalog_list(
+        &mut self,
+        list: &[Spanned<ast::CatalogModifyingStatement>],
+    ) -> Result<(), Error> {
+        for Spanned(c, span) in list {
+            if let ast::CatalogModifyingStatement::Call(c) = c {
+                self.at(*span, |b| b.bind_call(c, true))?;
+                continue;
+            }
+            let op = self
+                .at(*span, |b| b.bind_catalog(c))
+                .map_err(crate::query::bound::catalog_failure)?;
+            match self.parts.last_mut() {
+                Some(Part::Catalog(ops)) => ops.push(op),
+                _ => self.parts.push(Part::Catalog(vec![op])),
+            }
+        }
+        self.columns.clear();
+        Ok(())
     }
 
     /// The scope after `NEXT [YIELD …]` (GQ20, rmp #203): the previous
@@ -717,10 +744,11 @@ impl Binder<'_> {
                     let sub = matches!(item.0, ast::Expr::ValueQuery(_));
                     gate(if sub { "GD03" } else { "GD04" })?;
                     let x = self.bind_value(item)?;
-                    // A constant or an arithmetic result is never a node,
-                    // an edge or a path: 22G03 when the statement is
-                    // compiled, as for any row (openCypher TCK @ `677cbaf`
-                    // `Delete5.feature` [9] expects it before any row).
+                    // A constant, an arithmetic result or a predicate is
+                    // never a node, an edge or a path: 22G03 when the
+                    // statement is compiled, as for any row (openCypher TCK
+                    // @ `677cbaf` `Delete5.feature` [9] and
+                    // `Delete1.feature` [8] expect it before any row).
                     let what = match &x {
                         Expr::Lit(
                             crate::types::Value::Null
@@ -730,6 +758,17 @@ impl Binder<'_> {
                         ) => None,
                         Expr::Lit(v) => Some(crate::query::expr::type_name(v)),
                         Expr::Arith(..) | Expr::Neg(_) | Expr::Pos(_) => Some("a numeric value"),
+                        Expr::Labels(..)
+                        | Expr::Not(_)
+                        | Expr::And(..)
+                        | Expr::Or(..)
+                        | Expr::Xor(..)
+                        | Expr::IsTruth(..)
+                        | Expr::IsNull(..)
+                        | Expr::IsNormalized(..)
+                        | Expr::IsTyped(..)
+                        | Expr::Cmp(..)
+                        | Expr::Exists(_) => Some("a truth value"),
                         _ => None,
                     };
                     if let Some(what) = what {
@@ -911,6 +950,17 @@ impl Binder<'_> {
 pub(super) fn only_calls(list: &[Spanned<ast::CatalogModifyingStatement>]) -> bool {
     list.iter()
         .all(|c| matches!(c.0, ast::CatalogModifyingStatement::Call(_)))
+}
+
+/// Whether a statement of `list` is a `CALL`.
+pub(super) fn has_call(list: &[Spanned<ast::CatalogModifyingStatement>]) -> bool {
+    list.iter()
+        .any(|c| matches!(c.0, ast::CatalogModifyingStatement::Call(_)))
+}
+
+/// Whether `st` is a catalog-modifying statement that is not only calls.
+fn modifies_catalog(Spanned(st, _): &Spanned<ast::Statement>) -> bool {
+    matches!(st, ast::Statement::Catalog(list) if !only_calls(list))
 }
 
 /// The 42002 "invalid reference" error of an undefined variable, with

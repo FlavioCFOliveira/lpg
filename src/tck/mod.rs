@@ -12,8 +12,7 @@
 //!   `GQL.g4` and the rule-to-feature anchors. A `selected` instance must
 //!   pass; the others are skipped with the codes that exclude them.
 //!   [`EXCEPTIONS`] lists the selected instances that do something else,
-//!   with why: an engine gate the rule cannot see, an expectation outside
-//!   GQL, or a divergence the user decided to keep. Each must do exactly what the
+//!   with why: an expectation outside GQL, or a divergence the user decided to keep. Each must do exactly what the
 //!   list says ([`run::Instead`]).
 //! * **Clause or feature code**: every scenario carries a feature-code tag
 //!   or a `@clause-N.N` tag, or its file has a clause in
@@ -40,13 +39,13 @@ fn tck_dir() -> PathBuf {
 /// manifest covers it (lpg's own scenarios all run).
 const ARTEFACTS: [(&str, bool); 3] = [("opengql-tck", true), ("opencypher", true), ("lpg", false)];
 
+/// The cases of gql-compat @ `9de1991` (`corpus/suite/`), without the
+/// `performance`, `scale` and `fault` ones.
+const GQL_COMPAT_CASES: usize = 546;
+
 /// Why a scenario does something other than what it expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
-    /// An engine feature gate excludes it, though the TS-30 rule selected
-    /// it: the gate's code has no `GQL.g4` construct of its own (a lexical
-    /// or semantic code), so the rule cannot see it.
-    Gate,
     /// What it expects is outside GQL as the cited source defines it.
     NotGql,
     /// A recorded divergence: it contradicts an lpg decision the user kept,
@@ -67,36 +66,29 @@ type Exception = (
     &'static str,
 );
 
-const RETURN6: &str = "clauses/return/Return6.feature";
-const ORDER_BY2: &str = "clauses/return-orderby/ReturnOrderBy2.feature";
-const ORDER_BY6: &str = "clauses/return-orderby/ReturnOrderBy6.feature";
 const CREATE1: &str = "statements/catalog-modifying/create/schemas/Create1.feature";
 const DROP1: &str = "statements/catalog-modifying/drop/drop1.feature";
-/// `--` starts a comment in GQL (`GQL.g4` `SIMPLE_COMMENT_MINUS`), feature
-/// GB02; the query's `(a)--(b)` is a comment from `--` to the line end.
-const GB02: &str = "`--` begins a GB02 comment in GQL";
-const GF20: &str = "an aggregate in a sort key is GF20 (rmp #43 binder)";
 const DIRS: &str = "needs CREATE SCHEMA to create its parent directory; FR-CAT-005 kept (DECISION 386 on rmp #52): directories only through the API";
+
+/// `--` begins a comment in GQL (`GQL.g4` `SIMPLE_COMMENT_MINUS`, GB02), so
+/// the pattern `(a)--(b)` ends after `(a)` and `b` is not defined.
+const GB02: &str = "`--` begins a comment in GQL (GB02), so the rest of the pattern is not read";
+/// ID086 (functional spec BR-GQL-002): gql-compat's case assumes that two
+/// path patterns may match one edge.
+const DIFFERENT_EDGES: &str = "the default match mode is DIFFERENT EDGES (ID086), so the second path pattern cannot match the edge of the first; the same case with REPEATABLE ELEMENTS is in approved-features.feature";
+const RECORDS: &str = "comparing records with different fields raises 22G0U in GQL (ISO conditions insert; gql-compat `condition/22g0u/records-with-different-fields`)";
+const EXACT: &str = "`1.5` is an exact number in GQL (GL04), a DECIMAL in lpg (DECISION on rmp #561): it has no NaN, and more than 38 digits are out of range";
+const BIG: &str = "integers go beyond INT64 in GQL (GV11, GV13 to GV16)";
 
 /// `+` is numeric or datetime addition in GQL (`GQL.g4` 20.21, 20.26);
 /// lists concatenate with `||` (`listConcatenation`, 20.15, GV50).
 const LIST_PLUS: &str = "`+` on a list is Cypher, not GQL: GQL concatenates lists with `||` (`GQL.g4` `listConcatenation`)";
 const LIST4: &str = "expressions/list/List4.feature";
 
-const GC_QUERY: &str = "gql-compat/10-mandatory-query.feature";
 const GC_SESSION: &str = "gql-compat/13-mandatory-session.feature";
 const GC_VALUE: &str = "gql-compat/31-conditions-value.feature";
 
 const EXCEPTIONS: &[Exception] = &[
-    (
-        "lpg",
-        GC_QUERY,
-        "Scenario: [mandatory/query/order-by-as-a-statement] An order by and page statement stands on its own inside a linear query statement",
-        "",
-        Why::Gate,
-        Instead::Gate("GQ14"),
-        "a sort key that is not a result column is GQ14 (TS-20, rmp #43); gql-compat places it in the mandatory surface",
-    ),
     (
         "lpg",
         GC_SESSION,
@@ -109,110 +101,11 @@ const EXCEPTIONS: &[Exception] = &[
     (
         "lpg",
         GC_VALUE,
-        "Scenario: [condition/22g04/comparing-a-number-with-a-string] Comparing values of unrelated types raises values not comparable",
-        "",
-        Why::Divergence,
-        Instead::Returns("null"),
-        "`<` across type groups is NULL (IV002, IV010; user decision 2026-10-07); gql-compat expects 22G04",
-    ),
-    (
-        "lpg",
-        GC_VALUE,
         "Scenario: [condition/22014/incompatible-temporal-units] Adding hours to a date raises incompatible temporal instant unit groups",
         "",
         Why::Divergence,
-        Instead::Returns("'2024-01-01'"),
+        Instead::Returns(&["'2024-01-01'"]),
         "a date takes the whole days of the seconds and ignores the rest, as Neo4j (user decision 2026-12-22, rmp #451); gql-compat expects 22G14",
-    ),
-    (
-        "opencypher",
-        RETURN6,
-        "Scenario: [19] Handle returned property accesses inside an expression which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        RETURN6,
-        "Scenario: [20] Fail if not returned variables are used inside an expression which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        RETURN6,
-        "Scenario: [21] Fail if more complex expressions, even if returned, are used inside expression which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        ORDER_BY6,
-        "Scenario: [2] Handle returned aliases inside an order by item which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        ORDER_BY6,
-        "Scenario: [3] Handle returned property accesses inside an order by item which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        ORDER_BY6,
-        "Scenario: [4] Fail if not returned variables are used inside an order by item which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        ORDER_BY6,
-        "Scenario: [5] Fail if more complex expressions, even if returned, are used inside an order by item which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        "expressions/existentialSubqueries/ExistentialSubquery2.feature",
-        "Scenario: [3] Full existential subquery with update clause should fail",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        "clauses/delete/Delete3.feature",
-        "Scenario: [2] Delete on null path",
-        "",
-        Why::Gate,
-        Instead::Gate("GB02"),
-        GB02,
-    ),
-    (
-        "opencypher",
-        "clauses/return-skip-limit/ReturnSkipLimit2.feature",
-        "Scenario: [5] ORDER BY with LIMIT 0 should not generate errors",
-        "",
-        Why::Gate,
-        Instead::Gate("GQ14"),
-        "a sort key that is not a result column is GQ14 (TS-20, rmp #43)",
     ),
     (
         "opencypher",
@@ -240,24 +133,6 @@ const EXCEPTIONS: &[Exception] = &[
         Why::NotGql,
         Instead::Fails("22G03"),
         LIST_PLUS,
-    ),
-    (
-        "opencypher",
-        ORDER_BY2,
-        "Scenario: [14] Fail on aggregation in ORDER BY after RETURN",
-        "",
-        Why::Gate,
-        Instead::Gate("GF20"),
-        GF20,
-    ),
-    (
-        "opencypher",
-        ORDER_BY6,
-        "Scenario: [1] Handle constants and parameters inside an order by item which contains an aggregation expression",
-        "",
-        Why::Gate,
-        Instead::Gate("GF20"),
-        GF20,
     ),
     (
         "opengql-tck",
@@ -299,6 +174,366 @@ const EXCEPTIONS: &[Exception] = &[
         "opengql-tck",
         DROP1,
         "Scenario: [3] Raise error condition dropping a schema whose name identifies a directory",
+        "",
+        Why::Divergence,
+        Instead::SetupFails("42000"),
+        DIRS,
+    ),
+    (
+        "lpg",
+        "gql-compat/40-grammar.feature",
+        "Scenario: [grammar/reject-dangling-edge-pattern] An edge pattern with no node after it is not a path pattern",
+        "",
+        Why::Divergence,
+        Instead::Returns(&[]),
+        "an edge pattern without a node pattern at an end of the path has an anonymous node there (G047; `GQL.g4` `pathTerm: pathFactor+`)",
+    ),
+    (
+        "lpg",
+        "gql-compat/21-optional-pattern.feature",
+        "Scenario: [optional/g007/keep-reaches-every-pattern] A KEEP says its prefix for every pattern of the list and not the last one",
+        "",
+        Why::Divergence,
+        Instead::Returns(&["0"]),
+        DIFFERENT_EDGES,
+    ),
+    (
+        "lpg",
+        "gql-compat/22-optional-value.feature",
+        "Scenario: [optional/ga09/comparing-two-paths] Two paths over the same elements compare equal",
+        "",
+        Why::Divergence,
+        Instead::Returns(&[]),
+        DIFFERENT_EDGES,
+    ),
+    (
+        "lpg",
+        "gql-compat/23-optional-data.feature",
+        "Scenario: [optional/gc01/create-schema-under-another-schema] A schema may be created at a path with a directory in it",
+        "",
+        Why::Divergence,
+        Instead::FailsCaused("42000", "42002"),
+        DIRS,
+    ),
+    (
+        "opencypher",
+        "clauses/return/Return6.feature",
+        "Scenario: [19] Handle returned property accesses inside an expression which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return/Return6.feature",
+        "Scenario: [20] Fail if not returned variables are used inside an expression which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return/Return6.feature",
+        "Scenario: [21] Fail if more complex expressions, even if returned, are used inside expression which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return-orderby/ReturnOrderBy6.feature",
+        "Scenario: [2] Handle returned aliases inside an order by item which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return-orderby/ReturnOrderBy6.feature",
+        "Scenario: [3] Handle returned property accesses inside an order by item which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return-orderby/ReturnOrderBy6.feature",
+        "Scenario: [5] Fail if more complex expressions, even if returned, are used inside an order by item which contains an aggregation expression",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "expressions/existentialSubqueries/ExistentialSubquery2.feature",
+        "Scenario: [3] Full existential subquery with update clause should fail",
+        "",
+        Why::NotGql,
+        Instead::Fails("42002"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return-orderby/ReturnOrderBy2.feature",
+        "Scenario: [14] Fail on aggregation in ORDER BY after RETURN",
+        "",
+        Why::NotGql,
+        Instead::Returns(&[]),
+        "a sort key may hold an aggregate that the projection does not return (GF20; gql-compat `optional/gf20/aggregate-in-a-sort-key`)",
+    ),
+    (
+        "opencypher",
+        "clauses/union/Union3.feature",
+        "Scenario: [1] Failing when mixing UNION and UNION ALL",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["1", "2", "3"]),
+        "a composite query may join its operands with different set operators (`GQL.g4` 14.2 `compositeQueryExpression`)",
+    ),
+    (
+        "opencypher",
+        "clauses/union/Union3.feature",
+        "Scenario: [2] Failing when mixing UNION ALL and UNION",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["1", "2", "3"]),
+        "a composite query may join its operands with different set operators (`GQL.g4` 14.2 `compositeQueryExpression`)",
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [7] Comparing maps to maps",
+        "{} | {k: null} | false",
+        Why::NotGql,
+        Instead::Fails("22G0U"),
+        RECORDS,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [7] Comparing maps to maps",
+        "{k: null} | {} | false",
+        Why::NotGql,
+        Instead::Fails("22G0U"),
+        RECORDS,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [7] Comparing maps to maps",
+        "{k: 1} | {k: 1, l: null} | false",
+        Why::NotGql,
+        Instead::Fails("22G0U"),
+        RECORDS,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [7] Comparing maps to maps",
+        "{k: null, l: 1} | {l: 1} | false",
+        Why::NotGql,
+        Instead::Fails("22G0U"),
+        RECORDS,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [7] Comparing maps to maps",
+        "{k: null} | {k: null, l: null} | false",
+        Why::NotGql,
+        Instead::Fails("22G0U"),
+        RECORDS,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [8] Equality and inequality of NaN",
+        "0.0 / 0.0 | 1",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [8] Equality and inequality of NaN",
+        "0.0 / 0.0 | 1.0",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [8] Equality and inequality of NaN",
+        "0.0 / 0.0 | 0.0 / 0.0",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison1.feature",
+        "Scenario Outline: [8] Equality and inequality of NaN",
+        "0.0 / 0.0 | 'a'",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison2.feature",
+        "Scenario Outline: [5] Comparing NaN",
+        "0.0 / 0.0 | 1 | false",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison2.feature",
+        "Scenario Outline: [5] Comparing NaN",
+        "0.0 / 0.0 | 1.0 | false",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison2.feature",
+        "Scenario Outline: [5] Comparing NaN",
+        "0.0 / 0.0 | 0.0 / 0.0 | false",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/comparison/Comparison2.feature",
+        "Scenario Outline: [5] Comparing NaN",
+        "0.0 / 0.0 | 'a' | null",
+        Why::NotGql,
+        Instead::Fails("22012"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals2.feature",
+        "Scenario: [9] Fail on a too large integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["9223372036854775808"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals2.feature",
+        "Scenario: [10] Fail on a too small integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["-9223372036854775809"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals3.feature",
+        "Scenario: [16] Fail on a too large hexadecimal integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["9223372036854775808"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals3.feature",
+        "Scenario: [17] Fail on a too small hexadecimal integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["-9223372036854775809"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals4.feature",
+        "Scenario: [9] Fail on a too large octal integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["9223372036854775808"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals4.feature",
+        "Scenario: [10] Fail on a too small octal integer",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["-9223372036854775809"]),
+        BIG,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals5.feature",
+        "Scenario: [5] Return a very long positive float",
+        "",
+        Why::NotGql,
+        Instead::Fails("22003"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals5.feature",
+        "Scenario: [6] Return a very long positive float without integer digits",
+        "",
+        Why::NotGql,
+        Instead::Fails("22003"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals5.feature",
+        "Scenario: [11] Return a very long negative float",
+        "",
+        Why::NotGql,
+        Instead::Fails("22003"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/literals/Literals5.feature",
+        "Scenario: [12] Return a very long negative float without integer digits",
+        "",
+        Why::NotGql,
+        Instead::Fails("22003"),
+        EXACT,
+    ),
+    (
+        "opencypher",
+        "expressions/precedence/Precedence1.feature",
+        "Scenario: [1] Exclusive disjunction takes precedence over inclusive disjunction",
+        "",
+        Why::NotGql,
+        Instead::Returns(&["false | true | false"]),
+        "`OR` and `XOR` have one precedence and associate to the left in GQL (`GQL.g4` `disjunctiveExprAlt`; ISO BNF insert `<boolean value expression>`)",
+    ),
+    (
+        "opengql-tck",
+        "statements/catalog-modifying/create/graphs/Create2.feature",
+        "Scenario: [4] Create an closed graph like another graph",
+        "",
+        Why::Divergence,
+        Instead::SetupFails("42000"),
+        "creates a graph in the root, which is a directory, not a schema (TS-17), kept by DECISION 386 on rmp #52",
+    ),
+    (
+        "opengql-tck",
+        "statements/catalog-modifying/create/schemas/Create1.feature",
+        "Scenario: [7] Create a schema, if not exists",
         "",
         Why::Divergence,
         Instead::SetupFails("42000"),
@@ -347,6 +582,14 @@ pub(crate) fn scenario_texts() -> BTreeSet<String> {
 struct Selection {
     state: String,
     codes: String,
+}
+
+impl Selection {
+    /// Whether the instance applies to the engine as it is: the codes decide,
+    /// so a feature switched on selects its instances without a new manifest.
+    fn selected(&self) -> bool {
+        matches!(self.state.as_str(), "selected" | "unsupported") && met(&self.codes)
+    }
 }
 
 /// `(artefact, file, title, row)` → selection.
@@ -409,6 +652,48 @@ fn exception(k: &(String, String, String, String)) -> Option<&'static Exception>
         .find(|e| (e.0, e.1, e.2, e.3) == (k.0.as_str(), k.1.as_str(), k.2.as_str(), k.3.as_str()))
 }
 
+/// The key of the gql-compat case that lpg's scenario `s` translates: its
+/// suite file, its identifier (`Scenario: [id] …`) and its kind.
+fn gql_compat_key(s: &Scenario) -> Option<(String, String, String, String)> {
+    let suite = s
+        .file
+        .strip_prefix("gql-compat/")?
+        .strip_suffix(".feature")?;
+    let (id, _) = s.title.strip_prefix("Scenario: [")?.split_once(']')?;
+    let kind = id.split('/').next()?;
+    Some((
+        "gql-compat".into(),
+        format!("{suite}.yaml"),
+        id.into(),
+        kind.into(),
+    ))
+}
+
+/// Whether the engine's supported set meets every item of a selection's
+/// codes: `A+B|C` is A with B, or C; `!A` is an engine without A.
+fn met(codes: &str) -> bool {
+    use crate::query::features::is_supported;
+    codes
+        .split(',')
+        .filter(|i| !i.is_empty())
+        .all(|i| match i.strip_prefix('!') {
+            Some(code) => !is_supported(code),
+            None => i.split('|').any(|c| c.split('+').all(is_supported)),
+        })
+}
+
+/// The exception of a gql-compat case that `GQL.g4` rejects, and the ISO BNF
+/// insert too (`docs/evidence/lab-sprint-3/gqlcompat_translate.py`, `ISO_BNF`).
+const REJECTED: Exception = (
+    "",
+    "",
+    "",
+    "",
+    Why::NotGql,
+    Instead::Rejected,
+    "outside `GQL.g4` and the ISO BNF insert (BR-GQL-001)",
+);
+
 /// Runs every selected scenario of `artefact`; the verdicts by name.
 fn run_artefact(artefact: &str, manifest: bool) -> Vec<(String, Verdict)> {
     let sel = selection();
@@ -420,12 +705,19 @@ fn run_artefact(artefact: &str, manifest: bool) -> Vec<(String, Verdict)> {
         let n = name(artefact, s);
         let k = key(artefact, s);
         let ex = exception(&k);
-        if !manifest {
-            work.push((n, Some(s), ex, String::new()));
-            continue;
-        }
+        let k = match gql_compat_key(s) {
+            Some(k) => k,
+            None if manifest => k,
+            None => {
+                work.push((n, Some(s), ex, String::new()));
+                continue;
+            }
+        };
         match sel.get(&k) {
-            Some(x) if x.state == "selected" => work.push((n, Some(s), ex, String::new())),
+            Some(x) if x.selected() => work.push((n, Some(s), ex, String::new())),
+            Some(x) if x.state == "not-gql" && k.0 == "gql-compat" => {
+                work.push((n, Some(s), Some(&REJECTED), String::new()));
+            }
             Some(x) => work.push((n, None, None, format!("{} {}", x.state, x.codes))),
             None => panic!("{n} is not in selection.tsv: rerun tck_manifest.py"),
         }
@@ -477,7 +769,6 @@ struct Counts {
     passed: usize,
     failed: usize,
     unselected: usize,
-    gate: usize,
     not_gql: usize,
     divergence: usize,
 }
@@ -504,13 +795,11 @@ fn report(artefact: &str, verdicts: &[(String, Verdict)]) -> Counts {
             }
             Verdict::Excepted(w, why) => {
                 match w {
-                    Why::Gate => c.gate += 1,
                     Why::NotGql => c.not_gql += 1,
                     Why::Divergence => c.divergence += 1,
                 }
                 (
                     match w {
-                        Why::Gate => "GATE",
                         Why::NotGql => "NOT-GQL",
                         Why::Divergence => "DIVERGENCE",
                     },
@@ -583,11 +872,14 @@ fn the_selection_manifest_matches_the_vendored_files() {
             scanned.insert(k);
         }
     }
-    let listed: BTreeSet<_> = sel
-        .keys()
-        .filter(|k| k.0 != "gql-compat")
-        .cloned()
-        .collect();
+    // Every gql-compat case is one of lpg's scenarios.
+    let own = scenarios("lpg");
+    let cases: Vec<_> = own.iter().filter_map(gql_compat_key).collect();
+    assert_eq!(cases.len(), GQL_COMPAT_CASES, "the cases of gql-compat");
+    for k in cases {
+        assert!(scanned.insert(k.clone()), "duplicate case {k:?}");
+    }
+    let listed: BTreeSet<_> = sel.keys().cloned().collect();
     let missing: Vec<_> = listed.difference(&scanned).collect();
     let extra: Vec<_> = scanned.difference(&listed).collect();
     assert!(
@@ -596,21 +888,18 @@ fn the_selection_manifest_matches_the_vendored_files() {
     );
     // Every exception names a scenario that exists and, for a vendored
     // artefact, a selected one.
-    let mut own = BTreeSet::new();
-    for s in scenarios("lpg") {
-        own.insert(key("lpg", &s));
-    }
+    let own: BTreeMap<_, _> = own
+        .iter()
+        .map(|s| (key("lpg", s), gql_compat_key(s)))
+        .collect();
     for e in EXCEPTIONS {
         let k = (e.0.into(), e.1.into(), e.2.into(), e.3.into());
-        if e.0 == "lpg" {
-            assert!(own.contains(&k), "{e:?}");
-        } else {
-            assert_eq!(
-                sel.get(&k).map(|s| s.state.as_str()),
-                Some("selected"),
-                "{e:?}"
-            );
-        }
+        let k = match own.get(&k) {
+            Some(None) => continue,
+            Some(Some(case)) => case.clone(),
+            None => k,
+        };
+        assert!(sel.get(&k).is_some_and(Selection::selected), "{e:?}");
     }
 }
 

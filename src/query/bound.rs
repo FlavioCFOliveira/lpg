@@ -101,7 +101,7 @@ pub(crate) enum SessionCmd {
     /// The session's current graph becomes this graph.
     Graph(u64),
     /// The session's time zone becomes this zone.
-    TimeZone(jiff::tz::TimeZone),
+    TimeZone(crate::types::temporal::Zone),
     /// The session's parameter `name` becomes the value in `column` of the
     /// program's one row (GS01-GS03).
     Parameter {
@@ -232,6 +232,9 @@ pub(crate) enum Part {
         detach: bool,
         items: Vec<Expr>,
     },
+    /// Catalog-modifying statements in a procedure body or in a block with
+    /// `NEXT` (GP18), run in order once per row, which they keep.
+    Catalog(Vec<CatalogOp>),
     /// A named procedure call (GP04; rmp #50): the routine, one argument
     /// per parameter (defaults filled in), the result columns it yields
     /// (column index, slot), and its working graph.

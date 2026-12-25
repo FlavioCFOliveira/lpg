@@ -1,0 +1,1 @@
+RETURN CAST('not a number' AS INT) AS v

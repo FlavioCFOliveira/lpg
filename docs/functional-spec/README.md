@@ -1,7 +1,7 @@
 ---
 title: Functional specification
 status: draft
-last-reviewed: 2026-12-20
+last-reviewed: 2026-12-25
 related:
   - ../../README.md
 ---
@@ -126,5 +126,11 @@ These sources were checked on 2026-12-24:
 - [S66] ISO catalogue page of ISO/IEC 39075:2024/Cor 1:2026: <https://www.iso.org/standard/93701.html> (it refused the automated request with HTTP 403; not read).
 - [S67] Institute for Standardization of Serbia (ISS), record of the ISO project 93701: <https://iss.rs/en/project/show/iso:proj:93701> (ISO/IEC 39075:2024/Cor 1:2026, stage 60.60, published 2026-07-31, ISO/IEC JTC 1/SC 32; a project ISO/IEC CD 39075 revises it).
 - [S68] European Standards, catalogue entry of ISO/IEC 39075:2024/Cor 1:2026: <https://www.en-standard.eu/iso-iec-39075-2024-cor1-2026-information-technology-database-languages-gql-technical-corrigendum-1/> (released 2026-07-31, 21 pages; no description of the changes).
+
+These sources were checked on 2026-12-25:
+
+- [S69] iTeh Standards, public preview of ISO/IEC 39075:2024/Cor 1:2026: <https://cdn.standards.iteh.ai/samples/iso/iso-iec-39075-2024-cor-1-2026/6a6c9d35b3044e9baee0b19c5727627d/iso-iec-39075-2024-cor-1-2026.pdf> (7 pages: the title pages and the changes from 4.2.5.1 to the heading of 4.13.2.7).
+- [S70] gql-proof: <https://github.com/hydra-db/gql-proof> at commit `9ec35c3` (no licence: read, not copied). A generator of conformance queries whose authors processed the standard and Cor 1; `reference.md`, "cor 1", and `research/audit/audit.jsonl` describe the changes.
+- [S71] Microsoft, "GQL Standard Conformance for Graph in Microsoft Fabric": <https://learn.microsoft.com/en-us/fabric/graph/gql-conformance> (updated 2026-09-29; "Subclause 24.2 requires" GC00, "Automatic graph population", or GC04; it does not name Cor 1).
 
 The ISO/IEC 39075:2024 text is not available to the project. The authority for GQL syntax is opengql/grammar [S4] ([NFR-VER-002](non-functional-requirements.md#verification)). The ISO electronic inserts [S45], consulted on 2026-10-02, are a supplementary source for the GQLSTATUS conditions, the feature identifiers and the implementation-defined items cited in this folder. What still depends on the standard's Syntax Rules, General Rules and Conformance Rules, or on ISO/IEC 39075:2024/Cor 1:2026, is listed in [OQ-005](open-questions.md#oq-005) (user decision 2026-10-02).

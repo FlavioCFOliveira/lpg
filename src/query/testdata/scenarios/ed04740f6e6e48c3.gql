@@ -1,0 +1,5 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg20_left {
+  (a :Person),
+  (b :Company),
+  EDGE TYPE WorksAt (b)<-[:WORKS]-(a)
+}

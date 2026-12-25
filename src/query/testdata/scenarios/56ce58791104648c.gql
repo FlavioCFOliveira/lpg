@@ -1,0 +1,1 @@
+INSERT (d1:Event {name: 'launch', happened: DATE '2024-01-15', takes: DURATION 'P2D'})

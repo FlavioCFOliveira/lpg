@@ -1,0 +1,1 @@
+RETURN TRIM(BOTH 'ab' FROM 'abcba') AS v

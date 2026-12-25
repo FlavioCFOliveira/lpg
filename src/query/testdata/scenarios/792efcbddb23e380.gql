@@ -1,0 +1,1 @@
+RETURN LOCAL_TIME({hour: 10, minute: 30}) = LOCAL TIME '10:30:00' AS v

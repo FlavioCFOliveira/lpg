@@ -1,0 +1,7 @@
+CALL {
+  VALUE threshold = 40
+  MATCH (p:Person)
+  WHERE p.age > threshold
+  RETURN p.name AS name
+}
+RETURN name AS name

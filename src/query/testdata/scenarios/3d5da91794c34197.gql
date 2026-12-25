@@ -1,0 +1,4 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg26 {
+  (:Person {code :: STRING}),
+  (:Company {code :: INT})
+}

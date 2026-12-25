@@ -85,14 +85,14 @@ pub(crate) const BUDGET_SHARE: u64 = 16;
 /// parameter values: with
 /// [`PLAN_BYTES_PER_TEXT_BYTE`], an estimate of the compiled statement's
 /// heap that covers the measured heap of every LDBC SNB interactive
-/// statement, 4 935 to 29 744 bytes for texts of 128 to 1 246 bytes, at
-/// most 0.88 of the estimate (21 statements, test
+/// statement, 5 207 to 33 015 bytes for texts of 128 to 1 246 bytes, at
+/// most 0.89 of the estimate (21 statements, test
 /// `an_entry_reserves_at_least_the_heap_of_its_plan`, rmp #220 TEST).
 const ENTRY_BYTES: u64 = 4096;
 
 /// Bytes charged per byte of statement text for the plan built from it
 /// ([`ENTRY_BYTES`]).
-const PLAN_BYTES_PER_TEXT_BYTE: u64 = 32;
+const PLAN_BYTES_PER_TEXT_BYTE: u64 = 40;
 
 /// What name resolution reads of the session ([`SessionCtx`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

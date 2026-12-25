@@ -1,0 +1,2 @@
+MATCH REPEATABLE ELEMENTS p = (a:N)-[:R]->(b:N), q = (c:N)-[:R]->(d:N)
+RETURN p = q AS alike

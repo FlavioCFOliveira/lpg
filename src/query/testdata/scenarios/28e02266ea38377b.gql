@@ -1,0 +1,3 @@
+MATCH (p:Person)
+CALL (p) { MATCH (p)-[:WORKS_AT]->(c:Company) RETURN c.name AS company }
+RETURN p.name AS name, company AS company

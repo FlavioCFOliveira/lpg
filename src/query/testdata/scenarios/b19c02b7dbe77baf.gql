@@ -1,0 +1,5 @@
+USE CURRENT_PROPERTY_GRAPH
+MATCH (p:Person)
+USE CURRENT_PROPERTY_GRAPH
+MATCH (p)-[:KNOWS]->(q:Person)
+RETURN p.name AS knower, q.name AS known

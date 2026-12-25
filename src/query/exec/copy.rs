@@ -23,6 +23,7 @@
 use super::write::{check_edge, check_node};
 use super::{Cx, Workspace, graph_type_of};
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{EdgeEnds, Graph, decode_edge, element_key, element_of};
 use crate::storage::spill::{OP_KIND, SpillMap};
@@ -50,16 +51,23 @@ fn malformed(what: &'static str) -> Error {
 ///
 /// # Errors
 ///
-/// G2000 for an element that no element type of `target` describes; storage
-/// errors; 25N14 once the statement is stopped. The caller's transaction
+/// G2000 when both graphs are closed and their graph types differ (opengql/tck
+/// @ `d5f9e88` `graphs/Create2.feature` [7]), and for an element of an open
+/// `source` that no element type of `target` describes; storage errors; 25N14 once the statement is stopped. The caller's transaction
 /// then fails, so no part of the copy stays.
 pub(super) fn copy_graph(cx: &mut Cx<'_>, source: u64, target: u64) -> Result<(), Error> {
     let from = cx.tx.graph(source)?;
     let to = cx.tx.graph(target)?;
     // A closed graph holds nothing that its type does not describe.
-    let closed = match graph_type_of(cx.tx, target)? {
-        t if t == graph_type_of(cx.tx, source)? => None,
-        t => t,
+    let closed = match (graph_type_of(cx.tx, target)?, graph_type_of(cx.tx, source)?) {
+        (Some(t), Some(s)) if t != s => {
+            return Err(Error::new(
+                codes::CG2000,
+                "graph type violation: the graph type of the copied graph is another one",
+            ));
+        }
+        (Some(_), Some(_)) | (None, _) => None,
+        (t, None) => t,
     };
     let mut ws = Workspace::default();
     let mut ids = SpillMap::new(cx.tx.engine().spill_dir(OP_KIND));

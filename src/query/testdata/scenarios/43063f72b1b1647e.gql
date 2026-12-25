@@ -1,0 +1,3 @@
+USE $$g
+MATCH (p:Person)
+RETURN COUNT(*) AS n

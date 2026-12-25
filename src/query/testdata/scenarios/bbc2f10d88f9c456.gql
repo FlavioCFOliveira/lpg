@@ -1,0 +1,2 @@
+MATCH pv = (a:Step)-[:LINK]->(b:Step)
+RETURN COUNT(pv) AS n
