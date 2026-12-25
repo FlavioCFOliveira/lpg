@@ -48,7 +48,9 @@ mod query;
 mod tests;
 mod types;
 
-use super::ast::{CatalogObjectRef, GraphRef, Ident, Invalid, NestedGraphType, Program, SchemaRef};
+use super::ast::{
+    CatalogObjectRef, GraphRef, Ident, Invalid, NestedGraphType, Program, SchemaRef, ValueType,
+};
 use super::lexer::{Keyword, Token, TokenKind, tokenize};
 use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
@@ -106,6 +108,15 @@ pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
 /// As [`parse_program`].
 pub(crate) fn parse_graph_type(text: &str) -> Result<(Spanned<NestedGraphType>, Invalids), Error> {
     parse_text(text, |p| p.graph_type_text())
+}
+
+/// Parses `text` as a `valueType`, and nothing else.
+///
+/// # Errors
+///
+/// As [`parse_program`].
+pub(crate) fn parse_value_type(text: &str) -> Result<(Spanned<ValueType>, Invalids), Error> {
+    parse_text(text, |p| p.type_text())
 }
 
 /// Parses `text` as a `schemaReference` without a parameter, and nothing else:

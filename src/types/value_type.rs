@@ -318,15 +318,6 @@ impl From<TypeKind> for ValueType {
 }
 
 impl ValueType {
-    /// `INT`, which is `INT64`.
-    pub(crate) const INT: ValueType = ValueType {
-        kind: TypeKind::Int(IntType {
-            signed: true,
-            bits: 64,
-            precision: None,
-        }),
-        nullable: true,
-    };
     /// `ANY`.
     pub(crate) const ANY: ValueType = ValueType {
         kind: TypeKind::Any,
@@ -1206,13 +1197,8 @@ impl ValueType {
         }
     }
 
-    /// Reads one type; `None` if malformed or nested deeper than
-    /// [`MAX_DEPTH`].
-    pub(crate) fn decode(r: &mut Reader<'_>) -> Option<ValueType> {
-        ValueType::decode_at(r, MAX_DEPTH)
-    }
-
-    /// [`ValueType::decode`] of a type that may nest `depth` deep.
+    /// Reads one type that may nest `depth` deep; `None` if it is malformed
+    /// or nests deeper.
     pub(crate) fn decode_at(r: &mut Reader<'_>, depth: usize) -> Option<ValueType> {
         use TypeKind as K;
         let depth = depth.checked_sub(1)?;

@@ -18,6 +18,13 @@ impl Parser<'_> {
         self.value_type_bp(0)
     }
 
+    /// A `valueType` that is a whole text ([`super::parse_value_type`]).
+    pub(super) fn type_text(&mut self) -> PResult<(Spanned<ValueType>, super::Invalids)> {
+        let t = self.value_type()?;
+        self.expect(T::Eof)?;
+        Ok((t, std::mem::take(&mut self.invalid)))
+    }
+
     fn value_type_bp(&mut self, min: u8) -> PResult<Spanned<ValueType>> {
         let _guard = self.nest()?;
         let start = self.start();

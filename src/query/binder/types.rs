@@ -364,6 +364,18 @@ impl Binder<'_> {
         fields(out).map_err(invalid_descriptor)
     }
 
+    /// The type of binding tables with the columns `types`.
+    pub(super) fn table_type(
+        &mut self,
+        types: Vec<(String, ValueType)>,
+        nullable: bool,
+    ) -> Result<ValueType, Error> {
+        let kind = TypeKind::Table(fields(types).map_err(invalid_descriptor)?);
+        let t = ValueType::from(kind);
+        let t = if nullable { t.or_null() } else { t.not_null() };
+        t.checked().map_err(invalid_descriptor)
+    }
+
     /// The labels and properties of an element reference type.
     fn element_type(&mut self, f: Option<&Spanned<ast::TypeFiller>>) -> Result<ElementType, Error> {
         let (labels, props) = filler(self, f)?;

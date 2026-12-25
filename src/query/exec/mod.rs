@@ -99,7 +99,7 @@ pub(crate) use ops::spy;
 
 use std::collections::BTreeMap;
 
-use super::binder::{SessionCtx, bind};
+use super::binder::{SessionCtx, SessionParams, bind};
 use super::bound::{Body, SessionCmd, StatementKind};
 use super::cache::{PlanCache, Scope};
 use super::expr::{Env, Slot};
@@ -2102,6 +2102,36 @@ fn authorise(p: &Prepared, tx: &mut Transaction, session: &SessionCtx) -> Result
     h.authorise(who, &reqs, tx.engine().status())
 }
 
+/// Asks whether the statement's principal may read graph `id`, which the
+/// statement gives to a routine (GP15).
+///
+/// # Errors
+///
+/// 42NFF if not; storage errors of the catalog reads.
+pub(crate) fn may_read(cx: &mut Cx<'_>, id: u64) -> Result<(), Error> {
+    let session = &cx.st.session;
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let r = crate::auth::on_graph(cx.tx, crate::auth::Action::Read, id)?;
+    h.authorise(&session.principal, &[r], cx.tx.engine().status())
+}
+
+/// Checks that graph `id`, the value of a graph expression, is in the catalog.
+///
+/// # Errors
+///
+/// 22G11 if it was dropped; storage errors of the read.
+pub(crate) fn stored_graph(tx: &mut Transaction, id: u64) -> Result<(), Error> {
+    match tx.object(id)? {
+        Some(o) if o.kind == Kind::Graph => Ok(()),
+        _ => Err(Error::new(
+            codes::C22G11,
+            "reference value, referent deleted: the graph was dropped",
+        )),
+    }
+}
+
 /// The plan of `text` with estimated rows, without executing it
 /// (EXPLAIN, FR-OBS-005). It asks what running `text` asks (rmp #428): the
 /// requests of the same plan, before any part of the plan, whose estimates
@@ -2138,7 +2168,7 @@ const NESTED_LEVELS: usize = 128;
 /// rows (TS-24). With `read_only`, a statement that would modify data
 /// fails with 42N02 before it runs. The statement is authorised as the
 /// caller's statements are, through the session's host, and checks the
-/// caller's status.
+/// caller's status. `graph` is its current graph, or else the session's.
 ///
 /// # Errors
 ///
@@ -2151,9 +2181,17 @@ pub(crate) fn run_nested(
     tx: &mut Transaction,
     outer: &State,
     params: &Params,
+    graph: Option<u64>,
     read_only: bool,
 ) -> Result<Vec<Vec<Value>>, Error> {
-    let session = &outer.session;
+    // The routine's own parameters only: one it forgets is missing, whatever
+    // the caller's session has.
+    let mut session = outer.session.clone();
+    session.params = SessionParams::default();
+    if let Some(id) = graph {
+        session.current_graph = id;
+    }
+    let session = &session;
     check_params(params)?;
     let p = prepare(text, tx, session, params)?;
     let levels = outer.levels + NESTED_LEVELS + p.plan.levels;
