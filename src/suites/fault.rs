@@ -840,6 +840,9 @@ fn once(w: Workload, base: &Path, arm: Arm) -> u64 {
         _ => Crash::DropAll,
     };
     r.fault.crash(mode).unwrap();
+    // The calls of a run vary with its background work, so a run may end
+    // before the call that was to fail: the oracle must not meet the failure.
+    r.fault.clear_faults();
     verify(w, &r, &s, arm, &format!("{w:?} {arm:?}"));
     points
 }
@@ -1774,6 +1777,19 @@ lpg_test! {
         let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
         f.extend(NOSPACE);
         sweep(ctx.run_seed, Workload::Restore, &f, false);
+    }
+}
+
+/// A run may make fewer calls than the dry run, so that the call that was to
+/// fail never comes. The oracle's own calls must then not fail in its place:
+/// here the failure is due 1 to 40 reads after the restore ends.
+#[test]
+fn a_failure_that_never_came_does_not_reach_the_oracle() {
+    let base = crate::test_support::graph_base();
+    let reads = dry_counts(Workload::Restore, base).counts[&Kind::ReadAt];
+    for late in [1, 20, 40] {
+        let arm = Arm::Fail(Kind::ReadAt, reads + late, Fault::Eio);
+        once(Workload::Restore, base, arm);
     }
 }
 
