@@ -94,11 +94,12 @@ impl Above<'_> {
     /// `e` over the slots it may read.
     fn rewrite(&self, e: Expr) -> Result<Expr, Error> {
         let mut bad = false;
+        let own = e.lets();
         let out = replace(e, &mut |x| {
             let held = self.held.iter().find(|(_, k)| k == x);
             match (x, held) {
                 (Expr::Slot(s), None) => {
-                    bad |= *s >= self.outer && !self.slots.contains(s);
+                    bad |= *s >= self.outer && !self.slots.contains(s) && !own.contains(s);
                     None
                 }
                 (Expr::Slot(_), Some((o, _))) => Some(Expr::Slot(*o)),
@@ -486,6 +487,8 @@ impl Binder<'_> {
                 out.extend(self.subquery_slots.get(*i).into_iter().flatten().copied());
             }
         });
+        let own = e.lets();
+        out.retain(|s| !own.contains(s));
         out
     }
 

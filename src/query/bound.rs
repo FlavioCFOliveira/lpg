@@ -566,6 +566,9 @@ pub(crate) enum GraphTypeOf {
 pub(crate) enum GraphTypeSource {
     /// `AS COPY OF` a named graph type: its path.
     Copy(Vec<Box<str>>),
+    /// `AS COPY OF` an external object reference (GH01): a URI, whose graph
+    /// type the application gives ([`crate::api::GraphTypeResolver`]).
+    External(Box<str>),
     /// An inline specification (GG03).
     Inline(super::graph_type::GraphType),
     /// `LIKE` a graph (GG04): its path. Fails if that graph is open.

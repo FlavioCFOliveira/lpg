@@ -283,7 +283,7 @@ impl Binder<'_> {
                 Expr::Convert(x, Conversion::Cast, Arc::new(t))
             }
             A::ElementId(v) => self.bind_element_id(v)?,
-            A::Let { .. } => return Err(unsupported("GE03")),
+            A::Let { definitions, value } => self.bind_let_expr(definitions, value, ctx)?,
         })
     }
 
@@ -314,22 +314,34 @@ impl Binder<'_> {
                         AggKind::CollectList
                     }
                 };
-                ctx.in_aggregate = true;
-                let scope = ctx
-                    .over
-                    .map(|s| std::mem::replace(&mut self.scope, s.to_vec()));
-                let x = self.at(expr.1, |b| b.bind_expr(&expr.0, ctx));
-                if let Some(scope) = scope {
-                    self.scope = scope;
-                }
-                ctx.in_aggregate = false;
                 (
                     k,
                     *quantifier == Some(ast::SetQuantifier::Distinct),
-                    x?.fold(),
+                    self.aggregate_argument(expr, ctx)?.fold(),
                 )
             }
-            ast::Aggregate::Binary { .. } => return Err(unsupported("GF11")),
+            ast::Aggregate::Binary {
+                continuous,
+                quantifier,
+                dependent,
+                independent,
+            } => {
+                gate("GF11")?;
+                // One argument, the pair of both.
+                let pair = vec![
+                    self.aggregate_argument(dependent, ctx)?,
+                    self.aggregate_argument(independent, ctx)?,
+                ];
+                (
+                    if *continuous {
+                        AggKind::PercentileCont
+                    } else {
+                        AggKind::PercentileDisc
+                    },
+                    *quantifier == Some(ast::SetQuantifier::Distinct),
+                    Expr::Call(Func::List, pair),
+                )
+            }
         };
         let slot = self.hidden(VarKind::Value, None);
         ctx.saw_aggregate = true;
@@ -338,6 +350,64 @@ impl Binder<'_> {
             .expect("checked above")
             .push((slot, kind, distinct, arg));
         Ok(Expr::Slot(slot))
+    }
+
+    /// An argument of an aggregate. It is evaluated on each row of the group,
+    /// before any expression around the aggregate, so it may not read a
+    /// variable of a `LET` that holds the aggregate.
+    fn aggregate_argument(
+        &mut self,
+        e: &Spanned<ast::Expr>,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        ctx.in_aggregate = true;
+        let scope = ctx
+            .over
+            .map(|s| std::mem::replace(&mut self.scope, s.to_vec()));
+        let x = self.watching(|b| b.at(e.1, |b| b.bind_expr(&e.0, ctx)));
+        if let Some(scope) = scope {
+            self.scope = scope;
+        }
+        ctx.in_aggregate = false;
+        let (x, read) = x?;
+        match read.iter().find(|s| self.lets.contains(s)) {
+            None => Ok(x),
+            Some(s) => Err(self.locate(
+                rule(&format!(
+                    "an aggregate reads '{}', a variable of the LET expression around it",
+                    self.slots[*s].name
+                )),
+                e.1,
+            )),
+        }
+    }
+
+    /// `LET v = e, … IN x END` (GE03): the variables are visible in `x` only.
+    /// They may not hide another one, as in the `LET` statement.
+    //
+    // Ported from zu @ a821319 crates/zu-query/src/binder.rs `bind_let_expr`
+    // (Apache-2.0). Adapted: a definition does not see those before it.
+    fn bind_let_expr(
+        &mut self,
+        definitions: &[Spanned<ast::LetVariableDef>],
+        value: &Spanned<ast::Expr>,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        gate("GE03")?;
+        let mut new: Vec<(Box<str>, Slot)> = Vec::with_capacity(definitions.len());
+        let mut defs = Vec::with_capacity(definitions.len());
+        for Spanned(d, span) in definitions {
+            let (name, slot, e) = self.at(*span, |b| b.let_definition(d, &new, ctx))?;
+            new.push((name, slot));
+            defs.push((slot, e));
+        }
+        let (visible, active) = (self.scope.len(), self.lets.len());
+        self.lets.extend(new.iter().map(|(_, s)| *s));
+        self.scope.append(&mut new);
+        let x = self.at(value.1, |b| b.bind_expr(&value.0, ctx));
+        self.scope.truncate(visible);
+        self.lets.truncate(active);
+        Ok(Expr::Let(defs, Box::new(x?)))
     }
 
     fn bind_exists(&mut self, x: &ast::Exists) -> Result<Expr, Error> {

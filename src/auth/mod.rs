@@ -628,6 +628,13 @@ impl Origins {
             | Op::Catalog(_)
             | Op::Produce(_) => {}
         }
+        each_expr(op, &mut |e| {
+            e.walk(&mut |x| {
+                if let Expr::Let(defs, _) = x {
+                    bound.extend(defs.iter().map(|(s, d)| (*s, self.of(d))));
+                }
+            });
+        });
         let mut changed = false;
         for (s, from) in bound {
             changed |= self.add(s, from);
@@ -853,7 +860,9 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
         },
         CatalogOp::CreateGraphType { source, .. } => match source {
             GraphTypeSource::Copy(p) => Some(p),
-            GraphTypeSource::Inline(_) | GraphTypeSource::Like(_) => None,
+            GraphTypeSource::Inline(_)
+            | GraphTypeSource::Like(_)
+            | GraphTypeSource::External(_) => None,
         },
         CatalogOp::CreateSchema { .. }
         | CatalogOp::DropSchema { .. }
@@ -880,7 +889,8 @@ fn graph_read(op: &CatalogOp) -> (Option<&[Box<str>]>, Option<&[Box<str>]>) {
             ..
         } => (Some(h), None),
         CatalogOp::CreateGraphType {
-            source: GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_),
+            source:
+                GraphTypeSource::Copy(_) | GraphTypeSource::Inline(_) | GraphTypeSource::External(_),
             ..
         }
         | CatalogOp::CreateSchema { .. }

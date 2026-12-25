@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::Part;
+use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot, invalid_type, type_name};
 use crate::query::features::gate;
 use crate::query::functions::Func;
@@ -154,6 +155,7 @@ impl Binder<'_> {
                 }
             }
             Expr::Slot(s) => Ok(self.known_graphs.get(s).copied()),
+            Expr::Convert(x, Conversion::Assign, _) => self.graph_of(x),
             Expr::ValueQuery(i, s) => match self.subqueries[*i].as_slice() {
                 [Part::Project(p)]
                     if p.aggregates.is_empty() && p.post.is_empty() && p.having.is_none() =>
@@ -174,18 +176,24 @@ impl Binder<'_> {
 
     /// Notes that `slot` has the graph of `x` in every row, if it is so.
     pub(super) fn note_graph(&mut self, slot: Slot, x: &Expr) {
-        let id = match x {
-            Expr::Lit(Value::Graph(id)) => Some(*id),
-            Expr::Slot(s) => self.known_graphs.get(s).copied(),
-            Expr::Param(i)
-                if matches!(self.given.get(&*self.params[*i]), Some(Value::Graph(_))) =>
-            {
-                self.graph_of(x).ok().flatten()
-            }
-            _ => None,
-        };
-        if let Some(id) = id {
+        if self.is_graph(x)
+            && let Ok(Some(id)) = self.graph_of(x)
+        {
             self.known_graphs.insert(slot, id);
+        }
+    }
+
+    /// Whether `x` is one graph for every row, by its form.
+    fn is_graph(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Lit(v) => matches!(v, Value::Graph(_)),
+            Expr::Slot(s) => self.known_graphs.contains_key(s),
+            Expr::Param(i) => {
+                matches!(self.given.get(&*self.params[*i]), Some(Value::Graph(_)))
+            }
+            Expr::Convert(x, Conversion::Assign, _) => self.is_graph(x),
+            Expr::Call(Func::GraphRef, args) => args.iter().all(|x| self.is_graph(x)),
+            _ => false,
         }
     }
 

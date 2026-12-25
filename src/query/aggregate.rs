@@ -25,6 +25,16 @@
 //!   `collect()`, orientation only). Each element's size is asked of the
 //!   aggregation's workspace before it is added ([`Accumulator::growth`]).
 //!
+//! * `PERCENTILE_CONT` and `PERCENTILE_DISC` (GF11, rmp #563) take pairs
+//!   `[x, p]`: `p`, from 0 to 1, is the same in every row of the group. Over
+//!   the `n` non-null `x` in ascending order, CONT is the value at rank
+//!   `p·(n − 1)`, interpolated between its two neighbours, a `FLOAT64`; DISC
+//!   is the first value whose share of the rows up to it is at least `p`, as
+//!   it is stored (ID099; Neo4j's `percentileCont` and `percentileDisc`,
+//!   orientation only). They need the values in order: the accumulator keeps
+//!   them, or a spilling aggregation sorts them and feeds them by rank
+//!   ([`Accumulator::feed`]).
+//!
 //! The accumulator shape (one state per function, `update` then
 //! `finish`) is that of Grafeo @ `3c23dbe`
 //! `crates/grafeo-core/src/execution/operators/accumulator.rs`, studied
@@ -45,8 +55,9 @@ use std::collections::BTreeSet;
 use super::expr::{as_f64, finite, invalid_type, type_name};
 use super::functions::{duration, interval_overflow};
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::types::record::{Built, TooLarge, decode_value, encode_value, value_built};
-use crate::types::{IsoDuration, Value, key, total_cmp};
+use crate::types::{Group, IsoDuration, Value, key, total_cmp};
 
 /// An aggregate function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,11 +71,13 @@ pub(crate) enum AggKind {
     StddevSamp,
     StddevPop,
     CollectList,
+    PercentileCont,
+    PercentileDisc,
 }
 
 impl AggKind {
     /// Every function, in the order of its state code.
-    const ALL: [AggKind; 9] = [
+    const ALL: [AggKind; 11] = [
         AggKind::CountStar,
         AggKind::Count,
         AggKind::Sum,
@@ -74,6 +87,8 @@ impl AggKind {
         AggKind::StddevSamp,
         AggKind::StddevPop,
         AggKind::CollectList,
+        AggKind::PercentileCont,
+        AggKind::PercentileDisc,
     ];
 
     /// The code of the function in a state encoding.
@@ -88,6 +103,109 @@ impl AggKind {
     /// `COUNT(*)` ignores `DISTINCT`.
     pub(crate) fn dedupes(self, distinct: bool) -> bool {
         distinct && self != AggKind::CountStar
+    }
+
+    /// Whether the function reads its inputs in order: a percentile.
+    pub(crate) fn ranks(self) -> bool {
+        matches!(self, AggKind::PercentileCont | AggKind::PercentileDisc)
+    }
+
+    /// Whether a spilling aggregation sorts the inputs of the function apart
+    /// from the rows.
+    pub(crate) fn apart(self, distinct: bool) -> bool {
+        self.dedupes(distinct) || self.ranks()
+    }
+
+    /// The percentile `p` and the value of an input pair of a percentile,
+    /// `None` for a NULL value.
+    ///
+    /// # Errors
+    ///
+    /// 22G03 for a value or a `p` that is not a number; 22004 for a NULL `p`;
+    /// 22003 for one outside 0 to 1.
+    pub(crate) fn ranked(self, pair: &Value) -> Result<(f64, Option<&Value>), Error> {
+        let Value::List(pair) = pair else {
+            return Err(super::expr::internal("the input of a percentile"));
+        };
+        let [x, p] = &**pair else {
+            return Err(super::expr::internal("the input of a percentile"));
+        };
+        let wrong = |v: &Value| invalid_type(&format!("{self:?} of {}", type_name(v)));
+        if p.is_null() {
+            return Err(Error::new(
+                codes::C22004,
+                "null value not allowed: the percentile is NULL",
+            ));
+        }
+        if p.group() != Group::Number {
+            return Err(wrong(p));
+        }
+        let p = as_f64(p);
+        if !(0.0..=1.0).contains(&p) {
+            return Err(Error::new(
+                codes::C22003,
+                "numeric value out of range: a percentile is from 0 to 1",
+            ));
+        }
+        if x.is_null() {
+            return Ok((p, None));
+        }
+        if x.group() != Group::Number {
+            return Err(wrong(x));
+        }
+        // The two zeros are one percentile.
+        Ok((p + 0.0, Some(x)))
+    }
+
+    /// The two ranks, from 0, of the `n` ordered values that the percentile
+    /// `p` reads, and the weight of the second.
+    fn between(self, p: f64, n: u64) -> (u64, u64, f64) {
+        let last = n.saturating_sub(1);
+        if self == AggKind::PercentileDisc {
+            let i = ((p * n as f64).ceil() as u64).saturating_sub(1).min(last);
+            return (i, i, 0.0);
+        }
+        let at = p * last as f64;
+        let low = (at.floor() as u64).min(last);
+        let high = (at.ceil() as u64).min(last);
+        (low, high, at - low as f64)
+    }
+}
+
+/// The error of a percentile that is not the same in every row of its group.
+pub(crate) fn varying_percentile() -> Error {
+    Error::new(
+        codes::C22000,
+        "data exception: the percentile is not the same in every row of its group",
+    )
+}
+
+/// What a percentile reads of the ordered values fed to it.
+#[derive(Debug, Clone)]
+struct Ranked {
+    low: u64,
+    high: u64,
+    weight: f64,
+    values: [Value; 2],
+}
+
+/// The value `weight` of the way from `low` to `high`, for `PERCENTILE_CONT`.
+fn interpolate(low: &Value, high: &Value, weight: f64) -> Result<Value, Error> {
+    let (a, b) = (as_f64(low), as_f64(high));
+    if weight == 0.0 || a == b {
+        return finite(a);
+    }
+    finite(a * (1.0 - weight) + b * weight)
+}
+
+impl AggKind {
+    /// The percentile over the two values that [`AggKind::between`] names.
+    fn percentile(self, low: &Value, high: &Value, weight: f64) -> Result<Value, Error> {
+        if self == AggKind::PercentileDisc {
+            Ok(low.clone())
+        } else {
+            interpolate(low, high, weight)
+        }
     }
 }
 
@@ -115,8 +233,12 @@ pub(crate) struct Accumulator {
     mean: f64,
     m2: f64,
     best: Option<Value>,
-    /// The elements of `COLLECT_LIST`.
+    /// The elements of `COLLECT_LIST`; the values of a percentile.
     items: Vec<Value>,
+    /// The percentile, once a row gave it.
+    p: Option<f64>,
+    /// The values of a percentile fed in order.
+    ranked: Option<Ranked>,
 }
 
 impl Accumulator {
@@ -132,6 +254,8 @@ impl Accumulator {
             m2: 0.0,
             best: None,
             items: Vec::new(),
+            p: None,
+            ranked: None,
         }
     }
 
@@ -144,6 +268,15 @@ impl Accumulator {
         if self.kind == AggKind::CountStar || v.is_null() {
             return 0;
         }
+        let v = if self.kind.ranks() {
+            match self.kind.ranked(v) {
+                Ok((_, Some(x))) => x,
+                // Nothing to add, or the update fails.
+                _ => return 0,
+            }
+        } else {
+            v
+        };
         let mut grow = 0i128;
         if let Some(seen) = &self.distinct {
             let mut k = Vec::new();
@@ -157,7 +290,7 @@ impl Accumulator {
             let size = |x: &Value| super::exec::value_bytes(x) as i128;
             grow += size(v) - self.best.as_ref().map_or(0, size);
         }
-        if self.kind == AggKind::CollectList {
+        if self.kind == AggKind::CollectList || self.kind.ranks() {
             grow += super::exec::value_bytes(v) as i128;
         }
         u64::try_from(grow.max(0)).unwrap_or(u64::MAX)
@@ -189,7 +322,60 @@ impl Accumulator {
     /// The bytes of the vector of `COLLECT_LIST`'s elements, 0 for any other
     /// function: what [`Accumulator::finish`] copies.
     pub(crate) fn collected_bytes(&self) -> u64 {
+        if self.kind != AggKind::CollectList {
+            return 0;
+        }
         (std::mem::size_of::<Value>() * self.items.len()) as u64
+    }
+
+    /// The bytes that [`Accumulator::finish`] sorts the values of a
+    /// percentile in, 0 for any other function.
+    pub(crate) fn ranking_bytes(&self) -> u64 {
+        if !self.kind.ranks() {
+            return 0;
+        }
+        // The references, and the buffer of a stable sort.
+        (2 * std::mem::size_of::<&Value>() * self.items.len()) as u64
+    }
+
+    /// The percentile and the values of a percentile kept so far, in input
+    /// order: what a spilling aggregation sorts itself.
+    pub(crate) fn unranked(&self) -> Option<(f64, &[Value])> {
+        match self.p {
+            Some(p) if self.kind.ranks() && !self.items.is_empty() => Some((p, &self.items)),
+            _ => None,
+        }
+    }
+
+    /// Begins to feed the percentile `p` its `n` values in order.
+    pub(crate) fn rank(&mut self, p: f64, n: u64) {
+        let (low, high, weight) = self.kind.between(p, n);
+        self.count = i64::try_from(n).unwrap_or(i64::MAX);
+        self.ranked = Some(Ranked {
+            low,
+            high,
+            weight,
+            values: [Value::Null, Value::Null],
+        });
+    }
+
+    /// Whether the percentile reads the value of rank `i`, from 0.
+    pub(crate) fn wants(&self, i: u64) -> bool {
+        self.ranked
+            .as_ref()
+            .is_some_and(|r| i == r.low || i == r.high)
+    }
+
+    /// Feeds the percentile the value of rank `i`, from 0.
+    pub(crate) fn feed(&mut self, i: u64, v: &Value) {
+        if let Some(r) = &mut self.ranked {
+            if i == r.low {
+                r.values[0] = v.clone();
+            }
+            if i == r.high {
+                r.values[1] = v.clone();
+            }
+        }
     }
 
     /// Whether `v` replaces the best value of `MIN` or `MAX`.
@@ -222,6 +408,18 @@ impl Accumulator {
         if v.is_null() {
             return Ok(());
         }
+        let v = if self.kind.ranks() {
+            let (p, x) = self.kind.ranked(v)?;
+            if *self.p.get_or_insert(p) != p {
+                return Err(varying_percentile());
+            }
+            let Some(x) = x else {
+                return Ok(());
+            };
+            x
+        } else {
+            v
+        };
         if let Some(seen) = &mut self.distinct {
             let mut k = Vec::new();
             key::encode(v, &mut k);
@@ -416,7 +614,9 @@ impl Accumulator {
             }
             AggKind::Sum => self.total = self.add(v)?,
             AggKind::Avg if matches!(v, Value::Duration(_)) => self.total = self.mean_with(v)?,
-            AggKind::CollectList => self.items.push(v.clone()),
+            AggKind::CollectList | AggKind::PercentileCont | AggKind::PercentileDisc => {
+                self.items.push(v.clone());
+            }
             AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => {
                 let durations = matches!(self.total, Total::Mean(_));
                 if durations || !matches!(v, Value::Int(_) | Value::Float(_)) {
@@ -513,6 +713,18 @@ impl Accumulator {
                     finite((self.m2 / (self.count - 1) as f64).sqrt())?
                 }
             }
+            AggKind::PercentileCont | AggKind::PercentileDisc => match (&self.ranked, self.p) {
+                (Some(r), _) => self.kind.percentile(&r.values[0], &r.values[1], r.weight)?,
+                (None, Some(p)) => {
+                    let mut sorted: Vec<&Value> = self.items.iter().collect();
+                    // Stable: of equal values, the first of the input is first.
+                    sorted.sort_by(|a, b| total_cmp(a, b));
+                    let (low, high, weight) = self.kind.between(p, sorted.len() as u64);
+                    self.kind
+                        .percentile(sorted[low as usize], sorted[high as usize], weight)?
+                }
+                (None, None) => Value::Null,
+            },
             AggKind::StddevPop => finite((self.m2 / self.count as f64).sqrt())?,
         })
     }

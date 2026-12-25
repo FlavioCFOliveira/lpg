@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use super::external::GraphTypeResolver;
 use super::session::{Clearing, Limits, Session};
 use super::threads::{self, Lane, blocking};
 use super::{Parameters, closed_error, internal};
@@ -68,6 +69,10 @@ pub struct Options {
     /// runs. The files in it hold data of the database and are readable by
     /// the process's user only.
     pub temp_dirs: Option<Vec<PathBuf>>,
+    /// Gives the graph types that `CREATE GRAPH TYPE ... AS COPY OF '<uri>'`
+    /// names (GH01). With `None`, the default, such a statement fails with
+    /// 42002.
+    pub graph_types: Option<Arc<dyn GraphTypeResolver>>,
 }
 
 impl Options {
@@ -78,7 +83,16 @@ impl Options {
             authoriser,
             metrics: None,
             temp_dirs: None,
+            graph_types: None,
         }
+    }
+
+    /// The options with `resolver` for external object references
+    /// ([`Options::graph_types`]).
+    #[must_use]
+    pub fn with_graph_types(mut self, resolver: Arc<dyn GraphTypeResolver>) -> Options {
+        self.graph_types = Some(resolver);
+        self
     }
 
     /// The options with `dirs` as the directories of temporary files, in
@@ -112,6 +126,7 @@ impl std::fmt::Debug for Options {
         f.debug_struct("Options")
             .field("metrics", &self.metrics.is_some())
             .field("temp_dirs", &self.temp_dirs)
+            .field("graph_types", &self.graph_types.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -336,6 +351,7 @@ impl Database {
                 sink,
                 engine: RwLock::new(Some(engine)),
                 auth: options.authoriser,
+                graph_types: options.graph_types,
                 registry: Arc::new(RwLock::new(Registry::with_builtins())),
                 txs,
                 next_tx: AtomicU64::new(1),
@@ -658,6 +674,7 @@ pub(crate) struct DbInner {
     /// The owning engine handle, until `close`.
     engine: RwLock<Option<Engine>>,
     pub(crate) auth: Arc<dyn Authoriser>,
+    graph_types: Option<Arc<dyn GraphTypeResolver>>,
     pub(crate) registry: Arc<RwLock<Registry>>,
     pub(crate) txs: Arc<Txs>,
     next_tx: AtomicU64,
@@ -921,18 +938,26 @@ impl DbInner {
         if requests.is_empty() {
             return Ok(());
         }
-        threads::wait(async {
-            let mut asked = pin!(auth::ask_all(&*self.auth, principal, requests));
-            let Some(status) = status else {
-                return asked.await;
-            };
-            let mut stopped = pin!(status.stopped());
-            std::future::poll_fn(|cx| match stopped.as_mut().poll(cx) {
-                Poll::Ready(r) => Poll::Ready(Err(r.error())),
-                Poll::Pending => asked.as_mut().poll(cx),
-            })
-            .await
-        })
+        until_stopped(auth::ask_all(&*self.auth, principal, requests), status)
+    }
+
+    /// Asks the application's resolver for the text of the graph type that
+    /// `uri` means for `principal`, as [`DbInner::authorise_blocking`] asks
+    /// the authoriser.
+    ///
+    /// # Errors
+    ///
+    /// The resolver's; 25N14 for a stop.
+    fn external_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error> {
+        match &self.graph_types {
+            Some(r) => until_stopped(r.graph_type(principal, uri), status),
+            None => Ok(None),
+        }
     }
 
     /// Waits up to `timeout` for the transactions and operations to end,
@@ -1475,6 +1500,16 @@ impl Host for WeakHost {
         db.authorise_blocking(principal, requests, status)
     }
 
+    fn graph_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error> {
+        let db = self.0.upgrade().ok_or_else(closed_error)?;
+        db.external_type(principal, uri, status)
+    }
+
     fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>> {
         let Some(db) = self.0.upgrade() else {
             return Vec::new();
@@ -1489,6 +1524,30 @@ impl Host for WeakHost {
             .map(|t| t.row())
             .collect()
     }
+}
+
+/// Waits on a request's thread ([`threads::wait`]) for `answer`, a future of
+/// the application, until it ends or `status` is stopped.
+///
+/// # Errors
+///
+/// Those of `answer`; 25N14 for a stop.
+fn until_stopped<T>(
+    answer: impl Future<Output = Result<T, Error>>,
+    status: Option<&Arc<Status>>,
+) -> Result<T, Error> {
+    threads::wait(async {
+        let mut answer = pin!(answer);
+        let Some(status) = status else {
+            return answer.await;
+        };
+        let mut stopped = pin!(status.stopped());
+        std::future::poll_fn(|cx| match stopped.as_mut().poll(cx) {
+            Poll::Ready(r) => Poll::Ready(Err(r.error())),
+            Poll::Pending => answer.as_mut().poll(cx),
+        })
+        .await
+    })
 }
 
 /// A registered operation ([`DbInner::begin_operation`]).

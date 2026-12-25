@@ -54,8 +54,8 @@ use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
-    CatalogOp, Combination, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem,
-    Selector, SetItem, StatementKind, VarKind,
+    CatalogOp, Combination, GraphTypeSource, InsertPattern, PEdge, Part, Pattern, Project, Query,
+    RemoveItem, Selector, SetItem, StatementKind, VarKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -1836,7 +1836,9 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
     }
     impl Reads {
         fn expr(&mut self, e: &Expr, late: bool) {
+            let own = e.lets();
             e.walk(&mut |x| match x {
+                Expr::Slot(s) if own.contains(s) => {}
                 Expr::Slot(s) => self.slots.push((*s, late)),
                 Expr::Exists(j) | Expr::ValueQuery(j, _) | Expr::TableQuery(j, _) => {
                     self.subs.push((*j, late));
@@ -2046,6 +2048,24 @@ fn pattern_declares(p: &Pattern, slot: Slot) -> bool {
         || p.searches
             .iter()
             .any(|sp| sp.path == slot || pattern_declares(&sp.pattern, slot))
+}
+
+impl Plan {
+    /// The URIs of the external object references (GH01) of a plan of
+    /// catalog-modifying statements ([`plan_catalog`]).
+    pub(crate) fn external_types(&self) -> impl Iterator<Item = &str> {
+        let ops = match self.root.children.first().map(|n| &n.op) {
+            Some(Op::Catalog(ops)) => ops.as_slice(),
+            _ => &[],
+        };
+        ops.iter().filter_map(|op| match op {
+            CatalogOp::CreateGraphType {
+                source: GraphTypeSource::External(uri),
+                ..
+            } => Some(&**uri),
+            _ => None,
+        })
+    }
 }
 
 /// A plan for catalog-modifying statements.

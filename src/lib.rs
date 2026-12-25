@@ -36,9 +36,9 @@ pub(crate) mod types;
 pub(crate) mod workers;
 
 pub use api::{
-    ConstraintKind, Counters, DEFAULT_CLOSE_TIMEOUT, Database, Entity, IndexKind, IntegrityReport,
-    Limits, Options, Parameters, ResultStream, Session, StatementType, Summary, Transaction,
-    TransactionInfo, TransactionOptions, TypeSpec,
+    ConstraintKind, Counters, DEFAULT_CLOSE_TIMEOUT, Database, Entity, GraphTypeResolver,
+    IndexKind, IntegrityReport, Limits, Options, Parameters, ResultStream, Session, StatementType,
+    Summary, Transaction, TransactionInfo, TransactionOptions, TypeSpec,
 };
 pub use error::{Error, Position};
 pub use index::PropertyType;

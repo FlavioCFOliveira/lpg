@@ -860,7 +860,8 @@ fn open_in(
     };
     let asked = allowed
         .and_then(|()| cursor.requests(tx))
-        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)));
+        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)))
+        .and_then(|()| cursor.resolve(tx));
     if let Err(e) = asked {
         tx.fail_active();
         return Err(e);
