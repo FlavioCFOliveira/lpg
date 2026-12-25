@@ -272,6 +272,9 @@ pub(crate) struct Binder<'a> {
     each: Option<Vec<(Slot, Expr)>>,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
+    /// Whether the pipeline of an operand starts from the rows of the
+    /// statement before the composite query, and not from one row.
+    many: bool,
     /// Its result columns.
     columns: Vec<(Box<str>, Slot)>,
     /// The visible variables: name and slot.
@@ -373,6 +376,7 @@ impl<'a> Binder<'a> {
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
             constants: Vec::new(),
+            many: false,
             top_constants: Vec::new(),
             session_values: Vec::new(),
             current_schema: session.current_schema,
@@ -510,6 +514,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(usize, Vec<(Box<str>, Slot)>), Error> {
         let scope = self.scope.clone();
         let parts = std::mem::take(&mut self.parts);
+        let many = std::mem::replace(&mut self.many, false);
         let columns = std::mem::take(&mut self.columns);
         let unit = self.unit_result;
         let graph = self.current_graph;
@@ -519,6 +524,7 @@ impl<'a> Binder<'a> {
         let each = self.each.take();
         let r = self.watching(f);
         self.each = each;
+        self.many = many;
         self.outer = outer;
         self.current_graph = graph;
         self.unit_result = unit;

@@ -169,7 +169,8 @@ pub(crate) enum Part {
         pattern: Pattern,
     },
     /// The binding variable definitions of a procedure body (GP17), in
-    /// order: the first part of the body, which gets one row at a time.
+    /// order: the first part of the body. They are evaluated once for each
+    /// run of the body, and read a row only when it runs for one row.
     Define(Vec<(Slot, Expr)>),
     /// Keeps the rows for which the predicate is TRUE.
     Filter(Expr),

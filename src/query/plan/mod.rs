@@ -87,7 +87,7 @@ pub(crate) enum Op {
     /// NULLs at the top.
     Argument,
     /// Evaluates the binding variable definitions of a procedure body, in
-    /// order, for the one row it gets, which it returns (GP17).
+    /// order, once for each run of the body, and returns its rows (GP17).
     Define(Vec<(Slot, Expr)>),
     /// Every node of a graph.
     AllNodesScan { graph: usize, slot: Slot },

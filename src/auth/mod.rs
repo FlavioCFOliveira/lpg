@@ -494,6 +494,53 @@ pub(crate) fn requests(
     Ok(out)
 }
 
+/// The graphs that `plan` gives to a parameter of a routine that is a graph,
+/// as far as they are known before it runs: a graph by name or of a
+/// parameter, or a variable that is one in every row. The call asks for
+/// `READ` on them, and on those that depend on a row
+/// ([`crate::proc::argument::accept`]).
+pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> BTreeSet<u64> {
+    let nodes = nodes(plan);
+    let mut out = BTreeSet::new();
+    let mut given: Vec<&Expr> = Vec::new();
+    for n in &nodes {
+        if let Op::ProcedureCall { routine, args, .. } = &n.op {
+            let kinds = routine.get().sig.params.iter().map(|p| &p.kind);
+            given.extend(
+                args.iter()
+                    .zip(kinds)
+                    .filter(|(_, k)| **k == crate::proc::Kind::Graph)
+                    .map(|(x, _)| x),
+            );
+        }
+    }
+    // The variables followed so far.
+    let mut seen = BTreeSet::new();
+    while let Some(x) = given.pop() {
+        match x {
+            Expr::Lit(Value::Graph(id)) => {
+                out.insert(*id);
+            }
+            Expr::Param(i) => {
+                if let Some(Value::Graph(id)) = params.get(*i) {
+                    out.insert(*id);
+                }
+            }
+            Expr::Call(Func::GraphRef, args) => given.extend(args),
+            Expr::Convert(x, _, _) => given.push(x),
+            Expr::Slot(s) | Expr::Const(s) | Expr::ValueQuery(_, s) if seen.insert(*s) => {
+                for n in &nodes {
+                    if let Op::Project(items) | Op::Define(items) = &n.op {
+                        given.extend(items.iter().filter(|(t, _)| t == s).map(|(_, x)| x));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Every node of `plan`, its subplans included, each before its inputs.
 fn nodes(plan: &Plan) -> Vec<&Node> {
     let mut stack: Vec<&Node> = vec![&plan.root];

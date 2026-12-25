@@ -156,6 +156,8 @@ impl Binder<'_> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), Error>,
     ) -> Result<Operand, Error> {
+        let many = !self.one_row();
+        let many = std::mem::replace(&mut self.many, many);
         let parts = std::mem::take(&mut self.parts);
         let graph = self.current_graph;
         self.unit_result = false;
@@ -165,6 +167,7 @@ impl Binder<'_> {
         let writes = std::mem::replace(&mut self.writes, wrote);
         self.current_graph = graph;
         let own = std::mem::replace(&mut self.parts, parts);
+        self.many = many;
         r?;
         if writes {
             return Err(rule("an operand of a composite query may not modify data"));
@@ -285,6 +288,7 @@ impl Binder<'_> {
         };
         let scope = std::mem::replace(&mut self.scope, visible);
         let outer_parts = std::mem::take(&mut self.parts);
+        let many = std::mem::replace(&mut self.many, false);
         let outer_columns = std::mem::take(&mut self.columns);
         let outer = std::mem::replace(&mut self.outer, self.slots.len());
         let graph = self.current_graph;
@@ -300,6 +304,7 @@ impl Binder<'_> {
         self.reads_only = reads_only;
         self.current_graph = graph;
         self.outer = outer;
+        self.many = many;
         self.scope = scope;
         let columns = std::mem::replace(&mut self.columns, outer_columns);
         let mut body = std::mem::replace(&mut self.parts, outer_parts);
