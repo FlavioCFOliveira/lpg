@@ -546,7 +546,7 @@ impl DbState {
             .map(|d| DefRow {
                 id: d.id,
                 graph: path(d.graph),
-                kind: d.kind,
+                kind: d.kind.clone(),
                 entity: d.entity,
                 label: if d.kind == SchemaKind::Lookup {
                     String::new()
@@ -704,7 +704,7 @@ impl DbState {
                     d.id,
                     ModelDef {
                         graph: d.graph.clone(),
-                        kind: kind_name(d.kind).to_owned(),
+                        kind: kind_name(d.kind.clone()).to_owned(),
                         entity: d.entity,
                         label: d.label.clone(),
                         props: d.props.clone(),

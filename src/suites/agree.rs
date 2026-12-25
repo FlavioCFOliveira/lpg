@@ -271,7 +271,7 @@ fn statistics(e: &Engine, st: &DbState) -> BTreeMap<StatKey, u64> {
                 prop(props, &k).is_some()
             })
         };
-        let n: usize = match (d.kind, node) {
+        let n: usize = match (&d.kind, node) {
             (SchemaKind::Lookup, true) => nodes.iter().map(|n| n.1.len()).sum(),
             (SchemaKind::Lookup, false) => edges.len(),
             (_, true) => nodes

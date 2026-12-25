@@ -101,7 +101,7 @@ fn fits(v: &Value, left: &mut usize) -> bool {
         Value::List(l) => l.iter().all(|x| fits(x, left)),
         Value::Record(r) => r.iter().all(|(_, x)| fits(x, left)),
         // A recording has no form for them.
-        Value::Graph(_) | Value::Table(_) => false,
+        Value::Graph(_) | Value::Table(_) | Value::Numeric(_) => false,
         _ => true,
     }
 }
@@ -136,7 +136,10 @@ pub(crate) fn encode(v: &Value) -> Json {
         Value::ZonedTime(_) => text("time"),
         Value::ZonedDateTime(_) => text("datetime"),
         Value::Duration(_) => text("duration"),
-        Value::Graph(_) | Value::Table(_) => unreachable!("neither recorded nor a result"),
+        // A statement or a graph with one is not recorded (`fits`).
+        Value::Graph(_) | Value::Table(_) | Value::Numeric(_) => {
+            unreachable!("a value without a recorded form")
+        }
     }
 }
 
@@ -161,6 +164,10 @@ fn graph(tx: &mut Transaction, id: u64) -> Option<String> {
     let props = |ps: Vec<(u64, Value)>| -> Option<Json> {
         let mut out = serde_json::Map::new();
         for (k, v) in ps {
+            // Only a value without a recorded form does not fit.
+            if !fits(&v, &mut { usize::MAX }) {
+                return None;
+            }
             out.insert(name(k)?.to_string(), encode(&v));
         }
         Some(Json::Object(out))

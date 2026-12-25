@@ -534,6 +534,8 @@ fn literal(v: &Value, escaped: bool) -> Option<String> {
         Value::Bytes(_) | Value::Point(_) | Value::Record(_) => return None,
         Value::Node(_) | Value::Edge(_) | Value::Path(_) => return None,
         Value::Graph(_) | Value::Table(_) => return None,
+        // This suite generates none, and has no literal for them yet.
+        Value::Numeric(_) => return None,
     })
 }
 

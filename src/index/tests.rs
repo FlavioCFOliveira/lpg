@@ -1078,7 +1078,7 @@ mod index {
                 vec![k.p],
             ),
         ] {
-            let r = e.create_constraint(DEFAULT_GRAPH_ID, kind, Entity::Node, k.l, &props);
+            let r = e.create_constraint(DEFAULT_GRAPH_ID, kind.clone(), Entity::Node, k.l, &props);
             assert!(
                 matches!(r, Err(Error::ConstraintViolation(_))),
                 "{kind:?}: {r:?}"
@@ -2171,7 +2171,7 @@ mod index {
         }
         let r = e.create_constraint(
             DEFAULT_GRAPH_ID,
-            SchemaKind::Type(union),
+            SchemaKind::Type(union.clone()),
             Entity::Node,
             k.l,
             &[k.q],
@@ -2181,7 +2181,7 @@ mod index {
         let c = e
             .create_constraint(
                 DEFAULT_GRAPH_ID,
-                SchemaKind::Type(union),
+                SchemaKind::Type(union.clone()),
                 Entity::Node,
                 k.m,
                 &[k.q],
@@ -2214,7 +2214,7 @@ mod index {
         let cb = e
             .create_constraint(
                 DEFAULT_GRAPH_ID,
-                SchemaKind::Type(bytes),
+                SchemaKind::Type(bytes.clone()),
                 Entity::Node,
                 k.m,
                 &[k.w],
@@ -2974,7 +2974,7 @@ mod index {
                 let def = SchemaDef {
                     id: 7 + n,
                     graph: DEFAULT_GRAPH_ID,
-                    kind,
+                    kind: kind.clone(),
                     entity: Entity::Node,
                     token: rng.random_range(1..4),
                     props,
@@ -3491,7 +3491,7 @@ mod selective {
                     3 => SchemaKind::Unique,
                     4 => SchemaKind::Exists,
                     5 => SchemaKind::NodeKey,
-                    _ => SchemaKind::Type(TypeSet(rng.random::<u32>() & TYPE_BITS)),
+                    _ => SchemaKind::Type(TypeSet::of_bits(rng.random::<u32>() & TYPE_BITS)),
                 };
                 let def = SchemaDef {
                     id: 9,

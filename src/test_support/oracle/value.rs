@@ -101,6 +101,17 @@ pub(crate) fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
         (Value::Int(x), Value::Float(y)) => int_float(*x, *y),
         (Value::Float(x), Value::Int(y)) => int_float(*y, *x).map(Ordering::reverse),
+        (Value::Numeric(_), Value::Float(x)) | (Value::Float(x), Value::Numeric(_))
+            if x.is_nan() =>
+        {
+            None
+        }
+        // By exact value. The comparison is the engine's own: the oracle has
+        // no second one for numbers beyond INT64 and FLOAT64.
+        (Value::Numeric(_), Value::Int(_) | Value::Float(_) | Value::Numeric(_))
+        | (Value::Int(_) | Value::Float(_), Value::Numeric(_)) => {
+            Some(crate::types::numeric::cmp(a, b))
+        }
         _ => return None,
     })
 }
@@ -123,7 +134,7 @@ pub(crate) fn group(v: &Value) -> u8 {
         Value::String(_) => 12,
         Value::Bytes(_) => 13,
         Value::Bool(_) => 14,
-        Value::Int(_) | Value::Float(_) => 15,
+        Value::Int(_) | Value::Float(_) | Value::Numeric(_) => 15,
         Value::Graph(_) => 16,
         Value::Table(_) => 17,
         Value::Null => 18,
@@ -228,7 +239,10 @@ pub(crate) fn not_distinct<'a>(pairs: impl IntoIterator<Item = (&'a Value, &'a V
 pub(crate) fn total(a: &Value, b: &Value) -> Ordering {
     let nan = |v: &Value| matches!(v, Value::Float(f) if f.is_nan());
     match (a, b) {
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => numbers(a, b)
+        (
+            Value::Int(_) | Value::Float(_) | Value::Numeric(_),
+            Value::Int(_) | Value::Float(_) | Value::Numeric(_),
+        ) => numbers(a, b)
             .unwrap()
             .unwrap_or_else(|| nan(a).cmp(&nan(b))),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),

@@ -60,9 +60,6 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// text (jiff's ISO 8601 `Display`), which is exact.
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
-        Value::Graph(_) | Value::Table(_) => {
-            unreachable!("no result has a graph or a binding table")
-        }
         Value::Null => out.push(0),
         Value::Bool(b) => {
             out.push(1);
@@ -159,6 +156,13 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
         Value::Graph(id) => {
             out.push(21);
             out.extend_from_slice(&id.to_le_bytes());
+        }
+        // The kind and the text, which is exact: `1.0` is another decimal than
+        // `1.00`.
+        Value::Numeric(n) => {
+            out.push(22);
+            out.push(u8::from(n.is_integer()) | u8::from(n.is_float()) << 1);
+            put_bytes(out, n.to_string().as_bytes());
         }
         // The crate refuses a result column that holds one.
         Value::Table(_) => unreachable!("a binding table in a result"),

@@ -1338,7 +1338,7 @@ fn mutate(good: &[u8], d: &Dump<'_>, rng: &mut impl rand::Rng) -> Vec<u8> {
             (_, 2) => defs[j].props = vec![pick(rng, &tokens); rng.random_range(0..3)],
             (_, 3) => defs[j].link = pick(rng, &def_ids),
             (_, 4) => defs[j].id = pick(rng, &def_ids),
-            _ => defs[j].kind = defs[rng.random_range(0..defs.len())].kind,
+            _ => defs[j].kind = defs[rng.random_range(0..defs.len())].kind.clone(),
         }
     }
     with_catalog(good, &c, &defs)
