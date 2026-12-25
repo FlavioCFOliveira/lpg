@@ -328,8 +328,9 @@ pub(crate) fn rescales(t: &ValueType) -> bool {
 ///
 /// # Errors
 ///
-/// 22003 for a number beyond the range of its type; 22001 for a string that loses more than padding; 22G03 for one shorter
-/// than a minimum, which only a fixed length pads; the errors of `site`.
+/// 22003 for a number beyond the range of its type; 22001 for a string that
+/// loses more than padding; 22G03 for one shorter than a minimum, which only
+/// a fixed length pads; the errors of `site`.
 pub(crate) fn fit(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value, Error> {
     if !adjusts(t) {
         return Ok(v);

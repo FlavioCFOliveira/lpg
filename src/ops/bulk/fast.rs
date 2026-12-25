@@ -660,7 +660,12 @@ pub(crate) fn load(
             pos: n.pos,
             id: n.id.clone(),
         };
-        let r = match resolve(&mut l.tokens, TokenKind::Label, &n.labels, &n.props) {
+        let resolved = resolve(&mut l.tokens, TokenKind::Label, &n.labels, &n.props);
+        let fitted = resolved.and_then(|mut r| {
+            let charge = l.types.fit_node(&r.tokens, &mut r.props)?;
+            Ok((r, charge))
+        });
+        let (r, _fitted) = match fitted {
             Ok(r) => r,
             Err((e, true)) => return Err(e),
             Err((e, false)) => {
@@ -882,7 +887,23 @@ pub(crate) fn load(
             let word = f.u64();
             let (ty, directed) = (word & !UNDIRECTED, word & UNDIRECTED == 0);
             let rec = f.rest();
-            let (_, props) = record::decode(rec).expect("encoded above");
+            let (_, mut props) = record::decode(rec).expect("encoded above");
+            let mut fitted = Vec::new();
+            let (rec, _fitted) = match l.types.fit_edge(ty, &mut props, directed, start, end) {
+                Ok(None) => (rec, None),
+                Ok(Some(charge)) => {
+                    if record::encode(&[], &props, &mut fitted).is_err() {
+                        l.invalid(&m, super::invalid_argument("a record too large to store"))?;
+                        continue;
+                    }
+                    (&fitted[..], Some(charge))
+                }
+                Err((e, true)) => return Err(e),
+                Err((e, false)) => {
+                    l.invalid(&m, e)?;
+                    continue;
+                }
+            };
             let el = Element {
                 tokens: vec![ty],
                 props,

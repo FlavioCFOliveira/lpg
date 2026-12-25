@@ -680,8 +680,13 @@ pub(crate) fn transactional(
                 Seen::OtherGraph => return Err(st.shared(&n.file, n.pos, id)),
             }
         }
-        let r = match resolve(&mut st.tokens, TokenKind::Label, &n.labels, &n.props) {
+        let mut r = match resolve(&mut st.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
+            Err((e, true)) => return Err(e),
+            Err((e, false)) => return fail(&mut st, tx, e),
+        };
+        let _fitted = match st.types.fit_node(&r.tokens, &mut r.props) {
+            Ok(charge) => charge,
             Err((e, true)) => return Err(e),
             Err((e, false)) => return fail(&mut st, tx, e),
         };
@@ -756,13 +761,21 @@ pub(crate) fn transactional(
                 }
             }
         }
-        let r = match resolve(
+        let mut r = match resolve(
             &mut st.tokens,
             TokenKind::EdgeType,
             std::slice::from_ref(&e.ty),
             &e.props,
         ) {
             Ok(r) => r,
+            Err((err, true)) => return Err(err),
+            Err((err, false)) => return invalid(&mut st, err),
+        };
+        let fitted = st
+            .types
+            .fit_edge(r.tokens[0], &mut r.props, e.directed, ends[0], ends[1]);
+        let _fitted = match fitted {
+            Ok(charge) => charge,
             Err((err, true)) => return Err(err),
             Err((err, false)) => return invalid(&mut st, err),
         };

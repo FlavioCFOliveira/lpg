@@ -15,6 +15,11 @@
 //! immutable, and the drop or the retyping of the graph
 //! ([`Transaction::retype_empty_graph`]) conflicts with the import.
 //!
+//! **Values.** As `INSERT` does (`fit_props` of `crate::query::exec::write`),
+//! an import first rounds the numbers and pads or cuts the strings of a record
+//! to the property types ([`cast::fit`]); the indexes, the constraints and the
+//! store see the value that results.
+//!
 //! **Endpoints.** The edges of an input connect nodes of the same input
 //! (FR-IMP-005), so the node type of each endpoint is known when its node
 //! is checked. The identifier maps keep it beside the node's identifier
@@ -29,11 +34,13 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::index::Element;
 use crate::query::exec::graph_type_of;
-use crate::query::graph_type::{GraphType, edge_violation, node_violation};
+use crate::query::graph_type::{GraphType, edge_violation, node_violation, props_match};
 use crate::storage::engine::Engine;
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Transaction;
-use crate::types::value_type::ValueType;
+use crate::types::Value;
+use crate::types::cast::{self, Site};
+use crate::types::value_type::{Elements, ValueType};
 
 /// Memory of an element type by tokens besides its labels and properties:
 /// its entry and the node of its label set.
@@ -76,6 +83,8 @@ pub(super) struct TypeCheck {
     engine: Engine,
     /// The type by tokens; `None` for an open graph.
     closed: Option<GraphType<u64>>,
+    /// Whether [`cast::fit`] can change a property of a node, of an edge.
+    fits: (bool, bool),
     /// The label sets that a node type does not name.
     sets: Mutex<Sets>,
 }
@@ -113,15 +122,121 @@ impl TypeCheck {
             }
             None => None,
         };
+        let adjusts = |ps: &[(u64, ValueType)]| ps.iter().any(|(_, t)| cast::adjusts(t));
+        let fits = closed.as_ref().map_or((false, false), |t| {
+            (
+                t.nodes.iter().any(|n| adjusts(&n.props)),
+                t.edges.iter().any(|e| adjusts(&e.props)),
+            )
+        });
         Ok(TypeCheck {
             engine,
             closed,
+            fits,
             sets: Mutex::new(Sets {
                 of: HashMap::new(),
                 sets: Vec::new(),
                 charge,
             }),
         })
+    }
+
+    /// Fits the properties `props` of a node with the labels `tokens`, sorted,
+    /// to its type (module documentation). The charge of the values it made,
+    /// to be held as long as they are; `None` if it made none.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`cast::fit`]; with `true`, 51N72 when the cap cannot hold
+    /// the new values.
+    pub(super) fn fit_node(
+        &self,
+        tokens: &[u64],
+        props: &mut [(u64, Value)],
+    ) -> Result<Option<Charge>, (Error, bool)> {
+        let Some(t) = self.closed.as_ref().filter(|_| self.fits.0) else {
+            return Ok(None);
+        };
+        let types = t.nodes.iter().filter(|n| n.takes(tokens));
+        self.fit(&types.map(|n| &*n.props).collect::<Vec<_>>(), props)
+    }
+
+    /// As [`TypeCheck::fit_node`], for an edge of type `ty`, `directed` from
+    /// `src` to `dst` or between them.
+    ///
+    /// # Errors
+    ///
+    /// As [`TypeCheck::fit_node`].
+    pub(super) fn fit_edge(
+        &self,
+        ty: u64,
+        props: &mut [(u64, Value)],
+        directed: bool,
+        src: End,
+        dst: End,
+    ) -> Result<Option<Charge>, (Error, bool)> {
+        let Some(t) = self.closed.as_ref().filter(|_| self.fits.1) else {
+            return Ok(None);
+        };
+        let (src, dst) = (self.labels_of(t, src), self.labels_of(t, dst));
+        let types = t
+            .edges_between(&ty, &src, &dst)
+            .filter(|e| e.directed == directed);
+        self.fit(&types.map(|e| &*e.props).collect::<Vec<_>>(), props)
+    }
+
+    /// Fits `props` to one of the types `declared` that the element may be
+    /// of: the only one, else the first that takes them as they are, else the
+    /// first that takes them once fitted. With none, they stay as they are.
+    fn fit(
+        &self,
+        declared: &[&[(u64, ValueType)]],
+        props: &mut [(u64, Value)],
+    ) -> Result<Option<Charge>, (Error, bool)> {
+        let one = match declared {
+            [one] => Some(one),
+            _ => declared.iter().find(|d| props_match(d, props)),
+        };
+        if let Some(one) = one {
+            return self.fit_to(one, props);
+        }
+        for d in declared {
+            let mut fitted = props.to_vec();
+            match self.fit_to(d, &mut fitted) {
+                Ok(charge) if props_match(d, &fitted) => {
+                    props.clone_from_slice(&fitted);
+                    return Ok(charge);
+                }
+                Err((e, true)) => return Err((e, true)),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fits `props` to the properties `declared` of one element type, sorted.
+    fn fit_to(
+        &self,
+        declared: &[(u64, ValueType)],
+        props: &mut [(u64, Value)],
+    ) -> Result<Option<Charge>, (Error, bool)> {
+        let mut site = Import {
+            charge: Charge::new(&self.engine),
+            full: false,
+        };
+        let mut fitted = false;
+        for (key, v) in props {
+            if let Ok(i) = declared.binary_search_by_key(key, |(k, _)| *k)
+                && let t = &declared[i].1
+                && cast::adjusts(t)
+                && (cast::rescales(t) || !t.accepts(v))
+            {
+                let given = std::mem::replace(v, Value::Null);
+                *v = cast::fit(given, t, &mut site).map_err(|e| (e, site.full))?;
+                fitted = true;
+            }
+        }
+        Ok(fitted.then_some(site.charge))
     }
 
     /// Checks the node `el`; its label set, for [`End::node_type`].
@@ -227,6 +342,39 @@ impl TypeCheck {
 
     fn names<'a>(&self, tokens: impl IntoIterator<Item = &'a u64>) -> BTreeSet<String> {
         tokens.into_iter().map(|t| self.name(*t)).collect()
+    }
+}
+
+/// Where [`cast::fit`] runs in an import: no property holds an element.
+struct Import {
+    charge: Charge,
+    /// Whether the cap refused a charge.
+    full: bool,
+}
+
+impl Elements for Import {
+    fn has_labels(&mut self, _: &Value, _: &BTreeSet<String>) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn property_named(&mut self, _: &Value, _: &str) -> Result<Value, Error> {
+        Ok(Value::Null)
+    }
+    fn ends(&mut self, _: &Value) -> Result<Option<(u64, u64, bool)>, Error> {
+        Ok(None)
+    }
+}
+
+impl Site for Import {
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        self.charge.add(bytes).inspect_err(|_| self.full = true)
+    }
+    /// An assignment cuts padding without a warning.
+    fn truncated(&mut self) {}
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::now()
+    }
+    fn zone(&self) -> Result<jiff::tz::TimeZone, Error> {
+        Err(crate::api::internal("a time zone read in an import"))
     }
 }
 
