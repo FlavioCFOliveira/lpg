@@ -4,6 +4,7 @@
 #
 #     .config/compare3.sh run --workload interactive|bi|micro \
 #         --database lpg|lpg-inprocess|neo4j|memgraph|all [options]
+#     .config/compare3.sh run --workload bi15 --database neo4j [options]
 #     .config/compare3.sh run --workload driver     the cost of the client
 #     .config/compare3.sh report DIR...             of earlier runs, by directory
 #     .config/compare3.sh test                      the tests of the Go client

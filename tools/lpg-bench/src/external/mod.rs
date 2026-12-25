@@ -45,6 +45,7 @@ use servers::{Dirs, Settings, Target};
 
 const USAGE: &str = "usage:
   lpg-bench external run --workload interactive|bi|micro --database NAME[,NAME]|all [options]
+  lpg-bench external run --workload bi15 --database neo4j [options]
   lpg-bench external run --workload driver
   lpg-bench external report DIR...
 databases: lpg, lpg-inprocess, neo4j, memgraph; all: these and the cost of the driver
@@ -134,6 +135,7 @@ impl Options {
         let (params, repeat, writes, connections, timeout) = match workload {
             Workload::Interactive => (20, 5, 200, "8", 60),
             Workload::Bi => (5, 1, 1, "4", 600),
+            Workload::Bi15 => (5, 1, 0, "", 600),
             Workload::Micro => (1, 500, 200, "8", 10),
             Workload::Driver => (1, 1000, 0, "8", 10),
         };
@@ -170,6 +172,7 @@ impl Options {
             connections: take("connections")
                 .unwrap_or(connections)
                 .split(',')
+                .filter(|k| !(k.is_empty() && workload == Workload::Bi15))
                 .map(|k| count("--connections", k, 2))
                 .collect::<Result<_, _>>()?,
             skip: words(take("skip")),
@@ -186,8 +189,19 @@ impl Options {
         if o.cache >= o.memory {
             return Err("--cache must be below --memory".to_owned());
         }
-        if o.writes > 0 && workload == Workload::Driver {
-            return Err("the workload driver has no writes".to_owned());
+        if o.writes > 0 && matches!(workload, Workload::Driver | Workload::Bi15) {
+            return Err(format!("the workload {} has no writes", workload.name()));
+        }
+        if workload == Workload::Bi15 {
+            if o.targets != [Target::Neo4j] {
+                return Err(
+                    "bi15 runs on neo4j only: lpg (feature GV45) and Memgraph do not support BI15"
+                        .to_owned(),
+                );
+            }
+            if !o.connections.is_empty() {
+                return Err("bi15 has one connection: its graph projection has one name".to_owned());
+            }
         }
         Ok(o)
     }
@@ -627,7 +641,7 @@ fn run(o: &Options, results_root: &Path) -> Result<Vec<PathBuf>, String> {
         slice: variable("LPG_COMPARE_SLICE").ok(),
         host: variable("LPG_COMPARE_HOST")?.into(),
         inprocess: variable("LPG_COMPARE_INPROCESS")?.into(),
-        plugins: o.workload == Workload::Bi,
+        plugins: matches!(o.workload, Workload::Bi | Workload::Bi15),
         driver: variable("LPG_COMPARE_DRIVER")?.into(),
     };
     let work = PathBuf::from(variable("LPG_BENCH_WORK_DIR")?);
@@ -752,8 +766,14 @@ mod tests {
             options("--workload driver").unwrap().targets,
             [Target::Null]
         );
+        let o = options("--workload bi15 --database neo4j").unwrap();
+        assert_eq!((o.writes, o.connections), (0, Vec::new()));
         for wrong in [
             "",
+            "--workload bi15 --database lpg",
+            "--workload bi15 --database all",
+            "--workload bi15 --database neo4j --connections 2",
+            "--workload bi15 --database neo4j --writes 1",
             "--workload x --database all",
             "--workload micro",
             "--workload micro --database oracle",

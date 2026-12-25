@@ -21,8 +21,10 @@ use crate::workloads::snb::{self, Gql, OpType, UpdatePlan};
 pub enum Workload {
     /// LDBC SNB Interactive v1: IS1 to IS7, IC1 to IC14, IU1 to IU8.
     Interactive,
-    /// LDBC SNB Business Intelligence: BI1 to BI20.
+    /// LDBC SNB Business Intelligence: BI1 to BI20, without BI15.
     Bi,
+    /// BI15 alone, on Neo4j: neither lpg nor Memgraph supports it ([`BI15`]).
+    Bi15,
     /// The layout micro-workloads L1 to L5.
     Micro,
     /// The driver against a server that does no work.
@@ -39,10 +41,11 @@ impl Workload {
         match s {
             "interactive" => Ok(Workload::Interactive),
             "bi" => Ok(Workload::Bi),
+            "bi15" => Ok(Workload::Bi15),
             "micro" => Ok(Workload::Micro),
             "driver" => Ok(Workload::Driver),
             _ => Err(format!(
-                "unknown workload {s:?}: interactive, bi, micro or driver"
+                "unknown workload {s:?}: interactive, bi, bi15, micro or driver"
             )),
         }
     }
@@ -53,6 +56,7 @@ impl Workload {
         match self {
             Workload::Interactive => "interactive",
             Workload::Bi => "bi",
+            Workload::Bi15 => "bi15",
             Workload::Micro => "micro",
             Workload::Driver => "driver",
         }
@@ -63,7 +67,7 @@ impl Workload {
     pub fn source(self) -> Option<&'static str> {
         match self {
             Workload::Interactive => Some("snb:quick"),
-            Workload::Bi => Some("snb-bi:monster"),
+            Workload::Bi | Workload::Bi15 => Some("snb-bi:monster"),
             Workload::Micro | Workload::Driver => None,
         }
     }
@@ -75,7 +79,7 @@ impl Workload {
     pub fn indexes(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Workload::Interactive => &SNB_INDEXES,
-            Workload::Bi => &BI_INDEXES,
+            Workload::Bi | Workload::Bi15 => &BI_INDEXES,
             Workload::Micro => &[("N", "id")],
             Workload::Driver => &[],
         }
@@ -582,19 +586,19 @@ fn stream_dir(g: &GraphSource, datasets: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Why no database runs BI15. Neo4j could, but there would be nothing to
-/// compare it with, and its text projects a graph of one fixed name, so that
-/// two connections cannot run it at once.
-const BI15: &str = "BI15: not run on any database: not expressible in lpg's GQL, because it needs \
-     a cheapest path over weights that the query computes, and lpg refuses the record constructor \
-     (GV45) of an equivalent CALL; nor in Memgraph without a graph projection, which only its MAGE \
-     library has";
+/// Why BI15 is in no comparison (user decision of 2026-12-25). It projects a
+/// graph of one fixed name, so that two connections cannot run it at once.
+const BI15: &str = "BI15: not supported by lpg: it needs a cheapest path over weights that the \
+     query computes, and lpg refuses the record constructor (feature GV45) of an equivalent CALL; \
+     nor by Memgraph without its MAGE library; the workload bi15 measures it on Neo4j alone";
 
 /// BI1 to BI20 with the parameters of LDBC's files: `bi-<n>.csv`, or
 /// `bi-<n>a.csv` and `bi-<n>b.csv` for the queries with two variants, each
 /// with the header `name:TYPE|…`. A write is a daily batch of LDBC's
 /// inserts and deletes.
-fn bi(g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, String> {
+/// `workload` is `bi`, or `bi15` for BI15 alone.
+fn bi(workload: Workload, g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, String> {
+    let alone = workload == Workload::Bi15;
     let algs = Path::new(ALGS).join("ldbc-bi");
     let gql = Gql::read(&algs.join("bi.tasks"))?;
     let reference = algs.join("cypher");
@@ -609,9 +613,12 @@ fn bi(g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, String> {
         BI15.to_owned(),
         "the reference's index on KNOWS.creationDate is left out for every database".to_owned(),
     ];
-    for n in (1..=20).filter(|n| *n != 15) {
+    for n in (1..=20).filter(|n| (*n == 15) == alone) {
         let name = format!("BI{n}");
-        let (cypher, memgraph) = cypher_texts(&reference, &variants, &name);
+        let (cypher, mut memgraph) = cypher_texts(&reference, &variants, &name);
+        if alone {
+            memgraph = Err(BI15.to_owned());
+        }
         let mut found = false;
         for variant in ["", "a", "b"] {
             let file = dir.join(format!("bi-{n}{variant}.csv"));
@@ -649,6 +656,16 @@ fn bi(g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, String> {
             ));
         }
     }
+    if alone {
+        return Ok(Plan {
+            workload,
+            queries,
+            reads,
+            writes: Vec::new(),
+            stages: Default::default(),
+            notes,
+        });
+    }
     let mut persons = BTreeSet::new();
     for t in labelled(g, "Person") {
         persons.extend(ids(g, t, ":ID")?);
@@ -683,7 +700,7 @@ fn bi(g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, String> {
          algs/ldbc-bi/cypher/precompute/ or compare3/queries/bi/memgraph/precompute/",
     ));
     Ok(Plan {
-        workload: Workload::Bi,
+        workload,
         queries,
         reads,
         writes,
@@ -1150,7 +1167,7 @@ impl Plan {
     ) -> Result<Plan, String> {
         let plan = match (workload, source) {
             (Workload::Interactive, Some(g)) => interactive(g, datasets, sizes)?,
-            (Workload::Bi, Some(g)) => bi(g, datasets, sizes)?,
+            (Workload::Bi | Workload::Bi15, Some(g)) => bi(workload, g, datasets, sizes)?,
             (Workload::Micro, _) => micro(sizes)?,
             (Workload::Driver, _) => driver(),
             (w, None) => return Err(format!("the workload {} needs a dataset", w.name())),
