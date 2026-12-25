@@ -1,5 +1,7 @@
 //! Programs, sessions, transactions and procedures (`GQL.g4` 6 to 10).
 
+use crate::gqlstatus::record::Operation;
+
 use super::{
     BindingTableExpr, CatalogModifyingStatement, CompositeQueryExpr, Expr, GraphExpr, Ident,
     LinearDataModifyingStatement, SchemaRef, StringLiteral, ValueType, Yield,
@@ -16,6 +18,29 @@ pub(crate) struct Program {
     /// The literals and delimited identifiers that `GQL.g4` accepts and the
     /// binder rejects.
     pub(crate) invalid: Vec<(Invalid, Span)>,
+}
+
+impl Program {
+    /// What the program does, by the form of its text.
+    pub(crate) fn operation(&self) -> Operation {
+        let of = |s: &Statement| match s {
+            Statement::Query(_) => Operation::Query,
+            Statement::Catalog(_) => Operation::Catalog,
+            Statement::Data(_) => Operation::Data,
+        };
+        match self.activity.as_ref().map(|a| &a.0) {
+            None | Some(ProgramActivity::Session(_)) => Operation::Session,
+            Some(ProgramActivity::Transaction(t)) => match &t.procedure {
+                None => Operation::Transaction,
+                // A query before or after a statement that modifies is part
+                // of what modifies.
+                Some(Spanned(p, _)) => std::iter::once(of(&p.statement.0))
+                    .chain(p.next_statements.iter().map(|n| of(&n.0.statement.0)))
+                    .find(|o| *o != Operation::Query)
+                    .unwrap_or(Operation::Query),
+            },
+        }
+    }
 }
 
 /// Why the binder rejects a literal or a delimited identifier.

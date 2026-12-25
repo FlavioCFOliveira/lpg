@@ -140,7 +140,16 @@ impl Binder<'_> {
                 b.resolve_schema(r)
             })?;
         }
-        let r = f(self);
+        let mut r = f(self);
+        // The working schema of the failure (GA08).
+        if at.is_some()
+            && let Err(e) = r
+        {
+            r = Err(match self.schema_text() {
+                Ok(schema) => e.in_schema(&schema),
+                Err(_) => e,
+            });
+        }
         self.current_schema = outer;
         r
     }

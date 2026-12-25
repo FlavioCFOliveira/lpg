@@ -41,6 +41,7 @@ pub use api::{
     Summary, Transaction, TransactionInfo, TransactionOptions, TypeSpec,
 };
 pub use error::{Error, Position};
+pub use gqlstatus::{DiagnosticRecord, StatusObject};
 pub use index::PropertyType;
 pub use ops::bulk::{
     ExportScope, ExportSummary, Format, IdType, ImportMode, ImportRequest, ImportSummary,

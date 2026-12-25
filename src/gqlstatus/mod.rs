@@ -25,8 +25,11 @@
 
 mod generated;
 pub(crate) mod neo4j;
+pub(crate) mod record;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use record::{DiagnosticRecord, StatusObject};
 
 use std::fmt;
 
@@ -130,13 +133,14 @@ impl GqlStatus {
         usize::from(self.0) < generated::CONDITIONS.len()
     }
 
-    /// The standard description: the class name, then the subclass name
-    /// when there is one.
+    /// The standard description in English: the name of the condition, then
+    /// that of the subcondition when there is one, as `data exception:
+    /// division by zero`. It never holds a value (IV016).
     #[must_use]
     pub fn description(self) -> String {
         let c = self.condition();
         match c.subclass {
-            Some(sub) => format!("{}, {sub}", c.class),
+            Some(sub) => format!("{}: {sub}", c.class),
             None => c.class.to_owned(),
         }
     }

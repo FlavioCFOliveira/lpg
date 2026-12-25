@@ -387,7 +387,7 @@ impl Database {
             home_schema.map(str::to_string),
             home_graph.map(str::to_string),
         );
-        let (schema, graph) = blocking(move || -> Result<(u64, u64), Error> {
+        let (schema, graph) = blocking(move || -> Result<((u64, Arc<str>), u64), Error> {
             let status = db.new_status();
             let _awaited = db.begin_unlisted(None, false, &status)?;
             let e = db.engine_handle()?.with_status(status);
@@ -408,9 +408,10 @@ impl Database {
             };
             let s = find(hs, Kind::Schema, DEFAULT_SCHEMA_ID)?;
             let g = find(hg, Kind::Graph, DEFAULT_GRAPH_ID)?;
+            let path = format!("/{}", tx.path(s)?.unwrap_or_default().join("/"));
             // No session of a database that is closing.
             e.check_stopped()?;
-            Ok((s, g))
+            Ok(((s, path.into()), g))
         })
         .await??;
         Ok(Session::new(
