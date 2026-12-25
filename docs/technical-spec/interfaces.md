@@ -67,6 +67,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | No such procedure; no such function | 42N08; 42N48 | Neo4j (2090; 2341) |
 | A data exception (overflow, division by zero, invalid value type, string too long, …) | its ISO class-22 code, such as 22003, 22012, 22G03, 22001; 22012 has the cause 22N28, and 22G03 of an expression the cause 22N27 | ISO (70-111); the causes are those that Neo4j 2026.09.0 sends (717; 697) |
 | `START TRANSACTION` while a transaction is active | 25G01 | ISO (114) |
+| A statement that writes, or that changes the catalog, in a transaction started with `READ ONLY` or `AccessMode::ReadOnly`; over Bolt, the row on access mode `r` below | 25G03 | ISO (116); gql-compat @ `9de1991` `condition/25g03/write-in-a-read-only-transaction` |
 | `COMMIT` or `ROLLBACK` with no active transaction | 2D000 | ISO class 2D (119) |
 | A request on a closed session | 08000 | ISO class 08 (67) |
 | `Serialization` | 25N11 | [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks) |
@@ -108,6 +109,93 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | `CommitUnknown`: a commit that failed after its commit record began to be written ([TS-16](transactions-and-recovery.md#ts-16-commit-protocol) Unknown outcome; rmp #520) | 08007, with the failure as the cause (50N00 or 08N09) | ISO class 08, "transaction resolution unknown". Not ISO 40003, "statement completion unknown": it is of class 40, "transaction rollback", which says that the transaction was rolled back, and which JDBC makes a transient error (`SQLTransactionRollbackException`). CockroachDB sends 40003 (`pkg/sql/pgwire/pgerror/pgcode.go`). Neo4j's server sends 2DN05 or 2DN06, which are not of ISO and do not say that the outcome is unknown (R-NEO tag `2026.09.0` `community/kernel-api/.../TransactionFailureException.java:154-171`); its Python driver uses 08007 for a connection lost during a commit (`IncompleteCommit`, `neo4j-python-driver` @ `00b0ec4`, `src/neo4j/exceptions.py`) |
 | `IncompleteBackup`, `LoadRunning`, `NotCleanlyClosed`, `MigrationPath` | 51N41 | Neo4j "admin operation failed" (3201-3205), by description |
 | `Io`, `TreeDropped`, any other internal failure | 50N00 | Neo4j "internal error" (2812) |
+
+#### ISO conditions
+
+Every condition of `ISO_IEC_39075(en)-conditions.xml`, with a statement that raises it in lpg, or the rule that makes it unreachable (rmp #593). `src/test_support/conformance/conditions.rs` holds the table, runs each statement and compares this section with it; run its test `the_document_has_the_table` with `LPG_UPDATE_CONDITIONS=1` to write the lines below. `$n` is a parameter whose value is -1. A line whose code ends in `000` is the class without a subclass.
+
+| Code | Condition | Raised by, or the rule that makes it unreachable |
+|---|---|---|
+| 00000 | successful completion | `RETURN 1 AS x` |
+| 00001 | successful completion: omitted result | `INSERT (:P)` |
+| 01000 | warning | Unreachable: lpg always raises a subclass, or a Neo4j code of the class |
+| 01004 | warning: string data, right truncation | `RETURN CAST('abc   ' AS STRING(3)) AS x` |
+| 01G03 | warning: graph does not exist | `DROP GRAPH IF EXISTS none` |
+| 01G04 | warning: graph type does not exist | `DROP GRAPH TYPE IF EXISTS none` |
+| 01G11 | warning: null value eliminated in set function | `INSERT (:P)`, then `MATCH (p:P) RETURN SUM(p.x) AS x` |
+| 02000 | no data | `MATCH (p:None) RETURN p` |
+| 03000 | informational | Unreachable: lpg has no informational condition |
+| 08000 | connection exception | a request on a closed session |
+| 08007 | connection exception: transaction resolution unknown | a commit whose record fails to reach stable storage |
+| 22000 | data exception | `RETURN VALUE {FOR i IN [1, 2] RETURN i} AS x` |
+| 22001 | data exception: string data, right truncation | `RETURN CAST('abcdef' AS STRING(3)) AS x` |
+| 22003 | data exception: numeric value out of range | `RETURN CAST(1000 AS INT8) AS x` |
+| 22004 | data exception: null value not allowed | `RETURN CAST(NULL AS INT NOT NULL) AS x` |
+| 22007 | data exception: invalid date, time, or, datetime format | `RETURN DATE '2024-13-45' AS x` |
+| 22008 | data exception: datetime field overflow | `RETURN DATE '9999-12-31' + DURATION 'P1D' AS x` |
+| 22011 | data exception: substring error | `RETURN LEFT('abc', -1) AS x` |
+| 22012 | data exception: division by zero | `RETURN 1 / 0 AS x` |
+| 22015 | data exception: interval field overflow | `RETURN DURATION 'P1Y' * 1000000000000000000 AS x` |
+| 22018 | data exception: invalid character value for cast | `RETURN CAST('a' AS INT) AS x` |
+| 2201E | data exception: invalid argument for natural logarithm | `RETURN LN(0) AS x` |
+| 2201F | data exception: invalid argument for power function | `RETURN POWER(0, -1) AS x` |
+| 22027 | data exception: trim error | `RETURN TRIM(BOTH 'ab' FROM 'abcba') AS x` |
+| 2202F | data exception: array data, right truncation | Unreachable: GQL has no array type: a list that is too long raises 22G0B |
+| 22G02 | data exception: negative limit value | `MATCH (p) RETURN p LIMIT $n` |
+| 22G03 | data exception: invalid value type | `RETURN CAST(1 AS DATE) AS x` |
+| 22G04 | data exception: values not comparable | Unreachable: values that are not comparable compare as false or null (IV002) |
+| 22G05 | data exception: invalid date, time, or datetime function field name | `RETURN DATE({"yer": 2024}) AS x` |
+| 22G06 | data exception: invalid datetime function value | `RETURN DATE({"year": 2024, "month": 13, "day": 1}) AS x` |
+| 22G07 | data exception: invalid duration function field name | `RETURN DURATION({"yeas": 1}) AS x` |
+| 22G0B | data exception: list data, right truncation | `RETURN CAST([1, 2, 3] AS LIST<INT>[2]) AS x` |
+| 22G0C | data exception: list element error | `RETURN CAST([1, 'a'] AS LIST<INT>) AS x` |
+| 22G0F | data exception: invalid number of paths or groups | `MATCH SHORTEST 0 (a)-[:R]->{1,5}(b) RETURN a` |
+| 22G0H | data exception: invalid duration format | `RETURN DURATION 'a' AS x` |
+| 22G0M | data exception: multiple assignments to a graph element property | `INSERT (:P)`, then `MATCH (p:P) SET p.x = 1, p.x = 2` |
+| 22G0N | data exception: number of node labels below supported minimum | Unreachable: a node may have no label |
+| 22G0P | data exception: number of node labels exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0Q | data exception: number of edge labels below supported minimum | Unreachable: the statement is refused before it runs, with 42006 |
+| 22G0R | data exception: number of edge labels exceeds supported maximum | Unreachable: the statement is refused before it runs, with 42007 |
+| 22G0S | data exception: number of node properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0T | data exception: number of edge properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0U | data exception: record fields do not match | `RETURN {a: 1} = {b: 1} AS x` |
+| 22G0V | data exception: reference value, invalid base type | `INSERT (:P)`, then `MATCH (p:P) RETURN CAST(p AS ANY EDGE) AS x` |
+| 22G0W | data exception: reference value, invalid constrained type | `INSERT (:P)`, then `MATCH (p:P) RETURN CAST(p AS NODE :Q) AS x` |
+| 22G0X | data exception: record data, field unassignable | `RETURN CAST({a: 'x'} AS RECORD {a :: INT}) AS x` |
+| 22G0Y | data exception: record data, field missing | `RETURN CAST({a: 1} AS RECORD {a :: INT, b :: INT}) AS x` |
+| 22G0Z | data exception: malformed path | `INSERT (:P {i: 1})-[:R]->(:P {i: 2})-[:R]->(:P {i: 3})`, then `MATCH (a {i: 1})-[e]->(b)-[]->(c) RETURN PATH [b, e, c] AS x` |
+| 22G10 | data exception: path data, right truncation | Unreachable: a path has no maximum length; the memory cap precedes any (51N72) |
+| 22G11 | data exception: reference value, referent deleted | `INSERT (:P {x: 1})`, then `MATCH (p:P) DETACH DELETE p RETURN p.x AS x` |
+| 22G12 | data exception: invalid value type | Unreachable: the insert gives 22G03 the same name, and lpg raises 22G03, as Neo4j does |
+| 22G13 | data exception: invalid group variable value | `MATCH (a)-[e]->{2,3}(b) RETURN e.x AS x` |
+| 22G14 | data exception: incompatible temporal instant unit groups | `RETURN DURATION_BETWEEN(DATE '2024-01-01', LOCAL_TIME '10:00:00') AS x` |
+| 25000 | invalid transaction state | Unreachable: lpg always raises a subclass, or a Neo4j code of the class |
+| 25G01 | invalid transaction state: active GQL-transaction | `START TRANSACTION`, then `START TRANSACTION` |
+| 25G02 | invalid transaction state: catalog and data statement mixing not supported | Unreachable: a transaction may mix catalog and data statements (GP18) |
+| 25G03 | invalid transaction state: read-only GQL-transaction | `START TRANSACTION READ ONLY`, then `INSERT (:P)` |
+| 25G04 | invalid transaction state: accessing multiple graphs not supported | Unreachable: a transaction may use several graphs (GT03) |
+| 2D000 | invalid transaction termination | `COMMIT` |
+| 40000 | transaction rollback | Unreachable: a transaction that must be retried fails with Neo4j's 25N11 or 50N05 (TS-15) |
+| 40003 | transaction rollback: statement completion unknown | Unreachable: a commit whose outcome is unknown fails with 08007 (TS-16) |
+| 42000 | syntax error or access rule violation | `RETURN 1 AS a, 2 AS a` |
+| 42001 | syntax error or access rule violation: invalid syntax | `RETURN` |
+| 42002 | syntax error or access rule violation: invalid reference | `RETURN x` |
+| 42004 | syntax error or access rule violation: use of visually confusable identifiers | Unreachable: identifiers are confusable only if they are equal (IW014) |
+| 42006 | syntax error or access rule violation: number of edge labels below supported minimum | `INSERT (:P)-[]->(:P)` |
+| 42007 | syntax error or access rule violation: number of edge labels exceeds supported maximum | `INSERT (:P)-[:A&B]->(:P)` |
+| 42008 | syntax error or access rule violation: number of edge properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42009 | syntax error or access rule violation: number of node labels below supported minimum | Unreachable: a node may have no label |
+| 42010 | syntax error or access rule violation: number of node labels exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42011 | syntax error or access rule violation: number of node properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42012 | syntax error or access rule violation: number of node type key labels below supported minimum | `CREATE GRAPH TYPE t {(=> :A)}` |
+| 42013 | syntax error or access rule violation: number of node type key labels exceeds supported maximum | a node type with 64 key labels |
+| 42014 | syntax error or access rule violation: number of edge type key labels below supported minimum | `CREATE GRAPH TYPE t {(:A)-[=> :R]->(:A)}` |
+| 42015 | syntax error or access rule violation: number of edge type key labels exceeds supported maximum | `CREATE GRAPH TYPE t {(:A)-[:R&S => :T]->(:A)}` |
+| G1000 | dependent object error | `CREATE GRAPH TYPE t {(:A)} CREATE GRAPH g :: t`, then `DROP GRAPH TYPE t` |
+| G1001 | dependent object error: edges still exist | `INSERT (:P)-[:R]->(:P)`, then `MATCH (p:P) NODETACH DELETE p` |
+| G1002 | dependent object error: endpoint node is deleted | `INSERT (:P), (:Q)`, then `MATCH (a:P), (b:Q) DETACH DELETE a INSERT (a)-[:R]->(b)` |
+| G1003 | dependent object error: endpoint node not in current working graph | `CREATE GRAPH g ANY`, then `USE g INSERT (:Q)`, then `INSERT (:P)`, then `MATCH (a:P) RETURN a NEXT USE g MATCH (b:Q) INSERT (a)-[:R]->(b)` |
+| G2000 | graph type violation | `CREATE GRAPH g {(:A)}`, then `USE g INSERT (:B)` |
 
 ## TS-03 Storage abstraction
 

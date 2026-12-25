@@ -248,7 +248,7 @@ pub(crate) struct Binder<'a> {
     top_constants: Vec<Slot>,
     /// The values that this program's `SESSION SET` commands give to
     /// parameters.
-    session_values: Vec<(Box<str>, Expr)>,
+    session_values: Vec<(Box<str>, Slot, Expr)>,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
