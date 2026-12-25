@@ -212,13 +212,19 @@ pub fn hash_text(text: &str) -> Result<String, String> {
         .ok_or_else(|| "sha256sum printed no sum".to_owned())
 }
 
+/// The directories of the harness that a competitor build needs: the sources,
+/// the vendored `mod-alloc` that `[patch.crates-io]` names by its relative
+/// path (rmp #217), and the files that the sources embed with `include_str!`
+/// from `algs/` (rmp #121) and `compare3/` (rmp #518).
+const HARNESS_DIRS: [&str; 4] = ["src", "vendor", "algs", "compare3"];
+
 /// The harness files a competitor build copies ([`copy_harness`]).
 fn harness_files(harness: &Path) -> Result<Vec<String>, String> {
     let mut rels: Vec<String> = ["Cargo.toml", "Cargo.lock", "build.rs"]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    for d in ["src", "vendor", "algs"] {
+    for d in HARNESS_DIRS {
         files_under(harness, &harness.join(d), &mut rels)?;
     }
     Ok(rels)
@@ -707,7 +713,7 @@ struct Build {
 }
 
 /// Copies the harness sources (`Cargo.toml`, `Cargo.lock`, `build.rs`,
-/// `src/`, `algs/`, `vendor/`) to `to`, with the `lpg` path dependency
+/// and [`HARNESS_DIRS`]) to `to`, with the `lpg` path dependency
 /// pointing at `tree`.
 pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     fn copy_dir(a: &Path, b: &Path) -> Result<(), String> {
@@ -752,14 +758,10 @@ pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     for f in ["Cargo.lock", "build.rs"] {
         std::fs::copy(from.join(f), to.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
-    copy_dir(&from.join("src"), &to.join("src"))?;
-    // `[patch.crates-io]` names the vendored `mod-alloc` by the relative
-    // path `vendor/mod-alloc` (rmp #217): without it the copy does not
-    // build (rmp #129 FINDING).
-    copy_dir(&from.join("vendor"), &to.join("vendor"))?;
-    // `src/tasks/algo.rs` embeds `algs/algorithms/complexity.tsv`
-    // (`include_str!`): the suites go with the sources (rmp #121 FINDING).
-    copy_dir(&from.join("algs"), &to.join("algs"))
+    for d in HARNESS_DIRS {
+        copy_dir(&from.join(d), &to.join(d))?;
+    }
+    Ok(())
 }
 
 /// The cargo arguments for the features of the harness: an lpg whose

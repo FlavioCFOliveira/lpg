@@ -574,6 +574,41 @@ fn relative_planted_cost_adds_its_share_to_the_planted_task_only() {
     }
 }
 
+/// rmp #518: the harness copy holds every file that its sources embed.
+/// `compare3/known-differences.json` was missing, and every comparison
+/// failed at its build.
+#[test]
+fn harness_copy_holds_every_embedded_file() {
+    fn check(dir: &Path, seen: &mut usize) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                check(&path, seen);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for rest in text.split("include_str!(\"").skip(1) {
+                    let file = dir.join(rest.split('"').next().unwrap());
+                    assert!(
+                        file.is_file(),
+                        "{} embeds {}",
+                        path.display(),
+                        file.display()
+                    );
+                    *seen += 1;
+                }
+            }
+        }
+    }
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tree = from.join("../..").canonicalize().unwrap();
+    let to = Scratch::results("b121-harness-embedded");
+    let copy = to.path().join("lpg-bench");
+    lpg_bench::compare::copy_harness(from, &copy, &tree).expect("copy the harness");
+    let mut seen = 0;
+    check(&copy.join("src"), &mut seen);
+    assert!(seen >= 2, "found {seen} embedded files");
+}
+
 /// rmp #129 FINDING: the harness copy that `compare` builds for each
 /// competitor holds every path its manifest names, so that cargo can
 /// resolve it: the vendored `mod-alloc` of `[patch.crates-io]` (rmp #217)
