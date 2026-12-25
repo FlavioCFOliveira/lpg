@@ -122,9 +122,10 @@ pub struct ZonedDateTime {
     /// 666-678`), so an offset-only value needs this flag to stay one.
     pub(crate) named: bool,
     /// A stored zone name that this host's zone database cannot apply: it
-    /// lacks the zone, or the zone's rules give another offset at this
-    /// instant than the stored one. `zoned` then holds the stored offset
-    /// as a fixed zone, so the value keeps its name and offset (TS-21).
+    /// lacks the zone, the name is one that [`temporal::zone`] refuses, or
+    /// the zone's rules give another offset at this instant than the stored
+    /// one. `zoned` then holds the stored offset as a fixed zone, so the
+    /// value keeps its name and offset (TS-21).
     pub(crate) kept: Option<Box<str>>,
 }
 

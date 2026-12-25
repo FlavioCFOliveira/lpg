@@ -744,6 +744,10 @@ fn zone_offsets_equal_the_operating_systems() {
         }
     }
     assert!(temporal::zone("No/Such_Zone").is_none());
+    // Names that the host may set to any zone (rmp #519).
+    for name in ["localtime", "posixrules", "Localtime", "PosixRules"] {
+        assert!(temporal::zone(name).is_none(), "{name}");
+    }
 }
 
 /// FR-TYPE-006: the current timestamp comes from the system clock: it lies
@@ -1428,6 +1432,9 @@ pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
     ("DATETIME", "2020-01-01T10:00+05:00[Europe/Berlin]", None),
     ("DATETIME", "2020-01-01T10:00[Mars/Phobos]", None),
     ("DATETIME", "2020-01-01T10:00+01:00[Mars/Phobos]", None),
+    // Zones that the host chooses (rmp #519).
+    ("DATETIME", "2020-01-01T10:00[localtime]", None),
+    ("DATETIME", "2020-01-01T10:00Z[posixrules]", None),
     ("DATETIME", "2020-01-01T10:00[+01:00]", None),
     ("DATETIME", "2020-01-01T10:00[]", None),
     ("DATETIME", "2020-01-01T10:00[!Europe/Berlin]", None),

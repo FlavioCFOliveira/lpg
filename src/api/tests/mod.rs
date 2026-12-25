@@ -18,6 +18,7 @@ mod procs;
 mod row_errors;
 mod stop;
 mod wrong_data;
+mod zones;
 
 use std::collections::BTreeSet;
 use std::future::Future;

@@ -4,6 +4,8 @@
 //! - **Zones** come from the operating system's IANA database through
 //!   `jiff` (`/usr/share/zoneinfo`, or `TZDIR`; feature `tzdb-zoneinfo`,
 //!   no bundled data): [`zone`]. New sessions use UTC (TS-21; ID048).
+//!   The names `localtime` and `posixrules`, which a host may set to any
+//!   zone, are unknown zones (rmp #519).
 //! - **Precision** is nanoseconds and there are no leap seconds, as in
 //!   `jiff` (IL024, IA026; user decision 2026-10-07).
 //! - **The current time** is read from the system clock: [`now`]
@@ -23,7 +25,8 @@
 //!   only canonicalises case (`jiff` 0.2.38 `src/tz/timezone.rs:652-666`).
 //! - **Stored zones.** A stored named zone keeps its name and its offset
 //!   ([`ZonedDateTime::stored`]): the value reads back the same on a host
-//!   that lacks the zone or whose rules give another offset.
+//!   that lacks the zone or whose rules give another offset, and a value
+//!   that an earlier version stored in a zone that [`zone`] refuses now.
 //! - **Lexical forms** (TS-21): ISO 8601 text; a named zone in brackets
 //!   after the offset (RFC 9557, `jiff`'s format); durations as
 //!   [`super::duration`] says. The readers are written here: jiff's skip
@@ -36,9 +39,19 @@ use jiff::{Timestamp, Unit};
 
 use super::{IsoDuration, Value, ZonedDateTime, ZonedTime};
 
+/// Files of a zone directory that name no zone of the IANA database: `zic`
+/// makes them links to the zone that the host chooses, its local time
+/// (`zic -l`) and the rules of POSIX `TZ` texts (`zic -p`), so another host
+/// reads a value of such a zone under other rules (rmp #519).
+const HOST_ZONES: [&str; 2] = ["localtime", "posixrules"];
+
 /// The zone named `name` from the operating system's IANA database
-/// (FR-TYPE-007), or `None` if it has no such zone.
+/// (FR-TYPE-007), or `None` if it has no such zone or `name` is one of
+/// [`HOST_ZONES`], in any case, as jiff finds a zone.
 pub(crate) fn zone(name: &str) -> Option<TimeZone> {
+    if HOST_ZONES.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return None;
+    }
     TimeZone::get(name).ok()
 }
 

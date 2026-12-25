@@ -256,6 +256,9 @@ impl Database {
     /// holds no database, and opens it (FR-OPS-002, FR-OPS-009). Backup and
     /// restore are API calls only (FR-OPS-010).
     ///
+    /// The restored database has an identity of its own: a Bolt bookmark that
+    /// the source issued, before or after the backup, is refused.
+    ///
     /// Asks the authoriser nothing: the handle is an administrative
     /// capability ([`Database`]).
     ///
@@ -603,7 +606,7 @@ impl Database {
         }
     }
 
-    /// The database's UUID, which a restored copy shares with its source.
+    /// The database's UUID, drawn when the database is created or restored.
     ///
     /// # Errors
     ///

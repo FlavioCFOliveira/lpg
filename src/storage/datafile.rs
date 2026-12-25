@@ -13,14 +13,17 @@
 //! | 56 | 8 | page count: pages `0..page_count` are in use or free-listed |
 //! | 64 | 8 | tail trunk of the free list (0: none) |
 //! | 72 | 8 | free page count: listed pages not yet taken, trunks excluded |
-//! | 80 | 16 | database UUID, as in `CONTROL`; never changes |
+//! | 80 | 16 | database UUID, as in `CONTROL`; only a restore changes it |
 //!
 //! The UUID names the database the file belongs to, so that open refuses
 //! the data file of another one ([`Datafile::check_database`]; rmp #489), as
 //! PostgreSQL's WAL segments repeat the system identifier of `pg_control`
 //! (R-PG @ `9d8a5ab` `src/include/access/xlog_internal.h:65`) and Lucene's
 //! index files the identifier of their segment (R-LUCENE @ `3d903e3`
-//! `codecs/CodecUtil.java:364`).
+//! `codecs/CodecUtil.java:364`). A restore gives the copy a UUID of its own
+//! before the file belongs to a database (rmp #528). No record of the WAL
+//! changes the UUID: the image of page 0 in a restored log holds the UUID of
+//! the source, and redo replaces it ([`set_database`]).
 //!
 //! Without the page count, the pages that are reserved but unused could
 //! not be told from used ones after a reopen. SQLite keeps the same field
@@ -51,6 +54,18 @@ const MAGIC: [u8; 8] = *b"LPGDATA\0";
 
 /// Where page 0 holds the database UUID.
 const UUID: std::ops::Range<usize> = 80..96;
+
+/// The database UUID that the header page image `buf` holds, or `None` if
+/// it does not start with the magic. The checksum is the caller's.
+pub(crate) fn database(buf: &[u8]) -> Option<[u8; 16]> {
+    (buf[24..32] == MAGIC).then(|| buf[UUID].try_into().expect("16 bytes"))
+}
+
+/// Writes the database UUID `uuid` into the header page image `buf`. The
+/// checksum is the caller's.
+pub(crate) fn set_database(buf: &mut [u8], uuid: &[u8; 16]) {
+    buf[UUID].copy_from_slice(uuid);
+}
 
 /// Minimum extent: 64 MiB of pages (TS-05).
 pub(crate) const MIN_EXTENT_PAGES: u64 = (64 << 20) / PAGE_BYTES;
@@ -301,8 +316,8 @@ impl Datafile {
     /// Checks that the file belongs to the database `uuid`: page 0 holds
     /// the magic and that UUID. Called before recovery, when page 0 may be
     /// torn, so its checksum is left to [`Datafile::load_header`]. Both
-    /// fields lie in the first 512-byte sector and no write changes them,
-    /// so a page torn between sectors still holds them.
+    /// fields lie in the first 512-byte sector and no write to the file of a
+    /// database changes them, so a page torn between sectors still holds them.
     ///
     /// # Errors
     ///
@@ -311,17 +326,15 @@ impl Datafile {
     pub(crate) fn check_database(&self, uuid: &[u8; 16]) -> Result<()> {
         let mut buf = vec![0u8; PAGE_SIZE];
         self.read_page_unverified(0, &mut buf)?;
-        if buf[24..32] != MAGIC {
-            return Err(Error::Corruption(
-                "page 0 of the data file is not a header page".into(),
-            ));
-        }
-        if buf[UUID] != *uuid {
-            return Err(Error::Corruption(
+        match database(&buf) {
+            Some(u) if u == *uuid => Ok(()),
+            Some(_) => Err(Error::Corruption(
                 "the data file belongs to another database than CONTROL".into(),
-            ));
+            )),
+            None => Err(Error::Corruption(
+                "page 0 of the data file is not a header page".into(),
+            )),
         }
-        Ok(())
     }
 
     /// Reads the header page and takes its page count as the pages in use.
