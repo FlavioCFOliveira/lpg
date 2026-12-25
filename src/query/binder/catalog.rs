@@ -143,6 +143,9 @@ impl Binder<'_> {
             ast::GraphExpr::Reference(r) => match r {
                 ast::GraphRef::Home => self.path_of(self.session.home_graph)?,
                 ast::GraphRef::Parameter(p) => {
+                    if let Some(id) = self.given_graph(p)? {
+                        return self.path_of(id);
+                    }
                     let r = self.named_graph(p)?;
                     return self.graph_path(&ast::GraphExpr::Reference(r));
                 }

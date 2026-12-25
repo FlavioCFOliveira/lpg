@@ -1407,14 +1407,20 @@ impl Operator for Write {
     }
 }
 
-/// The catalog-statement operator.
+/// The catalog-statement operator: without an input it runs its statements
+/// once and gives no row; with one, once per row, which it passes on.
 struct Catalog {
+    child: Option<Box<dyn Operator>>,
     ops: Vec<CatalogOp>,
     done: bool,
 }
 
-pub(super) fn catalog(ops: Vec<CatalogOp>) -> Box<dyn Operator> {
-    Box::new(Catalog { ops, done: false })
+pub(super) fn catalog(child: Option<Box<dyn Operator>>, ops: Vec<CatalogOp>) -> Box<dyn Operator> {
+    Box::new(Catalog {
+        child,
+        ops,
+        done: false,
+    })
 }
 
 fn invalid_reference(path: &[Box<str>], what: &str) -> Error {
@@ -1534,9 +1540,10 @@ fn free_name(cx: &mut Cx<'_>, schema: u64) -> Result<String, Error> {
 }
 
 /// Runs `op`. One that finds nothing to do because of its `IF [NOT] EXISTS`
-/// succeeds and counts as no catalog update; only the object itself may be
-/// absent, not its parent. An object of another kind with the name is not
-/// the one a `DROP ... IF EXISTS` names, so nothing is dropped.
+/// succeeds and counts as no catalog update. For `DROP ... IF EXISTS` the
+/// parent may be absent too, as no object is there then (opengql/tck @
+/// `d5f9e88` `drop1.feature` [7]); an object of another kind with the name is
+/// not the one the statement names, so nothing is dropped.
 fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
     let owner = cx.st.session.principal.clone();
     match op {
@@ -1548,11 +1555,11 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             cx.tx.create_schema(parent, name, &owner)?;
         }
         CatalogOp::DropSchema { path, if_exists } => {
-            let (parent, name) = in_directory(cx, path)?;
             // The standard has a warning for a graph and a graph type only.
-            if *if_exists && !is_there(cx, parent, name, Kind::Schema)? {
+            if *if_exists && resolve(cx, path, Kind::Schema)?.is_none() {
                 return Ok(());
             }
+            let (parent, name) = in_directory(cx, path)?;
             drop_named(cx, parent, name, Kind::Schema, path, "schema")?;
         }
         CatalogOp::CreateGraph {
@@ -1630,11 +1637,11 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             }
         }
         CatalogOp::DropGraph { path, if_exists } => {
-            let (schema, name) = in_schema(cx, path)?;
-            if *if_exists && !is_there(cx, schema, name, Kind::Graph)? {
+            if *if_exists && resolve(cx, path, Kind::Graph)?.is_none() {
                 cx.st.warn(codes::C01G03);
                 return Ok(());
             }
+            let (schema, name) = in_schema(cx, path)?;
             drop_named(cx, schema, name, Kind::Graph, path, "graph")?;
         }
         CatalogOp::CreateGraphType {
@@ -1688,11 +1695,11 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             cx.tx.create_graph_type(schema, name, &owner, &bytes)?;
         }
         CatalogOp::DropGraphType { path, if_exists } => {
-            let (schema, name) = in_schema(cx, path)?;
-            if *if_exists && !is_there(cx, schema, name, Kind::GraphType)? {
+            if *if_exists && resolve(cx, path, Kind::GraphType)?.is_none() {
                 cx.st.warn(codes::C01G04);
                 return Ok(());
             }
+            let (schema, name) = in_schema(cx, path)?;
             drop_named(cx, schema, name, Kind::GraphType, path, "graph type")?;
         }
     }
@@ -1702,20 +1709,35 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
 
 impl Operator for Catalog {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        if !self.done {
-            self.done = true;
-            for op in &self.ops {
-                run_catalog(cx, op).map_err(catalog_failure)?;
+        let run = |cx: &mut Cx<'_>| {
+            self.ops
+                .iter()
+                .try_for_each(|op| run_catalog(cx, op).map_err(catalog_failure))
+        };
+        let Some(child) = &mut self.child else {
+            if !std::mem::replace(&mut self.done, true) {
+                run(cx)?;
             }
+            return Ok(None);
+        };
+        let batch = child.next_batch(cx)?;
+        for _ in 0..batch.as_ref().map_or(0, Batch::len) {
+            cx.st.tick()?;
+            run(cx)?;
         }
-        Ok(None)
+        Ok(batch)
     }
 
     fn reset(&mut self) {
         self.done = false;
+        if let Some(c) = &mut self.child {
+            c.reset();
+        }
     }
 
-    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.extend(self.child.as_mut().map(take));
+    }
 }
 
 /// Test hooks of the write operators and write modes (rmp #91): spools

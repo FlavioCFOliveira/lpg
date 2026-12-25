@@ -643,7 +643,7 @@ impl<'a> Binder<'a> {
         self.top_constants = self.constants.iter().map(|(_, s)| *s).collect();
         if !p.next_statements.is_empty() {
             // A statement block with `NEXT` (GQ20, rmp #203): one query.
-            self.bind_block(p, false, true)?;
+            self.bind_block(p, true)?;
             return Ok(Body::Query(self.finish()));
         }
         let Spanned(st, span) = &p.statement;
@@ -656,6 +656,10 @@ impl<'a> Binder<'a> {
                 // A lone `CALL`, which the oracle parses as a
                 // catalog-modifying statement (TS-19 Ambiguities).
                 self.bind_calls(list)?;
+                Ok(Body::Query(self.finish()))
+            }
+            ast::Statement::Catalog(list) if statements::has_call(list) => {
+                self.bind_catalog_list(list)?;
                 Ok(Body::Query(self.finish()))
             }
             ast::Statement::Catalog(list) => {

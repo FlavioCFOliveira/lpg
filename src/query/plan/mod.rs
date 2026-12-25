@@ -1451,6 +1451,10 @@ impl Planner<'_> {
                         est,
                     )
                 }
+                Part::Catalog(ops) => {
+                    let est = cur.est;
+                    over(Op::Catalog(ops.clone()), cur, est)
+                }
                 Part::Call {
                     routine,
                     args,
@@ -1995,6 +1999,7 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
             | Part::Set { .. }
             | Part::Remove { .. }
             | Part::Delete { .. }
+            | Part::Catalog(_)
             | Part::Call { .. } => return None,
         }
         if !r.pure {
@@ -2079,20 +2084,23 @@ fn pattern_declares(p: &Pattern, slot: Slot) -> bool {
 }
 
 impl Plan {
-    /// The URIs of the external object references (GH01) of a plan of
-    /// catalog-modifying statements ([`plan_catalog`]).
+    /// The URIs of the external object references (GH01) of the plan's
+    /// catalog-modifying statements.
     pub(crate) fn external_types(&self) -> impl Iterator<Item = &str> {
-        let ops = match self.root.children.first().map(|n| &n.op) {
-            Some(Op::Catalog(ops)) => ops.as_slice(),
-            _ => &[],
-        };
-        ops.iter().filter_map(|op| match op {
-            CatalogOp::CreateGraphType {
-                source: GraphTypeSource::External(uri),
-                ..
-            } => Some(&**uri),
-            _ => None,
-        })
+        let mut out = Vec::new();
+        let mut nodes = vec![&self.root];
+        while let Some(n) = nodes.pop() {
+            nodes.extend(n.children.iter().rev());
+            let Op::Catalog(ops) = &n.op else { continue };
+            out.extend(ops.iter().filter_map(|op| match op {
+                CatalogOp::CreateGraphType {
+                    source: GraphTypeSource::External(uri),
+                    ..
+                } => Some(&**uri),
+                _ => None,
+            }));
+        }
+        out.into_iter()
     }
 }
 
