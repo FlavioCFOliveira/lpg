@@ -52,6 +52,7 @@ pub(crate) mod asserting;
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
 mod combine;
+mod copy;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;

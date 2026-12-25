@@ -107,10 +107,23 @@ impl Binder<'_> {
 
     /// The graph a graph expression names.
     pub(super) fn resolve_graph_expr(&mut self, g: &ast::GraphExpr) -> Result<u64, Error> {
-        let path = match g {
-            ast::GraphExpr::Current => return Ok(self.current_graph),
+        match g {
+            ast::GraphExpr::Current => Ok(self.current_graph),
+            ast::GraphExpr::Reference(ast::GraphRef::Home) => Ok(self.session.home_graph),
+            _ => {
+                let path = self.graph_path(g)?;
+                self.resolve_path(&path, Kind::Graph)
+            }
+        }
+    }
+
+    /// The path of the graph a graph expression names, which need not exist
+    /// yet: an earlier catalog statement of the same list may create it.
+    fn graph_path(&mut self, g: &ast::GraphExpr) -> Result<Path, Error> {
+        Ok(match g {
+            ast::GraphExpr::Current => self.path_of(self.current_graph)?,
             ast::GraphExpr::Reference(r) => match r {
-                ast::GraphRef::Home => return Ok(self.session.home_graph),
+                ast::GraphRef::Home => self.path_of(self.session.home_graph)?,
                 ast::GraphRef::Parameter(_) => return Err(unsupported("GE08")),
                 ast::GraphRef::Object(o) => self.object_path(o)?,
                 ast::GraphRef::Delimited(n) => {
@@ -125,8 +138,7 @@ impl Binder<'_> {
                 p
             }
             ast::GraphExpr::Object(_) => return Err(unsupported("GE01")),
-        };
-        self.resolve_path(&path, Kind::Graph)
+        })
     }
 
     pub(super) fn bind_catalog(
@@ -166,16 +178,23 @@ impl Binder<'_> {
             C::CreateGraph(g) => {
                 gate("GC04")?;
                 let existing = self.at(g.kind.1, |_| on_existing(g.kind.0, "GC05"))?;
-                if let Some(Spanned(_, span)) = &g.source {
-                    return Err(self.locate(unsupported("GG05"), *span));
-                }
+                let copy = match &g.source {
+                    None => None,
+                    Some(Spanned(h, span)) => {
+                        gate("GG05")?;
+                        Some(self.at(*span, |b| b.graph_path(h))?)
+                    }
+                };
                 let path = self.at(g.path.1, |b| b.object_path(&g.path.0))?;
                 let graph_type = match &g.graph_type.0 {
                     ast::OfGraphType::Any => {
                         gate("GG01")?;
                         GraphTypeOf::Open
                     }
-                    ast::OfGraphType::Like(_) => return Err(unsupported("GG04")),
+                    ast::OfGraphType::Like(Spanned(h, span)) => {
+                        gate("GG04")?;
+                        GraphTypeOf::Like(self.at(*span, |b| b.graph_path(h))?)
+                    }
                     ast::OfGraphType::Ref(Spanned(r, span)) => {
                         gate("GG02")?;
                         match r {
@@ -195,6 +214,7 @@ impl Binder<'_> {
                     path,
                     existing,
                     graph_type,
+                    copy,
                 })
             }
             C::DropGraph(d) => {
@@ -218,7 +238,10 @@ impl Binder<'_> {
                             GraphTypeSource::Copy(self.at(*span, |b| b.object_path(o))?)
                         }
                     },
-                    ast::GraphTypeSource::Like(_) => return Err(unsupported("GG04")),
+                    ast::GraphTypeSource::Like(Spanned(h, span)) => {
+                        gate("GG04")?;
+                        GraphTypeSource::Like(self.at(*span, |b| b.graph_path(h))?)
+                    }
                     ast::GraphTypeSource::Nested(Spanned(spec, span)) => {
                         gate("GG03")?;
                         GraphTypeSource::Inline(self.at(*span, |b| b.graph_type(spec))?)
