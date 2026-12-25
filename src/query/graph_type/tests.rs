@@ -250,10 +250,10 @@ lpg_test! {
 fn a_graph_type_integer_of_more_than_64_bits_is_corruption() {
     use crate::catalog::DEFAULT_SCHEMA_ID;
     use crate::query::exec::graph_type_of;
-    use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
+    use crate::query::graph_type::{EdgeType, GraphType, NodeType};
     let node = |l: &str| NodeType {
         labels: BTreeSet::from([l.into()]),
-        props: vec![("p".into(), PropType::from_byte(1).unwrap())],
+        props: vec![("p".into(), crate::types::value_type::TypeKind::Bool.into())],
     };
     let ty = GraphType {
         nodes: vec![node("A"), node("B")],

@@ -37,6 +37,7 @@
 //! [TS-21]: ../../../docs/technical-spec/values-and-types.md
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use super::ast::NormalForm;
 use super::functions::{self, Func};
@@ -44,6 +45,8 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
+use crate::types::record::value_size;
+use crate::types::value_type::{Elements, ValueType};
 use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
@@ -181,6 +184,8 @@ pub(crate) enum Expr {
     IsNull(Box<Expr>, bool),
     /// `IS [NOT] [form] NORMALIZED`.
     IsNormalized(Box<Expr>, bool, NormalForm),
+    /// `IS [NOT] TYPED type` (GA06): never NULL.
+    IsTyped(Box<Expr>, bool, Arc<ValueType>),
     /// A comparison.
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     /// An arithmetic operation.
@@ -224,6 +229,8 @@ pub(crate) enum When {
     IsNull(bool),
     /// `IS [NOT] [form] NORMALIZED`.
     IsNormalized(bool, NormalForm),
+    /// `IS [NOT] TYPED type`.
+    IsTyped(bool, Arc<ValueType>),
 }
 
 impl When {
@@ -231,7 +238,7 @@ impl When {
     pub(crate) fn map(self, f: impl FnOnce(Expr) -> Expr) -> When {
         match self {
             When::Cmp(op, x) => When::Cmp(op, f(x)),
-            w @ (When::IsNull(_) | When::IsNormalized(..)) => w,
+            w @ (When::IsNull(_) | When::IsNormalized(..) | When::IsTyped(..)) => w,
         }
     }
 }
@@ -786,6 +793,45 @@ fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Resu
     }
 }
 
+/// The elements an environment reads, for the test of a reference type.
+struct InGraph<'a>(&'a mut dyn Env);
+
+impl Elements for InGraph<'_> {
+    fn has_labels(&mut self, el: &Value, labels: &BTreeSet<String>) -> Result<bool, Error> {
+        if labels.is_empty() {
+            return Ok(true);
+        }
+        let kind = match el {
+            Value::Edge(_) => TokenKind::EdgeType,
+            _ => TokenKind::Label,
+        };
+        let tokens = self.0.tokens(el)?;
+        Ok(labels.iter().all(|l| {
+            self.0
+                .token(kind, l)
+                .is_some_and(|token| tokens.contains(&token))
+        }))
+    }
+    fn property_named(&mut self, el: &Value, name: &str) -> Result<Value, Error> {
+        match self.0.token(TokenKind::PropertyKey, name) {
+            Some(k) => self.0.property(el, k),
+            None => Ok(Value::Null),
+        }
+    }
+    fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        self.0.endpoints(edge)
+    }
+}
+
+/// `v IS [NOT] TYPED t`. A test of a value that is not a scalar walks it,
+/// which the statement's status check counts.
+fn typed(v: &Value, not: bool, t: &ValueType, env: &mut dyn Env) -> Result<Value, Error> {
+    if let Value::List(_) | Value::Record(_) | Value::String(_) = v {
+        env.walk(value_size(v))?;
+    }
+    Ok(Value::Bool(t.contains(v, &mut InGraph(env))? != not))
+}
+
 /// Evaluates a simple `CASE` ([`Expr::Switch`]), its operand once: the
 /// tests run in the order of the text until one is TRUE.
 #[inline(never)]
@@ -806,6 +852,7 @@ fn switch(
                 }
                 When::IsNull(not) => Value::Bool(v.is_null() != *not),
                 When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
+                When::IsTyped(not, t) => typed(&v, *not, t, env)?,
             };
             if is_true(&is) {
                 return eval(result, row, env);
@@ -895,6 +942,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             let v = eval(x, row, env)?;
             normalized(&v, *not, *form, env)?
         }
+        Expr::IsTyped(x, not, t) => typed(&eval(x, row, env)?, *not, t, env)?,
         Expr::Cmp(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
             compare_in(*op, &l, &r, env)?
@@ -995,6 +1043,7 @@ impl Expr {
             | Expr::IsTruth(x, _, _)
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, _, _)
+            | Expr::IsTyped(x, _, _)
             | Expr::Neg(x)
             | Expr::Pos(x) => x.walk(f),
             Expr::And(a, b)
@@ -1104,6 +1153,7 @@ impl Expr {
             Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x), n, t),
             Expr::IsNull(x, n) => Expr::IsNull(b(x), n),
             Expr::IsNormalized(x, n, f) => Expr::IsNormalized(b(x), n, f),
+            Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x), n, t),
             Expr::Cmp(o, x, y) => Expr::Cmp(o, b(x), b(y)),
             Expr::Arith(o, x, y) => Expr::Arith(o, b(x), b(y)),
             Expr::Neg(x) => Expr::Neg(b(x)),

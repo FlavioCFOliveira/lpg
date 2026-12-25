@@ -81,7 +81,7 @@ fn generated_table_matches_the_insert() {
 fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
     let all = features();
     assert_eq!(all.len(), 228);
-    for code in SUPPORTED {
+    for &code in SUPPORTED {
         assert!(
             all.iter().any(|f| f.code == code),
             "{code} is in the insert"
@@ -126,7 +126,7 @@ fn render_feature_list() -> String {
          ([FR-GQL-002](functional-spec/functional-requirements.md#gql), OQ-005).\n\n\
          | Feature | Description |\n|---|---|\n",
     );
-    for code in SUPPORTED {
+    for &code in SUPPORTED {
         let d = features()
             .iter()
             .find(|f| f.code == code)

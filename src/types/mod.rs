@@ -23,6 +23,7 @@ pub(crate) mod limits;
 pub(crate) mod record;
 pub(crate) mod spatial;
 pub(crate) mod temporal;
+pub(crate) mod value_type;
 pub(crate) mod zone_links;
 
 #[cfg(test)]

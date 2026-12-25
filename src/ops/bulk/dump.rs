@@ -37,13 +37,14 @@ use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
-use crate::query::graph_type::{GraphType, PropType};
+use crate::query::graph_type::GraphType;
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
 use crate::storage::memory::Reservation;
 use crate::storage::pool::Pool;
 use crate::sync::Arc;
+use crate::types::value_type::ValueType;
 
 /// The magic number of a dump.
 pub(crate) const MAGIC: [u8; 8] = *b"LPGDUMP\0";
@@ -80,9 +81,10 @@ const DEFINITION_MEMORY: u64 = 256;
 const DEFINITION_BYTES: usize = 47;
 
 /// Memory of a graph type while it is checked ([`is_graph_type`]), for each
-/// byte of its definition: a property without a name takes 2 bytes there
-/// and an entry of a vector that doubles as it grows here.
-const GRAPH_TYPE_MEMORY: u64 = 96;
+/// byte of its definition: a member of a union takes 1 byte there and,
+/// here, an entry of a vector that doubles as it grows and its copy in the
+/// union's normal form.
+const GRAPH_TYPE_MEMORY: u64 = 256;
 
 /// Memory of an authorisation request besides its path.
 const REQUEST_MEMORY: u64 = 320;
@@ -744,7 +746,9 @@ fn is_graph_type(b: &[u8]) -> bool {
     let Some(g) = GraphType::decode(b) else {
         return false;
     };
-    let props_ok = |ps: &[(String, PropType)]| ps.is_sorted_by(|a, b| a.0 < b.0);
+    let props_ok = |ps: &[(String, ValueType)]| {
+        ps.is_sorted_by(|a, b| a.0 < b.0) && ps.iter().all(|(_, t)| t.is_property_type())
+    };
     let mut labels = HashSet::new();
     let mut types = HashSet::new();
     g.encode() == b

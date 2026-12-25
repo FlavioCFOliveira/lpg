@@ -1032,7 +1032,7 @@ fn check_later_labels(
     }
     let src = new_src.as_ref().unwrap_or(src_labels);
     let dst = new_dst.as_ref().unwrap_or(dst_labels);
-    if !gt.edge_matches(label, &[], src, dst) {
+    if !gt.edge_joins(label, src, dst) {
         return Err(StorageError::Serialization.into());
     }
     Ok(())
@@ -1072,7 +1072,7 @@ fn check_later_edges(
                 .token_name(a.ty)
                 .map(|(_, n)| n)
                 .unwrap_or_default();
-            if !gt.edge_matches(&label, &[], src, dst) {
+            if !gt.edge_joins(&label, src, dst) {
                 return Err(StorageError::Serialization.into());
             }
         }

@@ -46,12 +46,14 @@ pub(crate) struct Feature {
 /// G015–G020 (path search prefixes) by rmp #200, G004 (path variables),
 /// GE06 (`PATH [ … ]`) and GF04 (`PATH_LENGTH`, `ELEMENTS`) by rmp #201,
 /// and G043 (edge patterns pointing left or in either direction, which
-/// the acceptance criteria of rmp #200 use), same requirement.
-pub(crate) const SUPPORTED: [&str; 44] = [
+/// the acceptance criteria of rmp #200 use), same requirement; every other
+/// one by the user's goal of 2026-12-25, full GQL support (sprint 14).
+pub(crate) const SUPPORTED: &[&str] = &[
     "G004", "G005", "G015", "G016", "G017", "G018", "G019", "G020", "G035", "G036", "G038", "G043",
-    "G060", "G061", "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GE06", "GF04", "GF10", "GF12",
-    "GF13", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12", "GQ13",
-    "GQ18", "GQ20", "GT01", "GT03", "GV39", "GV40", "GV41", "GV50",
+    "G060", "G061", "GA06", "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GE06", "GF04", "GF10",
+    "GF12", "GF13", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12",
+    "GQ13", "GQ18", "GQ20", "GT01", "GT03", "GV39", "GV40", "GV41", "GV50", "GV70", "GV71", "GV72",
+    "GV90",
 ];
 
 /// Every feature of the insert, in code order.
