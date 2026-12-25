@@ -76,7 +76,7 @@ pub struct Table {
     digest: [u64; 2],
     rows: Rows,
     /// The tables its rows hold: a row holds their numbers only.
-    _inner: Vec<Arc<Table>>,
+    _inner: HashMap<u64, Arc<Table>>,
     /// Whether a row holds a node, an edge or a path.
     elements: bool,
     /// The levels of tables inside tables, this one included.
@@ -146,7 +146,8 @@ pub(crate) struct Shape {
     order: Vec<usize>,
     len: u64,
     digest: [u64; 2],
-    inner: Vec<Arc<Table>>,
+    /// The tables that the rows hold, by number.
+    inner: HashMap<u64, Arc<Table>>,
     elements: bool,
     depth: usize,
 }
@@ -161,7 +162,7 @@ impl Shape {
             order,
             len: 0,
             digest: [0; 2],
-            inner: Vec::new(),
+            inner: HashMap::new(),
             elements: false,
             depth: 1,
         }
@@ -203,9 +204,7 @@ impl Shape {
             Value::Table(t) => {
                 self.elements |= t.elements;
                 self.depth = self.depth.max(t.depth + 1);
-                if !self.inner.iter().any(|x| Arc::ptr_eq(x, t)) {
-                    self.inner.push(t.clone());
-                }
+                self.inner.entry(t.id).or_insert_with(|| t.clone());
             }
             Value::List(l) => l.iter().for_each(|v| self.reach(v)),
             Value::Record(r) => r.iter().for_each(|(_, v)| self.reach(v)),

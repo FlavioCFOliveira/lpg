@@ -2194,7 +2194,7 @@ const NESTED_LEVELS: usize = 128;
 pub(crate) fn run_nested(
     text: &str,
     tx: &mut Transaction,
-    outer: &State,
+    outer: &mut State,
     params: &Params,
     graph: Option<u64>,
     read_only: bool,
@@ -2252,10 +2252,19 @@ pub(crate) fn run_nested(
     }
     c.st.levels = levels;
     let mut out = Vec::new();
-    while let Some(b) = c.next_batch(tx)? {
-        out.extend(b.rows().map(<[Value]>::to_vec));
+    let r = loop {
+        match c.next_batch(tx) {
+            Ok(Some(b)) => out.extend(b.rows().map(<[Value]>::to_vec)),
+            Ok(None) => break Ok(out),
+            Err(e) => break Err(e),
+        }
+    };
+    // Its warnings are those of the calling statement, whose summary is the
+    // only one there is (GA08).
+    for w in c.warnings() {
+        outer.warn(*w);
     }
-    Ok(out)
+    r
 }
 
 /// Every result row of a cursor (tests and the reference checks).
