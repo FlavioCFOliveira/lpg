@@ -231,6 +231,9 @@ pub(crate) enum Expr {
     /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
     /// statement, whose one result column is slot `.1` of its rows.
     ValueQuery(usize, Slot),
+    /// `TABLE { … }` (GE02): the binding table of the rows of a subquery, by
+    /// index, with the names and the slots of its columns.
+    TableQuery(usize, crate::query::exec::table::Columns),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
 }
@@ -314,6 +317,29 @@ pub(crate) trait Env {
     /// 22000 if the subquery has more than one row; the subquery's
     /// errors.
     fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error>;
+    /// The binding table of the rows of subquery `sub` for `row`.
+    ///
+    /// # Errors
+    ///
+    /// The subquery's errors; those of the memory and of the spill file.
+    fn table_query(
+        &mut self,
+        sub: usize,
+        columns: &crate::query::exec::table::Columns,
+        row: &[Value],
+    ) -> Result<Value, Error> {
+        let _ = (sub, columns, row);
+        Err(internal("a subquery without a graph"))
+    }
+    /// The closed type of graph `id`; `None` for an open graph.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn graph_type(&mut self, id: u64) -> Result<Option<super::graph_type::GraphType>, Error> {
+        let _ = id;
+        Err(internal("a graph's type read without a catalog"))
+    }
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
@@ -515,6 +541,8 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Record(_) => "RECORD",
         Value::Path(_) => "PATH",
         Value::Point(_) => "POINT",
+        Value::Graph(_) => "GRAPH",
+        Value::Table(_) => "BINDING TABLE",
     }
 }
 
@@ -661,7 +689,10 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
             first_order(x.iter().zip(&y).map(|(p, q)| (&p.1, &q.1)), Ordering::Equal)
         }
         // References have no order in a comparison (rmp #201).
-        (Value::Node(_) | Value::Edge(_) | Value::Path(_), _) => None,
+        (
+            Value::Node(_) | Value::Edge(_) | Value::Path(_) | Value::Graph(_) | Value::Table(_),
+            _,
+        ) => None,
         _ => Some(total_cmp(a, b)),
     }
 }
@@ -1109,6 +1140,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
+        Expr::TableQuery(i, columns) => env.table_query(*i, columns, row)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
@@ -1130,6 +1162,7 @@ impl Expr {
             | Expr::Slot(_)
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
+            | Expr::TableQuery(..)
             | Expr::SessionUser => {}
             Expr::Prop(x, _)
             | Expr::Labels(x, _)
@@ -1193,7 +1226,12 @@ impl Expr {
     /// Whether the expression reads an `EXISTS` or value query subquery.
     pub(crate) fn has_subquery(&self) -> bool {
         let mut found = false;
-        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_) | Expr::ValueQuery(..)));
+        self.walk(&mut |e| {
+            found |= matches!(
+                e,
+                Expr::Exists(_) | Expr::ValueQuery(..) | Expr::TableQuery(..)
+            )
+        });
         found
     }
 
@@ -1206,6 +1244,7 @@ impl Expr {
             | Expr::Slot(_)
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
+            | Expr::TableQuery(..)
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Graph(..)

@@ -351,6 +351,7 @@ impl Binder<'_> {
                     _ => (VarKind::Value, Ty::Any, None),
                 };
                 let slot = b.slot(name, kind, ty, graph);
+                b.note_graph(slot, &e);
                 new.push((name.clone(), slot));
                 b.parts.push(Part::Project(Project {
                     items: vec![(slot, e)],
@@ -1005,6 +1006,7 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
         | Expr::Param(_)
         | Expr::Exists(_)
         | Expr::ValueQuery(..)
+        | Expr::TableQuery(..)
         | Expr::SessionUser) => e,
     }
 }

@@ -327,6 +327,9 @@ impl Binder<'_> {
                 output,
             }
         };
+        for (s, x) in &project.items {
+            self.note_graph(*s, x);
+        }
         if grouped || !project.items.is_empty() {
             self.parts.push(Part::Project(project));
         }
@@ -479,7 +482,7 @@ impl Binder<'_> {
     fn subquery_reads(&self, e: &Expr) -> Vec<Slot> {
         let mut out = Vec::new();
         e.walk(&mut |x| {
-            if let Expr::Exists(i) | Expr::ValueQuery(i, _) = x {
+            if let Expr::Exists(i) | Expr::ValueQuery(i, _) | Expr::TableQuery(i, _) = x {
                 out.extend(self.subquery_slots.get(*i).into_iter().flatten().copied());
             }
         });

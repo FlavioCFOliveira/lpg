@@ -252,6 +252,9 @@ pub(crate) struct Plan {
     /// Its levels, at most [`MAX_PLAN_DEPTH`], each subplan counted under
     /// the operator that evaluates it.
     pub(crate) levels: usize,
+    /// Whether an expression can give a graph or a binding table, its
+    /// parameters aside.
+    pub(crate) references: bool,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -1730,6 +1733,7 @@ pub(crate) fn plan_with_deps(
     }
     let levels = levels(&root, 1, &subs, &mut vec![None; subs.len()])?;
     let mut sniffed = p.sniffed.take();
+    sniffed.extend(&q.fixed);
     sniffed.sort_unstable();
     sniffed.dedup();
     let deps = PlanDeps {
@@ -1746,6 +1750,7 @@ pub(crate) fn plan_with_deps(
                 .map(|i| uncorrelated(q, i))
                 .collect(),
             levels,
+            references: q.references,
         },
         deps,
     ))
@@ -1833,7 +1838,9 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
         fn expr(&mut self, e: &Expr, late: bool) {
             e.walk(&mut |x| match x {
                 Expr::Slot(s) => self.slots.push((*s, late)),
-                Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
+                Expr::Exists(j) | Expr::ValueQuery(j, _) | Expr::TableQuery(j, _) => {
+                    self.subs.push((*j, late));
+                }
                 Expr::Call(f, args) if !super::functions::deterministic(*f, args) => {
                     self.pure = false;
                 }
@@ -2055,6 +2062,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         width: 0,
         names: Vec::new(),
         once: Vec::new(),
+        references: false,
     }
 }
 
@@ -2353,6 +2361,9 @@ fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
             }
             Expr::ValueQuery(i, _) => {
                 out.insert(*i, "Value");
+            }
+            Expr::TableQuery(i, _) => {
+                out.insert(*i, "Table");
             }
             _ => {}
         });

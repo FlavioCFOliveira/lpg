@@ -464,6 +464,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             list: None,
             kept: None,
             pos: 0,
+            table: None,
             done: false,
             after: Deferred::default(),
         }),
@@ -2721,9 +2722,9 @@ impl Operator for Limit {
 /// row per element of the list `source` evaluates to, the element in
 /// `slot`, in list order. A NULL source gives no row, as Cypher's `UNWIND
 /// null` (openCypher 9 "UNWIND"; Neo4j, Memgraph `Unwind`), and an empty
-/// list none; any other value fails with 22G03: the ISO BNF insert makes
-/// `<for item source>` a list value expression (a binding table source is
-/// GQ23), where Neo4j would return a scalar as one row. The operator keeps
+/// list none; a binding table gives a record per row (GQ23); any other value
+/// fails with 22G03: the ISO BNF insert makes `<for item source>` a list or a
+/// binding table expression, where Neo4j would return a scalar as one row. The operator keeps
 /// the input batch, the row it is at and that row's list, and returns at
 /// most one batch per call (PostgreSQL's `unnest` is a set-returning
 /// function evaluated per row in the same way, `ProjectSet`).
@@ -2740,6 +2741,9 @@ struct Unwind {
     /// The charge of the list, when the source builds it.
     kept: Option<Arc<Charge>>,
     pos: usize,
+    /// The current row's binding table (GQ23), instead of a list; its rows
+    /// are the elements, each a record.
+    table: Option<super::table::Reader>,
     done: bool,
     after: Deferred,
 }
@@ -2747,7 +2751,6 @@ struct Unwind {
 impl Unwind {
     /// Fills `out`.
     fn fill(&mut self, cx: &mut Cx<'_>, out: &mut Batch) -> Result<(), Error> {
-        let mark = cx.mark();
         if let Some(b) = &self.input {
             out.inherit(b);
         }
@@ -2776,6 +2779,22 @@ impl Unwind {
             if self.done || (lists >= cx.batch_values() && !out.is_empty()) {
                 break;
             }
+            if let (Some(b), Some(t)) = (&self.input, &mut self.table) {
+                if let Some((record, bytes)) = t.record(cx)? {
+                    let mut r = b.row(self.row).to_vec();
+                    r[self.slot] = record;
+                    if let Some((s, first)) = self.position {
+                        r[s] = Value::Int(first + self.pos as i64);
+                    }
+                    self.pos += 1;
+                    lists += bytes;
+                    out.push_owned(r);
+                    cx.st.tick()?;
+                    continue;
+                }
+                self.table = None;
+                self.row += 1;
+            }
             let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
             if !have_row {
                 // As in `Queue::heavy` and `Queue::read`.
@@ -2799,6 +2818,8 @@ impl Unwind {
                 }
             }
             let Some(b) = &self.input else { break };
+            // Only what the source builds, not the records of a table.
+            let mark = cx.mark();
             let source = match eval(&self.source, b.row(self.row), cx) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2817,11 +2838,18 @@ impl Unwind {
                     self.kept = built;
                     lists += self.kept.as_ref().map_or(0, |c| out.charges.share(c));
                 }
+                Value::Table(t) => {
+                    // The value query that made it is done: what it built is
+                    // the table, which is charged for itself.
+                    drop(built);
+                    self.table = Some(super::table::Reader::new(t, cx)?);
+                    self.pos = 0;
+                }
                 Value::Null => self.row += 1,
                 _ => {
                     return Err(Error::new(
                         codes::C22G03,
-                        "invalid value type: the source of FOR must be a list",
+                        "invalid value type: the source of FOR must be a list or a binding table",
                     ));
                 }
             }
@@ -2846,6 +2874,7 @@ impl Operator for Unwind {
         self.list = None;
         self.kept = None;
         self.pos = 0;
+        self.table = None;
         self.done = false;
         self.after = Deferred::default();
     }

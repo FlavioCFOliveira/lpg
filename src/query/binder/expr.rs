@@ -210,8 +210,8 @@ impl Binder<'_> {
                 ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
-            A::Graph(_) => return Err(unsupported("GE01")),
-            A::BindingTable(_) => return Err(unsupported("GE02")),
+            A::Graph(g) => self.at(g.1, |b| b.graph_value(&g.0))?,
+            A::BindingTable(t) => self.at(t.1, |b| b.table_value(&t.0))?,
             A::Function(f) => self.bind_function(f, ctx)?,
             A::Aggregate(a) => self.bind_aggregate(a, ctx)?,
             A::Literal(ast::Literal::List { elements, .. }) => {

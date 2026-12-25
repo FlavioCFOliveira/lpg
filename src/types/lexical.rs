@@ -76,6 +76,10 @@ pub(crate) enum TypeName {
     Node,
     Relationship,
     Path,
+    /// A graph reference; no text has this type.
+    Graph,
+    /// A binding table; no text has this type.
+    Table,
 }
 
 impl TypeName {
@@ -111,6 +115,8 @@ impl TypeName {
             Value::Node(_) => TypeName::Node,
             Value::Edge(_) => TypeName::Relationship,
             Value::Path(_) => TypeName::Path,
+            Value::Graph(_) => TypeName::Graph,
+            Value::Table(_) => TypeName::Table,
         }
     }
 
@@ -194,6 +200,8 @@ impl fmt::Display for TypeName {
             TypeName::Node => "NODE",
             TypeName::Relationship => "RELATIONSHIP",
             TypeName::Path => "PATH",
+            TypeName::Graph => "GRAPH",
+            TypeName::Table => "BINDING TABLE",
             TypeName::List(None) => "LIST<ANY>",
             TypeName::List(Some(t)) => return write!(f, "LIST<{t}>"),
         })
@@ -322,6 +330,9 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
             out.push_str(&temporal::format(v).expect("a temporal value"));
         }
         Value::Point(p) => out.push_str(&p.lexical()),
+        // No result, property or file holds one: only a message would.
+        Value::Graph(_) => out.push_str("GRAPH"),
+        Value::Table(_) => out.push_str("BINDING TABLE"),
         Value::List(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -509,7 +520,9 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
         | TypeName::Record
         | TypeName::Node
         | TypeName::Relationship
-        | TypeName::Path => {
+        | TypeName::Path
+        | TypeName::Graph
+        | TypeName::Table => {
             let mut p = Parser {
                 s: text.as_bytes(),
                 text,
@@ -859,7 +872,13 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         Value::List(items) => items
             .iter()
             .all(|v| !matches!(v, Value::List(_)) && is_property_value(v)),
-        Value::Null | Value::Record(_) | Value::Node(_) | Value::Edge(_) | Value::Path(_) => false,
+        Value::Null
+        | Value::Record(_)
+        | Value::Node(_)
+        | Value::Edge(_)
+        | Value::Path(_)
+        | Value::Graph(_)
+        | Value::Table(_) => false,
     }
 }
 

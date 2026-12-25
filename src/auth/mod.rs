@@ -507,6 +507,7 @@ pub(crate) fn holds_element(v: &Value) -> bool {
     while let Some(v) = stack.pop() {
         match v {
             Value::Node(_) | Value::Edge(_) | Value::Path(_) => return true,
+            Value::Table(t) if t.has_elements() => return true,
             Value::List(l) => stack.extend(l.iter()),
             Value::Record(r) => stack.extend(r.iter().map(|(_, v)| v)),
             _ => {}
@@ -646,6 +647,11 @@ impl Origins {
         e.walk(&mut |x| match x {
             Expr::Slot(s) | Expr::ValueQuery(_, s) => {
                 out.extend(self.slots.get(*s).into_iter().flatten());
+            }
+            Expr::TableQuery(_, columns) => {
+                for (_, s) in columns.iter() {
+                    out.extend(self.slots.get(*s).into_iter().flatten());
+                }
             }
             Expr::Param(i) if self.params.get(*i).copied().unwrap_or(false) => {
                 out.extend(0..self.graphs);
