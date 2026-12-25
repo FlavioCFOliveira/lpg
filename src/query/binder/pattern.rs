@@ -603,14 +603,15 @@ struct Search<'a> {
 /// Whether a breadth-first search over nodes finds the paths of `items` that
 /// `selector` keeps (`plan::path` `bfs_shape`), and with them the shortest
 /// ones under every path mode: one quantified edge, at most one fewest
-/// iteration, one path or length kept, and no condition of an end node that
-/// reads the variables between them. The shortest path between two nodes
-/// repeats none. One that comes back to its start has at least one edge; it
-/// repeats an edge only if it can cross one both ways, which `different`
-/// excludes.
+/// iteration, one path or length kept, and no condition of an end node or of
+/// the path (`wheres`) that reads the variables between them. The shortest
+/// path between two nodes repeats none. One that comes back to its start has
+/// at least one edge; it repeats an edge only if it can cross one both ways,
+/// which `different` excludes.
 fn shortest_step(
     b: &Binder<'_>,
     items: &[Item<'_>],
+    wheres: &[&Spanned<ast::Expr>],
     selector: Option<&Selector>,
     different: bool,
 ) -> Option<u64> {
@@ -664,7 +665,9 @@ fn shortest_step(
     let reads = nodes.iter().any(|f| {
         let e = ast::PathPatternExpr::Element(ast::ElementPattern::Node((*f).clone()));
         super::automaton::reads(b, &e, &names)
-    });
+    }) || wheres
+        .iter()
+        .any(|w| super::automaton::mentions(b.text_of(w.1), &names));
     (!reads).then_some(min)
 }
 
@@ -1055,7 +1058,7 @@ impl Binder<'_> {
             let (mut items, mut wheres) = (Vec::new(), Vec::new());
             flatten(expr, false, &mut items, &mut wheres)?;
             let steps = items.iter().any(|i| matches!(i, Item::Rep { .. }));
-            let shortest = shortest_step(self, &items, selector.as_ref(), different);
+            let shortest = shortest_step(self, &items, &wheres, selector.as_ref(), different);
             // `None`: only the path matcher follows the mode.
             let distinct = match mode {
                 _ if walk && steps && shortest.is_none() => None,

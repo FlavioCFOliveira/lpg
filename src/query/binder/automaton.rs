@@ -191,7 +191,7 @@ pub(super) fn reads(b: &Binder<'_>, e: &PathPatternExpr, names: &[&str]) -> bool
 /// a word of it that is one of them and does not follow a period, or a
 /// delimited name or a comment, which this does not read. It may say so of a text that
 /// reads none, never the other way round.
-fn mentions(text: &str, names: &[&str]) -> bool {
+pub(super) fn mentions(text: &str, names: &[&str]) -> bool {
     let unread = ["\"", "`", "\\", "//", "/*", "--"];
     if text.is_empty() || unread.iter().any(|x| text.contains(x)) {
         return !names.is_empty();
