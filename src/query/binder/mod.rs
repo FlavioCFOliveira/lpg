@@ -230,6 +230,9 @@ pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
     Some(mode.unwrap_or_default())
 }
 
+/// The names and the slots of a query's result columns.
+type ResultColumns = Vec<(Box<str>, Slot)>;
+
 /// The binder's state for one program.
 pub(crate) struct Binder<'a> {
     text: &'a str,
@@ -276,7 +279,7 @@ pub(crate) struct Binder<'a> {
     /// statement before the composite query, and not from one row.
     many: bool,
     /// Its result columns.
-    columns: Vec<(Box<str>, Slot)>,
+    columns: ResultColumns,
     /// The visible variables: name and slot.
     scope: Vec<(Box<str>, Slot)>,
     reads: bool,
@@ -511,7 +514,7 @@ impl<'a> Binder<'a> {
     fn subquery(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), Error>,
-    ) -> Result<(usize, Vec<(Box<str>, Slot)>), Error> {
+    ) -> Result<(usize, ResultColumns), Error> {
         let scope = self.scope.clone();
         let parts = std::mem::take(&mut self.parts);
         let many = std::mem::replace(&mut self.many, false);

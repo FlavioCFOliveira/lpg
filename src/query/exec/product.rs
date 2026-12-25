@@ -930,7 +930,7 @@ impl Match {
             return Err(corrupt());
         };
         let mut run = Run::new(base.to_vec(), *walk.first().ok_or_else(corrupt)?);
-        for (i, step) in walk[1..].chunks_exact(2).enumerate() {
+        for (i, step) in walk[1..].as_chunks::<2>().0.iter().enumerate() {
             run.edges.push(step[0]);
             run.nodes.push(step[1]);
             if self.by_edge {
