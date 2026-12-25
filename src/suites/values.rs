@@ -533,6 +533,7 @@ fn literal(v: &Value, escaped: bool) -> Option<String> {
         // (GV45) in a statement are no feature of lpg.
         Value::Bytes(_) | Value::Point(_) | Value::Record(_) => return None,
         Value::Node(_) | Value::Edge(_) | Value::Path(_) => return None,
+        Value::Graph(_) | Value::Table(_) => return None,
     })
 }
 

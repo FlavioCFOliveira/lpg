@@ -1517,6 +1517,7 @@ impl crate::ops::bulk::model::Source for FastSource {
                 start: (String::new(), format!("n{}", (i * 7) % FAST_NODES)),
                 end: (String::new(), format!("n{}", (i * 13 + 1) % FAST_NODES)),
                 ty: "T".into(),
+                directed: true,
                 props: Vec::new(),
             }))?;
         }

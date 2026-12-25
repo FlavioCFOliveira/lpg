@@ -12,7 +12,7 @@ use crate::tx::tests::db;
 fn bind_text(e: &crate::storage::engine::Engine, text: &str) -> Result<Program, Error> {
     let p = parse_program(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let mut tx = e.begin(Isolation::Serializable).unwrap();
-    bind(text, &p, &mut tx, &SessionCtx::new(OWNER))
+    bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &Params::new())
 }
 
 /// One statement per unsupported construct class: each fails with
@@ -108,7 +108,7 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
             .map_err(|e| e.to_string())
             .and_then(|p| {
                 let mut tx = e.begin(Isolation::Serializable).unwrap();
-                match bind(text, &p, &mut tx, &SessionCtx::new(OWNER)) {
+                match bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &Params::new()) {
                     Ok(_) => Err("bound".to_string()),
                     Err(err) => match err.cause() {
                         Some(c)
@@ -199,7 +199,7 @@ fn each_approved_construct_binds() {
                 Err(err) => return Some(format!("{text}: {err}")),
             };
             let mut tx = e.begin(Isolation::Serializable).unwrap();
-            bind(text, &p, &mut tx, &SessionCtx::new(OWNER))
+            bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &Params::new())
                 .err()
                 .map(|err| format!("{text}: {err}"))
         })

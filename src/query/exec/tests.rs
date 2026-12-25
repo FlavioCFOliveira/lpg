@@ -1088,7 +1088,7 @@ mod cursor {
         .unwrap();
         assert_eq!(c.columns(), vec!["x"]);
         assert_eq!(c.kind(), StatementKind::Write);
-        assert!(c.control().start);
+        assert_eq!(c.control().start, Some(crate::tx::AccessMode::ReadWrite));
         assert_eq!(
             c.control().end,
             Some(crate::query::ast::EndTransaction::Commit)

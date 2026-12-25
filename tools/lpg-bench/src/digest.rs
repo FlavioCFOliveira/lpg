@@ -60,6 +60,9 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 /// text (jiff's ISO 8601 `Display`), which is exact.
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
+        Value::Graph(_) | Value::Table(_) => {
+            unreachable!("no result has a graph or a binding table")
+        }
         Value::Null => out.push(0),
         Value::Bool(b) => {
             out.push(1);
@@ -153,6 +156,12 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
                 out.extend_from_slice(&id.to_le_bytes());
             }
         }
+        Value::Graph(id) => {
+            out.push(21);
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        // The crate refuses a result column that holds one.
+        Value::Table(_) => unreachable!("a binding table in a result"),
         Value::Point(p) => {
             out.push(18);
             out.extend_from_slice(&p.srid().code().to_le_bytes());
