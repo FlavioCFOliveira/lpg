@@ -247,12 +247,13 @@ pub(crate) trait Elements {
     ///
     /// Storage errors.
     fn property_named(&mut self, element: &Value, name: &str) -> Result<Value, Error>;
-    /// The source and destination nodes of `edge`, if a graph holds it.
+    /// The source and destination nodes of `edge`, or the two endpoints of
+    /// an undirected one, and whether it is directed, if a graph holds it.
     ///
     /// # Errors
     ///
     /// Storage errors.
-    fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error>;
+    fn ends(&mut self, edge: &Value) -> Result<Option<(u64, u64, bool)>, Error>;
 }
 
 /// No graph: no element conforms to a closed reference type.
@@ -265,7 +266,7 @@ impl Elements for NoElements {
     fn property_named(&mut self, _: &Value, _: &str) -> Result<Value, Error> {
         Ok(Value::Null)
     }
-    fn ends(&mut self, _: &Value) -> Result<Option<(u64, u64)>, Error> {
+    fn ends(&mut self, _: &Value) -> Result<Option<(u64, u64, bool)>, Error> {
         Ok(None)
     }
 }
@@ -374,6 +375,21 @@ impl ValueType {
             _ => ValueType::from(TypeKind::Union(kept)).not_null(),
         };
         if nullable { t.or_null() } else { t }
+    }
+
+    /// Whether [`ValueType::contains`] can read an element: the type has a
+    /// closed reference type.
+    pub(crate) fn reads_content(&self) -> bool {
+        match &self.kind {
+            TypeKind::Node(t) => t.is_some(),
+            TypeKind::Edge(t) => t.is_some(),
+            TypeKind::List(t, _) => t.reads_content(),
+            TypeKind::Union(ts) => ts.iter().any(ValueType::reads_content),
+            TypeKind::Record(Some(fs)) | TypeKind::Table(fs) => {
+                fs.iter().any(|(_, t)| t.reads_content())
+            }
+            _ => false,
+        }
     }
 
     /// The type, if it nests no deeper than a type may.
@@ -571,11 +587,14 @@ impl ValueType {
                 if !t.edge.describes(v, graph)? {
                     return Ok(false);
                 }
-                let Some((a, b)) = graph.ends(v)? else {
+                let Some((a, b, directed)) = graph.ends(v)? else {
                     return Ok(false);
                 };
                 let (a, b) = (Value::Node(a), Value::Node(b));
-                t.directed && t.src.describes(&a, graph)? && t.dst.describes(&b, graph)?
+                let mut joins = |a: &Value, b: &Value| -> Result<bool, Error> {
+                    Ok(t.src.describes(a, graph)? && t.dst.describes(b, graph)?)
+                };
+                t.directed == directed && (joins(&a, &b)? || !directed && joins(&b, &a)?)
             }
             _ => false,
         })

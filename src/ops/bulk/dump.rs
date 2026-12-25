@@ -559,8 +559,9 @@ pub(crate) fn verify<'f>(
     let version = u32::from_le_bytes(h[8..12].try_into().expect("4 bytes"));
     let format = u32::from_le_bytes(h[13..17].try_into().expect("4 bytes"));
     // The records of format version 2 are readable: version 3 added a form
-    // of a duration and kept the two before it (rmp #451), and version 4
-    // changed no record (rmp #489).
+    // of a duration and kept the two before it (rmp #451), version 4
+    // changed no record (rmp #489), and version 5 only added forms (rmp
+    // #556).
     if version != VERSION || !(2..=FORMAT_VERSION).contains(&format) {
         return Err(damaged("another dump or crate format version"));
     }

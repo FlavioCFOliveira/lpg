@@ -50,10 +50,10 @@ pub(crate) struct Feature {
 /// one by the user's goal of 2026-12-25, full GQL support (sprint 14).
 pub(crate) const SUPPORTED: &[&str] = &[
     "G004", "G005", "G015", "G016", "G017", "G018", "G019", "G020", "G035", "G036", "G038", "G043",
-    "G060", "G061", "GA06", "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GE06", "GF04", "GF10",
-    "GF12", "GF13", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12",
-    "GQ13", "GQ18", "GQ20", "GT01", "GT03", "GV39", "GV40", "GV41", "GV50", "GV70", "GV71", "GV72",
-    "GV90",
+    "G060", "G061", "G074", "G100", "G111", "G112", "G113", "G114", "G115", "GA06", "GC01", "GC04",
+    "GD01", "GD02", "GD03", "GD04", "GE06", "GE07", "GF04", "GF10", "GF12", "GF13", "GG01", "GG02",
+    "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12", "GQ13", "GQ18", "GQ20", "GT01",
+    "GT03", "GV39", "GV40", "GV41", "GV50", "GV70", "GV71", "GV72", "GV90",
 ];
 
 /// Every feature of the insert, in code order.

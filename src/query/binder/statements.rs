@@ -1122,6 +1122,11 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
             let x = b(x, f);
             Expr::Or(x, b(y, f))
         }
+        Expr::Xor(x, y) => {
+            let x = b(x, f);
+            Expr::Xor(x, b(y, f))
+        }
+        Expr::Graph(op, xs) => Expr::Graph(op, xs.into_iter().map(|x| map_slots(x, f)).collect()),
         Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x, f), n, t),
         Expr::IsNull(x, n) => Expr::IsNull(b(x, f), n),
         Expr::IsNormalized(x, n, form) => Expr::IsNormalized(b(x, f), n, form),

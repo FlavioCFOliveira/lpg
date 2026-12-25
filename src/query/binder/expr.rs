@@ -131,9 +131,6 @@ impl Binder<'_> {
                 }
             },
             A::Binary { op, left, right } => {
-                if op.0 == ast::BinaryOp::Xor {
-                    return Err(self.locate(unsupported("GE07"), op.1));
-                }
                 let (l, r) = (self.sub(left, ctx)?, self.sub(right, ctx)?);
                 match op.0 {
                     ast::BinaryOp::Mul => Expr::Arith(ArithOp::Mul, l, r),
@@ -157,7 +154,12 @@ impl Binder<'_> {
                         self.boolean(&r, "OR")?;
                         Expr::Or(l, r)
                     }
-                    ast::BinaryOp::Xor => unreachable!("gated above"),
+                    ast::BinaryOp::Xor => {
+                        gate("GE07")?;
+                        self.boolean(&l, "XOR")?;
+                        self.boolean(&r, "XOR")?;
+                        Expr::Xor(l, r)
+                    }
                 }
             }
             A::IsTruth { expr, not, value } => {
@@ -190,13 +192,7 @@ impl Binder<'_> {
                     Expr::IsTyped(x, *not, Arc::new(t))
                 }
                 ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
-                ast::Predicate::Labeled { .. } => return Err(unsupported("G111")),
-                ast::Predicate::Source { .. } | ast::Predicate::Destination { .. } => {
-                    return Err(unsupported("G112"));
-                }
-                ast::Predicate::AllDifferent(_) => return Err(unsupported("G113")),
-                ast::Predicate::Same(_) => return Err(unsupported("G114")),
-                ast::Predicate::PropertyExists { .. } => return Err(unsupported("G115")),
+                p => self.bind_element_predicate(p)?,
             },
             A::Graph(_) => return Err(unsupported("GE01")),
             A::BindingTable(_) => return Err(unsupported("GE02")),
@@ -261,7 +257,7 @@ impl Binder<'_> {
             A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
             A::Cast { .. } => return Err(unsupported("GA05")),
-            A::ElementId(_) => return Err(unsupported("G100")),
+            A::ElementId(v) => self.bind_element_id(v)?,
             A::Let { .. } => return Err(unsupported("GE03")),
         })
     }
@@ -426,7 +422,7 @@ impl Binder<'_> {
                 for Spanned(w, span) in whens {
                     let mut tests = Vec::with_capacity(w.operands.len());
                     for Spanned(o, ospan) in &w.operands {
-                        tests.push(self.at(*ospan, |b| b.when_operand(o, ctx))?);
+                        tests.push(self.at(*ospan, |b| b.when_operand(&op, o, ctx))?);
                     }
                     let r = self.at(*span, |b| b.bind_expr(&w.result.0, ctx))?;
                     arms.push((tests, r));
@@ -453,7 +449,12 @@ impl Binder<'_> {
         })
     }
 
-    fn when_operand(&mut self, o: &ast::WhenOperand, ctx: &mut ExprCtx<'_>) -> Result<When, Error> {
+    fn when_operand(
+        &mut self,
+        operand: &Expr,
+        o: &ast::WhenOperand,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<When, Error> {
         Ok(match o {
             ast::WhenOperand::Value(v) => When::Cmp(CmpOp::Eq, *self.sub(v, ctx)?),
             ast::WhenOperand::Comparison { op: c, value } => {
@@ -484,9 +485,16 @@ impl Binder<'_> {
                 When::IsTyped(*not, Arc::new(t))
             }
             ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
-            ast::WhenOperand::Labeled { .. } => return Err(unsupported("G111")),
-            ast::WhenOperand::Source { .. } | ast::WhenOperand::Destination { .. } => {
-                return Err(unsupported("G112"));
+            ast::WhenOperand::Labeled { not, label } => {
+                gate("G111")?;
+                let test = self.label_test_of(operand, label)?;
+                When::Labels(*not, test)
+            }
+            ast::WhenOperand::Source { not, edge } => {
+                When::Endpoint(*not, true, self.endpoint_edge(edge)?)
+            }
+            ast::WhenOperand::Destination { not, edge } => {
+                When::Endpoint(*not, false, self.endpoint_edge(edge)?)
             }
         })
     }
@@ -721,7 +729,10 @@ impl Binder<'_> {
             ),
             ast::LabelExpr::Negation(a) => LabelTest::Not(Box::new(self.label_test(&a.0, edge)?)),
             ast::LabelExpr::Parenthesized(a) => self.label_test(&a.0, edge)?,
-            ast::LabelExpr::Wildcard => return Err(unsupported("G074")),
+            ast::LabelExpr::Wildcard => {
+                gate("G074")?;
+                LabelTest::Any
+            }
         })
     }
 }

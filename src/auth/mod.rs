@@ -70,7 +70,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, RemoveItem, Selector, SetItem};
 use crate::query::exec::write::inline_type_name;
-use crate::query::expr::{Expr, Slot};
+use crate::query::expr::{Expr, Slot, When};
 use crate::query::functions::Func;
 use crate::query::plan::{Node, Op, Plan, Seek};
 use crate::tx::Transaction;
@@ -654,6 +654,19 @@ impl Origins {
                 e.walk(&mut |x| match x {
                     Expr::Prop(source, _) | Expr::Labels(source, _) => {
                         out.extend(self.of(source));
+                    }
+                    Expr::IsTyped(source, _, t) if t.reads_content() => {
+                        out.extend(self.of(source));
+                    }
+                    Expr::Graph(op, args) if op.reads_content() => {
+                        out.extend(args.iter().flat_map(|a| self.of(a)));
+                    }
+                    Expr::Switch(operand, whens, _) => {
+                        let tests = whens.iter().flat_map(|(tests, _)| tests);
+                        for t in tests.filter(|t| When::reads_content(t)) {
+                            out.extend(self.of(operand));
+                            out.extend(t.operand().into_iter().flat_map(|e| self.of(e)));
+                        }
                     }
                     Expr::Call(Func::PathValue, args) => {
                         out.extend(args.iter().flat_map(|a| self.of(a)));
