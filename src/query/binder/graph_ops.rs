@@ -30,6 +30,7 @@ impl Binder<'_> {
     ) -> Result<Expr, Error> {
         self.at(v.1, |b| {
             let s = b.lookup(&v.0).ok_or_else(|| undefined(&v.0))?;
+            let s = b.element_of(s).unwrap_or(s);
             let info = &b.slots[s];
             if info.degree == Degree::Group {
                 return Err(Error::new(

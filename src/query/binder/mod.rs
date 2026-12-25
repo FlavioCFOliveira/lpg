@@ -37,6 +37,7 @@ mod catalog;
 mod compose;
 mod expr;
 mod graph_ops;
+mod group;
 mod pattern;
 mod projection;
 mod reference;
@@ -225,6 +226,11 @@ pub(crate) struct Binder<'a> {
     unit_result: bool,
     /// The variables of the `LET` expressions being bound.
     lets: Vec<Slot>,
+    /// The group variables bound so far ([`group::Group`]).
+    groups: HashMap<Slot, group::Group>,
+    /// While the argument of an aggregate is bound: the group variables it
+    /// reads, whose elements it stands for, with the slots of the elements.
+    each: Option<Vec<(Slot, Expr)>>,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
     /// Its result columns.
@@ -330,6 +336,8 @@ impl<'a> Binder<'a> {
             writes: false,
             reads_only: false,
             watched: Vec::new(),
+            groups: HashMap::new(),
+            each: None,
             edge_pairs: 0,
         }
     }
@@ -451,7 +459,10 @@ impl<'a> Binder<'a> {
         let graph = self.current_graph;
         let first = self.slots.len();
         let outer = std::mem::replace(&mut self.outer, first);
+        // A subquery reads a group variable as the list it is.
+        let each = self.each.take();
         let r = self.watching(f);
+        self.each = each;
         self.outer = outer;
         self.current_graph = graph;
         self.unit_result = unit;

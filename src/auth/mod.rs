@@ -638,7 +638,7 @@ impl Origins {
         }
         each_expr(op, &mut |e| {
             e.walk(&mut |x| {
-                if let Expr::Let(defs, _) = x {
+                if let Expr::Let(defs, _) | Expr::Each(defs, ..) = x {
                     bound.extend(defs.iter().map(|(s, d)| (*s, self.of(d))));
                 }
             });

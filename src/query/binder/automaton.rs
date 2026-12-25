@@ -420,9 +420,12 @@ impl Binder<'_> {
                     outer: Some(Vec::new()),
                 };
                 let (body, own) = self.at(path.1, |b| b.draft(&path.0, d, &mut inner))?;
+                // Its variables have the lowest slots of the iteration.
+                let of = inner.local.first().map_or(0, |(_, s)| *s);
                 let mut groups = Vec::with_capacity(inner.local.len());
                 for (name, s) in &inner.local {
                     let g = self.group_slot(name, n)?;
+                    self.note_group(g, *s, of)?;
                     if max.is_none() || d.unbounded.contains(s) {
                         d.unbounded.insert(g);
                     }

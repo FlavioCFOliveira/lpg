@@ -1556,6 +1556,7 @@ impl Binder<'_> {
             self.slots[g].degree = Degree::Group;
             n.local.push((name.clone(), g));
             n.fresh.push(g);
+            self.note_group(g, *s, build.nodes[first].slot)?;
             groups.push((*s, g));
         }
         let slot = self.hidden(VarKind::Value, None);
