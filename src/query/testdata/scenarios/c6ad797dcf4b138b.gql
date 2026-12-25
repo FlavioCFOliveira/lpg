@@ -1,0 +1,1 @@
+DROP PROPERTY GRAPH TYPE IF EXISTS gqlcompat_never_created_type

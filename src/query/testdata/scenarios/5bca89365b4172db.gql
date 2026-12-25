@@ -1,0 +1,2 @@
+MATCH (a:Step)-[:LINK]->(b:Step WHERE b.step > a.step)
+RETURN COUNT(*) AS n

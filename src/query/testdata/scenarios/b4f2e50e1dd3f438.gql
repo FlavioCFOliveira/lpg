@@ -1,0 +1,5 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg20_connecting_left {
+  (a :Person),
+  (b :Company),
+  DIRECTED EDGE TYPE WorksAt LABEL WORKS CONNECTING (b <- a)
+}

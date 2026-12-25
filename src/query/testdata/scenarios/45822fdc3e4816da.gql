@@ -1,0 +1,5 @@
+MATCH (p:Person)
+WHERE p.age > 30
+RETURN p.name AS name, p.age AS age
+NEXT YIELD name AS who
+RETURN who

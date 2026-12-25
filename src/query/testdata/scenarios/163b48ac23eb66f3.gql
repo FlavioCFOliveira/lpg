@@ -1,0 +1,2 @@
+INSERT (x:Person {name: 'Zoe'})
+RETURN x.name AS name

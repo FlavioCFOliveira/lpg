@@ -1,0 +1,4 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_edge_props {
+  (:Person {name :: STRING}),
+  (:Person)-[:KNOWS {since :: INT}]->(:Person)
+}

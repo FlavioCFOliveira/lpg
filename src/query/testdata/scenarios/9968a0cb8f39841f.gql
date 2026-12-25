@@ -1,0 +1,3 @@
+RETURN ([1, 2] IS TYPED LIST<INT>) AS a,
+       ([1, 2] IS TYPED INT ARRAY) AS b,
+       (1 IS TYPED LIST<INT>) AS c

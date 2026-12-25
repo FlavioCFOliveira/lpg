@@ -1,0 +1,3 @@
+MATCH (i:Item)
+RETURN i.rank AS rank, i.name AS name
+ORDER BY rank NULLS LAST, name

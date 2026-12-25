@@ -1,0 +1,2 @@
+MATCH ()-[k:KNOWS]->()
+RETURN COUNT(*) AS n

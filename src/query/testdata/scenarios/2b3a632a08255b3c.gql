@@ -1,0 +1,3 @@
+MATCH (a:Step)((x:Step)-[:LINK]->(y:Step)){2}(b:Step)
+WHERE a.step = 0
+RETURN y.step AS steps

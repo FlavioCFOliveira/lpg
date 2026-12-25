@@ -1,0 +1,2 @@
+FOR r IN $$t
+RETURN r.id AS v

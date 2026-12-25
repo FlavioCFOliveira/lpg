@@ -1,0 +1,1 @@
+INSERT (l1:Bag {xs: [1, 2, 3], name: 'bag'})

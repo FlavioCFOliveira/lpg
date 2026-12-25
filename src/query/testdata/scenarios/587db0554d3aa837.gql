@@ -1,0 +1,1 @@
+RETURN DURATION({day: 3, hour: 4, minute: 5, second: 6.5}) = DURATION 'P3DT4H5M6.5S' AS v

@@ -229,6 +229,9 @@ pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
     Some(mode.unwrap_or_default())
 }
 
+/// The names and the slots of a query's result columns.
+type ResultColumns = Vec<(Box<str>, Slot)>;
+
 /// The binder's state for one program.
 pub(crate) struct Binder<'a> {
     text: &'a str,
@@ -275,7 +278,7 @@ pub(crate) struct Binder<'a> {
     /// statement before the composite query, and not from one row.
     many: bool,
     /// Its result columns.
-    columns: Vec<(Box<str>, Slot)>,
+    columns: ResultColumns,
     /// The visible variables: name and slot.
     scope: Vec<(Box<str>, Slot)>,
     reads: bool,
@@ -510,7 +513,7 @@ impl<'a> Binder<'a> {
     fn subquery(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), Error>,
-    ) -> Result<(usize, Vec<(Box<str>, Slot)>), Error> {
+    ) -> Result<(usize, ResultColumns), Error> {
         let scope = self.scope.clone();
         let parts = std::mem::take(&mut self.parts);
         let many = std::mem::replace(&mut self.many, false);
@@ -642,7 +645,7 @@ impl<'a> Binder<'a> {
         self.top_constants = self.constants.iter().map(|(_, s)| *s).collect();
         if !p.next_statements.is_empty() {
             // A statement block with `NEXT` (GQ20, rmp #203): one query.
-            self.bind_block(p, false, true)?;
+            self.bind_block(p, true)?;
             return Ok(Body::Query(self.finish()));
         }
         let Spanned(st, span) = &p.statement;
@@ -655,6 +658,10 @@ impl<'a> Binder<'a> {
                 // A lone `CALL`, which the oracle parses as a
                 // catalog-modifying statement (TS-19 Ambiguities).
                 self.bind_calls(list)?;
+                Ok(Body::Query(self.finish()))
+            }
+            ast::Statement::Catalog(list) if statements::has_call(list) => {
+                self.bind_catalog_list(list)?;
                 Ok(Body::Query(self.finish()))
             }
             ast::Statement::Catalog(list) => {

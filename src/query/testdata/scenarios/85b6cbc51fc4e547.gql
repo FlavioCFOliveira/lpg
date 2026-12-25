@@ -1,0 +1,7 @@
+CALL {
+  VALUE oldest = VALUE { MATCH (q:Person) RETURN MAX(q.age) }
+  MATCH (p:Person)
+  WHERE p.age = oldest
+  RETURN p.name AS name
+}
+RETURN name AS name

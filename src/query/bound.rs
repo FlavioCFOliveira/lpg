@@ -232,6 +232,9 @@ pub(crate) enum Part {
         detach: bool,
         items: Vec<Expr>,
     },
+    /// Catalog-modifying statements in a procedure body or in a block with
+    /// `NEXT` (GP18), run in order once per row, which they keep.
+    Catalog(Vec<CatalogOp>),
     /// A named procedure call (GP04; rmp #50): the routine, one argument
     /// per parameter (defaults filled in), the result columns it yields
     /// (column index, slot), and its working graph.

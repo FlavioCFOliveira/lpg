@@ -660,7 +660,7 @@ pub(crate) fn cmp(a: &Value, b: &Value) -> Ordering {
         }
         (Some(x), None) => match Operand::of(b, Format::B256) {
             Operand::Finite(w) => exact_cmp(&x, &w),
-            Operand::Special(f) if f == 0.0 => sign(&x.n),
+            Operand::Special(0.0) => sign(&x.n),
             Operand::Special(f) if f == f64::NEG_INFINITY => Ordering::Greater,
             // Positive infinity or NaN.
             Operand::Special(_) => Ordering::Less,

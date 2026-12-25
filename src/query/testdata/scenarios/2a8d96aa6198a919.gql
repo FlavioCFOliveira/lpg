@@ -1,0 +1,2 @@
+MATCH ((x:Step)-[:LINK]->(y:Step) WHERE y.step > 3)
+RETURN COUNT(*) AS n

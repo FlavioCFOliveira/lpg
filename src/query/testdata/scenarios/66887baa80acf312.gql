@@ -1,0 +1,5 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg20_connecting_undirected {
+  (a :Person),
+  (b :Company),
+  UNDIRECTED EDGE TYPE NearTo LABEL NEAR CONNECTING (a ~ b)
+}

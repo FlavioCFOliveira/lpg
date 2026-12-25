@@ -28,9 +28,13 @@ opencypher	clauses/return/Return7.feature	14.11 <return statement>
 opencypher	clauses/set/Set1.feature	13.3 <set statement>
 opencypher	clauses/set/Set3.feature	13.3 <set statement>
 opencypher	clauses/set/Set4.feature	13.3 <set statement>
+opencypher	clauses/union/Union1.feature	14.2 <composite query expression>
+opencypher	clauses/union/Union2.feature	14.2 <composite query expression>
+opencypher	clauses/union/Union3.feature	14.2 <composite query expression>
 opencypher	expressions/aggregation/Aggregation8.feature	20.9 <aggregate function>
 opencypher	expressions/boolean/Boolean1.feature	20.20 <boolean value expression>
 opencypher	expressions/boolean/Boolean2.feature	20.20 <boolean value expression>
+opencypher	expressions/boolean/Boolean3.feature	20.20 <boolean value expression>
 opencypher	expressions/boolean/Boolean4.feature	20.20 <boolean value expression>
 opencypher	expressions/comparison/Comparison1.feature	19.3 <comparison predicate>
 opencypher	expressions/comparison/Comparison2.feature	19.3 <comparison predicate>
@@ -41,9 +45,14 @@ opencypher	expressions/list/List4.feature	20.15 <list value expression>
 opencypher	expressions/list/List6.feature	20.22 <numeric value function>
 opencypher	expressions/literals/Literals1.feature	21.2 <literal>
 opencypher	expressions/literals/Literals2.feature	21.2 <literal>
+opencypher	expressions/literals/Literals3.feature	21.2 <literal>
+opencypher	expressions/literals/Literals4.feature	21.2 <literal>
 opencypher	expressions/literals/Literals5.feature	21.2 <literal>
 opencypher	expressions/literals/Literals6.feature	21.2 <literal>
 opencypher	expressions/literals/Literals7.feature	20.17 <list value constructor>
+opencypher	expressions/literals/Literals8.feature	20.18 <record constructor>
+opencypher	expressions/mathematical/Mathematical11.feature	20.22 <numeric value function>
+opencypher	expressions/mathematical/Mathematical13.feature	20.22 <numeric value function>
 opencypher	expressions/mathematical/Mathematical8.feature	20.21 <numeric value expression>
 opencypher	expressions/null/Null1.feature	19.5 <null predicate>
 opencypher	expressions/null/Null2.feature	19.5 <null predicate>
@@ -58,8 +67,11 @@ opengql-tck	expressions/aggregation/Aggregation2.feature	20.9 <aggregate functio
 opengql-tck	expressions/aggregation/Aggregation3.feature	20.9 <aggregate function>
 opengql-tck	expressions/boolean/Boolean1.feature	20.20 <boolean value expression>
 opengql-tck	expressions/boolean/Boolean2.feature	20.20 <boolean value expression>
+opengql-tck	expressions/boolean/Boolean3.feature	20.20 <boolean value expression>
 opengql-tck	expressions/boolean/Boolean4.feature	20.20 <boolean value expression>
 opengql-tck	expressions/boolean/Boolean5.feature	20.20 <boolean value expression>
+opengql-tck	statements/catalog-modifying/create/graph-types/Create1.feature	12.6 <graph type statement>
+opengql-tck	statements/catalog-modifying/create/graph-types/Create2.feature	12.6 <graph type statement>
 opengql-tck	statements/catalog-modifying/create/graphs/Create2.feature	12.4 <insert graph statement>
 opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	12.2 <insert schema statement>
 opengql-tck	statements/catalog-modifying/drop/drop1.feature	12.3 <drop schema statement>

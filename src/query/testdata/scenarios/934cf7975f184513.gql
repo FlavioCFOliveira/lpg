@@ -1,0 +1,1 @@
+RETURN POWER(2, 3) AS p, SQRT(16) AS r, MOD(7, 3) AS m, EXP(0) AS e

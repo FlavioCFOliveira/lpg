@@ -1,0 +1,1 @@
+RETURN CAST('abcdef' AS STRING(3)) AS v

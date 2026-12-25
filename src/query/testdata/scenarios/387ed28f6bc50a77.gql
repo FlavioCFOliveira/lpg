@@ -1,0 +1,1 @@
+CREATE PROPERTY GRAPH gqlcompat_by_reference :: gqlcompat_named_type

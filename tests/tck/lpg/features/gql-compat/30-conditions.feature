@@ -21,6 +21,64 @@ Feature: gql-compat 30-conditions
       """
     Then an exception condition should be raised: 22012
 
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22012/modulus-by-zero (ISO subclauses 20.22)
+  @clause-20.22
+  Scenario: [condition/22012/modulus-by-zero] A modulus with a zero divisor is the same condition as a division
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN MOD(1, 0) AS v
+      """
+    Then an exception condition should be raised: 22012
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42001/invalid-syntax (ISO subclauses 14.11)
+  @clause-14.11
+  Scenario: [condition/42001/invalid-syntax] A statement that is not in the grammar raises invalid syntax
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      MATCH (u:Solo) RETURN
+      """
+    Then an exception condition should be raised: 42001
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42001/unbalanced-parenthesis (ISO subclauses 16.4)
+  @clause-16.4
+  Scenario: [condition/42001/unbalanced-parenthesis] An unterminated node pattern raises invalid syntax
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      MATCH (u:Solo
+      RETURN 1 AS v
+      """
+    Then an exception condition should be raised: 42001
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42002/unbound-variable (ISO subclauses 20.12, 20.2)
+  @clause-20.2 @clause-20.12
+  Scenario: [condition/42002/unbound-variable] Projecting a variable nothing bound raises invalid reference
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      MATCH (u:Solo)
+      RETURN nothing AS v
+      """
+    Then an exception condition should be raised: 42002
+
   # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42002/unbound-variable-in-predicate (ISO subclauses 16.13, 20.12, 19.2)
   @clause-16.13 @clause-19.2 @clause-20.12
   Scenario: [condition/42002/unbound-variable-in-predicate] A where clause naming an unbound variable is an invalid reference
@@ -110,6 +168,108 @@ Feature: gql-compat 30-conditions
       RETURN p.name AS name
       """
     Then an exception condition should be raised: 22G03
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22g02/negative-limit (ISO subclauses 14.9)
+  @clause-14.9 @clause-16.18
+  Scenario: [condition/22g02/negative-limit] A negative LIMIT raises negative limit value
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (a:Person {name: 'Alice', age: 34, city: 'Berlin'}),
+             (b:Person {name: 'Bob', age: 27, city: 'Paris'}),
+             (c:Person {name: 'Carol', age: 41, city: 'Berlin'}),
+             (d:Person {name: 'Dave', age: 27, city: 'Lisbon'}),
+             (e:Person {name: 'Erin', age: 55, city: 'Paris'}),
+             (acme:Company {name: 'Acme', founded: 1993}),
+             (globex:Company {name: 'Globex', founded: 2004}),
+             (a)-[:KNOWS {since: 2015}]->(b),
+             (b)-[:KNOWS {since: 2017}]->(c),
+             (a)-[:KNOWS {since: 2019}]->(c),
+             (c)-[:KNOWS {since: 2020}]->(d),
+             (d)-[:KNOWS {since: 2021}]->(e),
+             (a)-[:WORKS_AT {role: 'engineer'}]->(acme),
+             (b)-[:WORKS_AT {role: 'analyst'}]->(acme),
+             (c)-[:WORKS_AT {role: 'director'}]->(globex)
+      """
+    When executing query:
+      """
+      MATCH (p:Person)
+      RETURN p.name AS name
+      LIMIT -1
+      """
+    Then an exception condition should be raised: 22G02
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22g02/negative-offset (ISO subclauses 14.9)
+  @clause-14.9 @clause-16.19
+  Scenario: [condition/22g02/negative-offset] A negative OFFSET is the same condition as a negative limit
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (a:Person {name: 'Alice', age: 34, city: 'Berlin'}),
+             (b:Person {name: 'Bob', age: 27, city: 'Paris'}),
+             (c:Person {name: 'Carol', age: 41, city: 'Berlin'}),
+             (d:Person {name: 'Dave', age: 27, city: 'Lisbon'}),
+             (e:Person {name: 'Erin', age: 55, city: 'Paris'}),
+             (acme:Company {name: 'Acme', founded: 1993}),
+             (globex:Company {name: 'Globex', founded: 2004}),
+             (a)-[:KNOWS {since: 2015}]->(b),
+             (b)-[:KNOWS {since: 2017}]->(c),
+             (a)-[:KNOWS {since: 2019}]->(c),
+             (c)-[:KNOWS {since: 2020}]->(d),
+             (d)-[:KNOWS {since: 2021}]->(e),
+             (a)-[:WORKS_AT {role: 'engineer'}]->(acme),
+             (b)-[:WORKS_AT {role: 'analyst'}]->(acme),
+             (c)-[:WORKS_AT {role: 'director'}]->(globex)
+      """
+    When executing query:
+      """
+      MATCH (p:Person)
+      RETURN p.name AS name
+      OFFSET -1
+      """
+    Then an exception condition should be raised: 22G02
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/2201e/logarithm-of-zero (ISO subclauses 20.22)
+  @clause-20.22
+  Scenario: [condition/2201e/logarithm-of-zero] A natural logarithm of zero raises invalid argument for natural logarithm
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN LN(0) AS v
+      """
+    Then an exception condition should be raised: 2201E
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/2201f/power-with-invalid-arguments (ISO subclauses 20.22)
+  @clause-20.22
+  Scenario: [condition/2201f/power-with-invalid-arguments] Zero raised to a negative power raises invalid argument for power function
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN POWER(0, -1) AS v
+      """
+    Then an exception condition should be raised: 2201F
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22018/invalid-character-value-for-cast (ISO subclauses 20.8)
+  @clause-20.8
+  Scenario: [condition/22018/invalid-character-value-for-cast] Casting a string that is not a number raises invalid character value for cast
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN CAST('not a number' AS INT) AS v
+      """
+    Then an exception condition should be raised: 22018
 
   # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22007/invalid-date-format (ISO subclauses 21.2)
   @clause-21.2
@@ -210,6 +370,20 @@ Feature: gql-compat 30-conditions
       """
     Then an exception condition should be raised: 22G0M
 
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/25g03/write-in-a-read-only-transaction (ISO subclauses 8.2)
+  @clause-8.2
+  Scenario: [condition/25g03/write-in-a-read-only-transaction] Writing inside a read-only transaction raises read-only GQL-transaction
+    Given an empty graph
+    And having executed:
+      """
+      START TRANSACTION READ ONLY
+      """
+    When executing query:
+      """
+      INSERT (:Person {name: 'Zoe'})
+      """
+    Then an exception condition should be raised: 25G03
+
   # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/01g11/null-eliminated-in-set-function (ISO subclauses 20.9)
   @clause-20.9
   Scenario: [condition/01g11/null-eliminated-in-set-function] An aggregate that discarded a null completes with a warning
@@ -227,3 +401,55 @@ Feature: gql-compat 30-conditions
     Then the result should be, in order:
       | n |
       | 1 |
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42002/diagnostic-record-names-the-subject (ISO subclauses 23.2, 20.12)
+  # Changed by lpg: lpg's diagnostic record has the fields of the standard, OPERATION, OPERATION_CODE and CURRENT_SCHEMA, and a position (rmp #591); the subject is what the text holds at that position.
+  @GA08 @clause-20.12
+  Scenario: [condition/42002/diagnostic-record-names-the-subject] The record beside the status says which name the condition is about
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (a:Person {name: 'Alice', age: 34, city: 'Berlin'}),
+             (b:Person {name: 'Bob', age: 27, city: 'Paris'}),
+             (c:Person {name: 'Carol', age: 41, city: 'Berlin'}),
+             (d:Person {name: 'Dave', age: 27, city: 'Lisbon'}),
+             (e:Person {name: 'Erin', age: 55, city: 'Paris'}),
+             (acme:Company {name: 'Acme', founded: 1993}),
+             (globex:Company {name: 'Globex', founded: 2004}),
+             (a)-[:KNOWS {since: 2015}]->(b),
+             (b)-[:KNOWS {since: 2017}]->(c),
+             (a)-[:KNOWS {since: 2019}]->(c),
+             (c)-[:KNOWS {since: 2020}]->(d),
+             (d)-[:KNOWS {since: 2021}]->(e),
+             (a)-[:WORKS_AT {role: 'engineer'}]->(acme),
+             (b)-[:WORKS_AT {role: 'analyst'}]->(acme),
+             (c)-[:WORKS_AT {role: 'director'}]->(globex)
+      """
+    When executing query:
+      """
+      MATCH (p:Person)
+      RETURN q.name AS name
+      """
+    Then an exception condition should be raised: 42002
+    And the diagnostic record should hold:
+      | subject      | q        |
+      | subject_kind | variable |
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/42001/diagnostic-record-points-at-the-place (ISO subclauses 23.2)
+  # Changed by lpg: a new session of lpg works in its home schema, `/public` (FR-SES-001), not in the root.
+  @GA08
+  Scenario: [condition/42001/diagnostic-record-points-at-the-place] The record beside a syntax error says where in the statement and in which schema
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      MATCH (u:Solo
+      RETURN 1 AS v
+      """
+    Then an exception condition should be raised: 42001
+    And the diagnostic record should hold:
+      | position | true    |
+      | schema   | /public |

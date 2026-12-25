@@ -1,0 +1,1 @@
+USE $working MATCH (n) RETURN COUNT(*) AS n

@@ -1,0 +1,2 @@
+MATCH WALK (a:Step)-[:LINK]->(b:Step)
+RETURN COUNT(*) AS n

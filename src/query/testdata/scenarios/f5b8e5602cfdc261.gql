@@ -1,0 +1,3 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg20_phrase {
+  NODE TYPE PersonType LABEL Person
+}

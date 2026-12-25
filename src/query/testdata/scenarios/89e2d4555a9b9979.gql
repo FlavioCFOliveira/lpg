@@ -1,0 +1,1 @@
+RETURN LN(1) AS n, LOG10(100) AS c, LOG(2, 8) AS g

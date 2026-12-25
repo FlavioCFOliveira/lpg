@@ -500,7 +500,10 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             detach,
             items,
         } => write::delete(child(), *graph, *detach, items.clone()),
-        Op::Catalog(ops) => write::catalog(ops.clone()),
+        Op::Catalog(ops) => {
+            let input = (!n.children.is_empty()).then(&mut child);
+            write::catalog(input, ops.clone())
+        }
         Op::ProcedureCall {
             routine,
             args,
