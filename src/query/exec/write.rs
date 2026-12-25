@@ -1785,7 +1785,7 @@ mod tests {
             tx: &mut tx,
             st: &mut st,
         };
-        let mut changes = Changes::default();
+        let mut changes = Changes::of_graph(0);
         for (i, n) in nodes.iter().enumerate() {
             // The second item on a node charges nothing more.
             for _ in 0..2 {
@@ -1815,7 +1815,7 @@ mod tests {
             tx: &mut tx,
             st: &mut st,
         };
-        let mut changes = Changes::default();
+        let mut changes = Changes::of_graph(0);
         let code = |r: Result<Option<&mut Change>, Error>| r.err().map(|e| e.code().to_string());
         let refused = Some("22G03".to_string());
         assert_eq!(code(changes.of(&mut cx, &g, &Value::Int(1))), refused);

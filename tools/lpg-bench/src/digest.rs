@@ -153,6 +153,12 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
                 out.extend_from_slice(&id.to_le_bytes());
             }
         }
+        Value::Graph(id) => {
+            out.push(21);
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        // The crate refuses a result column that holds one.
+        Value::Table(_) => unreachable!("a binding table in a result"),
         Value::Point(p) => {
             out.push(18);
             out.extend_from_slice(&p.srid().code().to_le_bytes());
