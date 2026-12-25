@@ -41,7 +41,8 @@
 # export.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/bolt/reads.alg
-# Not calibrated (rmp #518): no A/A comparison of this file yet.
+# Calibration (rmp #518; docs/evidence/bolt-endpoints): A/A over tcp, 10
+# iterations, 2026-12-25: no category differs by more than 2.0 %, none significantly.
 
 graph.source=snb
 batch.size=1000

@@ -8,7 +8,8 @@
 # server beside it on the same runtime, over a pipe in memory: their time
 # holds both sides.
 #
-# Not calibrated (rmp #518): no A/A comparison of this file yet.
+# Not calibrated: no A/A comparison between processes. The cv of 20 runs in one
+# process is in docs/evidence/bolt-endpoints/tables.md (rmp #518).
 warmup.sec=0
 warm.skip=0
 

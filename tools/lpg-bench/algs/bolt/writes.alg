@@ -31,7 +31,9 @@
 # CheckIntegrity.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/bolt/writes.alg
-# Not calibrated (rmp #518): no A/A comparison of this file yet.
+# Calibration (rmp #518; docs/evidence/bolt-endpoints): A/A over tcp, 10
+# iterations, 2026-12-25: IU2 to IU8 and BoltInsert differ by at most 3.8 %, none significantly;
+# IU1 differs by 18.3 % in throughput (p 0.039): draw no conclusion from it.
 
 graph.source=snb
 batch.size=1000

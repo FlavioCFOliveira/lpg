@@ -40,7 +40,8 @@
 # than 4 times the bound, which would prove nothing.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/bolt/results.alg
-# Not calibrated (rmp #518): no A/A comparison of this file yet.
+# Calibration (rmp #518; docs/evidence/bolt-endpoints): A/A over tcp, 10
+# iterations, 2026-12-25: no result differs by more than 1.4 %, none significantly.
 
 graph.source=snb
 batch.size=1000
