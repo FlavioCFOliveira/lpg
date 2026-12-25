@@ -229,20 +229,7 @@ fn mode_code(m: ast::PathMode) -> &'static str {
 ///
 /// 22003 above the `INT64` maximum (IL018, as Neo4j's `Long.MaxValue`).
 fn bound_value(i: &ast::UnsignedInteger) -> Result<u64, Error> {
-    match i.radix {
-        16 => return Err(unsupported("GL01")),
-        8 => return Err(unsupported("GL02")),
-        2 => return Err(unsupported("GL03")),
-        _ => {}
-    }
-    let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
-    let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
-        Error::new(
-            codes::C22003,
-            format!("numeric value out of range: {}", i.digits),
-        )
-    })?;
-    Ok(v.unsigned_abs())
+    Ok(super::expr::unsigned_count(i)?.unsigned_abs())
 }
 
 /// The fewest and most iterations of a quantifier (G060: bounded, G061:

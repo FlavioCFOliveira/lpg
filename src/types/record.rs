@@ -28,14 +28,20 @@
 //! counts and lengths are `u32` fields, so each is at most 2³² − 1; the
 //! memory cap bounds them first in practice.
 //!
-//! **Reserved tags** (user decision 2026-10-07): one per numeric type of
-//! features GV11, GV13-GV17, GV20, GV25, GV26 ([`RESERVED`], which states
-//! their layout); reading one that is not implemented is a format error.
+//! **Wide numbers** ([`UINT64`] states their layout): the tag is the
+//! narrowest type that holds the value, the unsigned one for a positive
+//! integer. A number that INT64 or FLOAT64 holds is read as one of these,
+//! whatever its tag.
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 
+use num_bigint::{BigInt, BigUint, Sign};
+
+use super::decimal::Decimal;
+use super::numeric::{self, Num, Numeric};
+use super::wide_float::{Format, WideFloat};
 use super::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
 use crate::storage::btree::node;
 use crate::sync::Arc;
@@ -87,9 +93,20 @@ const POINT: u8 = 18;
 /// unscaled value `u` and scale `s` is `u × 10^-s`; the scale is kept as
 /// given, so 1.0 and 1.00 are two records with equal index keys. The exact
 /// types narrower than 64 bits and FLOAT32 are stored as INT64 and FLOAT64
-/// are.
+/// are; so is FLOAT16, whose tag no version writes: reading it is a format
+/// error.
+const UINT64: u8 = 19;
+const UINT128: u8 = 20;
+const INT128: u8 = 21;
+const UINT256: u8 = 22;
+const INT256: u8 = 23;
+const DECIMAL: u8 = 24;
+const FLOAT128: u8 = 26;
+const FLOAT256: u8 = 27;
+
+/// The tags that are reserved and not read.
 #[cfg(test)]
-pub(crate) const RESERVED: [u8; 9] = [19, 20, 21, 22, 23, 24, 25, 26, 27];
+pub(crate) const RESERVED: [u8; 1] = [25];
 
 /// Why a record cannot be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +183,61 @@ fn width_class(v: u64) -> u8 {
 }
 
 fn width(class: u8) -> usize {
-    [0, 1, 2, 4, 8][usize::from(class)]
+    [0, 1, 2, 4, 8, 16, 32][usize::from(class)]
+}
+
+/// Appends a wide integer: its header with the smallest class, and its
+/// `bytes`, little-endian, extended with `fill`.
+fn put_big(out: &mut impl Out, tag: u8, bytes: &[u8], fill: u8) {
+    // Zero is one byte in `num-bigint`, and none here.
+    let len = if bytes == [0] { 0 } else { bytes.len() };
+    let class = (0..6).find(|c| width(*c) >= len).unwrap_or(6);
+    out.byte(tag << 3 | class);
+    out.bytes(&bytes[..len]);
+    for _ in len..width(class) {
+        out.byte(fill);
+    }
+}
+
+/// Appends a number beyond INT64 and FLOAT64 ([`UINT64`]).
+fn put_numeric(out: &mut impl Out, n: &Numeric) {
+    let signed = |out: &mut _, tag, n: &BigInt| {
+        let fill = if n.sign() == Sign::Minus { 0xFF } else { 0 };
+        put_big(out, tag, &n.to_signed_bytes_le(), fill);
+    };
+    match &n.0 {
+        Num::Int(n) if n.sign() == Sign::Minus => {
+            let tag = if i128::try_from(n).is_ok() {
+                INT128
+            } else {
+                INT256
+            };
+            signed(out, tag, n);
+        }
+        Num::Int(n) => {
+            let tag = match n.bits() {
+                ..=64 => UINT64,
+                65..=128 => UINT128,
+                _ => UINT256,
+            };
+            put_big(out, tag, &n.magnitude().to_bytes_le(), 0);
+        }
+        Num::Decimal(d) => {
+            signed(out, DECIMAL, &BigInt::from(d.unscaled()));
+            put_varint(out, u64::from(d.scale()));
+        }
+        Num::Float(w) => {
+            let (tag, format, class) = if w.fits(Format::B128) {
+                (FLOAT128, Format::B128, 5)
+            } else {
+                (FLOAT256, Format::B256, 6)
+            };
+            let mut bytes = w.to_bits(format).to_bytes_le();
+            bytes.resize(width(class), 0);
+            out.byte(tag << 3 | class);
+            out.bytes(&bytes);
+        }
+    }
 }
 
 fn put_uint(out: &mut impl Out, v: u64, class: u8) {
@@ -230,6 +301,7 @@ fn put_value<O: Out>(out: &mut O, v: &Value) -> Result<(), TooLarge> {
                 out.bytes(&f.to_le_bytes());
             }
         }
+        Value::Numeric(n) => put_numeric(out, n),
         Value::String(s) => {
             put_len(out, STRING, s.len())?;
             out.bytes(s.as_bytes());
@@ -479,6 +551,19 @@ impl Reader<'_> {
         Some(u64::from_le_bytes(buf))
     }
 
+    /// A wide integer of at most `most`'s width.
+    fn big(&mut self, class: u8, most: u8, signed: bool) -> Option<BigInt> {
+        if class > most {
+            return None;
+        }
+        let bytes = self.take(width(class))?;
+        Some(if signed {
+            BigInt::from_signed_bytes_le(bytes)
+        } else {
+            BigInt::from_bytes_le(Sign::Plus, bytes)
+        })
+    }
+
     fn len(&mut self, class: u8) -> Option<usize> {
         if class > 3 {
             return None;
@@ -538,6 +623,28 @@ impl Reader<'_> {
                 self.take(4)?.try_into().ok()?,
             ))),
             FLOAT if class == 4 => Value::Float(f64::from_le_bytes(self.take(8)?.try_into().ok()?)),
+            UINT64 => numeric::int(self.big(class, 4, false)?)?,
+            UINT128 => numeric::int(self.big(class, 5, false)?)?,
+            INT128 => numeric::int(self.big(class, 5, true)?)?,
+            UINT256 => numeric::int(self.big(class, 6, false)?)?,
+            INT256 => numeric::int(self.big(class, 6, true)?)?,
+            DECIMAL => {
+                let unscaled = self.big(class, 5, true)?;
+                let scale = u16::try_from(self.varint()?).ok()?;
+                Decimal::from_big(&unscaled, scale)?.into()
+            }
+            FLOAT128 | FLOAT256 => {
+                let (format, whole) = if tag == FLOAT128 {
+                    (Format::B128, 5)
+                } else {
+                    (Format::B256, 6)
+                };
+                if class != whole {
+                    return None;
+                }
+                let bits = BigUint::from_bytes_le(self.take(width(class))?);
+                numeric::wide(WideFloat::from_bits(bits, format)?)
+            }
             STRING => {
                 let n = self.len(class)?;
                 Value::String(Arc::from(std::str::from_utf8(self.take(n)?).ok()?))
@@ -826,6 +933,7 @@ impl Reader<'_> {
                 s.bytes += match tag {
                     MONTHS | DURATION | POINT => 32,
                     ZONED_DATE_TIME => 96,
+                    UINT64..=FLOAT256 => numeric::BYTES as u64,
                     _ => 0,
                 };
             }

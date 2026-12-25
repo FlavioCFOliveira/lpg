@@ -445,21 +445,7 @@ impl Binder<'_> {
                     gate(code)?;
                     Ok(match n {
                         ast::NonNegativeInteger::Integer(i) => {
-                            // The literal forms' gates, as in an
-                            // expression (GL01-GL03).
-                            match i.radix {
-                                16 => return Err(unsupported("GL01")),
-                                8 => return Err(unsupported("GL02")),
-                                2 => return Err(unsupported("GL03")),
-                                _ => {}
-                            }
-                            let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
-                            let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
-                                Error::new(
-                                    codes::C22003,
-                                    format!("numeric value out of range: {}", i.digits),
-                                )
-                            })?;
+                            let v = super::expr::unsigned_count(i)?;
                             Expr::Lit(crate::types::Value::Int(v))
                         }
                         ast::NonNegativeInteger::Parameter(p) => Expr::Param(b.param(p)),

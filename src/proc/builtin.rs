@@ -460,12 +460,12 @@ fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
 fn float(v: &Value) -> Result<Option<f64>, Error> {
     match v {
         Value::Null => Ok(None),
-        Value::Int(i) => Ok(Some(*i as f64)),
-        Value::Float(f) => Ok(Some(*f)),
-        _ => Err(Error::new(
-            codes::C22G03,
-            "invalid value type: a point coordinate or distance must be a number",
-        )),
+        v => v.number().map(Some).ok_or_else(|| {
+            Error::new(
+                codes::C22G03,
+                "invalid value type: a point coordinate or distance must be a number",
+            )
+        }),
     }
 }
 

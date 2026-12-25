@@ -5,9 +5,10 @@
 //!   returned as it is, NULL goes to every nullable type, and each other
 //!   pair of a value and a type has one answer in the table below.
 //! * [`assign`] is what a site with a declared type does with a value: a
-//!   typed variable, a parameter, a column. Only a string changes, to the
-//!   declared length; every other value must belong to the type.
-//! * [`fit`] is the part of [`assign`] that adjusts lengths, for a property,
+//!   typed variable, a parameter, a column. A string changes to the declared
+//!   length, an exact number to the declared scale of a decimal and a float
+//!   to the declared precision; every other value must belong to the type.
+//! * [`fit`] is the part of [`assign`] that adjusts, for a property,
 //!   whose type the graph type checks afterwards.
 //!
 //! | From | To | Result |
@@ -16,7 +17,7 @@
 //! | string | date, time, datetime | the lexical form of the type; 22007 |
 //! | string | duration | its lexical form, of the kind asked; 22G0H |
 //! | boolean, number, date, time, datetime, duration | string | its lexical form |
-//! | number | number | truncated towards zero for an integer, rounded to the nearest for a float; 22003 |
+//! | number | number | truncated towards zero for an integer, rounded to the nearest for a float, half away from zero for a decimal; 22003 |
 //! | datetime | date, time, the other datetime | the part it shows; a local value is in the session's zone |
 //! | date | datetime | midnight |
 //! | local time | zoned time, and back | with the offset of the session's zone; without its offset |
@@ -28,9 +29,6 @@
 //!
 //! Every other pair fails with 22G03. No message holds the value, which can
 //! come from a parameter (FR-OBS-002).
-//!
-//! **Numbers.** [`integer`], [`float`] and [`Number::of`] are the only
-//! places that know which numbers [`Value`] can hold.
 //!
 //! Ported from zu @ `a821319` (<https://github.com/tamnd/zu>, Apache-2.0,
 //! see `LICENSE-APACHE`), `crates/zu-query/src/cast.rs` (`cast_noting`, its
@@ -46,8 +44,11 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, Zoned};
 
-use super::value_type::{Elements, Fields, IntType, Length, TypeKind, ValueType, field};
-use super::{IsoDuration, Value, ZonedDateTime, ZonedTime, float_cmp, lexical, temporal};
+use super::decimal::{MAX_DIGITS, coefficient};
+use super::numeric::{self, Exact};
+use super::value_type::{DecimalType, Elements, Fields, Length, TypeKind, ValueType, field};
+use super::wide_float::Format;
+use super::{Decimal, IsoDuration, Value, ZonedDateTime, ZonedTime, lexical, temporal};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::expr::type_name;
@@ -130,7 +131,9 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
             Err(null_refused(t))
         };
     }
-    if t.contains(&v, site)? {
+    // An integer is a value of a decimal type and still becomes a decimal.
+    let rescales = rescales(t);
+    if !rescales && t.contains(&v, site)? {
         return Ok(v);
     }
     match t.kind() {
@@ -154,6 +157,7 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
                 Value::Bool(_)
                 | Value::Int(_)
                 | Value::Float(_)
+                | Value::Numeric(_)
                 | Value::Date(_)
                 | Value::LocalTime(_)
                 | Value::LocalDateTime(_)
@@ -241,6 +245,13 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
             })
         }
         K::Union(ts) => {
+            if rescales {
+                for m in ts {
+                    if m.contains(&v, site)? {
+                        return cast(v, m, site);
+                    }
+                }
+            }
             for m in ts {
                 match cast(v.clone(), m, site) {
                     Err(e) if is_data_exception(&e) => {}
@@ -257,18 +268,23 @@ pub(crate) fn cast(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value
 }
 
 /// The value that a site of declared type `t` holds when `v` is assigned to
-/// it: `v`, with the length of a string adjusted.
+/// it: `v`, adjusted by [`fit`].
 ///
 /// # Errors
 ///
-/// 22004 for NULL to a `NOT NULL` site; 22001 for a string that is too
+/// 22004 for NULL to a `NOT NULL` site; 22003 for a number beyond the range
+/// of the type; 22001 for a string that is too
 /// long; 22G03 for a value of another type; the errors of `site`.
 pub(crate) fn assign(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value, Error> {
-    if t.contains(&v, site)? {
-        return Ok(v);
-    }
     if matches!(v, Value::Null) {
-        return Err(null_refused(t));
+        return if t.contains(&v, site)? {
+            Ok(v)
+        } else {
+            Err(null_refused(t))
+        };
+    }
+    if !rescales(t) && t.contains(&v, site)? {
+        return Ok(v);
     }
     let v = fit(v, t, site)?;
     if t.contains(&v, site)? {
@@ -282,6 +298,9 @@ pub(crate) fn assign(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Val
 pub(crate) fn adjusts(t: &ValueType) -> bool {
     match t.kind() {
         TypeKind::String(l) | TypeKind::Bytes(l) => *l != Length::ANY,
+        TypeKind::Decimal(_) => true,
+        // FLOAT256 holds every float.
+        TypeKind::Float(bits) => *bits != 256,
         TypeKind::List(t, _) => adjusts(t),
         TypeKind::Record(Some(fs)) => fs.iter().any(|(_, t)| adjusts(t)),
         TypeKind::Union(ts) => ts.iter().any(adjusts),
@@ -289,12 +308,25 @@ pub(crate) fn adjusts(t: &ValueType) -> bool {
     }
 }
 
-/// `v` with the strings in it cut or padded to the lengths `t` declares; a
+/// Whether a value that belongs to `t` can still change for a site of that
+/// type: a decimal takes the declared scale, and an integer becomes one.
+pub(crate) fn rescales(t: &ValueType) -> bool {
+    match t.kind() {
+        TypeKind::Decimal(_) => true,
+        TypeKind::List(t, _) => rescales(t),
+        TypeKind::Record(Some(fs)) => fs.iter().any(|(_, t)| rescales(t)),
+        TypeKind::Union(ts) => ts.iter().any(rescales),
+        _ => false,
+    }
+}
+
+/// `v` with the strings in it cut or padded to the lengths `t` declares, the
+/// exact numbers rounded to its scales and the floats to its precisions; a
 /// value of another type is returned as it is.
 ///
 /// # Errors
 ///
-/// 22001 for a string that loses more than padding; 22G03 for one shorter
+/// 22003 for a number beyond the range of its type; 22001 for a string that loses more than padding; 22G03 for one shorter
 /// than a minimum, which only a fixed length pads; the errors of `site`.
 pub(crate) fn fit(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value, Error> {
     if !adjusts(t) {
@@ -306,6 +338,12 @@ pub(crate) fn fit(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value,
         }
         (TypeKind::Bytes(l), Value::Bytes(b)) => {
             Value::Bytes(fit_bytes(b, *l, l.fixed, t, site)?.0)
+        }
+        (TypeKind::Decimal(d), v) if Exact::of(&v).is_some() => {
+            decimal(&v, *d).ok_or_else(|| out_of_range(t))?
+        }
+        (TypeKind::Float(bits), v) if numeric::format(&v).is_some() => {
+            numeric::to_format(&v, Format::of_bits(*bits)).ok_or_else(|| out_of_range(t))?
         }
         (TypeKind::List(element, _), Value::List(items)) => {
             site.charge(2 * (16 + SLOT * items.len() as u64))?;
@@ -329,8 +367,10 @@ pub(crate) fn fit(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value,
             Value::Record(out.into())
         }
         (TypeKind::Union(ts), v) => {
-            if t.contains(&v, site)? {
-                return Ok(v);
+            for m in ts {
+                if m.contains(&v, site)? {
+                    return if rescales(m) { fit(v, m, site) } else { Ok(v) };
+                }
             }
             let mut refused = None;
             for m in ts {
@@ -475,101 +515,72 @@ fn to_record(
 
 // Numbers.
 
-/// A number on its way from one type to another.
-enum Number {
-    /// An integer.
-    Int(i128),
-    /// A binary floating point number.
-    Float(f64),
+/// The number that `s` spells, as a value of the numeric type `t`, at once in
+/// the precision of the type. `None` for one outside its range.
+///
+/// # Errors
+///
+/// 22018 for a text that spells no number.
+fn parse_number(s: &str, t: &ValueType) -> Result<Option<Value>, Error> {
+    if let Some(f) = lexical::parse_float(s).filter(|f| !f.is_finite()) {
+        return Ok(matches!(t.kind(), TypeKind::Float(_)).then_some(Value::Float(f)));
+    }
+    // `f64::from_str` accepts no other text of these characters than a
+    // number.
+    let numeric = s
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+    if !numeric || s.parse::<f64>().is_err() {
+        return Err(not_castable(t));
+    }
+    Ok(match t.kind() {
+        // Every digit before the point, and no other.
+        TypeKind::Int(_) => coefficient(s, 0, false).and_then(numeric::int),
+        TypeKind::Float(bits) => lexical::wide_float(s, Format::of_bits(*bits)),
+        TypeKind::Decimal(d) => decimal_text(s, *d),
+        _ => None,
+    })
 }
 
-impl Number {
-    /// The number `v` holds or spells: an integer or decimal text without an
-    /// exponent keeps every digit before its point. `None` for a value of
-    /// another type.
-    fn of(v: &Value, t: &ValueType) -> Result<Option<Number>, Error> {
-        Ok(Some(match v {
-            Value::Int(i) => Number::Int(i128::from(*i)),
-            Value::Float(f) => Number::Float(*f),
-            Value::String(s) => Number::parse(s.trim_matches(' '), t)?,
-            _ => return Ok(None),
-        }))
+/// The number that `text` writes as a decimal of type `t`, rounded half away
+/// from zero (IA005). Without a type, at the largest scale that holds it.
+fn decimal_text(text: &str, t: Option<DecimalType>) -> Option<Value> {
+    let at = |scale| Decimal::from_big(&coefficient(text, scale, true)?, scale);
+    match t {
+        Some(t) => at(t.scale).filter(|d| d.digits() <= t.precision),
+        None => Decimal::parse(text)
+            .or_else(|| (0..=MAX_DIGITS).rev().find_map(at).map(|d| d.reduced())),
     }
+    .map(Value::from)
+}
 
-    fn parse(s: &str, t: &ValueType) -> Result<Number, Error> {
-        if let Some(f) = lexical::parse_float(s).filter(|f| !f.is_finite()) {
-            return Ok(Number::Float(f));
-        }
-        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-        let numeric = digits.contains(|c: char| c.is_ascii_digit())
-            && digits
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
-        // `f64::from_str` accepts no other text of these characters than a
-        // number.
-        let f = match s.parse::<f64>() {
-            Ok(f) if numeric => f,
-            _ => return Err(not_castable(t)),
-        };
-        if matches!(t.kind(), TypeKind::Int(_)) && !digits.contains(['e', 'E']) {
-            // The digits before the point, whatever a float keeps of them.
-            let whole = s.split('.').next().unwrap_or(s);
-            return match whole {
-                "" | "+" | "-" => Ok(Number::Int(0)),
-                _ => whole.parse().map(Number::Int).map_err(|_| out_of_range(t)),
-            };
-        }
-        if f.is_finite() {
-            Ok(Number::Float(f))
-        } else {
-            Err(out_of_range(t))
-        }
+/// The exact number `v` as a decimal of type `t`; `None` for a float and for
+/// a number whose integer part does not fit.
+fn decimal(v: &Value, t: Option<DecimalType>) -> Option<Value> {
+    let x = Exact::of(v)?;
+    match t {
+        Some(t) => x.at_scale(t.scale).filter(|d| d.digits() <= t.precision),
+        None => Decimal::from_big(&x.n, x.scale),
     }
+    .map(Value::from)
 }
 
 /// `v` as a number of the numeric type `t`.
 fn to_number(v: &Value, t: &ValueType) -> Result<Value, Error> {
-    let Some(n) = Number::of(v, t)? else {
-        return Err(forbidden(v, t));
-    };
-    let v = match (t.kind(), n) {
-        (TypeKind::Int(i), Number::Int(n)) => integer(n, *i),
-        // Truncated towards zero, as Neo4j's `toInteger`. The comparison is
-        // false for NaN, and 2^127 is the first float past `i128`.
-        (TypeKind::Int(i), Number::Float(f)) if f.abs() < 2f64.powi(127) => {
-            integer(f.trunc() as i128, *i)
-        }
-        (TypeKind::Float(bits), Number::Int(n)) => float(n as f64, *bits),
-        (TypeKind::Float(bits), Number::Float(f)) => float(f, *bits),
+    let n = match (t.kind(), v) {
+        (_, Value::String(s)) => parse_number(s.trim_matches(' '), t)?,
+        (_, v) if v.number().is_none() => return Err(forbidden(v, t)),
+        // Truncated towards zero, as Neo4j's `toInteger`.
+        (TypeKind::Int(_), v) => numeric::truncate(v).and_then(numeric::int),
+        (TypeKind::Float(bits), v) => numeric::to_format(v, Format::of_bits(*bits)),
+        // A float goes through its shortest text, as in zu: 0.1 is 0.1.
+        (TypeKind::Decimal(d), v) => decimal(v, *d).or_else(|| match numeric::format(v) {
+            Some(_) => decimal_text(&lexical::lexical(v), *d),
+            None => None,
+        }),
         _ => None,
     };
-    v.filter(|v| t.accepts(v)).ok_or_else(|| out_of_range(t))
-}
-
-/// The value of the integer `n` for a site of type `t`, which the caller
-/// checks it against; `None` if no value holds it.
-fn integer(n: i128, _t: IntType) -> Option<Value> {
-    i64::try_from(n).ok().map(Value::Int)
-}
-
-/// `f` rounded to a binary floating point type of `bits`; `None` past its
-/// largest number.
-fn float(f: f64, bits: u16) -> Option<Value> {
-    let r = match bits {
-        32 => f64::from(f as f32),
-        16 if f.is_finite() && f != 0.0 => {
-            // binary16: 11 significant bits, exponents -14 to 15.
-            let exponent = ((f.to_bits() >> 52) & 0x7FF) as i32 - 1023;
-            let ulp = 2f64.powi(exponent.max(-14) - 10);
-            let r = (f / ulp).round_ties_even() * ulp;
-            if float_cmp(r.abs(), 65504.0).is_gt() {
-                return None;
-            }
-            r
-        }
-        _ => f,
-    };
-    (r.is_finite() || !f.is_finite()).then_some(Value::Float(r))
+    n.filter(|n| t.accepts(n)).ok_or_else(|| out_of_range(t))
 }
 
 // Temporal values.

@@ -24,7 +24,7 @@ use crate::query::ast::{EndTransaction, ProgramActivity};
 use crate::query::binder::{SessionCtx, access_mode, session_zone};
 use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
-use crate::query::lexer::{comment_features, only_ends_transaction};
+use crate::query::lexer::only_ends_transaction;
 use crate::query::plan::Description;
 use crate::query::span::{Span, Spanned};
 use crate::storage::engine::Engine;
@@ -679,7 +679,7 @@ fn end_of(e: Option<EndTransaction>) -> End {
 /// not make it fail ([`fails_as_aborted`]), as it does not make
 /// [`Transaction::rollback`] fail (rmp #434, FR-GQL-005).
 fn only_rolls_back(text: &str, end: End) -> bool {
-    end == End::Rollback && only_ends_transaction(text) && comment_features(text).is_empty()
+    end == End::Rollback && only_ends_transaction(text)
 }
 
 /// Whether `e`, the error of a request in its active transaction `t`, only

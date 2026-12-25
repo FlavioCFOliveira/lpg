@@ -128,9 +128,6 @@ pub(crate) fn bind(
     tx: &mut Transaction,
     session: &SessionCtx,
 ) -> Result<Program, Error> {
-    for code in super::lexer::comment_features(text) {
-        gate(code)?;
-    }
     if let Some((invalid, span)) = p.invalid.first() {
         let e = match invalid {
             ast::Invalid::Escape => Error::new(

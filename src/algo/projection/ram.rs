@@ -68,11 +68,7 @@ pub(crate) enum Any {
 /// A property value as a projection holds it: NaN when absent or not a
 /// number.
 fn number(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Float(f)) => *f,
-        _ => f64::NAN,
-    }
+    v.and_then(Value::number).unwrap_or(f64::NAN)
 }
 
 fn corrupt(what: &str) -> Error {
@@ -185,9 +181,7 @@ pub(crate) fn build(
                 let at = vs.val.len();
                 mem.push(&mut vs.row, at)?;
                 match key.and_then(|key| ps.iter().find(|(p, _)| *p == key).map(|(_, x)| x)) {
-                    Some(x @ (Value::Int(_) | Value::Float(_))) => {
-                        mem.push(&mut vs.val, number(Some(x)))?
-                    }
+                    Some(x) if x.number().is_some() => mem.push(&mut vs.val, number(Some(x)))?,
                     Some(Value::List(xs)) => {
                         vs.scalar = false;
                         for x in xs.iter() {

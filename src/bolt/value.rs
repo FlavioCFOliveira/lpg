@@ -155,6 +155,16 @@ impl<'a> Encoder<'a> {
             Value::Bool(b) => ps::bool(self.out, *b),
             Value::Int(i) => ps::int(self.out, *i),
             Value::Float(f) => ps::float(self.out, *f),
+            Value::Numeric(n) => {
+                let (name, what) = if n.is_integer() {
+                    ("INTEGER", "an integer outside the 64-bit range")
+                } else if n.is_float() {
+                    ("FLOAT", "a float that 64 bits do not hold")
+                } else {
+                    ("DECIMAL", "a decimal")
+                };
+                self.unsupported(name, what)?;
+            }
             Value::String(s) => self.string(s)?,
             Value::Bytes(b) => {
                 self.fits(b.len())?;
@@ -206,22 +216,30 @@ impl<'a> Encoder<'a> {
         self.fits(0)
     }
 
+    /// A value `what` of type `name`, which no version of Bolt carries: the
+    /// structure that says so, or an error where the version has none.
+    fn unsupported(&mut self, name: &str, what: &'static str) -> Result<(), WireError> {
+        if !self.version.has_vector() {
+            return Err(WireError::Unsendable(what));
+        }
+        ps::structure(self.out, UNSUPPORTED, 4);
+        self.string(name)?;
+        // No version can carry it.
+        ps::int(self.out, 255);
+        ps::int(self.out, 255);
+        ps::map(self.out, 1)?;
+        self.string("message")?;
+        self.string(what)
+    }
+
     fn zoned(&mut self, z: &ZonedDateTime) -> Result<(), WireError> {
         if z.kept.is_some() {
             // `DateTimeZoneId` has no offset, so the receiver would compute
             // another one and hold another value.
-            const WHAT: &str = "a zoned date-time whose stored offset is not its zone's";
-            if !self.version.has_vector() {
-                return Err(WireError::Unsendable(WHAT));
-            }
-            ps::structure(self.out, UNSUPPORTED, 4);
-            self.string("ZONED DATETIME")?;
-            // No version can carry it.
-            ps::int(self.out, 255);
-            ps::int(self.out, 255);
-            ps::map(self.out, 1)?;
-            self.string("message")?;
-            return self.string(WHAT);
+            return self.unsupported(
+                "ZONED DATETIME",
+                "a zoned date-time whose stored offset is not its zone's",
+            );
         }
         let (seconds, nanos) = instant(z.zoned.timestamp());
         if let Some(name) = z.zone_name() {

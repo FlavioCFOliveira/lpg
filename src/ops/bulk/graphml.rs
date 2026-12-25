@@ -145,7 +145,7 @@ enum KeyKind {
 fn key_kind(s: &Seen) -> KeyKind {
     match s.uniform() {
         Some(TypeName::Boolean) => KeyKind::Native("boolean"),
-        Some(TypeName::Integer) => KeyKind::Native("long"),
+        Some(TypeName::Integer) if !s.wide_integer => KeyKind::Native("long"),
         Some(TypeName::Float) if !s.non_finite => KeyKind::Native("double"),
         Some(TypeName::String) => KeyKind::Native("string"),
         Some(t) => KeyKind::Typed(t.clone()),

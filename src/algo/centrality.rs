@@ -684,14 +684,12 @@ fn run_katz(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// A float positional argument.
 fn float_arg(v: &Value, name: &str) -> Result<f64, Error> {
-    match v {
-        Value::Float(f) => Ok(*f),
-        Value::Int(i) => Ok(*i as f64),
-        _ => Err(Error::new(
+    v.number().ok_or_else(|| {
+        Error::new(
             codes::C22G03,
             format!("invalid value type: the argument {name} must be a number"),
-        )),
-    }
+        )
+    })
 }
 
 fn katz<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {

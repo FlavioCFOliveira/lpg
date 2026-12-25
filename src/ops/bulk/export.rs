@@ -177,6 +177,8 @@ pub(crate) struct Seen {
     pub(crate) delimiter: bool,
     /// A float value is NaN or infinite.
     pub(crate) non_finite: bool,
+    /// An integer value, or an integer element of a list, is outside INT64.
+    pub(crate) wide_integer: bool,
     /// A point value, or a point element of a list, has a NaN or infinite
     /// coordinate.
     pub(crate) non_finite_point: bool,
@@ -189,6 +191,7 @@ impl Seen {
         match v {
             Value::String(s) => self.empty_string |= s.is_empty(),
             Value::Float(x) => self.non_finite |= !x.is_finite(),
+            Value::Numeric(n) => self.wide_integer |= n.is_integer(),
             Value::Point(p) => self.non_finite_point |= !finite(p),
             Value::List(items) => {
                 for i in items.iter() {
@@ -198,6 +201,7 @@ impl Seen {
                             self.delimiter |= s.contains(';');
                         }
                         Value::Float(x) => self.non_finite |= !x.is_finite(),
+                        Value::Numeric(n) => self.wide_integer |= n.is_integer(),
                         Value::Point(p) => self.non_finite_point |= !finite(p),
                         _ => {}
                     }

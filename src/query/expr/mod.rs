@@ -22,11 +22,13 @@
 //!   [`crate::types::total_cmp`], except that nodes, edges and paths have
 //!   none, nor have two durations or two points unless they are equal (TS-21, "Order comparison within a group"; rmp #474). NaN
 //!   equals nothing and orders with nothing (Neo4j: `NaN = NaN` is false).
-//! * **Arithmetic** (IA010 "Erro sempre", IA011, ID063–ID067): exact
-//!   `INT64`; an overflow, `INT64` minimum ÷ −1 and an infinite or NaN
-//!   `FLOAT64` result raise 22003; a zero divisor raises 22012; integer
-//!   division truncates toward zero; an `INT64` meets a `FLOAT64` as a
-//!   `FLOAT64`. A value of the wrong type raises 22G03.
+//! * **Arithmetic** (IA010, IA011, IA025, ID063–ID067): exact `INT64`; an
+//!   overflow and `INT64` minimum ÷ −1 raise 22003; a zero divisor of an
+//!   exact number raises 22012; integer division truncates toward zero; an
+//!   exact number meets a float as a float, and floats follow IEEE 754
+//!   (GA01): an overflow is an infinity, 0/0 is NaN. Wider numbers and
+//!   decimals: [`crate::types::numeric`]. A value of the wrong type raises
+//!   22G03.
 //!
 //! The evaluator's shape (one recursive `match` over a bound tree that
 //! reads a row and an environment, errors as values) follows Oxigraph @
@@ -52,7 +54,7 @@ use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
 use crate::types::value_type::ValueType;
-use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
+use crate::types::{Group, Value, limits, numeric, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
@@ -505,6 +507,9 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
         Value::Bool(_) => "BOOLEAN",
         Value::Int(_) => "INTEGER",
         Value::Float(_) => "FLOAT",
+        Value::Numeric(n) if n.is_integer() => "INTEGER",
+        Value::Numeric(n) if n.is_float() => "FLOAT",
+        Value::Numeric(_) => "DECIMAL",
         Value::Node(_) => "NODE",
         Value::Edge(_) => "RELATIONSHIP",
         Value::Date(_) => "DATE",
@@ -698,15 +703,6 @@ pub(crate) fn compare(op: CmpOp, a: &Value, b: &Value) -> Value {
     })
 }
 
-/// A finite `FLOAT64` result, else 22003 (IA010: GA01 not supported).
-pub(crate) fn finite(f: f64) -> Result<Value, Error> {
-    if f.is_finite() {
-        Ok(Value::Float(f))
-    } else {
-        Err(out_of_range("a FLOAT64 result that is infinite or NaN"))
-    }
-}
-
 /// `a op b` (IA010, IA011, ID063–ID067; temporal arithmetic of GV39–GV41).
 ///
 /// # Errors
@@ -734,33 +730,21 @@ pub(crate) fn arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value, Error> {
             r.map(V::Int)
                 .ok_or_else(|| out_of_range("an INT64 result outside its range"))
         }
+        // GA01: IEEE 754, its infinities and NaN included.
         (V::Int(_) | V::Float(_), V::Int(_) | V::Float(_)) => {
-            let (x, y) = (as_f64(a), as_f64(b));
-            let r = match op {
-                ArithOp::Add => x + y,
-                ArithOp::Sub => x - y,
-                ArithOp::Mul => x * y,
-                ArithOp::Div => {
-                    if y == 0.0 {
-                        return Err(division_by_zero());
-                    }
-                    x / y
-                }
-            };
-            finite(r)
+            Ok(V::Float(numeric::ieee(op, as_f64(a), as_f64(b))))
+        }
+        (V::Int(_) | V::Float(_) | V::Numeric(_), V::Int(_) | V::Float(_) | V::Numeric(_)) => {
+            numeric::arith(op, a, b)
         }
         _ => functions::temporal_arith(op, a, b),
     }
 }
 
-/// A number as `f64` (ID063: an `INT64` operand is converted, round to
-/// nearest, ties to even, IA005).
+/// A number as `f64` (ID063: any other number is converted, round to
+/// nearest, ties to even, IA005); NaN for any other value.
 pub(crate) fn as_f64(v: &Value) -> f64 {
-    match *v {
-        Value::Int(i) => i as f64,
-        Value::Float(f) => f,
-        _ => f64::NAN,
-    }
+    numeric::to_f64(v)
 }
 
 /// Unary minus.
@@ -777,6 +761,7 @@ pub(crate) fn negate(v: &Value) -> Result<Value, Error> {
             .map(Value::Int)
             .ok_or_else(|| out_of_range("the negation of the INT64 minimum")),
         Value::Float(f) => Ok(Value::Float(-f)),
+        Value::Numeric(n) => numeric::negate(n),
         Value::Duration(d) => functions::duration(d.checked_neg()),
         other => Err(invalid_type(&format!(
             "unary minus of {}",
@@ -1051,7 +1036,11 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Neg(x) => negate(&eval(x, row, env)?)?,
         Expr::Pos(x) => match eval(x, row, env)? {
-            v @ (Value::Null | Value::Int(_) | Value::Float(_) | Value::Duration(_)) => v,
+            v @ (Value::Null
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Numeric(_)
+            | Value::Duration(_)) => v,
             other => {
                 return Err(invalid_type(&format!(
                     "unary plus of {}",
