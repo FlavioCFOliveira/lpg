@@ -80,6 +80,8 @@ struct Open {
     /// The memory of the statement's parameters and, for an auto-commit
     /// statement, of the metadata of its transaction.
     charge: Option<Reservation>,
+    /// Whether the client asks for its warnings.
+    warnings: bool,
 }
 
 /// An explicit transaction.
@@ -89,6 +91,8 @@ struct Explicit {
     /// The path of its graph or schema, for the metadata.
     db: String,
     read_only: bool,
+    /// Whether the client asks for the warnings of its statements.
+    warnings: bool,
     /// The open results by `qid`; only the last one may still run.
     results: Vec<(i64, Open)>,
     /// The `qid` of the next result.
@@ -129,6 +133,8 @@ pub(super) struct Worker<'a, C> {
     message: Vec<u8>,
     /// Its memory, if it is large.
     large: Option<Reservation>,
+    /// Whether the client asked for warnings in its `HELLO`.
+    warnings: bool,
 }
 
 impl<'a, C: AsyncWrite> Worker<'a, C> {
@@ -151,6 +157,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             transaction: None,
             message: Vec::new(),
             large: None,
+            warnings: true,
         }
     }
 
@@ -282,7 +289,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
     async fn end(&mut self) {
         // The charges end after what they stand for.
         if let Some(a) = self.auto.take() {
-            let Open { stream, charge } = a.open;
+            let Open { stream, charge, .. } = a.open;
             drop(stream);
             self.io.finish(a.session.settled()).await;
             drop(charge);
@@ -456,7 +463,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
 
     async fn hello(&mut self, r: &mut Request, manifest: bool) -> Result<Answer, Stop> {
         let map = r.map("extra")?;
-        message::hello(&map, self.version)?;
+        self.warnings = message::hello(&map, self.version)?;
         if self.version == Version::new(5, 0) {
             self.log_on(&map).await?;
         } else {
@@ -561,6 +568,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             read_only,
             db,
             imp_user,
+            warnings,
         } = extra;
         // Many entries are freed on another thread, also after a failure.
         let mut metadata = Given(metadata);
@@ -584,6 +592,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             session,
             db: place.path,
             read_only,
+            warnings: warnings.unwrap_or(self.warnings),
             results: Vec::new(),
             next: 0,
             charge,
@@ -630,6 +639,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             let open = Open {
                 stream,
                 charge: kept,
+                warnings: t.warnings,
             };
             t.results.push((t.next, open));
             t.next += 1;
@@ -642,6 +652,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             read_only,
             db,
             imp_user,
+            warnings,
         } = extra;
         let placed = self.place(bookmarks, imp_user.as_deref(), db.as_deref(), false);
         let (session, place) = placed.await?;
@@ -661,6 +672,7 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             open: Open {
                 stream,
                 charge: kept,
+                warnings: warnings.unwrap_or(self.warnings),
             },
         });
         self.state = State::Streaming;
@@ -733,14 +745,8 @@ impl<'a, C: AsyncWrite> Worker<'a, C> {
             fields.push(("stats", stats));
         }
         if self.version >= Version::new(5, 6) {
-            let status = message::record(vec![
-                ("gql_status", Value::string(summary.gqlstatus.code())),
-                (
-                    "status_description",
-                    Value::string(described(summary.gqlstatus.code())),
-                ),
-            ]);
-            fields.push(("statuses", Value::List([status].into())));
+            let statuses = message::statuses(&summary.statuses, open.warnings);
+            fields.push(("statuses", statuses));
         }
         Ok(Answer::Success(fields))
     }
@@ -948,19 +954,6 @@ fn stats(s: &Summary) -> Option<Value> {
         fields.push(("system-updates", int(c.catalog_updates)));
     }
     Some(message::record(fields))
-}
-
-/// Neo4j's text of a completion condition.
-fn described(code: &str) -> &'static str {
-    match code {
-        "00001" => "note: successful completion - omitted result",
-        "02000" => "note: no data",
-        "01004" => "warn: string data, right truncation",
-        "01G03" => "warn: graph does not exist",
-        "01G04" => "warn: graph type does not exist",
-        "01G11" => "warn: null value eliminated in set function",
-        _ => "note: successful completion",
-    }
 }
 
 impl Shared {

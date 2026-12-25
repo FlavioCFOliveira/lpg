@@ -60,6 +60,7 @@ use super::span::{Span, Spanned};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
+use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
 
 /// What a statement runs against: the session's principal and its home
@@ -143,6 +144,7 @@ pub(crate) fn bind(
         body: None,
         end: None,
         close: p.session_close,
+        schema: None,
     };
     match &p.activity {
         None => {}
@@ -166,7 +168,9 @@ pub(crate) fn bind(
                 out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
-                out.body = Some(b.at(*span, |b| b.bind_procedure(proc_))?);
+                let (body, schema) = b.at(*span, |b| b.bind_procedure(proc_))?;
+                out.body = Some(body);
+                out.schema = schema;
             }
             if let Some(Spanned(end, span)) = &t.end {
                 b.at(*span, |_| gate("GT01"))?;
@@ -553,8 +557,12 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
-        self.at_schema(p.at.as_ref(), |b| b.bind_procedure_body(p))
+    /// The body of a program, and the path of the schema of its `AT` clause.
+    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<(Body, Option<Arc<str>>), Error> {
+        self.at_schema(p.at.as_ref(), |b| {
+            let schema = p.at.as_ref().map(|_| b.schema_text()).transpose()?;
+            Ok((b.bind_procedure_body(p)?, schema))
+        })
     }
 
     fn bind_procedure_body(&mut self, p: &ast::Procedure) -> Result<Body, Error> {

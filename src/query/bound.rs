@@ -22,6 +22,7 @@
 use super::aggregate::AggKind;
 use super::ast::EndTransaction;
 use super::expr::{Expr, Slot};
+use crate::sync::Arc;
 use crate::tx::AccessMode;
 
 /// The kind of a variable (TS-20 Binder).
@@ -86,6 +87,8 @@ pub(crate) struct Program {
     pub(crate) end: Option<EndTransaction>,
     /// `SESSION CLOSE`.
     pub(crate) close: bool,
+    /// The path of the schema that the `AT` clause of the body names (GP16).
+    pub(crate) schema: Option<Arc<str>>,
 }
 
 /// A session command. A `SESSION RESET` is the command that sets the

@@ -23,11 +23,13 @@ use std::time::Instant;
 use super::contents::{ContentBatch, Hold, Reader};
 use super::database::{DbInner, InUse, Kept, TxShared};
 use super::session::{
-    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, open_request, stoppable,
+    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, of_request, open_request,
+    stoppable,
 };
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
-use crate::gqlstatus::{GqlStatus, codes};
+use crate::gqlstatus::record::{self, Operation};
+use crate::gqlstatus::{GqlStatus, StatusObject, codes};
 use crate::obs::names::query_execution;
 use crate::query::bound::StatementKind;
 use crate::query::exec::{Batch, Cursor};
@@ -105,9 +107,16 @@ pub struct Summary {
     /// Its completion condition: 00000 for a result with rows, 02000 for a
     /// result without rows, 00001 for a statement with no result columns.
     /// The first warning (class 01) that the statement raised takes the
-    /// place of any of them: 01004 when a `CAST` cut spaces from a character
-    /// string, or X'00' from a byte string.
+    /// place of 00000 and 00001: 01004 when a `CAST` cut spaces from a
+    /// character string, or X'00' from a byte string; 01G11 when an aggregate
+    /// function skipped a null value; 01G03 or 01G04 when `IF EXISTS` found
+    /// no graph or graph type to drop.
     pub gqlstatus: GqlStatus,
+    /// Its GQL-status objects, each with its diagnostic record (GA08). The
+    /// first is the primary one, whose condition is [`Summary::gqlstatus`];
+    /// the others are the completion condition a warning took the place of,
+    /// and the other warnings, one object per condition.
+    pub statuses: Vec<StatusObject>,
     /// The profiled plan (PROFILE only); `None` for the `ROLLBACK` of a
     /// stopped or failed transaction, which runs no plan.
     pub profile: Option<Description>,
@@ -120,6 +129,7 @@ impl Summary {
             counters: Counters::default(),
             statement_type: StatementType::Read,
             gqlstatus: codes::C00001,
+            statuses: record::order(codes::C00001, &[]),
             profile: None,
         }
     }
@@ -204,6 +214,9 @@ pub struct ResultStream {
     summary: Option<Summary>,
     committed: Option<u64>,
     progress: Progress,
+    /// What the statement does and its working schema, for the diagnostic
+    /// records (GA08).
+    origin: (Operation, Arc<str>),
     span: tracing::Span,
     started: Instant,
 }
@@ -315,6 +328,14 @@ fn step(
                     r.hold = Hold::Ended;
                     return Ok(Step::Rows(Rows::Read(Box::new(ContentBatch::empty()))));
                 }
+                let outcome = if silent {
+                    codes::C00001
+                } else if p.rows == 0 {
+                    codes::C02000
+                } else {
+                    codes::C00000
+                };
+                let statuses = record::order(outcome, cursor.warnings());
                 let summary = Summary {
                     counters: {
                         let c = cursor.counters();
@@ -338,15 +359,8 @@ fn step(
                             StatementKind::ReadWrite => StatementType::ReadWrite,
                         }
                     },
-                    gqlstatus: if let Some(w) = cursor.warning() {
-                        w
-                    } else if silent {
-                        codes::C00001
-                    } else if p.rows == 0 {
-                        codes::C02000
-                    } else {
-                        codes::C00000
-                    },
+                    gqlstatus: statuses.first().map_or(outcome, StatusObject::status),
+                    statuses,
                     profile: cursor.profile(),
                 };
                 let r = match end {
@@ -463,7 +477,8 @@ impl ResultStream {
             Lane::Request
         };
         let work = threads::blocking_on(lane, move || {
-            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)?;
+            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)
+                .map_err(|e| of_request(&busy.session, &text, e))?;
             // Dropped unused, the statement and its transaction end before
             // the session is free.
             o.owned.busy = Some(busy);
@@ -484,6 +499,14 @@ impl ResultStream {
         span.record("transaction_id", owned.tx.id);
         span.record("tx_metadata", tracing::field::debug(&*owned.tx.metadata));
         let has_ended = owned.cursor.is_none();
+        let origin = match &owned.cursor {
+            Some(c) => {
+                let control = c.control();
+                let schema = control.schema.clone();
+                (control.operation, schema.unwrap_or_else(|| s.schema_path()))
+            }
+            None => (Operation::Transaction, s.schema_path()),
+        };
         let columns: Vec<String> = owned.cursor.as_ref().map_or_else(Vec::new, |c| {
             c.columns().iter().map(|c| (*c).to_string()).collect()
         });
@@ -507,6 +530,7 @@ impl ResultStream {
             summary: None,
             committed: None,
             progress,
+            origin,
             span,
             started,
         };
@@ -646,6 +670,7 @@ impl ResultStream {
         let only_rolls_back = self.only_rolls_back;
         let mut reader = self.reader.take();
         let mut p = self.progress;
+        let (operation, schema) = self.origin.clone();
         let started = threads::start(self.lane, move || {
             let r = match step(
                 &busy.session,
@@ -659,7 +684,7 @@ impl ResultStream {
                 Err(e) if only_rolls_back && fails_as_aborted(&t, &e) => {
                     Ok(Step::Done(Box::new(Summary::of_rollback()), None))
                 }
-                r => r,
+                r => r.map_err(|e| e.within(operation, &schema, cursor.warnings())),
             };
             // The caller may be gone: a cursor that is of no more use is
             // dropped before the session is free.
@@ -683,8 +708,13 @@ impl ResultStream {
     }
 
     /// The statement has succeeded with `summary`.
-    fn succeeded(&mut self, summary: Summary, committed: Option<u64>) {
+    fn succeeded(&mut self, mut summary: Summary, committed: Option<u64>) {
         self.ended();
+        let (operation, schema) = &self.origin;
+        for s in &mut summary.statuses {
+            s.record.operation = *operation;
+            s.record.schema = Some(schema.clone());
+        }
         self.committed = committed;
         self.summary = Some(summary);
         self.record_success();
@@ -696,6 +726,7 @@ impl ResultStream {
         self.owned.busy = busy;
         self.owned.let_go();
         self.ended();
+        let e = e.within(self.origin.0, &self.origin.1, &[]);
         record_failure(&self.session, &self.span, &e);
         e
     }
