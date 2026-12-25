@@ -206,6 +206,7 @@ pub(crate) fn shallow_bytes(v: &Value) -> u64 {
         Value::List(l) => 16 + 24 * l.len(),
         Value::Record(r) => 16 + 40 * r.len(),
         Value::Path(p) => 16 + 8 * p.len(),
+        Value::Numeric(_) => crate::types::numeric::BYTES,
         _ => 0,
     }) as u64
 }

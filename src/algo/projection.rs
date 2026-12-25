@@ -475,11 +475,7 @@ pub(crate) use with_projection;
 /// A property value as a projection holds it: NaN when absent or not a
 /// number.
 fn number(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Float(f)) => *f,
-        _ => f64::NAN,
-    }
+    v.and_then(Value::number).unwrap_or(f64::NAN)
 }
 
 fn corrupt(what: &str) -> Error {
@@ -1291,9 +1287,7 @@ pub(crate) fn build(
             r.vectors = vector_keys
                 .iter()
                 .map(|key| match prop(key) {
-                    Some(x @ (Value::Int(_) | Value::Float(_))) => {
-                        VectorValue::Scalar(number(Some(x)))
-                    }
+                    Some(x) if x.number().is_some() => VectorValue::Scalar(number(Some(x))),
                     Some(Value::List(xs)) => {
                         VectorValue::List(xs.iter().map(|x| number(Some(x))).collect())
                     }

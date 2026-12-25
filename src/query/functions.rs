@@ -51,7 +51,10 @@ pub(crate) enum Func {
     /// `BYTE_LENGTH`, `OCTET_LENGTH` (GV35).
     ByteLength,
     Normalize(NormalForm),
+    /// `ABS` of a number (GF01) or a duration (GV41).
     Abs,
+    /// The other numeric functions (GF01 to GF03).
+    Math(Math),
     CurrentDate,
     CurrentTime,
     CurrentTimestamp,
@@ -166,7 +169,28 @@ rows! {
     Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfkd), "NORMALIZE(NFKD)", 1, true, Text, string_kernel;
-    Func::Abs, "ABS", 1, true, Fixed, abs_kernel;
+    Func::Abs, "ABS", 1, true, Fixed, exact_kernel;
+    Func::Math(Math::Floor), "FLOOR", 1, true, Fixed, exact_kernel;
+    Func::Math(Math::Ceil), "CEIL", 1, true, Fixed, exact_kernel;
+    Func::Math(Math::Mod), "MOD", 2, true, Fixed, pair_kernel;
+    Func::Math(Math::Power), "POWER", 2, true, Fixed, pair_kernel;
+    Func::Math(Math::Log), "LOG", 2, true, Fixed, pair_kernel;
+    Func::Math(Math::Sqrt), "SQRT", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Exp), "EXP", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Ln), "LN", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Log10), "LOG10", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Sin), "SIN", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Cos), "COS", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Tan), "TAN", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Cot), "COT", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Sinh), "SINH", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Cosh), "COSH", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Tanh), "TANH", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Asin), "ASIN", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Acos), "ACOS", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Atan), "ATAN", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Degrees), "DEGREES", 1, true, Fixed, real_kernel;
+    Func::Math(Math::Radians), "RADIANS", 1, true, Fixed, real_kernel;
     Func::CurrentDate, "CURRENT_DATE", 0, false, Fixed, now_kernel;
     Func::CurrentTime, "CURRENT_TIME", 0, false, Fixed, now_kernel;
     Func::CurrentTimestamp, "CURRENT_TIMESTAMP", 0, false, Fixed, now_kernel;
@@ -194,7 +218,10 @@ rows! {
     Func::TableRef, "TABLE", 1, true, Fixed, reference_kernel;
 }
 
+pub(crate) mod math;
 pub(crate) mod path;
+pub(crate) use math::Math;
+use math::{exact_kernel, pair_kernel, real_kernel};
 use path::path_kernel;
 
 /// The row of `f`.
@@ -520,17 +547,6 @@ fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
         }
         _ => return Err(super::expr::internal("a list kernel for another function")),
     })
-}
-
-/// `ABS` of a duration (GV41): the duration, every component negated when
-/// its average length is below zero. `ABS` of a number is feature GF01,
-/// which is not supported.
-fn abs_kernel(_: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
-    match &args[0] {
-        Value::Duration(d) => duration(d.checked_abs()),
-        Value::Int(_) | Value::Float(_) => Err(super::features::unsupported("GF01")),
-        other => Err(invalid_type(&format!("ABS of {}", type_name(other)))),
-    }
 }
 
 /// The 22015 "interval field overflow" error.
@@ -1058,7 +1074,7 @@ fn duration_record(fields: &[(String, Value)]) -> Result<Value, Error> {
                     Some(w)
                 });
             }
-            Value::Float(_) => float = true,
+            Value::Float(_) | Value::Numeric(_) => float = true,
             _ => {
                 return Err(invalid_value(&format!(
                     "the field '{name}' is {}",
@@ -1237,11 +1253,12 @@ pub(crate) fn temporal_arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value,
         (ArithOp::Mul, V::Duration(d), V::Int(k)) | (ArithOp::Mul, V::Int(k), V::Duration(d)) => {
             duration(d.checked_mul(*k))
         }
-        (ArithOp::Mul, V::Duration(d), V::Float(k))
-        | (ArithOp::Mul, V::Float(k), V::Duration(d)) => {
+        (ArithOp::Mul, V::Duration(d), k @ (V::Float(_) | V::Numeric(_)))
+        | (ArithOp::Mul, k @ (V::Float(_) | V::Numeric(_)), V::Duration(d)) => {
+            let k = as_f64(k);
             duration(IsoDuration::from_floats(d.as_floats().map(|x| x * k)))
         }
-        (ArithOp::Div, V::Duration(d), V::Int(_) | V::Float(_)) => {
+        (ArithOp::Div, V::Duration(d), V::Int(_) | V::Float(_) | V::Numeric(_)) => {
             let k = as_f64(b);
             if k == 0.0 {
                 return Err(super::expr::division_by_zero());

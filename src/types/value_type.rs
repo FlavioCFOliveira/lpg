@@ -42,7 +42,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use super::decimal::{MAX_DIGITS, pow10};
+use super::numeric::{Num, same_kind};
+use super::wide_float::Format;
 use super::{Value, lexical, limits};
+use num_bigint::{BigInt, Sign};
+
 use crate::error::Error;
 use crate::query::graph_type::{GraphType, NodeType, Reader, string, varint};
 
@@ -710,15 +715,13 @@ impl ElementType {
 fn is_property_value(v: &Value) -> bool {
     lexical::is_property_value(v)
         && match v {
-            Value::List(l) => l
-                .iter()
-                .all(|x| std::mem::discriminant(x) == std::mem::discriminant(&l[0])),
+            Value::List(l) => l.iter().all(|x| same_kind(x, &l[0])),
             _ => true,
         }
 }
 
-/// Whether the number `v` belongs to the numeric type `k`. A kind of number
-/// that lpg adds gets its line here.
+/// Whether the number `v` belongs to the numeric type `k`. A decimal belongs
+/// to the decimal types alone, an integer to them and the integer types.
 fn number_belongs(k: &TypeKind, v: &Value) -> bool {
     match (k, v) {
         (TypeKind::Int(t), Value::Int(i)) => {
@@ -736,8 +739,41 @@ fn number_belongs(k: &TypeKind, v: &Value) -> bool {
             t.is_none_or(|t| fits_digits(i128::from(*i), t.precision.saturating_sub(t.scale)))
         }
         (TypeKind::Float(bits), Value::Float(f)) => float_fits(*f, *bits),
+        (k, Value::Numeric(n)) => match (k, &n.0) {
+            // Outside INT64, so of 65 bits or more with the sign.
+            (TypeKind::Int(t), Num::Int(n)) => {
+                let width = u64::from(t.bits);
+                let magnitude = n.magnitude();
+                let bits = magnitude.bits();
+                let in_width = match (t.signed, n.sign()) {
+                    (false, Sign::Minus) => false,
+                    (false, _) => bits <= width,
+                    (true, Sign::Minus) => {
+                        bits < width
+                            || bits == width && magnitude.trailing_zeros() == Some(width - 1)
+                    }
+                    (true, _) => bits < width,
+                };
+                in_width && t.precision.is_none_or(|p| big_fits_digits(n, p))
+            }
+            (TypeKind::Decimal(t), Num::Int(n)) => big_fits_digits(
+                n,
+                t.map_or(MAX_DIGITS, |t| t.precision.saturating_sub(t.scale)),
+            ),
+            (TypeKind::Decimal(t), Num::Decimal(d)) => {
+                t.is_none_or(|t| d.conforms(t.precision, t.scale))
+            }
+            (TypeKind::Float(128), Num::Float(w)) => w.fits(Format::B128),
+            (TypeKind::Float(bits), Num::Float(_)) => *bits == 256,
+            _ => false,
+        },
         _ => false,
     }
+}
+
+/// [`fits_digits`] of an integer of any size.
+fn big_fits_digits(n: &BigInt, digits: u16) -> bool {
+    n.magnitude() < pow10(u32::from(digits)).magnitude()
 }
 
 /// Whether `n` has at most `digits` decimal digits.

@@ -248,6 +248,7 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
         Value::Path(p) => 16 + 8 * p.len(),
         Value::Duration(_) | Value::Point(_) => 32,
         Value::ZonedDateTime(_) => 96,
+        Value::Numeric(_) => crate::types::numeric::BYTES,
         _ => 0,
     }
 }

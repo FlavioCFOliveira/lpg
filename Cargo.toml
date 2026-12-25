@@ -49,6 +49,11 @@ nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
 # (`tzdb-zoneinfo`, /usr/share/zoneinfo or TZDIR); jiff bundles no zone
 # rules. Zone links are fixed in `src/types/zone_links.rs`.
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
+# The integers of 128 and 256 bits, the coefficients of DECIMAL and the
+# significands of FLOAT128 and FLOAT256 (TS-21): one type of unlimited
+# precision for all three, so that each result is exact before its one
+# rounding.
+num-bigint = "0.4.8"
 # The public API is async (TS-02): the synchronous work runs on threads of
 # the crate, which answer through a `oneshot` channel (`sync`) and enter the
 # caller's runtime for the application's futures (`rt`). No other feature is

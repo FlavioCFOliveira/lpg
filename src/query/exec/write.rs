@@ -179,6 +179,7 @@ fn property_value(v: &Value) -> Result<(), Error> {
             Value::Bool(_)
                 | Value::Int(_)
                 | Value::Float(_)
+                | Value::Numeric(_)
                 | Value::String(_)
                 | Value::Bytes(_)
                 | Value::Date(_)
@@ -193,7 +194,7 @@ fn property_value(v: &Value) -> Result<(), Error> {
     let ok = match v {
         Value::List(l) => l
             .iter()
-            .all(|x| scalar(x) && std::mem::discriminant(x) == std::mem::discriminant(&l[0])),
+            .all(|x| scalar(x) && crate::types::numeric::same_kind(x, &l[0])),
         v => scalar(v),
     };
     if ok {
@@ -307,8 +308,12 @@ fn fit_props(
     // that takes them once they are cut and padded.
     let named = |cx: &Cx<'_>, ps: &[(u64, Value)]| named_props(cx, ps.to_vec());
     let given = named(cx, props);
-    if declared.iter().any(|d| props_match(d, &given)) {
-        return Ok(());
+    if let Some(d) = declared.iter().find(|d| props_match(d, &given)) {
+        return if d.iter().any(|(_, t)| cast::rescales(t)) {
+            fit_to(cx, d, props)
+        } else {
+            Ok(())
+        };
     }
     for d in declared.iter().filter(|d| bounded(d)) {
         let mut fitted = props.to_vec();
@@ -336,7 +341,7 @@ fn fit_to(
             continue;
         };
         if let Some((_, t)) = declared.iter().find(|(n, _)| *n == name)
-            && !t.accepts(v)
+            && (cast::rescales(t) || !t.accepts(v))
         {
             *v = cast::fit(std::mem::replace(v, Value::Null), t, &mut InGraph(cx))?;
         }

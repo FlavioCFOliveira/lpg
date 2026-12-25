@@ -43,7 +43,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Body, Parameter, ReadContext, Routine, Signature};
 use crate::storage::graph::{IN, OUT, UND};
-use crate::types::Value;
+use crate::types::{Value, total_cmp};
 
 /// What a function of the family computes from its arguments.
 type Run = fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>;
@@ -158,10 +158,10 @@ fn list(v: &Value) -> Result<&[Value], Error> {
 /// A list element as a float: a null is 0 (GDS `getDoubleValue`).
 fn element(v: &Value) -> Result<f64, Error> {
     match v {
-        Value::Int(i) => Ok(*i as f64),
-        Value::Float(f) => Ok(*f),
         Value::Null => Ok(0.0),
-        _ => Err(wrong("a similarity function takes lists of numbers")),
+        v => v
+            .number()
+            .ok_or_else(|| wrong("a similarity function takes lists of numbers")),
     }
 }
 
@@ -231,10 +231,12 @@ pub(crate) fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// A number of a list, for `jaccard`: integers and floats by value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Num {
     Int(i64),
     Float(f64),
+    /// A number that is neither.
+    Wide(Value),
 }
 
 impl Num {
@@ -242,13 +244,22 @@ impl Num {
         match v {
             Value::Int(i) => Ok(Some(Num::Int(*i))),
             Value::Float(f) => Ok(Some(Num::Float(*f))),
+            Value::Numeric(_) => Ok(Some(Num::Wide(v.clone()))),
             Value::Null => Ok(None),
             _ => Err(wrong("a similarity function takes lists of numbers")),
         }
     }
 
-    /// Numeric order, exact between integers and floats.
-    fn cmp(self, o: Num) -> std::cmp::Ordering {
+    fn value(&self) -> Value {
+        match self {
+            Num::Int(i) => Value::Int(*i),
+            Num::Float(f) => Value::Float(*f),
+            Num::Wide(v) => v.clone(),
+        }
+    }
+
+    /// Numeric order, exact between the numeric types.
+    fn cmp(&self, o: &Num) -> std::cmp::Ordering {
         use std::cmp::Ordering;
         let int_float = |i: i64, f: f64| -> Ordering {
             if f.is_nan() {
@@ -274,10 +285,11 @@ impl Num {
             })
         };
         match (self, o) {
-            (Num::Int(a), Num::Int(b)) => a.cmp(&b),
-            (Num::Int(a), Num::Float(b)) => int_float(a, b),
-            (Num::Float(a), Num::Int(b)) => int_float(b, a).reverse(),
-            (Num::Float(a), Num::Float(b)) => a.total_cmp(&b),
+            (Num::Int(a), Num::Int(b)) => a.cmp(b),
+            (Num::Int(a), Num::Float(b)) => int_float(*a, *b),
+            (Num::Float(a), Num::Int(b)) => int_float(*b, *a).reverse(),
+            (Num::Float(a), Num::Float(b)) => a.total_cmp(b),
+            (a, b) => total_cmp(&a.value(), &b.value()),
         }
     }
 }
@@ -290,13 +302,13 @@ fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     let mut sorted = |v: &Value| -> Result<Vec<Num>, Error> {
         let mut out = elements(cx, v, Num::of)?;
         // In place; which of two equal numbers comes first changes nothing.
-        out.sort_unstable_by(|a, b| a.cmp(*b));
+        out.sort_unstable_by(Num::cmp);
         Ok(out)
     };
     let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
     let (mut i, mut j, mut inter, mut union) = (0, 0, 0u64, 0u64);
     while i < a.len() && j < b.len() {
-        match a[i].cmp(b[j]) {
+        match a[i].cmp(&b[j]) {
             std::cmp::Ordering::Equal => {
                 inter += 1;
                 union += 1;
@@ -321,12 +333,28 @@ fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     }))
 }
 
+/// A member of a set of numbers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Member {
+    Int(i64),
+    Float(u64),
+    Decimal(String),
+    /// An integer or a float beyond 64 bits, and whether it is a float.
+    Wide(bool, String),
+}
+
 /// A value as a set member for `overlap` and `sameCommunity`: type and
 /// value (Java `equals` on `Long` and `Double`).
-fn key(v: &Value) -> Option<(u8, u64)> {
+fn key(v: &Value) -> Option<Member> {
     match v {
-        Value::Int(i) => Some((0, i.cast_unsigned())),
-        Value::Float(f) => Some((1, f.to_bits())),
+        Value::Int(i) => Some(Member::Int(*i)),
+        Value::Float(f) => Some(Member::Float(f.to_bits())),
+        // Equal numbers of one kind have one text once a decimal has no
+        // zeros at its end, and those of two kinds are different members.
+        Value::Numeric(n) => Some(match n.as_decimal() {
+            Some(d) => Member::Decimal(d.reduced().to_string()),
+            None => Member::Wide(n.is_float(), n.to_string()),
+        }),
         _ => None,
     }
 }
@@ -334,7 +362,7 @@ fn key(v: &Value) -> Option<(u8, u64)> {
 /// `overlap` (module documentation).
 fn overlap(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     // The distinct values of a list, sorted, and its length without nulls.
-    let mut distinct = |v: &Value| -> Result<(Vec<(u8, u64)>, usize), Error> {
+    let mut distinct = |v: &Value| -> Result<(Vec<Member>, usize), Error> {
         let mut out = elements(cx, v, |x| Ok(Num::of(x)?.and_then(|_| key(x))))?;
         let len = out.len();
         out.sort_unstable();

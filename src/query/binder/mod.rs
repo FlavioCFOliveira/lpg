@@ -306,9 +306,6 @@ struct Watched {
 /// Refuses a text whose comments need a feature lpg has not, or that has an
 /// invalid literal or name.
 fn check_text(text: &str, invalid: &[(ast::Invalid, Span)]) -> Result<(), Error> {
-    for code in super::lexer::comment_features(text) {
-        gate(code)?;
-    }
     if let Some((invalid, span)) = invalid.first() {
         let e = match invalid {
             ast::Invalid::Escape => Error::new(
