@@ -32,13 +32,16 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+mod automaton;
 mod catalog;
 mod compose;
+mod definitions;
 mod expr;
 mod graph_ops;
 mod pattern;
 mod projection;
 mod reference;
+mod simplified;
 mod statements;
 #[cfg(test)]
 mod tests;
@@ -54,7 +57,7 @@ use super::bound::{
 };
 use super::exec::Params;
 use super::expr::{Expr, Slot};
-use super::features::{gate, unsupported};
+use super::features::gate;
 use super::span::{Span, Spanned};
 #[cfg(any(test, fuzzing))]
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID};
@@ -62,6 +65,26 @@ use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
+
+/// The parameters of a session (GS01-GS03), shared with the requests that
+/// read them: a command replaces the map.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SessionParams(pub(crate) crate::sync::Arc<Params>);
+
+impl SessionParams {
+    /// The value of parameter `name`.
+    pub(crate) fn get(&self, name: &str) -> Option<&crate::types::Value> {
+        self.0.get(name)
+    }
+}
+
+impl PartialEq for SessionParams {
+    fn eq(&self, o: &SessionParams) -> bool {
+        crate::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl Eq for SessionParams {}
 
 /// What a statement runs against: the session's principal and its home
 /// and current schema and graph (ID001, ID002, `interfaces.md`).
@@ -80,6 +103,8 @@ pub(crate) struct SessionCtx {
     /// The session's time zone. No plan depends on it: the plan cache does
     /// not tell sessions of different zones apart ([`super::cache::Scope`]).
     pub(crate) zone: TimeZone,
+    /// The session's parameters. One of the request hides that of its name.
+    pub(crate) params: SessionParams,
     /// The database handle's procedures and functions, and the API host
     /// (rmp #50).
     pub(crate) procs: crate::proc::Procs,
@@ -97,6 +122,7 @@ impl SessionCtx {
             current_schema: DEFAULT_SCHEMA_ID,
             current_graph: DEFAULT_GRAPH_ID,
             zone: TimeZone::fixed(Offset::UTC),
+            params: SessionParams::default(),
             procs: crate::proc::Procs::builtins(),
         }
     }
@@ -150,10 +176,15 @@ pub(crate) fn bind(
         None => {}
         Some(Spanned(ast::ProgramActivity::Session(s), _)) => {
             for Spanned(set, span) in &s.set {
-                out.session.push(b.at(*span, |b| b.bind_session_set(set))?);
+                out.session
+                    .extend(b.at(*span, |b| b.bind_session_set(set))?);
             }
             for Spanned(reset, span) in &s.reset {
                 b.at(*span, |b| b.bind_session_reset(reset, &mut out.session))?;
+            }
+            if !b.session_values.is_empty() {
+                b.bind_session_values();
+                out.body = Some(Body::Query(b.finish()));
             }
         }
         Some(Spanned(ast::ProgramActivity::Transaction(t), _)) => {
@@ -211,6 +242,14 @@ pub(crate) struct Binder<'a> {
     known_graphs: HashMap<Slot, u64>,
     /// Whether a graph or a binding table expression was bound.
     references: bool,
+    /// The visible binding variable definitions, by name: the slot stands for
+    /// the definition, and no row holds it.
+    constants: Vec<(Box<str>, Slot)>,
+    /// Those of the statement's own body.
+    top_constants: Vec<Slot>,
+    /// The values that this program's `SESSION SET` commands give to
+    /// parameters.
+    session_values: Vec<(Box<str>, Expr)>,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
@@ -315,6 +354,9 @@ impl<'a> Binder<'a> {
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
             references: false,
+            constants: Vec::new(),
+            top_constants: Vec::new(),
+            session_values: Vec::new(),
             current_schema: session.current_schema,
             current_graph: session.current_graph,
             slots: Vec::new(),
@@ -494,29 +536,25 @@ impl<'a> Binder<'a> {
     // ---------------------------------------------------------------
     // Sessions and procedures.
 
-    fn bind_session_set(&mut self, set: &ast::SessionSet) -> Result<SessionCmd, Error> {
-        match set {
+    fn bind_session_set(&mut self, set: &ast::SessionSet) -> Result<Option<SessionCmd>, Error> {
+        Ok(Some(match set {
             ast::SessionSet::Schema(Spanned(r, span)) => {
                 let id = self.at(*span, |b| b.resolve_schema(r))?;
                 self.current_schema = id;
-                Ok(SessionCmd::Schema(id))
+                SessionCmd::Schema(id)
             }
             ast::SessionSet::Graph(Spanned(g, span)) => {
                 let id = self.at(*span, |b| b.resolve_graph_expr(g))?;
                 self.current_graph = id;
-                Ok(SessionCmd::Graph(id))
+                SessionCmd::Graph(id)
             }
             ast::SessionSet::TimeZone(Spanned(text, span)) => {
                 gate("GS15")?;
                 let zone = self.at(*span, |_| session_zone(&text.value))?;
-                Ok(SessionCmd::TimeZone(zone))
+                SessionCmd::TimeZone(zone)
             }
-            ast::SessionSet::Parameter(p) => Err(unsupported(match &p.0.kind {
-                ast::SessionSetParameterKind::Graph(_) => "GS01",
-                ast::SessionSetParameterKind::BindingTable(_) => "GS02",
-                ast::SessionSetParameterKind::Value(_) => "GS03",
-            })),
-        }
+            ast::SessionSet::Parameter(p) => return self.bind_session_parameter(&p.0),
+        }))
     }
 
     /// Adds the commands of a `SESSION RESET` to `out`: each names what a new
@@ -533,11 +571,10 @@ impl<'a> Binder<'a> {
         let graph = SessionCmd::Graph(self.session.home_graph);
         let zone = SessionCmd::TimeZone(TimeZone::fixed(Offset::UTC));
         match reset.0.as_ref().map(|Spanned(a, _)| a) {
-            // Every characteristic. The session parameters (#583) join them
-            // here once a session has some.
+            // Every characteristic.
             None | Some(ast::SessionResetArgs::Characteristics) => {
                 gate("GS04")?;
-                out.extend([schema, graph, zone]);
+                out.extend([schema, graph, zone, SessionCmd::ResetParameters]);
             }
             Some(ast::SessionResetArgs::Schema) => {
                 gate("GS05")?;
@@ -551,8 +588,15 @@ impl<'a> Binder<'a> {
                 gate("GS07")?;
                 out.push(zone);
             }
-            Some(ast::SessionResetArgs::Parameters) => return Err(unsupported("GS08")),
-            Some(ast::SessionResetArgs::Parameter(_)) => return Err(unsupported("GS16")),
+            Some(ast::SessionResetArgs::Parameters) => {
+                gate("GS08")?;
+                out.push(SessionCmd::ResetParameters);
+            }
+            // The parameter need not exist, as in zu: it does not afterwards.
+            Some(ast::SessionResetArgs::Parameter(name)) => {
+                gate("GS16")?;
+                out.push(SessionCmd::ResetParameter(name.0.clone()));
+            }
         }
         Ok(())
     }
@@ -566,14 +610,8 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_procedure_body(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
-        if let Some(Spanned(d, span)) = p.binding_variable_defs.first() {
-            let code = match d {
-                ast::BindingVariableDef::Graph(_) => "GP11",
-                ast::BindingVariableDef::BindingTable(_) => "GP08",
-                ast::BindingVariableDef::Value(_) => "GP05",
-            };
-            return Err(self.locate(unsupported(code), *span));
-        }
+        self.bind_definitions(&p.binding_variable_defs)?;
+        self.top_constants = self.constants.iter().map(|(_, s)| *s).collect();
         if !p.next_statements.is_empty() {
             // A statement block with `NEXT` (GQ20, rmp #203): one query.
             self.bind_block(p, false, true)?;
@@ -592,6 +630,14 @@ impl<'a> Binder<'a> {
                 Ok(Body::Query(self.finish()))
             }
             ast::Statement::Catalog(list) => {
+                // A catalog statement reads nothing but the names of graphs.
+                let known = |(_, s): &(Box<str>, Slot)| self.known_graphs.contains_key(s);
+                if !self.constants.iter().all(known) {
+                    return Err(statements::rule(
+                        "a definition other than a graph known before the statement runs, in a \
+                         procedure of catalog-modifying statements",
+                    ));
+                }
                 let mut ops = Vec::new();
                 for Spanned(c, span) in list {
                     ops.push(
@@ -623,6 +669,7 @@ impl<'a> Binder<'a> {
             slots: std::mem::take(&mut self.slots),
             params: std::mem::take(&mut self.params),
             fixed: std::mem::take(&mut self.fixed),
+            constants: std::mem::take(&mut self.top_constants),
             graphs: std::mem::take(&mut self.graphs),
             references: self.references,
             parts: std::mem::take(&mut self.parts),

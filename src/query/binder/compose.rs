@@ -247,6 +247,10 @@ impl Binder<'_> {
                 let mut out: Vec<(Box<str>, Slot)> = Vec::with_capacity(names.len());
                 for Spanned(name, span) in names {
                     let Some(s) = self.lookup(name) else {
+                        // A definition is visible in every body inside its own.
+                        if self.constant(name).is_some() {
+                            continue;
+                        }
                         return Err(self.locate(undefined(name), *span));
                     };
                     if !out.iter().any(|(n, _)| n == name) {
@@ -284,6 +288,12 @@ impl Binder<'_> {
         }
         if columns.is_empty() && !rows {
             body.push(unit_row());
+        }
+        if optional {
+            // A row without a match has NULL there.
+            for (_, s) in &columns {
+                self.known_graphs.remove(s);
+            }
         }
         if !optional && !writes && row_wise(&body) {
             self.parts.append(&mut body);

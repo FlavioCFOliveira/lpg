@@ -116,10 +116,12 @@ impl Binder<'_> {
     /// be a `CALL` alone ([`Binder::bind_block_statement`]).
     pub(super) fn bind_body(&mut self, p: &ast::Procedure, lone_call: bool) -> Result<(), Error> {
         self.at_schema(p.at.as_ref(), |b| {
-            if let Some(Spanned(_, span)) = p.binding_variable_defs.first() {
-                return Err(b.locate(unsupported("GP17"), *span));
-            }
-            b.bind_block(p, true, lone_call)
+            let outside = b.constants.len();
+            let r = b
+                .bind_definitions(&p.binding_variable_defs)
+                .and_then(|()| b.bind_block(p, true, lone_call));
+            b.constants.truncate(outside);
+            r
         })
     }
 
@@ -368,7 +370,7 @@ impl Binder<'_> {
         };
         let e = self.at(value.1, |b| b.bind_expr(&value.0, ctx))?;
         let name = &var.0;
-        if self.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
+        if self.taken(name) || new.iter().any(|(n, _)| n == name) {
             return Err(self.locate(
                 rule(&format!("the variable '{name}' is already bound")),
                 var.1,
@@ -401,7 +403,7 @@ impl Binder<'_> {
         gate("GQ10")?;
         let source = self.bind_value(&f.source)?;
         let name = &f.alias.0;
-        if self.lookup(name).is_some() {
+        if self.taken(name) {
             return Err(self.locate(
                 rule(&format!("the variable '{name}' is already bound")),
                 f.alias.1,
@@ -418,7 +420,7 @@ impl Binder<'_> {
             };
             self.at(*span, |_| gate(code))?;
             let name = &o.variable.0;
-            if self.lookup(name).is_some() {
+            if self.taken(name) {
                 return Err(self.locate(
                     rule(&format!("the variable '{name}' is already bound")),
                     o.variable.1,
@@ -472,7 +474,7 @@ impl Binder<'_> {
                             })?;
                             Expr::Lit(crate::types::Value::Int(v))
                         }
-                        ast::NonNegativeInteger::Parameter(p) => Expr::Param(b.param(p)),
+                        ast::NonNegativeInteger::Parameter(p) => b.parameter(p),
                     })
                 })
             })
@@ -506,7 +508,15 @@ impl Binder<'_> {
         gate("GP04")?;
         let text = self.text_of(n.name.1).to_string();
         let no_such = || Error::new(codes::C42N08, format!("no such procedure: {text}"));
-        let name = match &n.name.0 {
+        let named;
+        let reference = match &n.name.0 {
+            ast::ProcedureRef::Parameter(p) => {
+                named = ast::ProcedureRef::Object(self.named_object(p, "procedure")?);
+                &named
+            }
+            r => r,
+        };
+        let name = match reference {
             ast::ProcedureRef::Parameter(_) => return Err(no_such()),
             ast::ProcedureRef::Object(o) => match &o.parent {
                 Some(Spanned(p, _)) if p.schema.is_some() => return Err(no_such()),
@@ -610,7 +620,7 @@ impl Binder<'_> {
         let mut yields = Vec::new();
         let first = self.scope.len();
         for (col, var) in wanted {
-            if self.lookup(&var).is_some() {
+            if self.taken(&var) {
                 return Err(rule(&format!("the variable '{var}' is already bound")));
             }
             let slot = self.slot(&var, VarKind::Value, Ty::Any, None);
@@ -1031,6 +1041,7 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
         e @ (Expr::Lit(_)
         | Expr::Slot(_)
         | Expr::Param(_)
+        | Expr::Const(_)
         | Expr::Exists(_)
         | Expr::ValueQuery(..)
         | Expr::TableQuery(..)

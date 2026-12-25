@@ -20,8 +20,9 @@
 //! [TS-20]: ../../../docs/technical-spec/query-engine.md
 
 use super::aggregate::AggKind;
-use super::ast::EndTransaction;
+use super::ast::{EndTransaction, PathMode};
 use super::expr::{Expr, Slot};
+use crate::storage::graph::{IN, OUT, UND};
 use crate::sync::Arc;
 use crate::tx::AccessMode;
 
@@ -101,6 +102,18 @@ pub(crate) enum SessionCmd {
     Graph(u64),
     /// The session's time zone becomes this zone.
     TimeZone(jiff::tz::TimeZone),
+    /// The session's parameter `name` becomes the value in `column` of the
+    /// program's one row (GS01-GS03).
+    Parameter {
+        /// Its name, without `$`.
+        name: Box<str>,
+        /// The column.
+        column: usize,
+    },
+    /// The session has no parameter any more (GS08).
+    ResetParameters,
+    /// The session has no parameter of this name any more (GS16).
+    ResetParameter(Box<str>),
 }
 
 /// A statement.
@@ -131,6 +144,9 @@ pub(crate) struct Query {
     pub(crate) fixed: Vec<usize>,
     /// The graphs used, as catalog object identifiers.
     pub(crate) graphs: Vec<u64>,
+    /// The slots of its own binding variable definitions, which have one
+    /// value for the whole statement.
+    pub(crate) constants: Vec<Slot>,
     /// Whether it has a graph or a binding table expression.
     pub(crate) references: bool,
     /// The pipeline.
@@ -154,6 +170,9 @@ pub(crate) enum Part {
         graph: usize,
         pattern: Pattern,
     },
+    /// The binding variable definitions of a procedure body (GP17), in
+    /// order: the first part of the body, which gets one row at a time.
+    Define(Vec<(Slot, Expr)>),
     /// Keeps the rows for which the predicate is TRUE.
     Filter(Expr),
     /// A projection: `RETURN`, `SELECT`, the result of a nested query.
@@ -329,6 +348,9 @@ pub(crate) struct Repeat {
 pub(crate) enum Selector {
     /// `ANY [k]`: `k` paths of the partition, any of them.
     Any(Expr),
+    /// `ALL`, for a path pattern that the matcher of [`Product`] runs:
+    /// every path.
+    All,
     /// `ALL SHORTEST`: every path of the shortest length.
     AllShortest,
     /// `ANY SHORTEST`: one path of the shortest length.
@@ -354,6 +376,127 @@ pub(crate) struct SearchPattern {
     pub(crate) ends: (Slot, Slot),
     /// The slot of its path value.
     pub(crate) path: Slot,
+    /// Whether no predicate of the pattern reads an element between its end
+    /// nodes, a group variable or its path other than the edge the predicate
+    /// is of, so that a breadth-first search over nodes can answer it.
+    pub(crate) plain: bool,
+    /// The path pattern as an expression, when the join plan of `pattern`
+    /// cannot match it; `pattern` then holds its end nodes alone.
+    pub(crate) product: Option<Box<Product>>,
+}
+
+/// A condition of an element or of a parenthesized path pattern, with the
+/// slots it reads, those its subqueries read included.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Check {
+    /// The condition.
+    pub(crate) expr: Expr,
+    /// The slots it reads.
+    pub(crate) reads: Vec<Slot>,
+}
+
+/// A path pattern expression that the path matcher runs
+/// ([`crate::query::plan::product`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PathExpr {
+    /// A node pattern; without a slot it only says that a node is there.
+    Node {
+        slot: Option<Slot>,
+        checks: Vec<Check>,
+    },
+    /// An edge pattern; `ty` as in [`PEdge::ty`].
+    Edge {
+        slot: Option<Slot>,
+        dirs: Dirs,
+        ty: Option<Option<u64>>,
+        checks: Vec<Check>,
+    },
+    /// Its parts one after another.
+    Concat(Vec<PathExpr>),
+    /// A path pattern union, or with `multiset` a multiset alternation.
+    Union {
+        multiset: bool,
+        branches: Vec<PathExpr>,
+    },
+    /// A questioned path primary.
+    Optional(Box<PathExpr>),
+    /// A quantified path primary: `inner` holds the slots of an iteration,
+    /// `groups` those a list outside it collects.
+    Quant {
+        min: u64,
+        max: Option<u64>,
+        body: Box<PathExpr>,
+        inner: Vec<Slot>,
+        groups: Vec<(Slot, Slot)>,
+    },
+    /// A parenthesized path pattern with a path mode, a subpath variable or
+    /// a `WHERE` clause.
+    Group {
+        mode: Option<PathMode>,
+        path: Option<Slot>,
+        body: Box<PathExpr>,
+        checks: Vec<Check>,
+    },
+}
+
+impl PathExpr {
+    /// Calls `f` on the expression and on each one inside it, parents first.
+    pub(crate) fn walk<'a>(&'a self, f: &mut impl FnMut(&'a PathExpr)) {
+        f(self);
+        match self {
+            PathExpr::Node { .. } | PathExpr::Edge { .. } => {}
+            PathExpr::Concat(xs) | PathExpr::Union { branches: xs, .. } => {
+                xs.iter().for_each(|x| x.walk(f));
+            }
+            PathExpr::Optional(x)
+            | PathExpr::Quant { body: x, .. }
+            | PathExpr::Group { body: x, .. } => x.walk(f),
+        }
+    }
+
+    /// Its own conditions.
+    pub(crate) fn checks(&self) -> &[Check] {
+        match self {
+            PathExpr::Node { checks, .. }
+            | PathExpr::Edge { checks, .. }
+            | PathExpr::Group { checks, .. } => checks,
+            _ => &[],
+        }
+    }
+
+    /// Every slot it binds, each once.
+    pub(crate) fn slots(&self) -> Vec<Slot> {
+        let mut out = std::collections::BTreeSet::new();
+        self.walk(&mut |e| match e {
+            PathExpr::Node { slot, .. } | PathExpr::Edge { slot, .. } => out.extend(*slot),
+            PathExpr::Group { path, .. } => out.extend(*path),
+            PathExpr::Quant { groups, .. } => out.extend(groups.iter().map(|(_, g)| *g)),
+            _ => {}
+        });
+        out.into_iter().collect()
+    }
+}
+
+impl Product {
+    /// Whether the pattern declares `slot`, which no earlier part bound.
+    pub(crate) fn declares(&self, slot: Slot) -> bool {
+        self.fresh.contains(&slot)
+    }
+}
+
+/// A path pattern run by the path matcher.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Product {
+    /// The path pattern expression.
+    pub(crate) expr: PathExpr,
+    /// The path modes the whole path follows: that of its prefix, and TRAIL
+    /// under DIFFERENT EDGES; none for a walk.
+    pub(crate) modes: Vec<PathMode>,
+    /// The slots of its variables: two matches whose path, variables and
+    /// alternation operands are equal are one match.
+    pub(crate) named: Vec<Slot>,
+    /// Every slot the pattern binds that no earlier part bound.
+    pub(crate) fresh: Vec<Slot>,
 }
 
 /// A node variable of a pattern.
@@ -363,6 +506,74 @@ pub(crate) struct PNode {
     pub(crate) slot: Slot,
     /// Whether an earlier part bound it (an implicit join).
     pub(crate) bound: bool,
+}
+
+/// The directions in which an edge pattern matches an edge, seen from the
+/// node it leaves: a set of right (the node is the edge's source), left
+/// (its target) and undirected (G043, GH02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dirs(u8);
+
+impl Dirs {
+    /// No direction.
+    pub(crate) const NONE: Dirs = Dirs(0);
+    /// `-[]->`.
+    pub(crate) const RIGHT: Dirs = Dirs(1 << OUT);
+    /// `<-[]-`.
+    pub(crate) const LEFT: Dirs = Dirs(1 << IN);
+    /// `~[]~`.
+    pub(crate) const UNDIRECTED: Dirs = Dirs(1 << UND);
+    /// `<-[]->`.
+    pub(crate) const LEFT_OR_RIGHT: Dirs = Dirs(1 << OUT | 1 << IN);
+    /// `<~[]~`.
+    pub(crate) const LEFT_OR_UNDIRECTED: Dirs = Dirs(1 << IN | 1 << UND);
+    /// `~[]~>`.
+    pub(crate) const UNDIRECTED_OR_RIGHT: Dirs = Dirs(1 << UND | 1 << OUT);
+    /// `-[]-`.
+    pub(crate) const ANY: Dirs = Dirs(1 << OUT | 1 << IN | 1 << UND);
+
+    /// Whether the set holds the adjacency direction `dir`
+    /// ([`crate::storage::graph`]).
+    pub(crate) fn has(self, dir: u8) -> bool {
+        self.0 & (1 << dir) != 0
+    }
+
+    /// The same edges seen from the node at their other end.
+    pub(crate) fn flipped(self) -> Dirs {
+        let mut out = Dirs(self.0 & (1 << UND));
+        if self.has(OUT) {
+            out.0 |= 1 << IN;
+        }
+        if self.has(IN) {
+            out.0 |= 1 << OUT;
+        }
+        out
+    }
+
+    /// Takes the first adjacency direction out of the set.
+    pub(crate) fn take(&mut self) -> Option<u8> {
+        let d = [OUT, IN, UND].into_iter().find(|d| self.has(*d))?;
+        self.0 &= !(1 << d);
+        Some(d)
+    }
+
+    /// The directed ones of the set, 0 to 2.
+    pub(crate) fn directed(self) -> u32 {
+        (self.0 & Dirs::LEFT_OR_RIGHT.0).count_ones()
+    }
+
+    /// Whether a walk may cross one edge both ways: the set holds the
+    /// undirected direction, or right and left.
+    pub(crate) fn both_ways(self) -> bool {
+        self.has(UND) || self.directed() == 2
+    }
+
+    /// Whether the entry `a`, read for a pattern of these directions, was
+    /// already met: a directed self-loop has an outgoing and an incoming
+    /// entry.
+    pub(crate) fn met(self, a: &crate::storage::graph::Adj) -> bool {
+        a.dir == IN && a.nbr == a.node && self.has(OUT)
+    }
 }
 
 /// An edge of a pattern, from `src` to `dst` (indexes into
@@ -380,9 +591,9 @@ pub(crate) struct PEdge {
     pub(crate) ty: Option<Option<u64>>,
     /// Whether an earlier part bound it.
     pub(crate) bound: bool,
-    /// Whether it matches an edge in either direction (`-[]-`, `<-[]->`;
-    /// G043).
-    pub(crate) both: bool,
+    /// The directions in which it matches an edge, seen from `src` (G043,
+    /// GH02).
+    pub(crate) dirs: Dirs,
     /// The quantified step it stands for (rmp #199); `None` for an edge.
     pub(crate) rep: Option<Box<Repeat>>,
 }
