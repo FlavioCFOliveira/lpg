@@ -173,6 +173,13 @@ pub(crate) trait Source {
     ///
     /// As [`Source::nodes`].
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error>;
+
+    /// Whether the values are those a graph stored, as in a native dump. They
+    /// are checked against a closed graph type and stored unchanged; those of
+    /// any other input are adjusted to it, as `INSERT` adjusts them.
+    fn stored(&self) -> bool {
+        false
+    }
 }
 
 /// The report file of an import (TS-26 item C): one JSON object per
@@ -598,6 +605,10 @@ impl Source for Ahead<'_> {
 
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         self.read(|s, g| s.edges(g), f)
+    }
+
+    fn stored(&self) -> bool {
+        self.source.stored()
     }
 }
 

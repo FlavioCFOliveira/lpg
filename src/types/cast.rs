@@ -112,7 +112,7 @@ fn not_castable(t: &ValueType) -> Error {
 
 /// Whether `e` says that the value does not go into the type, and not that
 /// the statement cannot go on.
-fn is_data_exception(e: &Error) -> bool {
+pub(crate) fn is_data_exception(e: &Error) -> bool {
     e.code().starts_with("22")
 }
 

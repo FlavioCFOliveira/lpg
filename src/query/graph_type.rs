@@ -72,6 +72,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
+use crate::types::cast::{self, Site};
 use crate::types::value_type::{MAX_DEPTH, ValueType};
 
 /// A node type.
@@ -164,6 +165,69 @@ pub(crate) fn props_match<N: Ord>(declared: &[(N, ValueType)], props: &[(N, Valu
     }) && declared
         .iter()
         .all(|(n, t)| t.is_nullable() || props.iter().any(|(p, _)| p == n))
+}
+
+/// Whether a site of one of the types `declared` can change a value.
+pub(crate) fn adjusts<N>(declared: &[(N, ValueType)]) -> bool {
+    declared.iter().any(|(_, t)| cast::adjusts(t))
+}
+
+/// Adjusts the properties `props` of an element to the types its element
+/// type declares ([`cast::fit`]): the one rule of every writer of a closed
+/// graph. `declared` has the properties of each type that the element may be
+/// of; types that share labels (GG24) may declare different lengths. The
+/// first type that takes the properties as they are is chosen, else the
+/// first that takes them once they are adjusted. A value that no type takes
+/// is left to the check of the element.
+///
+/// # Errors
+///
+/// Those of [`cast::fit`].
+pub(crate) fn fit_props<N: Ord + Clone>(
+    declared: &[&[(N, ValueType)]],
+    props: &mut [(N, Value)],
+    site: &mut dyn Site,
+) -> Result<(), Error> {
+    if let [one] = declared {
+        return fit_to(one, props, site);
+    }
+    if let Some(d) = declared.iter().find(|d| props_match(d, props)) {
+        return if d.iter().any(|(_, t)| cast::rescales(t)) {
+            fit_to(d, props, site)
+        } else {
+            Ok(())
+        };
+    }
+    for d in declared.iter().filter(|d| adjusts(d)) {
+        let mut fitted = props.to_vec();
+        match fit_to(d, &mut fitted, site) {
+            Ok(()) if props_match(d, &fitted) => {
+                props.clone_from_slice(&fitted);
+                return Ok(());
+            }
+            Ok(()) => {}
+            Err(e) if cast::is_data_exception(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Adjusts `props` to `declared`, the properties of one element type.
+fn fit_to<N: Ord>(
+    declared: &[(N, ValueType)],
+    props: &mut [(N, Value)],
+    site: &mut dyn Site,
+) -> Result<(), Error> {
+    for (name, v) in props {
+        if let Ok(i) = declared.binary_search_by(|(n, _)| n.cmp(name)) {
+            let t = &declared[i].1;
+            if cast::rescales(t) || !t.accepts(v) {
+                *v = cast::fit(std::mem::replace(v, Value::Null), t, site)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The error of an element that no element type describes.
