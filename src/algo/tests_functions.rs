@@ -8,9 +8,21 @@ use rand::RngExt;
 
 use super::tests_paths::int;
 use crate::test_support::algo::rows;
+use crate::test_support::env::Suppress;
 use crate::test_support::{OWNER, TestContext, lpg_test};
 use crate::types::{Value, total_cmp};
-use crate::{Parameters, Session};
+use crate::{Database, Parameters, Session};
+
+/// A database with one session, whose memory cap is not extreme and refuses
+/// no reservation at random: the statements must not end with 51N72.
+async fn open(ctx: &mut TestContext) -> (Database, Session) {
+    ctx.env()
+        .suppress(Suppress::Cranky)
+        .suppress(Suppress::ExtremeCap);
+    let db = ctx.new_database().await;
+    let s = db.session(OWNER, None, None).await.expect("a session");
+    (db, s)
+}
 
 /// `gds.similarity.jaccard` of two lists.
 async fn jaccard(s: &Session, a: &[Value], b: &[Value]) -> f64 {
@@ -53,8 +65,7 @@ fn negative_nan() -> Value {
 lpg_test! {
     /// rmp #603: values that are equal by number are equal for `jaccard`.
     async fn jaccard_takes_equal_numbers_as_one_value(ctx) {
-        let db = ctx.new_database().await;
-        let s = db.session(OWNER, None, None).await.expect("a session");
+        let (db, s) = open(ctx).await;
         let f = Value::Float;
         for (a, b, want) in [
             (vec![f(0.0)], vec![f(-0.0)], 1.0),
@@ -76,8 +87,7 @@ lpg_test! {
     /// of both signs, `jaccard` ends and gives the similarity that a count
     /// by the order of values gives.
     async fn jaccard_of_random_lists_agrees_with_a_count(ctx) {
-        let db = ctx.new_database().await;
-        let s = db.session(OWNER, None, None).await.expect("a session");
+        let (db, s) = open(ctx).await;
         for _ in 0..200 {
             // More than 20 values, where the standard sort checks the order.
             let (a, b) = (numbers(ctx), numbers(ctx));
