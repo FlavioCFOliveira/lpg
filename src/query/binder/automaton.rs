@@ -476,7 +476,7 @@ impl Binder<'_> {
             }
             return Err(rule(&format!("'{name}' is bound twice")));
         }
-        if self.lookup(name).is_some() {
+        if self.taken(name) {
             return Err(rule(&format!("the path variable '{name}' is bound twice")));
         }
         let s = self.slot(name, VarKind::Value, Ty::Any, None);

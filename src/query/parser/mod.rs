@@ -48,7 +48,7 @@ mod query;
 mod tests;
 mod types;
 
-use super::ast::{Ident, Invalid, NestedGraphType, Program};
+use super::ast::{CatalogObjectRef, GraphRef, Ident, Invalid, NestedGraphType, Program, SchemaRef};
 use super::lexer::{Keyword, Token, TokenKind, tokenize};
 use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
@@ -106,6 +106,36 @@ pub(crate) fn parse_program(text: &str) -> Result<Program, Error> {
 /// As [`parse_program`].
 pub(crate) fn parse_graph_type(text: &str) -> Result<(Spanned<NestedGraphType>, Invalids), Error> {
     parse_text(text, |p| p.graph_type_text())
+}
+
+/// Parses `text` as a `schemaReference` without a parameter, and nothing else:
+/// the text of a reference parameter (GE08).
+///
+/// # Errors
+///
+/// As [`parse_program`].
+pub(crate) fn parse_schema_reference(text: &str) -> Result<(SchemaRef, Invalids), Error> {
+    parse_text(text, |p| p.schema_text())
+}
+
+/// Parses `text` as an optional parent and a name, and nothing else: the text
+/// of a reference parameter (GE08) to a graph type, a binding table or a
+/// procedure.
+///
+/// # Errors
+///
+/// As [`parse_program`].
+pub(crate) fn parse_object_reference(text: &str) -> Result<(CatalogObjectRef, Invalids), Error> {
+    parse_text(text, |p| p.object_text())
+}
+
+/// Parses `text` as [`parse_object_reference`] does, or as `HOME_GRAPH`.
+///
+/// # Errors
+///
+/// As [`parse_program`].
+pub(crate) fn parse_graph_reference(text: &str) -> Result<(GraphRef, Invalids), Error> {
+    parse_text(text, |p| p.graph_text())
 }
 
 /// The literals and names of a text that `GQL.g4` accepts and lpg refuses.

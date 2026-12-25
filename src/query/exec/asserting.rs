@@ -93,6 +93,7 @@ fn name(op: &Op) -> &'static str {
         Op::Top { .. } => "Top",
         Op::Unwind { .. } => "Unwind",
         Op::Eager => "Eager",
+        Op::Define(_) => "Define",
         Op::Table(_) => "Table",
         Op::Combine { .. } => "Combine",
         Op::Limit { .. } => "Limit",

@@ -56,7 +56,10 @@ impl Binder<'_> {
             }
             ast::SchemaRef::Home => self.path_of(self.session.home_schema)?,
             ast::SchemaRef::Current => self.path_of(self.current_schema)?,
-            ast::SchemaRef::Parameter(_) => return Err(unsupported("GE08")),
+            ast::SchemaRef::Parameter(p) => {
+                let r = self.named_schema(p)?;
+                return self.schema_path(&r);
+            }
         })
     }
 
@@ -132,7 +135,10 @@ impl Binder<'_> {
             ast::GraphExpr::Current => self.path_of(self.current_graph)?,
             ast::GraphExpr::Reference(r) => match r {
                 ast::GraphRef::Home => self.path_of(self.session.home_graph)?,
-                ast::GraphRef::Parameter(_) => return Err(unsupported("GE08")),
+                ast::GraphRef::Parameter(p) => {
+                    let r = self.named_graph(p)?;
+                    return self.graph_path(&ast::GraphExpr::Reference(r));
+                }
                 ast::GraphRef::Object(o) => self.object_path(o)?,
                 ast::GraphRef::Delimited(n) => {
                     let mut p = self.path_of(self.current_schema)?;
@@ -209,7 +215,10 @@ impl Binder<'_> {
                     ast::OfGraphType::Ref(Spanned(r, span)) => {
                         gate("GG02")?;
                         match r {
-                            ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                            ast::GraphTypeRef::Parameter(p) => {
+                                let o = self.named_object(p, "graph type")?;
+                                GraphTypeOf::Named(self.object_path(&o)?)
+                            }
                             ast::GraphTypeRef::Object(o) => {
                                 GraphTypeOf::Named(self.at(*span, |b| b.object_path(o))?)
                             }
@@ -244,7 +253,10 @@ impl Binder<'_> {
                 let path = self.at(t.path.1, |b| b.object_path(&t.path.0))?;
                 let source = match &t.source.0 {
                     ast::GraphTypeSource::Copy(Spanned(r, span)) => match r {
-                        ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                        ast::GraphTypeRef::Parameter(p) => {
+                            let o = self.named_object(p, "graph type")?;
+                            GraphTypeSource::Copy(self.object_path(&o)?)
+                        }
                         ast::GraphTypeRef::Object(o) => {
                             GraphTypeSource::Copy(self.at(*span, |b| b.object_path(o))?)
                         }

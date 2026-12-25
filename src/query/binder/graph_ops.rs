@@ -3,7 +3,7 @@
 //! `ALL_DIFFERENT`, `SAME` and `PROPERTY_EXISTS`.
 
 use super::Binder;
-use super::statements::{rule, undefined};
+use super::statements::rule;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -29,7 +29,10 @@ impl Binder<'_> {
         kind: Option<VarKind>,
     ) -> Result<Expr, Error> {
         self.at(v.1, |b| {
-            let s = b.lookup(&v.0).ok_or_else(|| undefined(&v.0))?;
+            let Some(s) = b.lookup(&v.0) else {
+                // A definition, whose value is checked when it is read.
+                return b.variable(&v.0);
+            };
             let s = b.element_of(s).unwrap_or(s);
             let info = &b.slots[s];
             if info.degree == Degree::Group {

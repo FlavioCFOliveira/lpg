@@ -8,7 +8,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use super::external::GraphTypeResolver;
-use super::session::{Clearing, Limits, Session};
+use super::session::{Clearing, Limits, Session, SessionInner};
 use super::threads::{self, Lane, blocking};
 use super::{Parameters, closed_error, internal};
 use crate::auth::{self, Action, Authoriser, Object, Request};
@@ -355,6 +355,7 @@ impl Database {
                 registry: Arc::new(RwLock::new(Registry::with_builtins())),
                 txs,
                 next_tx: AtomicU64::new(1),
+                with_parameters: Mutex::default(),
             }),
         }
     }
@@ -678,6 +679,8 @@ pub(crate) struct DbInner {
     pub(crate) registry: Arc<RwLock<Registry>>,
     pub(crate) txs: Arc<Txs>,
     next_tx: AtomicU64,
+    /// The sessions that have had parameters, whose files `close` removes.
+    with_parameters: Mutex<Vec<Weak<SessionInner>>>,
 }
 
 impl Drop for DbInner {
@@ -775,6 +778,22 @@ impl DbInner {
             return Err(closed_error());
         }
         self.with_engine(|e| e.check())?.map_err(Error::from)
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, Vec<Weak<SessionInner>>> {
+        self.with_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a session that got its first parameter: `close` drops them.
+    pub(super) fn note_parameters(&self, s: Weak<SessionInner>) {
+        let mut list = self.sessions();
+        // Each growth of the list pays for one pass over it.
+        if list.len() == list.capacity() {
+            list.retain(|s| s.strong_count() > 0);
+        }
+        list.push(s);
     }
 
     /// Runs `f` with the engine, for a moment: `close` waits for its return.
@@ -969,7 +988,15 @@ impl DbInner {
     /// If ending a transaction panics, once all have ended; the engine then
     /// stops as if it had been dropped.
     fn close(&self, timeout: Duration) -> Result<(), Error> {
-        let ended = catch_unwind(AssertUnwindSafe(|| self.txs.end_all(timeout)));
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            self.txs.end_all(timeout);
+            // A binding table can have a file, and the next open of the
+            // database uses the names again.
+            let sessions = std::mem::take(&mut *self.sessions());
+            for s in sessions.iter().filter_map(Weak::upgrade) {
+                s.reset_parameters();
+            }
+        }));
         let engine = self
             .engine
             .write()

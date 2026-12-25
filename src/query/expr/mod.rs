@@ -242,6 +242,9 @@ pub(crate) enum Expr {
     /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
     /// statement, whose one result column is slot `.1` of its rows.
     ValueQuery(usize, Slot),
+    /// The value of the binding variable definition of a slot, which no row
+    /// holds (GP17).
+    Const(Slot),
     /// `TABLE { … }` (GE02): the binding table of the rows of a subquery, by
     /// index, with the names and the slots of its columns.
     TableQuery(usize, crate::query::exec::table::Columns),
@@ -341,6 +344,15 @@ pub(crate) trait Env {
     ) -> Result<Value, Error> {
         let _ = (sub, columns, row);
         Err(internal("a subquery without a graph"))
+    }
+    /// The value of the binding variable definition of `slot`.
+    ///
+    /// # Errors
+    ///
+    /// 50N00 before it is defined, which no statement can do.
+    fn constant(&self, slot: Slot) -> Result<Value, Error> {
+        let _ = slot;
+        Err(internal("a binding variable read before its definition"))
     }
     /// The closed type of graph `id`; `None` for an open graph.
     ///
@@ -1154,6 +1166,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
         Expr::TableQuery(i, columns) => env.table_query(*i, columns, row)?,
+        Expr::Const(s) => env.constant(*s)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
@@ -1297,6 +1310,7 @@ impl Expr {
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
             | Expr::TableQuery(..)
+            | Expr::Const(_)
             | Expr::SessionUser => {}
             Expr::Prop(x, _)
             | Expr::Labels(x, _)
@@ -1397,6 +1411,7 @@ impl Expr {
             | Expr::Exists(_)
             | Expr::ValueQuery(..)
             | Expr::TableQuery(..)
+            | Expr::Const(_)
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Graph(..)

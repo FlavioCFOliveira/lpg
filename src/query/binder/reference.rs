@@ -61,8 +61,11 @@ impl Binder<'_> {
             // The catalog of a database holds no binding tables.
             ast::BindingTableExpr::Reference(r) => {
                 let name = match r {
-                    ast::BindingTableRef::Object(o) => &*o.name.0,
-                    ast::BindingTableRef::Delimited(n) | ast::BindingTableRef::Parameter(n) => n,
+                    ast::BindingTableRef::Object(o) => o.name.0.clone(),
+                    ast::BindingTableRef::Delimited(n) => n.clone(),
+                    ast::BindingTableRef::Parameter(p) => {
+                        self.named_object(p, "binding table")?.name.0
+                    }
                 };
                 return Err(Error::new(
                     codes::C42002,
@@ -94,11 +97,15 @@ impl Binder<'_> {
         }
     }
 
-    /// The value of the visible variable `name`.
-    pub(super) fn variable(&self, name: &str) -> Result<Expr, Error> {
+    /// The value of the visible variable `name`; in the argument of an
+    /// aggregate, an element of a group variable.
+    pub(super) fn variable(&mut self, name: &str) -> Result<Expr, Error> {
         match self.lookup(name) {
-            Some(s) => Ok(Expr::Slot(s)),
-            None => Err(undefined(name)),
+            Some(s) => Ok(Expr::Slot(self.element_of(s).unwrap_or(s))),
+            None => match self.constant(name) {
+                Some(s) => Ok(Expr::Const(s)),
+                None => Err(undefined(name)),
+            },
         }
     }
 
@@ -107,6 +114,7 @@ impl Binder<'_> {
     /// that name in the catalog.
     pub(super) fn names_value(&self, name: &str) -> bool {
         self.lookup(name)
+            .or_else(|| self.constant(name))
             .is_some_and(|s| self.slots[s].ty == crate::query::bound::Ty::Any)
     }
 
@@ -154,7 +162,7 @@ impl Binder<'_> {
                     v => not_a_graph(&v),
                 }
             }
-            Expr::Slot(s) => Ok(self.known_graphs.get(s).copied()),
+            Expr::Slot(s) | Expr::Const(s) => Ok(self.known_graphs.get(s).copied()),
             Expr::Convert(x, Conversion::Assign, _) => self.graph_of(x),
             Expr::ValueQuery(i, s) => match self.subqueries[*i].as_slice() {
                 [Part::Project(p)]
@@ -187,10 +195,14 @@ impl Binder<'_> {
     fn is_graph(&self, x: &Expr) -> bool {
         match x {
             Expr::Lit(v) => matches!(v, Value::Graph(_)),
-            Expr::Slot(s) => self.known_graphs.contains_key(s),
+            Expr::Slot(s) | Expr::Const(s) => self.known_graphs.contains_key(s),
             Expr::Param(i) => {
-                matches!(self.given.get(&*self.params[*i]), Some(Value::Graph(_)))
+                matches!(self.given(&self.params[*i]), Some(Value::Graph(_)))
             }
+            Expr::ValueQuery(i, s) => match self.subqueries[*i].as_slice() {
+                [Part::Project(p)] => p.items.iter().any(|(t, x)| t == s && self.is_graph(x)),
+                _ => false,
+            },
             Expr::Convert(x, Conversion::Assign, _) => self.is_graph(x),
             Expr::Call(Func::GraphRef, args) => args.iter().all(|x| self.is_graph(x)),
             _ => false,
@@ -204,7 +216,19 @@ impl Binder<'_> {
     ///
     /// 42002 for a parameter that is not given.
     pub(super) fn fixed_param(&mut self, name: &str) -> Result<Value, Error> {
-        let Some(v) = self.given.get(name) else {
+        if let Some(e) = self.session_value(name) {
+            return match e {
+                Expr::Lit(v) => Ok(v.clone()),
+                _ => Err(Error::new(
+                    codes::C42001,
+                    format!(
+                        "invalid syntax: ${name} names an object, and this request sets it to a \
+                         value that is only known when it runs"
+                    ),
+                )),
+            };
+        }
+        let Some(v) = self.given(name) else {
             return Err(crate::query::exec::not_given(name));
         };
         let v = v.clone();
@@ -213,5 +237,67 @@ impl Binder<'_> {
             self.fixed.push(i);
         }
         Ok(v)
+    }
+
+    /// The value of parameter `name`: the request's, else the session's.
+    pub(super) fn given(&self, name: &str) -> Option<&Value> {
+        self.given
+            .get(name)
+            .or_else(|| self.session.params.get(name))
+    }
+
+    /// The text of the reference parameter `$$name` (GE08), read with
+    /// `parse` as a reference to a `what`, as if it stood in the statement.
+    ///
+    /// # Errors
+    ///
+    /// 22G03 for a value that is not such a text; as [`Binder::fixed_param`].
+    fn named<T>(
+        &mut self,
+        name: &str,
+        what: &str,
+        parse: impl FnOnce(&str) -> Result<(T, crate::query::parser::Invalids), Error>,
+    ) -> Result<T, Error> {
+        gate("GE08")?;
+        let text = match self.fixed_param(name)? {
+            Value::String(s) => s,
+            v => {
+                return Err(invalid_type(&format!(
+                    "the reference parameter $${name} of {}",
+                    type_name(&v)
+                )));
+            }
+        };
+        parse(&text)
+            .and_then(|(r, invalid)| super::check_text(&text, &invalid).map(|()| r))
+            .map_err(|e| {
+                Error::new(
+                    codes::C22G03,
+                    format!(
+                        "invalid value type: the text of the reference parameter $${name} names \
+                         no {what}"
+                    ),
+                )
+                .caused_by(e)
+            })
+    }
+
+    /// The schema reference that `$$name` holds.
+    pub(super) fn named_schema(&mut self, name: &str) -> Result<ast::SchemaRef, Error> {
+        self.named(name, "schema", crate::query::parser::parse_schema_reference)
+    }
+
+    /// The reference that `$$name` holds, to an object of a schema: a `what`.
+    pub(super) fn named_object(
+        &mut self,
+        name: &str,
+        what: &str,
+    ) -> Result<ast::CatalogObjectRef, Error> {
+        self.named(name, what, crate::query::parser::parse_object_reference)
+    }
+
+    /// The graph reference that `$$name` holds.
+    pub(super) fn named_graph(&mut self, name: &str) -> Result<ast::GraphRef, Error> {
+        self.named(name, "graph", crate::query::parser::parse_graph_reference)
     }
 }

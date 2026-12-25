@@ -26,6 +26,11 @@ use crate::query::span::{Span, Spanned};
 /// can follow the construct in its context.
 pub(super) type Follow = dyn Fn(T, T) -> bool;
 
+/// After a text that is one reference.
+fn follows_text(next: T, _: T) -> bool {
+    next == T::Eof
+}
+
 /// After a session command: another session command or the end.
 pub(super) fn follows_session(next: T, _: T) -> bool {
     matches!(next, T::Keyword(K::Session) | T::Eof)
@@ -450,6 +455,35 @@ impl Parser<'_> {
         let object = self.build_object(plan);
         let span = self.commit_to(end);
         Ok(Spanned(object, span))
+    }
+
+    /// A `schemaReference` that is a whole text ([`super::parse_schema_reference`]).
+    pub(super) fn schema_text(&mut self) -> PResult<(SchemaRef, super::Invalids)> {
+        if self.at(T::SubstitutedParameter) {
+            return self.fail_rule("a schema reference without a parameter");
+        }
+        let r = self.schema_reference(&follows_text)?;
+        self.expect(T::Eof)?;
+        Ok((r.0, std::mem::take(&mut self.invalid)))
+    }
+
+    /// An object reference that is a whole text
+    /// ([`super::parse_object_reference`]).
+    pub(super) fn object_text(&mut self) -> PResult<(CatalogObjectRef, super::Invalids)> {
+        let o = self.catalog_object_parent_and_name(&follows_text, "an object reference")?;
+        self.expect(T::Eof)?;
+        Ok((o.0, std::mem::take(&mut self.invalid)))
+    }
+
+    /// A graph reference that is a whole text
+    /// ([`super::parse_graph_reference`]).
+    pub(super) fn graph_text(&mut self) -> PResult<(GraphRef, super::Invalids)> {
+        if self.eat_kw(K::HomeGraph) || self.eat_kw(K::HomePropertyGraph) {
+            self.expect(T::Eof)?;
+            return Ok((GraphRef::Home, Vec::new()));
+        }
+        let (o, invalid) = self.object_text()?;
+        Ok((GraphRef::Object(o), invalid))
     }
 
     /// The `graphReference` plans: parent and name; a delimited name;

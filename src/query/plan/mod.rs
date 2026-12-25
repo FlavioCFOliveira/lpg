@@ -86,6 +86,9 @@ pub(crate) enum Op {
     /// The argument row: the outer row under an `Apply`, or one row of
     /// NULLs at the top.
     Argument,
+    /// Evaluates the binding variable definitions of a procedure body, in
+    /// order, for the one row it gets, which it returns (GP17).
+    Define(Vec<(Slot, Expr)>),
     /// Every node of a graph.
     AllNodesScan { graph: usize, slot: Slot },
     /// The nodes of a label, through a label lookup index.
@@ -1300,6 +1303,10 @@ impl Planner<'_> {
                     };
                     Node::new(op, vec![cur, right], est)
                 }
+                Part::Define(items) => {
+                    let est = cur.est;
+                    over(Op::Define(items.clone()), cur, est)
+                }
                 Part::Filter(e) => {
                     let est = cur.est * OTHER_SELECTIVITY;
                     let mut n = filter(cur, vec![e.clone()]);
@@ -1817,7 +1824,8 @@ fn levels(
 /// it also keeps a subquery with volatile functions out of such sharing
 /// (`subselect.c:968`, `contain_volatile_functions`).
 fn uncorrelated(q: &Query, i: usize) -> bool {
-    q.kind == StatementKind::Read && free_slots(q, i, 0).is_some_and(|f| f.is_empty())
+    q.kind == StatementKind::Read
+        && free_slots(q, i, 0).is_some_and(|f| f.iter().all(|s| q.constants.contains(s)))
 }
 
 /// The slots subquery `i` reads before binding them itself (its argument
@@ -1849,7 +1857,7 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
             let own = e.lets();
             e.walk(&mut |x| match x {
                 Expr::Slot(s) if own.contains(s) => {}
-                Expr::Slot(s) => self.slots.push((*s, late)),
+                Expr::Slot(s) | Expr::Const(s) => self.slots.push((*s, late)),
                 Expr::Exists(j) | Expr::ValueQuery(j, _) | Expr::TableQuery(j, _) => {
                     self.subs.push((*j, late));
                 }
@@ -1915,6 +1923,8 @@ fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
         };
         match part {
             Part::Match { pattern, .. } => r.pattern(pattern),
+            // A definition may read the ones before it.
+            Part::Define(items) => items.iter().for_each(|(_, x)| r.expr(x, true)),
             Part::Filter(x) => r.expr(x, false),
             Part::Project(pr) => {
                 for (_, x) in &pr.items {
@@ -2023,6 +2033,7 @@ fn writes(n: &Node) -> bool {
 fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     parts.iter().any(|p| match p {
         Part::Match { pattern, .. } => pattern_declares(pattern, slot),
+        Part::Define(items) => items.iter().any(|(s, _)| *s == slot),
         // A grouping may hold keys that are not columns.
         Part::Project(pr) => {
             pr.output.contains(&slot)
@@ -2338,7 +2349,7 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
         },
         Op::Product(p) => p.exprs(f),
-        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Project(items) | Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
             aggs,
@@ -2456,6 +2467,7 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Top { .. } => "Top",
         Op::Unwind { .. } => "Unwind",
         Op::Eager => "Eager",
+        Op::Define(_) => "Define",
         Op::Table(_) => "Table",
         Op::Combine { op, .. } => match op {
             Combination::Union => "Union",
