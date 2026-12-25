@@ -265,6 +265,8 @@ pub(crate) enum When {
     IsTyped(bool, Arc<ValueType>),
     /// `IS [NOT] LABELED` (G111).
     Labels(bool, LabelTest),
+    /// `IS [NOT] DIRECTED` (G110).
+    Directed(bool),
     /// `IS [NOT] SOURCE OF` an edge, or with `false` second `IS [NOT]
     /// DESTINATION OF` (G112).
     Endpoint(bool, bool, Expr),
@@ -279,6 +281,7 @@ impl When {
             w @ (When::IsNull(_)
             | When::IsNormalized(..)
             | When::Labels(..)
+            | When::Directed(_)
             | When::IsTyped(..)) => w,
         }
     }
@@ -286,7 +289,7 @@ impl When {
     /// Whether the test reads the content of the case operand, an element.
     pub(crate) fn reads_content(&self) -> bool {
         match self {
-            When::Labels(..) | When::Endpoint(..) => true,
+            When::Labels(..) | When::Endpoint(..) | When::Directed(_) => true,
             When::IsTyped(_, t) => t.reads_content(),
             When::Cmp(..) | When::IsNull(_) | When::IsNormalized(..) => false,
         }
@@ -296,7 +299,11 @@ impl When {
     pub(crate) fn operand(&self) -> Option<&Expr> {
         match self {
             When::Cmp(_, x) | When::Endpoint(_, _, x) => Some(x),
-            When::IsNull(_) | When::IsNormalized(..) | When::Labels(..) | When::IsTyped(..) => None,
+            When::IsNull(_)
+            | When::IsNormalized(..)
+            | When::Labels(..)
+            | When::Directed(_)
+            | When::IsTyped(..) => None,
         }
     }
 }
@@ -996,6 +1003,10 @@ fn switch(
                 When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
                 When::IsTyped(not, t) => typed(&v, *not, t, env)?,
                 When::Labels(not, test) => negated(labeled(&v, test, env)?, *not),
+                When::Directed(not) => negated(
+                    graph::eval(&GraphOp::Directed, std::slice::from_ref(&v), env)?,
+                    *not,
+                ),
                 When::Endpoint(not, source, x) => {
                     let args = [v.clone(), eval(x, row, env)?];
                     negated(graph::eval(&GraphOp::Endpoint(*source), &args, env)?, *not)

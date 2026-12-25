@@ -1815,16 +1815,17 @@ impl Binder<'_> {
                 let next = self.at(*nspan, |b| {
                     b.insert_node(n, graph, &mut out, &mut local, &mut new_names)
                 })?;
-                let (src, dst) = match e.direction {
-                    ast::EdgeDirection::Right => (prev, next),
-                    ast::EdgeDirection::Left => (next, prev),
+                let ends = match e.direction {
+                    ast::EdgeDirection::Right => (prev, next, true),
+                    ast::EdgeDirection::Left => (next, prev, true),
                     ast::EdgeDirection::Undirected => {
-                        return Err(self.locate(unsupported("GH02"), *espan));
+                        self.at(*espan, |_| gate("GH02"))?;
+                        (prev, next, false)
                     }
                     _ => return Err(self.locate(unsupported("G043"), *espan)),
                 };
                 let edge = self.at(*espan, |b| {
-                    b.insert_edge(&e.filler, graph, src, dst, &mut new_names)
+                    b.insert_edge(&e.filler, graph, ends, &mut new_names)
                 })?;
                 out.edges.push(edge);
                 prev = next;
@@ -1940,12 +1941,12 @@ impl Binder<'_> {
         Ok(out.nodes.len() - 1)
     }
 
+    /// `src`, `dst` and whether the edge is directed.
     fn insert_edge(
         &mut self,
         e: &ast::InsertElement,
         graph: usize,
-        src: usize,
-        dst: usize,
+        (src, dst, directed): (usize, usize, bool),
         new_names: &mut Vec<(Box<str>, Slot)>,
     ) -> Result<IEdge, Error> {
         let labels: Vec<&Spanned<ast::Ident>> = e
@@ -1984,6 +1985,7 @@ impl Binder<'_> {
             slot,
             src,
             dst,
+            directed,
             ty,
             props,
         })

@@ -222,7 +222,6 @@ impl Binder<'_> {
                     let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                     Expr::IsTyped(x, *not, Arc::new(t))
                 }
-                ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
             A::Graph(g) => self.at(g.1, |b| b.graph_value(&g.0))?,
@@ -566,7 +565,10 @@ impl Binder<'_> {
                 let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
                 When::IsTyped(*not, Arc::new(t))
             }
-            ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
+            ast::WhenOperand::Directed { not } => {
+                gate("G110")?;
+                When::Directed(*not)
+            }
             ast::WhenOperand::Labeled { not, label } => {
                 gate("G111")?;
                 let test = self.label_test_of(operand, label)?;
