@@ -44,7 +44,7 @@ use std::fmt;
 
 use super::{Value, lexical, limits};
 use crate::error::Error;
-use crate::query::graph_type::{GraphType, Reader, string, varint};
+use crate::query::graph_type::{GraphType, NodeType, Reader, string, varint};
 
 /// The deepest nesting of a type, itself included.
 pub(crate) const MAX_DEPTH: usize = limits::MAX_DEPTH;
@@ -770,22 +770,66 @@ fn write_graph(f: &mut fmt::Formatter<'_>, g: &GraphType) -> fmt::Result {
     f.write_str("{")?;
     let mut sep = "";
     for n in &g.nodes {
-        write!(f, "{sep}(")?;
-        write_filler(f, n.labels.iter(), &n.props)?;
+        f.write_str(sep)?;
+        if let Some(name) = &n.name {
+            write!(f, "NODE TYPE {} ", Ident(name))?;
+        }
+        f.write_str("(")?;
+        write_node(f, n, true)?;
         f.write_str(")")?;
         sep = ", ";
     }
     for e in &g.edges {
-        write!(f, "{sep}(")?;
-        write_filler(f, g.nodes[e.src].labels.iter(), &Vec::new())?;
-        f.write_str(")-[")?;
-        write_filler(f, std::iter::once(&e.label), &e.props)?;
-        f.write_str("]->(")?;
-        write_filler(f, g.nodes[e.dst].labels.iter(), &Vec::new())?;
-        f.write_str(")")?;
+        f.write_str(sep)?;
+        if let Some(name) = &e.name {
+            write!(f, "EDGE TYPE {} ", Ident(name))?;
+        }
+        write_end(f, g, e.src)?;
+        f.write_str(if e.directed { "-[" } else { "~[" })?;
+        if e.implied.is_empty() {
+            write_filler(f, std::iter::once(&e.label), &e.props)?;
+        } else {
+            write!(f, ":{} => ", Ident(&e.label))?;
+            write_filler(f, e.implied.iter(), &e.props)?;
+        }
+        f.write_str(if e.directed { "]->" } else { "]~" })?;
+        write_end(f, g, e.dst)?;
         sep = ", ";
     }
     f.write_str("}")
+}
+
+/// The filler of the node type `n`: `:A => :B {x INT}`, or `:A&B {x INT}`
+/// when its key label set is its whole label set.
+fn write_node(f: &mut fmt::Formatter<'_>, n: &NodeType, props: bool) -> fmt::Result {
+    let none = Vec::new();
+    let props = if props { &n.props } else { &none };
+    if n.key == n.labels {
+        return write_filler(f, n.labels.iter(), props);
+    }
+    write_filler(f, n.key.iter(), &none)?;
+    f.write_str(" => ")?;
+    write_filler(f, n.labels.difference(&n.key), props)
+}
+
+/// The end of an edge type of `g` that is its node type `i`: the name of
+/// that type, else its labels, with its properties when another node type
+/// has these labels.
+fn write_end(f: &mut fmt::Formatter<'_>, g: &GraphType, i: usize) -> fmt::Result {
+    let n = &g.nodes[i];
+    f.write_str("(")?;
+    // A name is an alias here, which is a regular identifier.
+    match &n.name {
+        Some(name) if crate::query::lexer::is_regular_identifier(name) => f.write_str(name)?,
+        _ => {
+            let twins = g
+                .nodes
+                .iter()
+                .filter(|o| o.key == n.key && o.labels == n.labels);
+            write_node(f, n, twins.count() > 1)?;
+        }
+    }
+    f.write_str(")")
 }
 
 /// A string type: `names` are those of a variable and of a fixed length.

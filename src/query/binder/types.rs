@@ -388,7 +388,8 @@ impl Binder<'_> {
         let (from, to) = (end(&e.source)?, end(&e.destination)?);
         let (directed, src, dst) = match e.direction {
             ast::EdgeDirection::Right => (e.directed != Some(false), from, to),
-            ast::EdgeDirection::Left => (e.directed != Some(false), to, from),
+            // The parser gives the source first, whatever the arrow is.
+            ast::EdgeDirection::Left => (e.directed != Some(false), from, to),
             _ => (false, from, to),
         };
         Ok(EdgeRefType {

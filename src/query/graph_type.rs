@@ -6,19 +6,32 @@
 //! **Rules** (provisional: the General Rules that define them are not in
 //! the ISO inserts, OQ-005):
 //!
-//! * A node type is identified by its label set, which has at least one
-//!   label (IL003: each element type has a key label set; without GG21 and
-//!   GG23 the label set is that key). No two node types have the same
-//!   label set.
-//! * An edge type has exactly one label, its edge type (IL003), a source
-//!   and a target node type. No two edge types have the same label
-//!   (without GG25).
-//! * A node matches a node type when its label set equals the type's and
-//!   each of its properties is declared by the type with a type that
-//!   accepts its value. An edge matches an edge type when its edge type is
-//!   the type's label, its endpoints match the source and target node
-//!   types, and its properties are declared as for nodes. A declared
-//!   property may be absent unless its type is `NOT NULL` (GV90).
+//! * An element type may have a name (GG20), which no other element type of
+//!   the graph type has; the end of an edge type may use it.
+//! * A node type has a key label set and implied labels. `(:A => :B)`
+//!   writes both (GG21). Without `=>` the key is the whole label set, or the
+//!   name of the type when it has no label (GG22). Only a type with neither
+//!   has no key label (GG23): it describes nodes without labels. An explicit
+//!   key has 1 to [`MAX_KEY_LABELS`] labels (IL003).
+//! * An edge type has exactly one key label, its edge type (IL002, IL003),
+//!   and two end node types, a source and a target or, for an undirected
+//!   edge type (GH02), a pair without order. It may imply more labels, which
+//!   no edge has.
+//! * A node has the labels of a node type when it has every key label and
+//!   its other labels are among the implied ones. It matches the type when
+//!   also each of its properties is declared by the type with a type that
+//!   accepts its value. A declared property may be absent unless its type is
+//!   `NOT NULL` (GV90).
+//! * An edge matches an edge type when its edge type is the key label, it is
+//!   directed as the type says, its endpoints have the labels of the end
+//!   node types, and its properties are declared as for nodes. The
+//!   properties of the endpoints are not looked at: like a relationship type
+//!   of Neo4j, whose ends are labels, an edge type says which labels it
+//!   joins.
+//! * Element types may share labels (GG24, GG25) and may give one property
+//!   name different types (GG26): an element belongs to the graph when at
+//!   least one element type accepts it. Only two element types with the same
+//!   content are refused.
 //! * A change of a node's labels can leave its edges without a type, so
 //!   they are checked with it (rmp #432; `src/query/exec/write.rs`).
 //!
@@ -40,7 +53,11 @@
 //! changed after creation): a version byte; the node types (count,
 //! then per type its labels and properties); the edge types (count, then
 //! per type its label, source and target node type indexes and
-//! properties). Counts and indexes are LEB128 varints, names are a varint
+//! properties). In version 2 each element type begins with a byte of flags:
+//! bit 0, a name follows; bit 1, a key label set follows, which is not the
+//! whole label set (of an edge type: the implied labels follow); bit 2, an
+//! undirected edge type. The name and the labels then come before the rest.
+//! Counts and indexes are LEB128 varints, names are a varint
 //! length and UTF-8 bytes. Version 1, the form of 0.1.0, has one byte per
 //! property type; version 2 (storage format version 5, rmp #556) has the
 //! binary form of a value type ([`ValueType::encode`]), whose first twelve
@@ -60,7 +77,11 @@ use crate::types::value_type::{MAX_DEPTH, ValueType};
 /// A node type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NodeType<N = String> {
-    /// Its labels, sorted.
+    /// Its name (GG20).
+    pub(crate) name: Option<String>,
+    /// The labels a node of the type must have, among `labels`.
+    pub(crate) key: BTreeSet<N>,
+    /// Every label a node of the type may have, sorted.
     pub(crate) labels: BTreeSet<N>,
     /// Its properties, sorted by name.
     pub(crate) props: Vec<(N, ValueType)>,
@@ -69,8 +90,16 @@ pub(crate) struct NodeType<N = String> {
 /// An edge type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct EdgeType<N = String> {
-    /// Its label: the edge type.
+    /// Its name (GG20).
+    pub(crate) name: Option<String>,
+    /// Its key label: the edge type.
     pub(crate) label: N,
+    /// The labels it implies. No edge has them: they are kept for the text
+    /// of the type.
+    pub(crate) implied: BTreeSet<N>,
+    /// Whether its edges are directed. `src` and `dst` of an undirected edge
+    /// type have no order.
+    pub(crate) directed: bool,
     /// Its source node type (an index into [`GraphType::nodes`]).
     pub(crate) src: usize,
     /// Its target node type.
@@ -88,10 +117,46 @@ pub(crate) struct GraphType<N = String> {
     pub(crate) edges: Vec<EdgeType<N>>,
 }
 
+/// The most key labels of a node type (IL003).
+pub(crate) const MAX_KEY_LABELS: usize = 63;
+
+impl<N: Ord> NodeType<N> {
+    /// Whether a node with `labels`, sorted and without repeats, has the
+    /// labels of this type.
+    pub(crate) fn takes<'a, L>(&self, labels: L) -> bool
+    where
+        N: 'a,
+        L: IntoIterator<Item = &'a N> + Copy,
+    {
+        if self.key.len() == self.labels.len() {
+            return self.labels.iter().eq(labels);
+        }
+        labels.into_iter().all(|l| self.labels.contains(l))
+            && self.key.iter().all(|k| labels.into_iter().any(|l| l == k))
+    }
+
+    /// Whether `o` describes the same nodes: a type with the same labels and
+    /// properties, whatever its name is.
+    pub(crate) fn same_content(&self, o: &NodeType<N>) -> bool {
+        (&self.key, &self.labels, &self.props) == (&o.key, &o.labels, &o.props)
+    }
+}
+
+impl<N: Ord> EdgeType<N> {
+    /// Whether `o` describes the same edges, whatever its name is.
+    pub(crate) fn same_content(&self, o: &EdgeType<N>) -> bool {
+        self.label == o.label
+            && self.directed == o.directed
+            && ((self.src, self.dst) == (o.src, o.dst)
+                || !self.directed && (self.src, self.dst) == (o.dst, o.src))
+            && self.props == o.props
+    }
+}
+
 /// Whether the properties `props` (name, value) are all declared by
 /// `declared`, which is sorted by name, with an accepting type, and hold
 /// every `NOT NULL` one (GV90).
-fn props_match<N: Ord>(declared: &[(N, ValueType)], props: &[(N, Value)]) -> bool {
+pub(crate) fn props_match<N: Ord>(declared: &[(N, ValueType)], props: &[(N, Value)]) -> bool {
     props.iter().all(|(n, v)| {
         declared
             .binary_search_by(|(d, _)| d.cmp(n))
@@ -141,35 +206,62 @@ impl<N: Ord> GraphType<N> {
     {
         self.nodes
             .iter()
-            .position(|t| t.labels.iter().eq(labels) && props_match(&t.props, props))
+            .position(|t| t.takes(labels) && props_match(&t.props, props))
     }
 
-    /// Whether an edge of type `label` with `props` between nodes with
-    /// labels `src` and `dst` matches an edge type.
+    /// The edge types with the label `label` whose end node types have the
+    /// labels `src` and `dst`, in either order for an undirected one.
+    pub(crate) fn edges_between<'t>(
+        &'t self,
+        label: &'t N,
+        src: &'t BTreeSet<N>,
+        dst: &'t BTreeSet<N>,
+    ) -> impl Iterator<Item = &'t EdgeType<N>> {
+        self.edges.iter().filter(move |t| {
+            let (a, b) = (&self.nodes[t.src], &self.nodes[t.dst]);
+            t.label == *label
+                && (a.takes(src) && b.takes(dst) || !t.directed && a.takes(dst) && b.takes(src))
+        })
+    }
+
+    /// Whether an edge of type `label` with `props`, `directed` or not,
+    /// between nodes with labels `src` and `dst` matches an edge type.
     pub(crate) fn edge_matches(
         &self,
         label: &N,
         props: &[(N, Value)],
-        src: &BTreeSet<N>,
-        dst: &BTreeSet<N>,
+        directed: bool,
+        (src, dst): (&BTreeSet<N>, &BTreeSet<N>),
     ) -> bool {
-        self.edges.iter().any(|t| {
-            t.label == *label
-                && &self.nodes[t.src].labels == src
-                && &self.nodes[t.dst].labels == dst
-                && props_match(&t.props, props)
-        })
+        self.edges_between(label, src, dst)
+            .any(|t| t.directed == directed && props_match(&t.props, props))
     }
 
-    /// Whether an edge type has the label `label` between nodes with labels
-    /// `src` and `dst`: the test of an edge whose properties are checked
-    /// already.
-    pub(crate) fn edge_joins(&self, label: &N, src: &BTreeSet<N>, dst: &BTreeSet<N>) -> bool {
-        self.edges.iter().any(|t| {
-            t.label == *label
-                && &self.nodes[t.src].labels == src
-                && &self.nodes[t.dst].labels == dst
-        })
+    /// Whether an edge type has the label `label`, `directed` or not, between
+    /// nodes with labels `src` and `dst`: the test of an edge whose
+    /// properties its writer checked.
+    ///
+    /// Edge types of one label between the same nodes may declare other
+    /// properties (GG24), so the edge may still match none of these: the
+    /// caller must then compare the properties too ([`GraphType::one_form`]).
+    pub(crate) fn edge_joins(
+        &self,
+        label: &N,
+        directed: bool,
+        (src, dst): (&BTreeSet<N>, &BTreeSet<N>),
+    ) -> bool {
+        self.edges_between(label, src, dst)
+            .any(|t| t.directed == directed)
+    }
+
+    /// Whether all edge types with the label `label` declare the same
+    /// properties, so that an edge that matched one of them matches every
+    /// other whose ends fit.
+    pub(crate) fn one_form(&self, label: &N) -> bool {
+        let mut types = self.edges.iter().filter(|t| t.label == *label);
+        types
+            .next()
+            .is_none_or(|first| types.all(|t| t.props == first.props))
     }
 }
 
@@ -185,16 +277,17 @@ impl GraphType {
             v.sort_unstable_by_key(|(n, _)| *n);
             v
         };
+        let labels = |ls: &BTreeSet<String>| -> BTreeSet<u64> {
+            ls.iter().map(|l| token(TokenKind::Label, l)).collect()
+        };
         GraphType {
             nodes: self
                 .nodes
                 .iter()
                 .map(|t| NodeType {
-                    labels: t
-                        .labels
-                        .iter()
-                        .map(|l| token(TokenKind::Label, l))
-                        .collect(),
+                    name: t.name.clone(),
+                    key: labels(&t.key),
+                    labels: labels(&t.labels),
                     props: props(&t.props),
                 })
                 .collect(),
@@ -202,7 +295,11 @@ impl GraphType {
                 .edges
                 .iter()
                 .map(|t| EdgeType {
+                    name: t.name.clone(),
                     label: token(TokenKind::EdgeType, &t.label),
+                    // No edge has them.
+                    implied: BTreeSet::new(),
+                    directed: t.directed,
                     src: t.src,
                     dst: t.dst,
                     props: props(&t.props),
@@ -214,8 +311,13 @@ impl GraphType {
     /// The encoding of the type (module documentation).
     pub(crate) fn encode(&self) -> Vec<u8> {
         let first = |ps: &[(String, ValueType)]| ps.iter().all(|(_, t)| t.is_in_first_form());
-        let first = self.nodes.iter().all(|n| first(&n.props))
-            && self.edges.iter().all(|e| first(&e.props));
+        let first =
+            self.nodes
+                .iter()
+                .all(|n| n.name.is_none() && n.key == n.labels && first(&n.props))
+                && self.edges.iter().all(|e| {
+                    e.name.is_none() && e.implied.is_empty() && e.directed && first(&e.props)
+                });
         let mut out = vec![if first { 1u8 } else { 2 }];
         let props = |out: &mut Vec<u8>, ps: &[(String, ValueType)]| {
             varint(out, ps.len() as u64);
@@ -224,16 +326,38 @@ impl GraphType {
                 t.encode(out);
             }
         };
+        let labels = |out: &mut Vec<u8>, ls: &BTreeSet<String>| {
+            varint(out, ls.len() as u64);
+            for l in ls {
+                string(out, l);
+            }
+        };
+        let head = |out: &mut Vec<u8>, name: Option<&String>, flags: u8| {
+            if !first {
+                out.push(flags | u8::from(name.is_some()));
+                if let Some(n) = name {
+                    string(out, n);
+                }
+            }
+        };
         varint(&mut out, self.nodes.len() as u64);
         for n in &self.nodes {
-            varint(&mut out, n.labels.len() as u64);
-            for l in &n.labels {
-                string(&mut out, l);
+            let keyed = n.key != n.labels;
+            head(&mut out, n.name.as_ref(), if keyed { KEYED } else { 0 });
+            if keyed {
+                labels(&mut out, &n.key);
             }
+            labels(&mut out, &n.labels);
             props(&mut out, &n.props);
         }
         varint(&mut out, self.edges.len() as u64);
         for e in &self.edges {
+            let keyed = !e.implied.is_empty();
+            let flags = if keyed { KEYED } else { 0 } | if e.directed { 0 } else { UNDIRECTED };
+            head(&mut out, e.name.as_ref(), flags);
+            if keyed {
+                labels(&mut out, &e.implied);
+            }
             string(&mut out, &e.label);
             varint(&mut out, e.src as u64);
             varint(&mut out, e.dst as u64);
@@ -269,18 +393,54 @@ impl GraphType {
             }
             Some(v)
         };
+        let labels = |r: &mut Reader<'_>| -> Option<BTreeSet<String>> {
+            let mut ls = BTreeSet::new();
+            for _ in 0..r.varint()? {
+                ls.insert(r.string()?);
+            }
+            Some(ls)
+        };
+        // The flags and the name.
+        let head = |r: &mut Reader<'_>, known: u8| -> Option<(u8, Option<String>)> {
+            let flags = if first { 0 } else { r.byte()? };
+            if flags & !(NAMED | known) != 0 {
+                return None;
+            }
+            let name = if flags & NAMED != 0 {
+                Some(r.string()?)
+            } else {
+                None
+            };
+            Some((flags, name))
+        };
         let mut g = GraphType::default();
         for _ in 0..r.varint()? {
-            let mut labels = BTreeSet::new();
-            for _ in 0..r.varint()? {
-                labels.insert(r.string()?);
-            }
+            let (flags, name) = head(&mut r, KEYED)?;
+            let key = if flags & KEYED != 0 {
+                Some(labels(&mut r)?)
+            } else {
+                None
+            };
+            let labels = labels(&mut r)?;
+            let key = match key {
+                Some(k) if k.len() < labels.len() && k.is_subset(&labels) => k,
+                Some(_) => return None,
+                None => labels.clone(),
+            };
             g.nodes.push(NodeType {
+                name,
+                key,
                 labels,
                 props: props(&mut r)?,
             });
         }
         for _ in 0..r.varint()? {
+            let (flags, name) = head(&mut r, KEYED | UNDIRECTED)?;
+            let implied = if flags & KEYED != 0 {
+                labels(&mut r)?
+            } else {
+                BTreeSet::new()
+            };
             let label = r.string()?;
             let src = usize::try_from(r.varint()?).ok()?;
             let dst = usize::try_from(r.varint()?).ok()?;
@@ -288,7 +448,10 @@ impl GraphType {
                 return None;
             }
             g.edges.push(EdgeType {
+                name,
                 label,
+                implied,
+                directed: flags & UNDIRECTED == 0,
                 src,
                 dst,
                 props: props(&mut r)?,
@@ -297,6 +460,14 @@ impl GraphType {
         (r.at == b.len()).then_some(g)
     }
 }
+
+/// The flag of an element type with a name (module documentation, Encoding).
+const NAMED: u8 = 1;
+/// The flag of a node type with a key label set of its own, and of an edge
+/// type with implied labels.
+const KEYED: u8 = 2;
+/// The flag of an undirected edge type.
+const UNDIRECTED: u8 = 4;
 
 pub(crate) fn varint(out: &mut Vec<u8>, mut v: u64) {
     loop {

@@ -78,7 +78,9 @@ use crate::query::bound::{
 };
 use crate::query::expr::typed::InGraph;
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
-use crate::query::graph_type::{GraphType, edge_violation, node_violation, unnamed_violation};
+use crate::query::graph_type::{
+    GraphType, edge_violation, node_violation, props_match, unnamed_violation,
+};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
@@ -258,7 +260,9 @@ fn fit_props(
         return Ok(());
     };
     let bounded = |ps: &[(String, ValueType)]| ps.iter().any(|(_, t)| cast::adjusts(t));
-    let declared = match *owner {
+    // The types the element may be of. Those that share labels (GG24) may
+    // declare different lengths.
+    let declared: Vec<Vec<(String, ValueType)>> = match *owner {
         Owner::Node(labels) => {
             if !gt.nodes.iter().any(|t| bounded(&t.props)) {
                 return Ok(());
@@ -266,8 +270,9 @@ fn fit_props(
             let labels = names(cx, labels);
             gt.nodes
                 .iter()
-                .find(|t| t.labels == labels)
-                .map(|t| &t.props)
+                .filter(|t| t.takes(&labels))
+                .map(|t| t.props.clone())
+                .collect()
         }
         Owner::Edge(ty, src, dst) => {
             if !gt.edges.iter().any(|t| bounded(&t.props)) {
@@ -284,19 +289,46 @@ fn fit_props(
                 _ => return Ok(()),
             };
             let (src, dst) = (names(cx, &src), names(cx, &dst));
-            gt.edges
-                .iter()
-                .find(|t| {
-                    t.label == label
-                        && gt.nodes[t.src].labels == src
-                        && gt.nodes[t.dst].labels == dst
-                })
-                .map(|t| &t.props)
+            gt.edges_between(&label, &src, &dst)
+                .map(|t| t.props.clone())
+                .collect()
         }
     };
-    let Some(declared) = declared.filter(|ps| bounded(ps)).cloned() else {
+    if let [one] = declared.as_slice() {
+        return if bounded(one) {
+            fit_to(cx, one, props)
+        } else {
+            Ok(())
+        };
+    }
+    // The first type that takes the properties as they are, else the first
+    // that takes them once they are cut and padded.
+    let named = |cx: &Cx<'_>, ps: &[(u64, Value)]| named_props(cx, ps.to_vec());
+    let given = named(cx, props);
+    if declared.iter().any(|d| props_match(d, &given)) {
         return Ok(());
-    };
+    }
+    for d in declared.iter().filter(|d| bounded(d)) {
+        let mut fitted = props.to_vec();
+        if fit_to(cx, d, &mut fitted).is_ok() && props_match(d, &named(cx, &fitted)) {
+            props.clone_from_slice(&fitted);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Cuts and pads the strings of `props` to the lengths that `declared`, the
+/// properties of an element type, gives them.
+///
+/// # Errors
+///
+/// Those of [`cast::fit`].
+fn fit_to(
+    cx: &mut Cx<'_>,
+    declared: &[(String, ValueType)],
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
     for (key, v) in props {
         let Some((_, name)) = cx.tx.engine().token_name(*key) else {
             continue;
@@ -1106,20 +1138,20 @@ pub(super) fn check_edge(
     let props = named_props(cx, e.props);
     let src = labels_of(cx, g, e.src, near)?;
     let dst = labels_of(cx, g, e.dst, near)?;
-    // No edge type describes an undirected edge (rmp #577).
-    if !e.directed || !gt.edge_matches(&label, &props, &src, &dst) {
+    if !gt.edge_matches(&label, &props, e.directed, (&src, &dst)) {
         let named = edge_violation(&label, &src, &dst);
         return Err(violation(cx, g, "edge", named));
     }
     if near.is_none() {
-        check_later_labels(cx, g, gt, &label, (e.src, &src), (e.dst, &dst))?;
+        let edge = (&label, props.as_slice(), e.directed);
+        check_later_labels(cx, g, gt, edge, (e.src, &src), (e.dst, &dst))?;
     }
     Ok(())
 }
 
-/// Checks a written edge of type `label` against the labels its endpoints,
-/// given with those the snapshot sees, have since then. Its properties are
-/// checked already.
+/// Checks a written edge, given by its label, its properties and whether it
+/// is directed, against the labels its endpoints, given with those the
+/// snapshot sees, have since then.
 ///
 /// # Errors
 ///
@@ -1128,7 +1160,7 @@ fn check_later_labels(
     cx: &mut Cx<'_>,
     g: &Graph,
     gt: &GraphType,
-    label: &String,
+    (label, props, directed): (&String, &[(String, Value)], bool),
     (src, src_labels): (u64, &BTreeSet<String>),
     (dst, dst_labels): (u64, &BTreeSet<String>),
 ) -> Result<(), Error> {
@@ -1139,7 +1171,7 @@ fn check_later_labels(
     }
     let src = new_src.as_ref().unwrap_or(src_labels);
     let dst = new_dst.as_ref().unwrap_or(dst_labels);
-    if !gt.edge_joins(label, src, dst) {
+    if !gt.edge_matches(label, props, directed, (src, dst)) {
         return Err(StorageError::Serialization.into());
     }
     Ok(())
@@ -1147,11 +1179,12 @@ fn check_later_labels(
 
 /// Checks the edges at node `id` of `g`, to which the statement gave
 /// `labels`, that were committed after the snapshot. Their own properties
-/// were checked by their writers.
+/// were checked by their writers, and the snapshot does not see them: where
+/// they decide between edge types of one label, the transaction fails.
 ///
 /// # Errors
 ///
-/// 25N11 if the new labels leave one without a type.
+/// 25N11 if the new labels leave one without a type, or may do so.
 fn check_later_edges(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -1179,7 +1212,7 @@ fn check_later_edges(
                 .token_name(a.ty)
                 .map(|(_, n)| n)
                 .unwrap_or_default();
-            if a.dir == UND || !gt.edge_joins(&label, src, dst) {
+            if !gt.edge_joins(&label, a.dir != UND, (src, dst)) || !gt.one_form(&label) {
                 return Err(StorageError::Serialization.into());
             }
         }
