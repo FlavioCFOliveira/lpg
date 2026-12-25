@@ -953,6 +953,8 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
         Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x, f), n, t),
         Expr::IsNull(x, n) => Expr::IsNull(b(x, f), n),
         Expr::IsNormalized(x, n, form) => Expr::IsNormalized(b(x, f), n, form),
+        Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x, f), n, t),
+        Expr::Convert(x, how, t) => Expr::Convert(b(x, f), how, t),
         Expr::Cmp(o, x, y) => {
             let x = b(x, f);
             Expr::Cmp(o, x, b(y, f))

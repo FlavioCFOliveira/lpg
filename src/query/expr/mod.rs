@@ -38,15 +38,20 @@
 
 use std::cmp::Ordering;
 
+use jiff::tz::TimeZone;
+
 pub(crate) mod graph;
+pub(crate) mod typed;
 
 use self::graph::GraphOp;
+use self::typed::{Conversion, convert, typed};
 use super::ast::NormalForm;
 use super::functions::{self, Func};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
+use crate::types::value_type::ValueType;
 use crate::types::{Group, Value, limits, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
@@ -192,6 +197,11 @@ pub(crate) enum Expr {
     IsNull(Box<Expr>, bool),
     /// `IS [NOT] [form] NORMALIZED`.
     IsNormalized(Box<Expr>, bool, NormalForm),
+    /// `IS [NOT] TYPED type` (GA06): never NULL.
+    IsTyped(Box<Expr>, bool, Arc<ValueType>),
+    /// The value converted to a declared type: `CAST` (GA05), or an
+    /// assignment.
+    Convert(Box<Expr>, Conversion, Arc<ValueType>),
     /// A comparison.
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
     /// An arithmetic operation.
@@ -200,7 +210,7 @@ pub(crate) enum Expr {
     Neg(Box<Expr>),
     /// Unary plus: the operand, which must be a number or a duration.
     Pos(Box<Expr>),
-    /// `||` of character strings or of lists.
+    /// `||` of character strings, of byte strings, of lists or of paths.
     Concat(Box<Expr>, Box<Expr>),
     /// A function of the function table.
     Call(Func, Vec<Expr>),
@@ -214,8 +224,7 @@ pub(crate) enum Expr {
     Switch(Box<Expr>, Vec<(Vec<When>, Expr)>, Box<Expr>),
     /// `COALESCE`.
     Coalesce(Vec<Expr>),
-    /// A record constructor, only as the argument of a temporal function
-    /// (`recordConstructor` inside GV39–GV41).
+    /// A record constructor (GV45); its fields have distinct names.
     Record(Vec<(Arc<str>, Expr)>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
@@ -235,6 +244,8 @@ pub(crate) enum When {
     IsNull(bool),
     /// `IS [NOT] [form] NORMALIZED`.
     IsNormalized(bool, NormalForm),
+    /// `IS [NOT] TYPED type`.
+    IsTyped(bool, Arc<ValueType>),
     /// `IS [NOT] LABELED` (G111).
     Labels(bool, LabelTest),
     /// `IS [NOT] SOURCE OF` an edge, or with `false` second `IS [NOT]
@@ -248,20 +259,27 @@ impl When {
         match self {
             When::Cmp(op, x) => When::Cmp(op, f(x)),
             When::Endpoint(not, source, x) => When::Endpoint(not, source, f(x)),
-            w @ (When::IsNull(_) | When::IsNormalized(..) | When::Labels(..)) => w,
+            w @ (When::IsNull(_)
+            | When::IsNormalized(..)
+            | When::Labels(..)
+            | When::IsTyped(..)) => w,
         }
     }
 
     /// Whether the test reads the content of the case operand, an element.
     pub(crate) fn reads_content(&self) -> bool {
-        matches!(self, When::Labels(..) | When::Endpoint(..))
+        match self {
+            When::Labels(..) | When::Endpoint(..) => true,
+            When::IsTyped(_, t) => t.reads_content(),
+            When::Cmp(..) | When::IsNull(_) | When::IsNormalized(..) => false,
+        }
     }
 
     /// The expression the test evaluates besides the case operand.
     pub(crate) fn operand(&self) -> Option<&Expr> {
         match self {
             When::Cmp(_, x) | When::Endpoint(_, _, x) => Some(x),
-            When::IsNull(_) | When::IsNormalized(..) | When::Labels(..) => None,
+            When::IsNull(_) | When::IsNormalized(..) | When::Labels(..) | When::IsTyped(..) => None,
         }
     }
 }
@@ -299,6 +317,15 @@ pub(crate) trait Env {
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
+    /// The session's time zone; `None` where no session runs the
+    /// expression, which then must not depend on it.
+    fn zone(&self) -> Option<&TimeZone> {
+        None
+    }
+    /// Raises the warning `status` (class 01) for the statement's summary.
+    fn warn(&mut self, status: GqlStatus) {
+        let _ = status;
+    }
     /// The session's principal (ID061).
     fn principal(&self) -> &str;
     /// The token of `name` of `kind`, if the token table holds it.
@@ -310,6 +337,15 @@ pub(crate) trait Env {
     ///
     /// Storage errors; an environment without a graph has none to read.
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        let _ = edge;
+        Err(internal("an edge read without a graph"))
+    }
+    /// Whether the edge `edge` has a source and a target node.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Env::endpoints`].
+    fn is_directed(&mut self, edge: &Value) -> Result<bool, Error> {
         let _ = edge;
         Err(internal("an edge read without a graph"))
     }
@@ -378,9 +414,19 @@ pub(crate) fn admit(v: Value, env: &dyn Env) -> Result<Value, Error> {
 
 /// An environment without graph, parameters or subqueries: evaluation of
 /// constant expressions (folding) and of the expression tests.
+#[derive(Default)]
 pub(crate) struct NoEnv {
     pub(crate) now: jiff::Timestamp,
+    /// The session's zone; `None` when folding: a plan is kept for sessions
+    /// of any zone, so a value that needs it is not a constant.
+    pub(crate) zone: Option<TimeZone>,
+    /// Whether the evaluation raised a warning. Such an expression is not
+    /// folded, or later runs of the plan would not raise it.
+    pub(crate) warned: bool,
 }
+
+/// The most bytes a constant expression charges at once to be folded.
+const MAX_FOLDED: u64 = 16 << 20;
 
 impl Env for NoEnv {
     fn param(&self, _: usize) -> Value {
@@ -400,6 +446,21 @@ impl Env for NoEnv {
     }
     fn now(&self) -> jiff::Timestamp {
         self.now
+    }
+    /// Refuses a constant much larger than the text that states it, such as
+    /// `CAST('a' AS CHAR(4000000000))`: the statement builds it, and is
+    /// charged for it, when a row needs it.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        if bytes > MAX_FOLDED {
+            return Err(internal("a constant too large to fold"));
+        }
+        Ok(())
+    }
+    fn zone(&self) -> Option<&TimeZone> {
+        self.zone.as_ref()
+    }
+    fn warn(&mut self, _: GqlStatus) {
+        self.warned = true;
     }
     fn principal(&self) -> &str {
         ""
@@ -753,6 +814,16 @@ pub(crate) fn concat(a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, E
             env.uncharge(bytes);
             Ok(v)
         }
+        (Value::Bytes(x), Value::Bytes(y)) => {
+            if x.len() + y.len() > u32::MAX as usize {
+                return Err(Error::new(
+                    codes::C22001,
+                    "string data, right truncation: a concatenation longer than 4 294 967 295 bytes",
+                ));
+            }
+            env.charge(16 + (x.len() + y.len()) as u64)?;
+            Ok(Value::Bytes(x.iter().chain(y.iter()).copied().collect()))
+        }
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -869,6 +940,7 @@ fn switch(
                 }
                 When::IsNull(not) => Value::Bool(v.is_null() != *not),
                 When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
+                When::IsTyped(not, t) => typed(&v, *not, t, env)?,
                 When::Labels(not, test) => negated(labeled(&v, test, env)?, *not),
                 When::Endpoint(not, source, x) => {
                     let args = [v.clone(), eval(x, row, env)?];
@@ -963,6 +1035,8 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             let v = eval(x, row, env)?;
             normalized(&v, *not, *form, env)?
         }
+        Expr::IsTyped(x, not, t) => typed(&eval(x, row, env)?, *not, t, env)?,
+        Expr::Convert(x, how, t) => convert(eval(x, row, env)?, *how, t, env)?,
         Expr::Cmp(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
             compare_in(*op, &l, &r, env)?
@@ -1063,6 +1137,8 @@ impl Expr {
             | Expr::IsTruth(x, _, _)
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, _, _)
+            | Expr::IsTyped(x, _, _)
+            | Expr::Convert(x, _, _)
             | Expr::Neg(x)
             | Expr::Pos(x) => x.walk(f),
             Expr::And(a, b)
@@ -1154,14 +1230,15 @@ impl Expr {
 
     /// Folds constant sub-expressions into literals (rmp #44 "constant
     /// folding"). A sub-expression whose evaluation fails is kept, so the
-    /// error is raised when, and only if, a row evaluates it.
+    /// error is raised when, and only if, a row evaluates it. So is one
+    /// that needs the session's time zone ([`NoEnv::zone`]).
     #[must_use]
     pub(crate) fn fold(self) -> Expr {
         if !matches!(self, Expr::Lit(_)) && self.is_constant() {
-            let mut env = NoEnv {
-                now: jiff::Timestamp::UNIX_EPOCH,
-            };
-            if let Ok(v) = eval(&self, &[], &mut env) {
+            let mut env = NoEnv::default();
+            if let Ok(v) = eval(&self, &[], &mut env)
+                && !env.warned
+            {
                 return Expr::Lit(v);
             }
             return self;
@@ -1178,6 +1255,8 @@ impl Expr {
             Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x), n, t),
             Expr::IsNull(x, n) => Expr::IsNull(b(x), n),
             Expr::IsNormalized(x, n, f) => Expr::IsNormalized(b(x), n, f),
+            Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x), n, t),
+            Expr::Convert(x, how, t) => Expr::Convert(b(x), how, t),
             Expr::Cmp(o, x, y) => Expr::Cmp(o, b(x), b(y)),
             Expr::Arith(o, x, y) => Expr::Arith(o, b(x), b(y)),
             Expr::Neg(x) => Expr::Neg(b(x)),

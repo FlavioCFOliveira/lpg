@@ -22,6 +22,7 @@
 use super::aggregate::AggKind;
 use super::ast::EndTransaction;
 use super::expr::{Expr, Slot};
+use crate::tx::AccessMode;
 
 /// The kind of a variable (TS-20 Binder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +75,11 @@ pub(crate) struct SlotInfo {
 /// A bound program (`gqlProgram`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Program {
-    /// `SESSION SET SCHEMA` and `SESSION SET GRAPH` commands, resolved to
-    /// catalog object identifiers.
+    /// The `SESSION SET` and `SESSION RESET` commands, with their names
+    /// resolved to catalog object identifiers.
     pub(crate) session: Vec<SessionCmd>,
-    /// `START TRANSACTION` (GT01).
-    pub(crate) start: bool,
+    /// `START TRANSACTION` (GT01) and its access mode (GT02).
+    pub(crate) start: Option<AccessMode>,
     /// The procedure body.
     pub(crate) body: Option<Body>,
     /// `COMMIT` or `ROLLBACK` (GT01).
@@ -87,13 +88,16 @@ pub(crate) struct Program {
     pub(crate) close: bool,
 }
 
-/// A session command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A session command. A `SESSION RESET` is the command that sets the
+/// session's home schema, home graph or UTC.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionCmd {
     /// The session's current schema becomes this schema.
     Schema(u64),
     /// The session's current graph becomes this graph.
     Graph(u64),
+    /// The session's time zone becomes this zone.
+    TimeZone(jiff::tz::TimeZone),
 }
 
 /// A statement.
@@ -464,27 +468,52 @@ pub(crate) enum RemoveItem {
 /// statement of the same list created.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CatalogOp {
-    /// `CREATE SCHEMA`: the directories and the schema's name.
-    CreateSchema(Vec<Box<str>>),
-    /// `DROP SCHEMA`.
-    DropSchema(Vec<Box<str>>),
-    /// `CREATE [OR REPLACE] GRAPH`: the schema path and graph name, and its
-    /// type.
+    /// `CREATE SCHEMA [IF NOT EXISTS]`: the directories and the schema's
+    /// name.
+    CreateSchema {
+        path: Vec<Box<str>>,
+        existing: OnExisting,
+    },
+    /// `DROP SCHEMA [IF EXISTS]`.
+    DropSchema {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+    /// `CREATE [OR REPLACE] GRAPH [IF NOT EXISTS]`: the schema path and
+    /// graph name, and its type.
     CreateGraph {
         path: Vec<Box<str>>,
-        replace: bool,
+        existing: OnExisting,
         graph_type: GraphTypeOf,
     },
-    /// `DROP GRAPH`.
-    DropGraph(Vec<Box<str>>),
-    /// `CREATE [OR REPLACE] GRAPH TYPE`.
+    /// `DROP GRAPH [IF EXISTS]`.
+    DropGraph {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+    /// `CREATE [OR REPLACE] GRAPH TYPE [IF NOT EXISTS]`.
     CreateGraphType {
         path: Vec<Box<str>>,
-        replace: bool,
+        existing: OnExisting,
         source: GraphTypeSource,
     },
-    /// `DROP GRAPH TYPE`.
-    DropGraphType(Vec<Box<str>>),
+    /// `DROP GRAPH TYPE [IF EXISTS]`.
+    DropGraphType {
+        path: Vec<Box<str>>,
+        if_exists: bool,
+    },
+}
+
+/// What a `CREATE` does when an object of its kind has the name. One of
+/// another kind makes it fail with 42N11 whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnExisting {
+    /// Fails with 42N11.
+    Fail,
+    /// `IF NOT EXISTS`: nothing (GC02, GC03, GC05).
+    Keep,
+    /// `OR REPLACE`: drops it first.
+    Replace,
 }
 
 /// The error of a catalog-modifying statement that fails with 42N11 (the

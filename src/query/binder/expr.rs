@@ -1,6 +1,8 @@
 //! Binding of value expressions, literals and functions (rmp #43, with
 //! the expression form of #42).
 
+use std::collections::BTreeSet;
+
 use super::Binder;
 use super::statements::{rule, undefined};
 use crate::catalog::TokenKind;
@@ -9,6 +11,7 @@ use crate::gqlstatus::codes;
 use crate::query::aggregate::AggKind;
 use crate::query::ast;
 use crate::query::bound::{Name, Part, VarKind};
+use crate::query::expr::typed::Conversion;
 use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, When, invalid_type};
 use crate::query::features::{gate, unsupported};
 use crate::query::functions::Func;
@@ -113,6 +116,7 @@ impl Binder<'_> {
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
             // A list constructor is folded only after binding (rmp #202).
             Expr::Call(Func::List, _) => "LIST".to_string(),
+            Expr::Record(_) => "RECORD".to_string(),
             Expr::Slot(s) => match self.slots[*s].ty {
                 crate::query::bound::Ty::Node => "a node reference".to_string(),
                 crate::query::bound::Ty::Edge => "an edge reference".to_string(),
@@ -150,12 +154,12 @@ impl Binder<'_> {
                     ast::BinaryOp::Add => Expr::Arith(ArithOp::Add, l, r),
                     ast::BinaryOp::Sub => Expr::Arith(ArithOp::Sub, l, r),
                     ast::BinaryOp::Concat => Expr::Concat(l, r),
-                    ast::BinaryOp::Eq => Expr::Cmp(CmpOp::Eq, l, r),
-                    ast::BinaryOp::Ne => Expr::Cmp(CmpOp::Ne, l, r),
-                    ast::BinaryOp::Lt => Expr::Cmp(CmpOp::Lt, l, r),
-                    ast::BinaryOp::Gt => Expr::Cmp(CmpOp::Gt, l, r),
-                    ast::BinaryOp::Le => Expr::Cmp(CmpOp::Le, l, r),
-                    ast::BinaryOp::Ge => Expr::Cmp(CmpOp::Ge, l, r),
+                    ast::BinaryOp::Eq => compare(CmpOp::Eq, l, r)?,
+                    ast::BinaryOp::Ne => compare(CmpOp::Ne, l, r)?,
+                    ast::BinaryOp::Lt => compare(CmpOp::Lt, l, r)?,
+                    ast::BinaryOp::Gt => compare(CmpOp::Gt, l, r)?,
+                    ast::BinaryOp::Le => compare(CmpOp::Le, l, r)?,
+                    ast::BinaryOp::Ge => compare(CmpOp::Ge, l, r)?,
                     ast::BinaryOp::And => {
                         self.boolean(&l, "AND")?;
                         self.boolean(&r, "AND")?;
@@ -192,7 +196,17 @@ impl Binder<'_> {
             A::Predicate(p) => match p {
                 ast::Predicate::Exists(x) => self.bind_exists(x)?,
                 ast::Predicate::Null { expr, not } => Expr::IsNull(self.sub(expr, ctx)?, *not),
-                ast::Predicate::ValueType { .. } => return Err(unsupported("GA06")),
+                ast::Predicate::ValueType {
+                    expr,
+                    not,
+                    value_type,
+                    ..
+                } => {
+                    gate("GA06")?;
+                    let x = self.sub(expr, ctx)?;
+                    let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                    Expr::IsTyped(x, *not, Arc::new(t))
+                }
                 ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
                 p => self.bind_element_predicate(p)?,
             },
@@ -210,6 +224,10 @@ impl Binder<'_> {
                     out.push(*self.sub(x, ctx)?);
                 }
                 Expr::Call(Func::List, out)
+            }
+            A::Literal(ast::Literal::Record(fields)) => {
+                gate("GV45")?;
+                self.record(fields, ctx)?
             }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
             A::Parameter(p) => Expr::Param(self.param(p)),
@@ -258,7 +276,12 @@ impl Binder<'_> {
             }
             A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
-            A::Cast { .. } => return Err(unsupported("GA05")),
+            A::Cast { operand, target } => {
+                gate("GA05")?;
+                let x = self.sub(operand, ctx)?;
+                let t = self.at(target.1, |b| b.value_type(&target.0))?;
+                Expr::Convert(x, Conversion::Cast, Arc::new(t))
+            }
             A::ElementId(v) => self.bind_element_id(v)?,
             A::Let { .. } => return Err(unsupported("GE03")),
         })
@@ -448,7 +471,13 @@ impl Binder<'_> {
             ast::WhenOperand::Normalized { not, form } => {
                 When::IsNormalized(*not, form.unwrap_or(ast::NormalForm::Nfc))
             }
-            ast::WhenOperand::ValueType { .. } => return Err(unsupported("GA06")),
+            ast::WhenOperand::ValueType {
+                not, value_type, ..
+            } => {
+                gate("GA06")?;
+                let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                When::IsTyped(*not, Arc::new(t))
+            }
             ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
             ast::WhenOperand::Labeled { not, label } => {
                 gate("G111")?;
@@ -464,6 +493,27 @@ impl Binder<'_> {
         })
     }
 
+    /// A record constructor. A field given twice fails with 42000.
+    fn record(
+        &mut self,
+        fields: &[Spanned<ast::Field>],
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        let mut names = BTreeSet::new();
+        let mut out = Vec::with_capacity(fields.len());
+        for Spanned(f, span) in fields {
+            if !names.insert(&*f.name.0) {
+                return Err(self.locate(
+                    rule(&format!("the field '{}' is given twice", f.name.0)),
+                    f.name.1,
+                ));
+            }
+            let v = self.at(*span, |b| b.bind_expr(&f.value.0, ctx))?;
+            out.push((Arc::from(&*f.name.0), v));
+        }
+        Ok(Expr::Record(out))
+    }
+
     /// The argument of a temporal function: a record constructor is
     /// allowed there (`recordConstructor` inside GV39–GV41).
     fn temporal_arg(
@@ -472,14 +522,7 @@ impl Binder<'_> {
         ctx: &mut ExprCtx<'_>,
     ) -> Result<Expr, Error> {
         match &e.0 {
-            ast::Expr::Literal(ast::Literal::Record(fields)) => {
-                let mut out = Vec::new();
-                for Spanned(f, span) in fields {
-                    let v = self.at(*span, |b| b.bind_expr(&f.value.0, ctx))?;
-                    out.push((Arc::from(&*f.name.0), v));
-                }
-                Ok(Expr::Record(out))
-            }
+            ast::Expr::Literal(ast::Literal::Record(fields)) => self.record(fields, ctx),
             _ => Ok(*self.sub(e, ctx)?),
         }
     }
@@ -499,7 +542,10 @@ impl Binder<'_> {
                         gate("GV41")?;
                         Func::Abs
                     }
-                    ast::UnaryFunction::ByteLength => return Err(unsupported("GV35")),
+                    ast::UnaryFunction::ByteLength => {
+                        gate("GV35")?;
+                        Func::ByteLength
+                    }
                     ast::UnaryFunction::PathLength => {
                         gate("GF04")?;
                         Func::PathLength
@@ -558,12 +604,29 @@ impl Binder<'_> {
                 characters,
                 source,
             } => {
-                if specification.is_some() || characters.is_some() {
-                    return Err(unsupported("GF06"));
+                let mut args = vec![*self.sub(source, ctx)?];
+                if specification.is_none() && characters.is_none() {
+                    return Ok(Expr::Call(Func::Trim, args));
                 }
-                Expr::Call(Func::Trim, vec![*self.sub(source, ctx)?])
+                gate("GF06")?;
+                if let Some(c) = characters {
+                    args.push(*self.sub(c, ctx)?);
+                }
+                let side = specification.unwrap_or(ast::TrimSpecification::Both);
+                Expr::Call(Func::TrimOf(side, false), args)
             }
-            F::MultiTrim { .. } => return Err(unsupported("GF05")),
+            F::MultiTrim {
+                kind,
+                source,
+                characters,
+            } => {
+                gate("GF05")?;
+                let mut args = vec![*self.sub(source, ctx)?];
+                if let Some(c) = characters {
+                    args.push(*self.sub(c, ctx)?);
+                }
+                Expr::Call(Func::TrimOf(*kind, true), args)
+            }
             F::Normalize { source, form } => Expr::Call(
                 Func::Normalize(form.unwrap_or(ast::NormalForm::Nfc)),
                 vec![*self.sub(source, ctx)?],
@@ -623,7 +686,10 @@ impl Binder<'_> {
                 }
                 Value::string(&s.value)
             }
-            L::Bytes(_) => return Err(unsupported("GV35")),
+            L::Bytes(digits) => {
+                gate("GV35")?;
+                Value::Bytes(byte_string(digits)?)
+            }
             L::Temporal { kind, value } => {
                 if value.0.no_escape {
                     gate("GL11")?;
@@ -638,8 +704,10 @@ impl Binder<'_> {
                 })?
             }
             L::Null => Value::Null,
-            L::List { .. } => return Err(unsupported("GV50")),
-            L::Record(_) => return Err(unsupported("GV45")),
+            // They hold expressions: `bind_expr` binds them.
+            L::List { .. } | L::Record(_) => {
+                return Err(crate::query::expr::internal("a constructor as a literal"));
+            }
         })
     }
 
@@ -700,6 +768,53 @@ impl Binder<'_> {
             }
         })
     }
+}
+
+/// The octets that the digits of a byte string literal state, without the
+/// spaces between them; 42001 for digits that are not pairs of hexadecimal
+/// digits.
+fn byte_string(digits: &str) -> Result<Arc<[u8]>, Error> {
+    let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    digits
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [a, b] => Some(nibble(*a)? << 4 | nibble(*b)?),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            Error::new(
+                codes::C42001,
+                "invalid syntax: a byte string literal holds pairs of hexadecimal digits",
+            )
+        })
+}
+
+/// The comparison `l op r`.
+///
+/// # Errors
+///
+/// 22G0U for two record constructors with different field names, which are
+/// of closed record types that do not compare (gql-compat @ `9de1991`
+/// `condition/22g0u/records-with-different-fields`). Two values whose types
+/// are not known here compare by their fields when the statement runs.
+fn compare(op: CmpOp, l: Box<Expr>, r: Box<Expr>) -> Result<Expr, Error> {
+    fn names(e: &Expr) -> Option<BTreeSet<&str>> {
+        match e {
+            Expr::Record(fields) => Some(fields.iter().map(|(n, _)| &**n).collect()),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (names(&l), names(&r))
+        && a != b
+    {
+        return Err(Error::new(
+            codes::C22G0U,
+            "record fields do not match: two records with different fields are compared",
+        ));
+    }
+    Ok(Expr::Cmp(op, l, r))
 }
 
 /// The value of a numeric literal, with the gates of its form (GL01–GL10).

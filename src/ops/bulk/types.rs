@@ -30,6 +30,7 @@ use crate::query::exec::graph_type_of;
 use crate::query::graph_type::{GraphType, edge_violation, node_violation};
 use crate::storage::engine::Engine;
 use crate::tx::Transaction;
+use crate::types::value_type::ValueType;
 
 /// Memory of an element type by tokens besides its labels and properties:
 /// its entry and the node of its label set.
@@ -38,8 +39,9 @@ const TYPE_MEMORY: u64 = 256;
 /// Memory of a label of a node type past those of [`TYPE_MEMORY`], at most.
 const LABEL_MEMORY: u64 = 48;
 
-/// Memory of a declared property: its token and its type.
-const PROP_MEMORY: u64 = 16;
+/// Memory of a declared property for each byte of its type's binary form,
+/// at most: its token and its type, whose nested types take 1 byte or more.
+const PROP_MEMORY: u64 = 128;
 
 /// The token of a name too long to be one: no element has it.
 const NO_TOKEN: u64 = u64::MAX;
@@ -178,8 +180,13 @@ impl TypeCheck {
 
 /// The memory of `t` by tokens, an estimate.
 fn memory(t: &GraphType) -> u64 {
-    let nodes = t.nodes.iter().map(|n| (n.labels.len(), n.props.len()));
-    let edges = t.edges.iter().map(|e| (0, e.props.len()));
+    let size = |ps: &[(String, ValueType)]| {
+        let mut b = Vec::new();
+        ps.iter().for_each(|(_, t)| t.encode(&mut b));
+        b.len()
+    };
+    let nodes = t.nodes.iter().map(|n| (n.labels.len(), size(&n.props)));
+    let edges = t.edges.iter().map(|e| (0, size(&e.props)));
     nodes
         .chain(edges)
         .map(|(l, p)| TYPE_MEMORY + LABEL_MEMORY * l as u64 + PROP_MEMORY * p as u64)

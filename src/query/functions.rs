@@ -26,7 +26,7 @@ use jiff::tz::AmbiguousOffset;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Span, Timestamp, Zoned};
 
-use super::ast::NormalForm;
+use super::ast::{NormalForm, TrimSpecification};
 use super::exec::charge::shallow_bytes;
 use super::expr::{ArithOp, Env, Expr, admit, as_f64, invalid_type, type_name};
 use crate::error::Error;
@@ -41,7 +41,15 @@ pub(crate) enum Func {
     Lower,
     Left,
     Right,
+    /// `TRIM(s)`.
     Trim,
+    /// `TRIM([LEADING | TRAILING | BOTH] [c] FROM s)` (GF06, GF07), or with
+    /// `true` `LTRIM`, `RTRIM`, `BTRIM` (GF05), which remove every character
+    /// of a set. Its arguments are the string and, if written, `c` or the
+    /// set.
+    TrimOf(TrimSpecification, bool),
+    /// `BYTE_LENGTH`, `OCTET_LENGTH` (GV35).
+    ByteLength,
     Normalize(NormalForm),
     Abs,
     CurrentDate,
@@ -91,7 +99,8 @@ pub(crate) struct FnRow {
     pub(crate) func: Func,
     /// Its GQL name.
     pub(crate) name: &'static str,
-    /// Its number of arguments; 0 also for the list constructor, which
+    /// Its number of arguments, which the trim functions may exceed by one;
+    /// 0 also for the list constructor, which
     /// takes any number and keeps NULL arguments as elements.
     pub(crate) arity: usize,
     /// Whether equal arguments always give equal results; read it through
@@ -99,8 +108,31 @@ pub(crate) struct FnRow {
     pub(crate) deterministic: bool,
     /// What its result may take.
     pub(crate) builds: Builds,
-    /// The kernel: arguments and the statement clock to the result.
-    pub(crate) kernel: fn(Func, &[Value], Timestamp) -> Result<Value, Error>,
+    /// The kernel: arguments and the statement's clock to the result.
+    pub(crate) kernel: fn(Func, &[Value], &Clock<'_>) -> Result<Value, Error>,
+}
+
+/// The clock of a statement: the instant and the time zone its functions
+/// read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock<'a> {
+    /// The instant every current-time function of the statement reads.
+    pub(crate) now: Timestamp,
+    /// The session's time zone ([`Env::zone`]).
+    pub(crate) zone: Option<&'a TimeZone>,
+}
+
+impl Clock<'_> {
+    /// The session's time zone.
+    ///
+    /// # Errors
+    ///
+    /// 50N00 when a constant is folded, which has no session: the
+    /// expression is then evaluated when the statement runs.
+    fn zone(&self) -> Result<&TimeZone, Error> {
+        self.zone
+            .ok_or_else(|| super::expr::internal("a time zone read without a session"))
+    }
 }
 
 macro_rules! rows {
@@ -118,7 +150,14 @@ rows! {
     Func::Lower, "LOWER", 1, true, Text, string_kernel;
     Func::Left, "LEFT", 2, true, Part, cut_kernel;
     Func::Right, "RIGHT", 2, true, Part, cut_kernel;
-    Func::Trim, "TRIM", 1, true, Text, string_kernel;
+    Func::Trim, "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Leading, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Trailing, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Both, false), "TRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Leading, true), "LTRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Trailing, true), "RTRIM", 1, true, Part, trim_kernel;
+    Func::TrimOf(TrimSpecification::Both, true), "BTRIM", 1, true, Part, trim_kernel;
+    Func::ByteLength, "OCTET_LENGTH", 1, true, Fixed, byte_length_kernel;
     Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, Text, string_kernel;
     Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, Text, string_kernel;
@@ -168,17 +207,17 @@ pub(crate) fn deterministic(f: Func, args: &[Expr]) -> bool {
         && (f != Func::ZonedTime || matches!(args, [Expr::Lit(Value::String(_) | Value::Null)]))
 }
 
-/// Calls `f` on `args` at the statement clock `now`.
+/// Calls `f` on `args` at the statement's `clock`.
 ///
 /// # Errors
 ///
 /// The data exceptions of the kernel.
-pub(crate) fn call(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Error> {
+pub(crate) fn call(f: Func, args: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
     let r = row(f);
     if r.arity > 0 && args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
-    (r.kernel)(f, args, now)
+    (r.kernel)(f, args, clock)
 }
 
 /// What the result of a function may take beyond the 24 bytes of a value
@@ -204,6 +243,10 @@ pub(crate) enum Builds {
 /// slice the value keeps.
 fn room(f: Func, args: &[Value]) -> u64 {
     let slots = |n: usize| 16 + size_of::<Value>() as u64 * n as u64;
+    if let (Func::TrimOf(..), [s, set]) = (f, args) {
+        // The characters of the set, 4 bytes each.
+        return 3 * shallow_bytes(s) + 4 * shallow_bytes(set);
+    }
     match (row(f).builds, args.first()) {
         (Builds::Fixed, _) => 0,
         (Builds::Text, Some(Value::String(s))) => text_room(f, s),
@@ -248,7 +291,11 @@ pub(crate) fn call_in(f: Func, args: &[Value], env: &mut dyn Env) -> Result<Valu
     // nothing of its size.
     env.walk(args.iter().map(shallow_bytes).sum())?;
     env.charge(asked)?;
-    let v = call(f, args, env.now())?;
+    let clock = Clock {
+        now: env.now(),
+        zone: env.zone(),
+    };
+    let v = call(f, args, &clock)?;
     if asked > 0 {
         env.uncharge(asked.saturating_sub(shallow_bytes(&v)));
     }
@@ -269,14 +316,12 @@ fn string_of(f: Func, v: &Value) -> Result<&str, Error> {
     }
 }
 
-fn string_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn string_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let s = string_of(f, &args[0])?;
     Ok(match f {
         Func::CharLength => Value::Int(s.chars().count() as i64),
         Func::Upper => Value::string(&s.to_uppercase()),
         Func::Lower => Value::string(&s.to_lowercase()),
-        // IV023, "Só U+0020": only U+0020 is trimmed.
-        Func::Trim => Value::string(s.trim_matches(' ')),
         Func::Normalize(form) => Value::string(&super::unicode::normalize(s, form)),
         _ => {
             return Err(super::expr::internal(
@@ -286,10 +331,96 @@ fn string_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> 
     })
 }
 
-/// `LEFT(s, n)`, `RIGHT(s, n)`: the first or last `n` characters; a
-/// negative `n` raises 22011 "substring error".
-fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
-    let s = string_of(f, &args[0])?;
+/// `BYTE_LENGTH`, `OCTET_LENGTH`: the octets of a byte string, or of a
+/// character string in UTF-8.
+fn byte_length_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
+    Ok(Value::Int(match &args[0] {
+        Value::Bytes(b) => b.len() as i64,
+        s => string_of(f, s)?.len() as i64,
+    }))
+}
+
+/// The trim functions. The default character is U+0020 alone (IV023, "Só
+/// U+0020"), the default octet X'00'.
+// Ported from zu @ a821319 crates/zu-query/src/functions.rs `trim_kernel`,
+// `trim_bytes` (Apache-2.0). Adapted: `TRIM(s)` too, and an operand of
+// another string type than the source fails with 22G03.
+fn trim_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
+    let (side, set) = match f {
+        Func::Trim => (TrimSpecification::Both, false),
+        Func::TrimOf(side, set) => (side, set),
+        _ => return Err(super::expr::internal("a trim kernel for another function")),
+    };
+    let (front, back) = (
+        side != TrimSpecification::Trailing,
+        side != TrimSpecification::Leading,
+    );
+    let one = |n: usize| {
+        if set || n == 1 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                codes::C22027,
+                "trim error: TRIM removes one character or octet",
+            ))
+        }
+    };
+    let mismatch = |v: &Value| {
+        invalid_type(&format!(
+            "{} of {} from {}",
+            row(f).name,
+            type_name(v),
+            type_name(&args[0])
+        ))
+    };
+    if let Value::Bytes(b) = &args[0] {
+        let octets: &[u8] = match args.get(1) {
+            None => &[0],
+            Some(Value::Bytes(o)) => o,
+            Some(other) => return Err(mismatch(other)),
+        };
+        one(octets.len())?;
+        let mut out: &[u8] = b;
+        while front
+            && let [first, rest @ ..] = out
+            && octets.contains(first)
+        {
+            out = rest;
+        }
+        while back
+            && let [rest @ .., last] = out
+            && octets.contains(last)
+        {
+            out = rest;
+        }
+        return Ok(Value::Bytes(out.into()));
+    }
+    let mut out = string_of(f, &args[0])?;
+    let chars: Vec<char> = match args.get(1) {
+        None => vec![' '],
+        Some(Value::String(c)) => {
+            // More than one is refused before they are collected.
+            one(c.chars().take(2).count())?;
+            let mut chars: Vec<char> = c.chars().collect();
+            chars.sort_unstable();
+            chars.dedup();
+            chars
+        }
+        Some(other) => return Err(mismatch(other)),
+    };
+    let trimmed = |c: char| chars.binary_search(&c).is_ok();
+    if front {
+        out = out.trim_start_matches(trimmed);
+    }
+    if back {
+        out = out.trim_end_matches(trimmed);
+    }
+    Ok(Value::string(out))
+}
+
+/// `LEFT(s, n)`, `RIGHT(s, n)`: the first or last `n` characters, or octets
+/// of a byte string; a negative `n` raises 22011 "substring error".
+fn cut_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let n = match args[1] {
         Value::Int(n) => n,
         ref other => {
@@ -306,6 +437,14 @@ fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
             "substring error: a negative length",
         ));
     };
+    if let Value::Bytes(b) = &args[0] {
+        let n = n.min(b.len());
+        return Ok(Value::Bytes(match f {
+            Func::Left => b[..n].into(),
+            _ => b[b.len() - n..].into(),
+        }));
+    }
+    let s = string_of(f, &args[0])?;
     let len = s.chars().count();
     let n = n.min(len);
     let out: String = if f == Func::Left {
@@ -329,7 +468,7 @@ fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
 ///
 /// A value that is not a list (and, for `TRIM`, a count that is not an
 /// `INT64`) raises 22G03.
-fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn list_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     if f == Func::List {
         return Ok(Value::List(args.to_vec().into()));
     }
@@ -376,7 +515,7 @@ fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
 /// `ABS` of a duration (GV41): the duration, every component negated when
 /// its average length is below zero. `ABS` of a number is feature GF01,
 /// which is not supported.
-fn abs_kernel(_: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn abs_kernel(_: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     match &args[0] {
         Value::Duration(d) => duration(d.checked_abs()),
         Value::Int(_) | Value::Float(_) => Err(super::features::unsupported("GF01")),
@@ -398,24 +537,27 @@ fn datetime_overflow() -> Error {
     Error::new(codes::C22008, "datetime field overflow")
 }
 
-/// The session's time zone displacement: UTC (ID048).
-fn session_zone() -> TimeZone {
-    TimeZone::fixed(Offset::UTC)
+/// The zoned date-time of `z`: with the name of its zone if that is a named
+/// one, else with its offset alone.
+fn zoned_value(z: Zoned) -> Value {
+    Value::ZonedDateTime(Box::new(if z.time_zone().iana_name().is_some() {
+        ZonedDateTime::new(z)
+    } else {
+        ZonedDateTime::with_offset(z.timestamp(), z.offset())
+    }))
 }
 
 /// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCAL_TIME`,
-/// `LOCAL_TIMESTAMP`: the statement clock in the session's zone, UTC.
-fn now_kernel(f: Func, _: &[Value], now: Timestamp) -> Result<Value, Error> {
-    let z = now.to_zoned(session_zone());
+/// `LOCAL_TIMESTAMP`: the statement clock in the session's zone.
+fn now_kernel(f: Func, _: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
+    let z = clock.now.to_zoned(clock.zone()?.clone());
     Ok(match f {
         Func::CurrentDate => Value::Date(z.date()),
         Func::CurrentTime => Value::ZonedTime(ZonedTime {
             time: z.time(),
-            offset: 0,
+            offset: z.offset().seconds(),
         }),
-        Func::CurrentTimestamp => {
-            Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(now, Offset::UTC)))
-        }
+        Func::CurrentTimestamp => zoned_value(z),
         Func::CurrentLocalTime => Value::LocalTime(z.time()),
         Func::CurrentLocalTimestamp => Value::LocalDateTime(z.datetime()),
         _ => return Err(super::expr::internal("a clock kernel for another function")),
@@ -441,8 +583,9 @@ fn like(f: Func) -> Value {
 
 /// `DATE`, `ZONED_TIME`, `LOCAL_TIME`, `ZONED_DATETIME`, `LOCAL_DATETIME`,
 /// `DURATION` of a string (the lexical forms of TS-21) or of a record of
-/// fields.
-fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Error> {
+/// fields. A zoned value whose text or record states no zone is in the
+/// session's.
+fn temporal_kernel(f: Func, args: &[Value], clock: &Clock<'_>) -> Result<Value, Error> {
     match &args[0] {
         Value::String(s) => {
             if f == Func::Duration {
@@ -453,15 +596,24 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
                     )
                 });
             }
-            temporal::parse(&like(f), s).ok_or_else(|| {
-                Error::new(
+            if let Some(v) = temporal::parse(&like(f), s) {
+                return Ok(v);
+            }
+            let local = match f {
+                Func::ZonedTime => temporal::parse_time(s),
+                Func::ZonedDatetime => temporal::parse_datetime(s),
+                _ => None,
+            };
+            match local {
+                Some(v) => in_session_zone(v, clock),
+                None => Err(Error::new(
                     codes::C22007,
                     format!(
                         "invalid date, time, or datetime format: the text is not one of {}",
                         row(f).name
                     ),
-                )
-            })
+                )),
+            }
         }
         Value::Record(fields) => {
             let fields: Vec<(String, Value)> = fields
@@ -479,7 +631,7 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
             if f == Func::Duration {
                 duration_record(&fields)
             } else {
-                temporal_record(f, &fields, now)
+                temporal_record(f, &fields, clock)
             }
         }
         other => Err(invalid_type(&format!(
@@ -487,6 +639,25 @@ fn temporal_kernel(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
             row(f).name,
             type_name(other)
         ))),
+    }
+}
+
+/// The zoned value of the local time or date-time `v` in the session's zone:
+/// a time takes the offset the zone has at the statement clock, and a
+/// date-time that the zone skips or repeats is read as
+/// [`temporal::parse_datetime`] reads it.
+fn in_session_zone(v: Value, clock: &Clock<'_>) -> Result<Value, Error> {
+    let zone = clock.zone()?;
+    match v {
+        Value::LocalTime(time) => Ok(Value::ZonedTime(ZonedTime {
+            time,
+            offset: zone.to_offset(clock.now).seconds(),
+        })),
+        Value::LocalDateTime(dt) => dt
+            .to_zoned(zone.clone())
+            .map(zoned_value)
+            .map_err(|_| datetime_overflow()),
+        _ => Err(super::expr::internal("a local value expected")),
     }
 }
 
@@ -533,22 +704,13 @@ fn narrow<T: TryFrom<i64>>(v: i64, name: &str) -> Result<T, Error> {
     T::try_from(v).map_err(|_| invalid_value(&format!("the field '{name}' is out of range")))
 }
 
-/// The zone of a `timezone` field: an IANA name or an offset
-/// ([`temporal::parse_offset`]).
-fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Error> {
+/// The zone of a `timezone` field ([`temporal::zone_of`]).
+fn zone_field(fields: &[(String, Value)]) -> Result<Option<TimeZone>, Error> {
     match fields.iter().find(|(n, _)| n == "timezone") {
         None => Ok(None),
-        Some((_, Value::String(s))) => {
-            if let Some(tz) = temporal::zone(s) {
-                return Ok(Some((tz, true)));
-            }
-            match temporal::parse_offset(s) {
-                Some(o) => Ok(Some((TimeZone::fixed(o), false))),
-                None => Err(invalid_value(
-                    "the field 'timezone' is neither a zone name nor an offset",
-                )),
-            }
-        }
+        Some((_, Value::String(s))) => temporal::zone_of(s).map(Some).ok_or_else(|| {
+            invalid_value("the field 'timezone' is neither a zone name nor an offset")
+        }),
         Some((_, v)) => Err(invalid_value(&format!(
             "the field 'timezone' is {}",
             type_name(v)
@@ -564,13 +726,14 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
 /// it then takes its lowest value. 22G06 for a gap, as Neo4j refuses it,
 /// because the record does not say what the missing part is (rmp #442). A
 /// named zone gives a time, which has no date, the offset the zone has at
-/// `now`, the statement clock, as in Neo4j (rmp #444).
-fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Result<Value, Error> {
+/// the statement clock, as in Neo4j (rmp #444). Without a `timezone` field a
+/// zoned value is in the session's zone.
+fn temporal_record(f: Func, fields: &[(String, Value)], clock: &Clock<'_>) -> Result<Value, Error> {
     if fields
         .iter()
         .any(|(n, _)| n == "epochmillis" || n == "epochseconds")
     {
-        return epoch_record(f, fields);
+        return epoch_record(f, fields, clock);
     }
     let date_part = matches!(f, Func::Date | Func::LocalDatetime | Func::ZonedDatetime);
     let time_part = !matches!(f, Func::Date);
@@ -637,26 +800,23 @@ fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Resul
         Func::LocalTime => Value::LocalTime(time),
         Func::LocalDatetime => Value::LocalDateTime(date.to_datetime(time)),
         Func::ZonedTime => {
-            let offset = match zone {
-                None => 0,
-                Some((tz, _)) => tz.to_offset(now).seconds(),
-            };
+            let offset = match &zone {
+                None => clock.zone()?,
+                Some(tz) => tz,
+            }
+            .to_offset(clock.now)
+            .seconds();
             Value::ZonedTime(ZonedTime { time, offset })
         }
         _ => {
-            let (tz, named) = zone.unwrap_or((session_zone(), false));
-            let z = date
-                .to_datetime(time)
+            let tz = match zone {
+                None => clock.zone()?.clone(),
+                Some(tz) => tz,
+            };
+            date.to_datetime(time)
                 .to_zoned(tz)
-                .map_err(|e| invalid_value(&e.to_string()))?;
-            if named {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::new(z)))
-            } else {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(
-                    z.timestamp(),
-                    z.offset(),
-                )))
-            }
+                .map(zoned_value)
+                .map_err(|e| invalid_value(&e.to_string()))?
         }
     })
 }
@@ -667,12 +827,11 @@ fn temporal_record(f: Func, fields: &[(String, Value)], now: Timestamp) -> Resul
 /// nanosecond: n})`, Cypher Manual, "Temporal functions", orientation
 /// only): `epochMillis` milliseconds, or `epochSeconds` seconds with an
 /// optional `nanosecond`. A zoned date-time is at that instant in its
-/// `timezone`, else in UTC as an offset-only value; a local date-time and
-/// a date are the civil date-time and date of the instant in UTC. Any
+/// `timezone`, else in the session's zone; a local date-time and a date are the civil date-time and date of the instant in UTC. Any
 /// other field, or both epoch fields, raises 22G05; a value that is not an
 /// `INT64` raises 22G06; an instant outside the supported range raises
 /// 22008.
-fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
+fn epoch_record(f: Func, fields: &[(String, Value)], clock: &Clock<'_>) -> Result<Value, Error> {
     let has = |name: &str| fields.iter().any(|(n, _)| n == name);
     if has("epochmillis") && has("epochseconds") {
         return Err(invalid_field("epochMillis with epochSeconds", false));
@@ -706,17 +865,14 @@ fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
         Timestamp::new(int_field(fields, "epochseconds", 0)?, nanos)
     }
     .map_err(|_| datetime_overflow())?;
-    let utc = ts.to_zoned(session_zone());
+    let utc = ts.to_zoned(TimeZone::fixed(Offset::UTC));
     Ok(match f {
         Func::Date => Value::Date(utc.date()),
         Func::LocalDatetime => Value::LocalDateTime(utc.datetime()),
-        _ => match zone_field(fields)? {
-            Some((tz, true)) => Value::ZonedDateTime(Box::new(ZonedDateTime::new(ts.to_zoned(tz)))),
-            Some((tz, false)) => {
-                Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, tz.to_offset(ts))))
-            }
-            None => Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, Offset::UTC))),
-        },
+        _ => zoned_value(ts.to_zoned(match zone_field(fields)? {
+            Some(tz) => tz,
+            None => clock.zone()?.clone(),
+        })),
     })
 }
 
@@ -943,7 +1099,7 @@ fn point_of(v: &Value) -> Option<Point> {
 /// clocks of the zone of `a`. Two times have only seconds. A local value
 /// and a zoned one, or a time and a date, in either order, raise 22G14:
 /// one of them lacks what the other states (rmp #446).
-fn between_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+fn between_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     let (a, b) = (&args[0], &args[1]);
     let incompatible = || {
         Error::new(

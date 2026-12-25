@@ -15,7 +15,7 @@
 //! traversed against its direction. Malformed paths raise ISO's 22G0Z,
 //! "malformed path" (conditions insert).
 
-use jiff::Timestamp;
+use super::Clock;
 
 use super::Func;
 use crate::error::Error;
@@ -44,7 +44,7 @@ fn edges_of(v: &Value, out: &mut Vec<u64>) {
 }
 
 /// The kernel of the path functions that need no graph.
-pub(crate) fn path_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+pub(crate) fn path_kernel(f: Func, args: &[Value], _: &Clock<'_>) -> Result<Value, Error> {
     match f {
         Func::PathLength => match &args[0] {
             Value::Path(p) => Ok(Value::Int((p.len() / 2) as i64)),

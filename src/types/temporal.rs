@@ -3,7 +3,8 @@
 //!
 //! - **Zones** come from the operating system's IANA database through
 //!   `jiff` (`/usr/share/zoneinfo`, or `TZDIR`; feature `tzdb-zoneinfo`,
-//!   no bundled data): [`zone`]. New sessions use UTC (TS-21; ID048).
+//!   no bundled data): [`zone`]. New sessions use UTC (TS-21; ID048), as an offset, until
+//!   `SESSION SET TIME ZONE` or `Session::set_time_zone` says otherwise.
 //!   The names `localtime` and `posixrules`, which a host may set to any
 //!   zone, are unknown zones (rmp #519).
 //! - **Precision** is nanoseconds and there are no leap seconds, as in
@@ -55,6 +56,12 @@ pub(crate) fn zone(name: &str) -> Option<TimeZone> {
     TimeZone::get(name).ok()
 }
 
+/// The zone that `text` states: an IANA name ([`zone`]) or an offset
+/// ([`parse_offset`]), whose zone has no name.
+pub(crate) fn zone_of(text: &str) -> Option<TimeZone> {
+    zone(text).or_else(|| parse_offset(text).map(TimeZone::fixed))
+}
+
 /// The current instant from the system clock (FR-TYPE-006).
 pub(crate) fn now() -> Timestamp {
     Timestamp::now()
@@ -96,7 +103,7 @@ pub(crate) fn format(v: &Value) -> Option<String> {
 }
 
 /// `+hh:mm` or `+hh:mm:ss` for an offset of `seconds`.
-fn offset_text(seconds: i32) -> String {
+pub(crate) fn offset_text(seconds: i32) -> String {
     let sign = if seconds < 0 { '-' } else { '+' };
     let s = seconds.unsigned_abs();
     let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);

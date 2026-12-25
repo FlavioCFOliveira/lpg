@@ -63,12 +63,34 @@ use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
 use crate::tx::status::{Reason, Status};
 
-/// The on-disk format version this crate reads and writes (TS-28). Version
-/// 4 names the database in the data file and in each WAL segment (rmp
-/// #489); `migrate` takes a version-3 database to it. Version 3 (rmp #451)
-/// writes a duration as its four components. Open refuses an older version
-/// with [`Error::MigrationRequired`] before it writes anything.
-pub(crate) const FORMAT_VERSION: u32 = 4;
+/// The on-disk format version this crate reads and writes (TS-28). Open
+/// refuses an older version with [`Error::MigrationRequired`] before it
+/// writes anything.
+///
+/// Version 5 (rmp #556) is a superset of version 4: every record, key and
+/// page of version 4 keeps its bytes and its meaning, so `migrate` changes
+/// only the version in `CONTROL`. It adds:
+///
+/// - **record tags 19 to 27**, one per numeric type beside INT64 and
+///   FLOAT64 (`RESERVED` in `src/types/record.rs`);
+/// - **index keys of those types**: the key of a number may go on after its
+///   first eight mantissa bytes ([`crate::types::key`]);
+/// - **a third adjacency direction** ([`crate::storage::graph::UND`]), also
+///   in degree keys and in the statistics of edges, and the **undirected
+///   mark** of an edge record ([`crate::storage::graph::UNDIRECTED`]);
+/// - **the second form of a graph type**, with a version byte 2
+///   (`src/query/graph_type.rs`).
+///
+/// Version 4 names the database in the data file and in each WAL segment
+/// (rmp #489). Version 3 (rmp #451) writes a duration as its four
+/// components.
+pub(crate) const FORMAT_VERSION: u32 = 5;
+
+/// The oldest format version page 0 of the data file may name in a database
+/// whose `CONTROL` names [`FORMAT_VERSION`]: a migration that changes no
+/// page leaves the version the file was written with, and `CONTROL` alone
+/// decides the version of the database (TS-28).
+pub(crate) const DATA_VERSION_MIN: u32 = 4;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";
@@ -837,9 +859,9 @@ impl Engine {
             pool.write_dirty()?;
         }
         let header = data.load_header()?;
-        if header.format_version != c.format_version {
+        if !(DATA_VERSION_MIN..=c.format_version).contains(&header.format_version) {
             return Err(Error::Corruption(format!(
-                "data file format version {} differs from CONTROL version {}",
+                "data file format version {} does not belong to CONTROL version {}",
                 header.format_version, c.format_version
             )));
         }

@@ -29,8 +29,8 @@
 //! memory cap bounds them first in practice.
 //!
 //! **Reserved tags** (user decision 2026-10-07): one per numeric type of
-//! features GV11, GV13-GV17, GV20, GV25, GV26 ([`RESERVED`]); none is
-//! written, and reading one is a format error.
+//! features GV11, GV13-GV17, GV20, GV25, GV26 ([`RESERVED`], which states
+//! their layout); reading one that is not implemented is a format error.
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
@@ -64,9 +64,30 @@ const MONTHS: u8 = 16;
 const DURATION: u8 = 17;
 const POINT: u8 = 18;
 
-/// Tags reserved for the numeric types not supported (BR-GQL-002): UINT64
-/// (GV11), UINT128 (GV13), INT128 (GV14), UINT256 (GV15), INT256 (GV16),
-/// DECIMAL (GV17), FLOAT16 (GV20), FLOAT128 (GV25), FLOAT256 (GV26).
+/// Tags of the numeric types beside INT64 and FLOAT64, part of storage
+/// format version 5 (rmp #556). Their payloads, after the header byte and
+/// the key delta (module documentation):
+///
+/// | Tag | Type | Payload |
+/// |---|---|---|
+/// | 19 | UINT64 (GV11) | unsigned integer |
+/// | 20 | UINT128 (GV13) | unsigned integer |
+/// | 21 | INT128 (GV14) | two's complement integer |
+/// | 22 | UINT256 (GV15) | unsigned integer |
+/// | 23 | INT256 (GV16) | two's complement integer |
+/// | 24 | DECIMAL (GV17) | the unscaled two's complement integer, then the scale, a varint |
+/// | 25 | FLOAT16 (GV20) | class 2: the 2 bytes of the IEEE 754 binary16 |
+/// | 26 | FLOAT128 (GV25) | class 5: the 16 bytes of the binary128 |
+/// | 27 | FLOAT256 (GV26) | class 6: the 32 bytes of the binary256 |
+///
+/// Every integer and float is little-endian. An integer takes the smallest
+/// length class that holds it; the classes of INT64 (0: zero, 1: 1, 2: 2,
+/// 3: 4, 4: 8 bytes) go on with 5: 16 and 6: 32 bytes. Class 7 is invalid,
+/// and so is a class whose width the type does not have. A decimal of
+/// unscaled value `u` and scale `s` is `u × 10^-s`; the scale is kept as
+/// given, so 1.0 and 1.00 are two records with equal index keys. The exact
+/// types narrower than 64 bits and FLOAT32 are stored as INT64 and FLOAT64
+/// are.
 #[cfg(test)]
 pub(crate) const RESERVED: [u8; 9] = [19, 20, 21, 22, 23, 24, 25, 26, 27];
 

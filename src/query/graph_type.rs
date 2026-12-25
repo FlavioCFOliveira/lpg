@@ -18,8 +18,7 @@
 //!   accepts its value. An edge matches an edge type when its edge type is
 //!   the type's label, its endpoints match the source and target node
 //!   types, and its properties are declared as for nodes. A declared
-//!   property may be absent: without GV90 every property type is
-//!   nullable.
+//!   property may be absent unless its type is `NOT NULL` (GV90).
 //! * A change of a node's labels can leave its edges without a type, so
 //!   they are checked with it (rmp #432; `src/query/exec/write.rs`).
 //!
@@ -38,11 +37,15 @@
 //! serves both.
 //!
 //! **Encoding** (the catalog's graph-type definition bytes, never
-//! changed after creation): a version byte 1; the node types (count,
+//! changed after creation): a version byte; the node types (count,
 //! then per type its labels and properties); the edge types (count, then
 //! per type its label, source and target node type indexes and
 //! properties). Counts and indexes are LEB128 varints, names are a varint
-//! length and UTF-8 bytes, property types one byte.
+//! length and UTF-8 bytes. Version 1, the form of 0.1.0, has one byte per
+//! property type; version 2 (storage format version 5, rmp #556) has the
+//! binary form of a value type ([`ValueType::encode`]), whose first twelve
+//! tags are those bytes. A type that version 1 can express is written in
+//! it, so each graph type has one encoding.
 //!
 //! [TS-17]: ../../../docs/technical-spec/catalog-and-indexes.md
 
@@ -52,81 +55,19 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
-
-/// The type of a declared property.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum PropType {
-    Bool = 1,
-    Int = 2,
-    Float = 3,
-    String = 4,
-    Date = 5,
-    LocalTime = 6,
-    ZonedTime = 7,
-    LocalDateTime = 8,
-    ZonedDateTime = 9,
-    YearToMonth = 10,
-    DayToSecond = 11,
-    Duration = 12,
-}
-
-impl PropType {
-    fn from_byte(b: u8) -> Option<PropType> {
-        use PropType as P;
-        Some(match b {
-            1 => P::Bool,
-            2 => P::Int,
-            3 => P::Float,
-            4 => P::String,
-            5 => P::Date,
-            6 => P::LocalTime,
-            7 => P::ZonedTime,
-            8 => P::LocalDateTime,
-            9 => P::ZonedDateTime,
-            10 => P::YearToMonth,
-            11 => P::DayToSecond,
-            12 => P::Duration,
-            _ => return None,
-        })
-    }
-
-    /// Whether a value of the property may be `v`.
-    pub(crate) fn accepts(self, v: &Value) -> bool {
-        use PropType as P;
-        match (self, v) {
-            // The two GQL types are the durations of one half of the
-            // components (rmp #451).
-            (P::YearToMonth, Value::Duration(d)) => (d.days(), d.seconds(), d.nanos()) == (0, 0, 0),
-            (P::DayToSecond, Value::Duration(d)) => d.months() == 0,
-            _ => matches!(
-                (self, v),
-                (_, Value::Null)
-                    | (P::Bool, Value::Bool(_))
-                    | (P::Int, Value::Int(_))
-                    | (P::Float, Value::Float(_))
-                    | (P::String, Value::String(_))
-                    | (P::Date, Value::Date(_))
-                    | (P::LocalTime, Value::LocalTime(_))
-                    | (P::ZonedTime, Value::ZonedTime(_))
-                    | (P::LocalDateTime, Value::LocalDateTime(_))
-                    | (P::ZonedDateTime, Value::ZonedDateTime(_))
-                    | (P::Duration, Value::Duration(_))
-            ),
-        }
-    }
-}
+use crate::types::value_type::{MAX_DEPTH, ValueType};
 
 /// A node type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct NodeType<N = String> {
     /// Its labels, sorted.
     pub(crate) labels: BTreeSet<N>,
     /// Its properties, sorted by name.
-    pub(crate) props: Vec<(N, PropType)>,
+    pub(crate) props: Vec<(N, ValueType)>,
 }
 
 /// An edge type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct EdgeType<N = String> {
     /// Its label: the edge type.
     pub(crate) label: N,
@@ -135,11 +76,11 @@ pub(crate) struct EdgeType<N = String> {
     /// Its target node type.
     pub(crate) dst: usize,
     /// Its properties, sorted by name.
-    pub(crate) props: Vec<(N, PropType)>,
+    pub(crate) props: Vec<(N, ValueType)>,
 }
 
 /// A graph type, whose names are of type `N` (module documentation).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub(crate) struct GraphType<N = String> {
     /// The node types.
     pub(crate) nodes: Vec<NodeType<N>>,
@@ -148,13 +89,16 @@ pub(crate) struct GraphType<N = String> {
 }
 
 /// Whether the properties `props` (name, value) are all declared by
-/// `declared`, which is sorted by name, with an accepting type.
-fn props_match<N: Ord>(declared: &[(N, PropType)], props: &[(N, Value)]) -> bool {
+/// `declared`, which is sorted by name, with an accepting type, and hold
+/// every `NOT NULL` one (GV90).
+fn props_match<N: Ord>(declared: &[(N, ValueType)], props: &[(N, Value)]) -> bool {
     props.iter().all(|(n, v)| {
         declared
             .binary_search_by(|(d, _)| d.cmp(n))
             .is_ok_and(|i| declared[i].1.accepts(v))
-    })
+    }) && declared
+        .iter()
+        .all(|(n, t)| t.is_nullable() || props.iter().any(|(p, _)| p == n))
 }
 
 /// The error of an element that no element type describes.
@@ -216,18 +160,29 @@ impl<N: Ord> GraphType<N> {
                 && props_match(&t.props, props)
         })
     }
+
+    /// Whether an edge type has the label `label` between nodes with labels
+    /// `src` and `dst`: the test of an edge whose properties are checked
+    /// already.
+    pub(crate) fn edge_joins(&self, label: &N, src: &BTreeSet<N>, dst: &BTreeSet<N>) -> bool {
+        self.edges.iter().any(|t| {
+            t.label == *label
+                && &self.nodes[t.src].labels == src
+                && &self.nodes[t.dst].labels == dst
+        })
+    }
 }
 
 impl GraphType {
     /// The type with its names replaced by the tokens `token` gives, one of
     /// its own for each name of a kind.
     pub(crate) fn by_token(&self, token: impl Fn(TokenKind, &str) -> u64) -> GraphType<u64> {
-        let props = |ps: &[(String, PropType)]| {
-            let mut v: Vec<(u64, PropType)> = ps
+        let props = |ps: &[(String, ValueType)]| {
+            let mut v: Vec<(u64, ValueType)> = ps
                 .iter()
-                .map(|(n, t)| (token(TokenKind::PropertyKey, n), *t))
+                .map(|(n, t)| (token(TokenKind::PropertyKey, n), t.clone()))
                 .collect();
-            v.sort_unstable();
+            v.sort_unstable_by_key(|(n, _)| *n);
             v
         };
         GraphType {
@@ -258,12 +213,15 @@ impl GraphType {
 
     /// The encoding of the type (module documentation).
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = vec![1u8];
-        let props = |out: &mut Vec<u8>, ps: &[(String, PropType)]| {
+        let first = |ps: &[(String, ValueType)]| ps.iter().all(|(_, t)| t.is_in_first_form());
+        let first = self.nodes.iter().all(|n| first(&n.props))
+            && self.edges.iter().all(|e| first(&e.props));
+        let mut out = vec![if first { 1u8 } else { 2 }];
+        let props = |out: &mut Vec<u8>, ps: &[(String, ValueType)]| {
             varint(out, ps.len() as u64);
             for (n, t) in ps {
                 string(out, n);
-                out.push(*t as u8);
+                t.encode(out);
             }
         };
         varint(&mut out, self.nodes.len() as u64);
@@ -286,16 +244,28 @@ impl GraphType {
 
     /// Decodes [`GraphType::encode`]'s bytes; `None` if malformed.
     pub(crate) fn decode(b: &[u8]) -> Option<GraphType> {
+        GraphType::decode_at(b, MAX_DEPTH)
+    }
+
+    /// [`GraphType::decode`] of a type whose property types may nest
+    /// `depth` deep.
+    pub(crate) fn decode_at(b: &[u8], depth: usize) -> Option<GraphType> {
         let mut r = Reader { b, at: 0 };
-        if r.byte()? != 1 {
-            return None;
-        }
-        let props = |r: &mut Reader<'_>| -> Option<Vec<(String, PropType)>> {
+        let first = match r.byte()? {
+            1 => true,
+            2 => false,
+            _ => return None,
+        };
+        let props = |r: &mut Reader<'_>| -> Option<Vec<(String, ValueType)>> {
             let n = r.varint()?;
             let mut v = Vec::new();
             for _ in 0..n {
                 let name = r.string()?;
-                v.push((name, PropType::from_byte(r.byte()?)?));
+                let t = ValueType::decode_at(r, depth)?;
+                if first && !t.is_in_first_form() {
+                    return None;
+                }
+                v.push((name, t));
             }
             Some(v)
         };
@@ -328,7 +298,7 @@ impl GraphType {
     }
 }
 
-fn varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn varint(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let b = (v & 0x7F) as u8;
         v >>= 7;
@@ -340,24 +310,25 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
     }
 }
 
-fn string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn string(out: &mut Vec<u8>, s: &str) {
     varint(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
-struct Reader<'a> {
+/// A reader of a definition's bytes.
+pub(crate) struct Reader<'a> {
     b: &'a [u8],
     at: usize,
 }
 
-impl Reader<'_> {
-    fn byte(&mut self) -> Option<u8> {
+impl<'a> Reader<'a> {
+    pub(crate) fn byte(&mut self) -> Option<u8> {
         let b = *self.b.get(self.at)?;
         self.at += 1;
         Some(b)
     }
 
-    fn varint(&mut self) -> Option<u64> {
+    pub(crate) fn varint(&mut self) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
@@ -374,11 +345,16 @@ impl Reader<'_> {
         None
     }
 
-    fn string(&mut self) -> Option<String> {
+    pub(crate) fn string(&mut self) -> Option<String> {
         let n = usize::try_from(self.varint()?).ok()?;
-        let s = std::str::from_utf8(self.b.get(self.at..self.at.checked_add(n)?)?).ok()?;
+        std::str::from_utf8(self.take(n)?).ok().map(str::to_string)
+    }
+
+    /// The next `n` bytes.
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let b = self.b.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;
-        Some(s.to_string())
+        Some(b)
     }
 }
 

@@ -68,7 +68,9 @@ use std::pin::Pin;
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, RemoveItem, Selector, SetItem};
+use crate::query::bound::{
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, RemoveItem, Selector, SetItem,
+};
 use crate::query::exec::write::inline_type_name;
 use crate::query::expr::{Expr, Slot, When};
 use crate::query::functions::Func;
@@ -664,6 +666,11 @@ impl Origins {
                     Expr::Prop(source, _) | Expr::Labels(source, _) => {
                         out.extend(self.of(source));
                     }
+                    Expr::IsTyped(source, _, t) | Expr::Convert(source, _, t)
+                        if t.reads_content() =>
+                    {
+                        out.extend(self.of(source));
+                    }
                     Expr::Graph(op, args) if op.reads_content() => {
                         out.extend(args.iter().flat_map(|a| self.of(a)));
                     }
@@ -760,7 +767,9 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
 /// REPLACE` drops an object of its kind that exists, and so asks the drop
 /// of it too, with that object's owner (rmp #394); an object an earlier
 /// statement of the list creates is `principal`'s. The graph type a
-/// statement reads is asked about too ([`type_requests`]).
+/// statement reads is asked about too ([`type_requests`]). `IF EXISTS` and
+/// `IF NOT EXISTS` change no request: a principal that may not create or
+/// drop the object does not learn whether it exists.
 fn catalog_requests(
     tx: &mut Transaction,
     ops: &[CatalogOp],
@@ -770,14 +779,19 @@ fn catalog_requests(
     let mut created: BTreeMap<&[Box<str>], Kind> = BTreeMap::new();
     for op in ops {
         let (path, kind, create, drop) = match op {
-            CatalogOp::CreateSchema(p) => (p, Kind::Schema, true, false),
-            CatalogOp::DropSchema(p) => (p, Kind::Schema, false, true),
-            CatalogOp::CreateGraph { path, replace, .. } => (path, Kind::Graph, true, *replace),
-            CatalogOp::DropGraph(p) => (p, Kind::Graph, false, true),
-            CatalogOp::CreateGraphType { path, replace, .. } => {
-                (path, Kind::GraphType, true, *replace)
+            CatalogOp::CreateSchema { path, .. } => (path, Kind::Schema, true, false),
+            CatalogOp::DropSchema { path, .. } => (path, Kind::Schema, false, true),
+            CatalogOp::CreateGraph { path, existing, .. } => {
+                (path, Kind::Graph, true, *existing == OnExisting::Replace)
             }
-            CatalogOp::DropGraphType(p) => (p, Kind::GraphType, false, true),
+            CatalogOp::DropGraph { path, .. } => (path, Kind::Graph, false, true),
+            CatalogOp::CreateGraphType { path, existing, .. } => (
+                path,
+                Kind::GraphType,
+                true,
+                *existing == OnExisting::Replace,
+            ),
+            CatalogOp::DropGraphType { path, .. } => (path, Kind::GraphType, false, true),
         };
         let (creates, drops) = match kind {
             Kind::Directory => (Action::CreateDirectory, Action::DropDirectory),
@@ -828,10 +842,10 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
             GraphTypeSource::Copy(p) => Some(p),
             GraphTypeSource::Inline(_) => None,
         },
-        CatalogOp::CreateSchema(_)
-        | CatalogOp::DropSchema(_)
-        | CatalogOp::DropGraph(_)
-        | CatalogOp::DropGraphType(_) => None,
+        CatalogOp::CreateSchema { .. }
+        | CatalogOp::DropSchema { .. }
+        | CatalogOp::DropGraph { .. }
+        | CatalogOp::DropGraphType { .. } => None,
     }
 }
 

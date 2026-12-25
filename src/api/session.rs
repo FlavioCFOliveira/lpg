@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::pin::pin;
 use std::time::Duration;
 
+use jiff::tz::{Offset, TimeZone};
 use tokio::sync::Notify;
 
 use super::contents::ContentStream;
@@ -20,7 +21,7 @@ use crate::gqlstatus::codes;
 use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
 use crate::query::ast::{EndTransaction, ProgramActivity};
-use crate::query::binder::SessionCtx;
+use crate::query::binder::{SessionCtx, access_mode, session_zone};
 use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
 use crate::query::lexer::{comment_features, only_ends_transaction};
@@ -29,9 +30,10 @@ use crate::query::span::{Span, Spanned};
 use crate::storage::engine::Engine;
 use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
-use crate::tx::Isolation;
 use crate::tx::status::{Reason, Status};
+use crate::tx::{AccessMode, Isolation};
 use crate::types::limits::{Given, MAX_BYTES, enter};
+use crate::types::temporal;
 
 pub use crate::index::PropertyType;
 
@@ -68,6 +70,9 @@ pub struct Limits {
 pub struct TransactionOptions {
     /// Serializable (the default) or snapshot isolation (FR-TX-004).
     pub isolation: Isolation,
+    /// Whether the transaction may write, as `START TRANSACTION READ ONLY`
+    /// and `READ WRITE` (the default) say (GT02).
+    pub access_mode: AccessMode,
     /// The transaction's limits; `None` inherits the session's.
     pub limits: Option<Limits>,
     /// The `tx_metadata` shown by the transaction list and in its events.
@@ -144,6 +149,8 @@ pub enum ConstraintKind {
 struct SessionState {
     current_schema: u64,
     current_graph: u64,
+    /// The time zone (GS15).
+    zone: TimeZone,
     /// The active transaction (FR-GQL-005): one at most, begun by `START
     /// TRANSACTION` or [`Session::begin`].
     active: Option<Arc<TxShared>>,
@@ -414,6 +421,7 @@ impl SessionInner {
             home_graph: self.home_graph,
             current_schema: st.current_schema,
             current_graph: st.current_graph,
+            zone: st.zone.clone(),
             procs: self.procs.clone(),
         }
     }
@@ -524,11 +532,15 @@ impl SessionInner {
         if let Some(t) = self.active() {
             t.status.check()?;
             let mut tx = self.db.txs.checkout(&t)?;
+            if t.access == AccessMode::ReadOnly {
+                tx.fail_active();
+                return Err(writes_in_read_only());
+            }
             return f(&mut tx).inspect_err(|_| tx.fail_active());
         }
         let t = self.db.begin_tx(
             &self.principal,
-            Isolation::Serializable,
+            (Isolation::Serializable, AccessMode::ReadWrite),
             &self.limits(),
             Given(Parameters::new()),
             status,
@@ -643,6 +655,15 @@ fn writes_in_read_mode() -> Error {
     ))
 }
 
+/// The error of a statement that modifies data or the catalog in a
+/// transaction whose access mode is read only (GT02).
+fn writes_in_read_only() -> Error {
+    Error::new(
+        codes::C25G03,
+        "invalid transaction state: a write in a read-only GQL-transaction",
+    )
+}
+
 /// What a request does to the session's transaction.
 fn end_of(e: Option<EndTransaction>) -> End {
     match e {
@@ -705,14 +726,19 @@ pub(crate) fn open_request(
             let close = ast.session_close;
             match &ast.activity {
                 Some(Spanned(ProgramActivity::Transaction(t), _)) => {
-                    (t.start.is_some(), t.end.as_ref().map(|e| e.0), close)
+                    // The binder refuses a list with both modes.
+                    let start = t
+                        .start
+                        .as_ref()
+                        .map(|s| access_mode(&s.0).unwrap_or_default());
+                    (start, t.end.as_ref().map(|e| e.0), close)
                 }
-                Some(Spanned(ProgramActivity::Session(_), _)) => (false, None, true),
-                None => (false, None, close),
+                Some(Spanned(ProgramActivity::Session(_), _)) => (None, None, true),
+                None => (None, None, close),
             }
         }
     };
-    if remote.is_some() && (start || end.is_some() || session) {
+    if remote.is_some() && (start.is_some() || end.is_some() || session) {
         return Err(fail(controls_remotely(text)));
     }
     let Remote {
@@ -729,13 +755,13 @@ pub(crate) fn open_request(
     {
         return Err(ended());
     }
-    if start && active.is_some() {
+    if start.is_some() && active.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
         ));
     }
-    if end.is_some() && active.is_none() && !start {
+    if end.is_some() && active.is_none() && start.is_none() {
         return Err(Error::new(
             codes::C2D000,
             "invalid transaction termination: no transaction is active",
@@ -746,12 +772,12 @@ pub(crate) fn open_request(
         None => {
             let t = s.db.begin_tx(
                 &s.principal,
-                Isolation::Serializable,
+                (Isolation::Serializable, start.unwrap_or_default()),
                 &limits.unwrap_or_else(|| s.limits()),
                 Given(metadata),
                 status,
             )?;
-            if start {
+            if start.is_some() {
                 s.state().active = Some(t.clone());
                 (t, end_of(end))
             } else {
@@ -827,6 +853,8 @@ fn open_in(
     let writes = cursor.is_catalog() || cursor.kind() != StatementKind::Read;
     let allowed = if read_only && writes {
         Err(writes_in_read_mode())
+    } else if writes && t.access == AccessMode::ReadOnly {
+        Err(writes_in_read_only())
     } else {
         Ok(())
     };
@@ -840,9 +868,10 @@ fn open_in(
     {
         let mut st = s.state();
         for cmd in &cursor.control().session {
-            match *cmd {
-                SessionCmd::Schema(id) => st.current_schema = id,
-                SessionCmd::Graph(id) => st.current_graph = id,
+            match cmd {
+                SessionCmd::Schema(id) => st.current_schema = *id,
+                SessionCmd::Graph(id) => st.current_graph = *id,
+                SessionCmd::TimeZone(zone) => st.zone = zone.clone(),
             }
         }
     }
@@ -896,6 +925,7 @@ impl Session {
                 state: Mutex::new(SessionState {
                     current_schema: home_schema,
                     current_graph: home_graph,
+                    zone: TimeZone::fixed(Offset::UTC),
                     active: None,
                     running: None,
                 }),
@@ -931,6 +961,56 @@ impl Session {
             .limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = limits;
+    }
+
+    /// The session's time zone (GS15): the name of an IANA zone, or an offset
+    /// such as `+05:30`. A new session has `+00:00`.
+    #[must_use]
+    pub fn time_zone(&self) -> String {
+        let zone = self.inner.state().zone.clone();
+        match zone.iana_name() {
+            Some(name) => name.to_string(),
+            None => temporal::offset_text(zone.to_offset(temporal::now()).seconds()),
+        }
+    }
+
+    /// Sets the session's time zone, as `SESSION SET TIME ZONE` does: an
+    /// offset such as `+05:30`, or the name of an IANA zone. The
+    /// current-time functions of later requests are in it, and so is a zoned
+    /// value made from a text or a record that states no zone.
+    ///
+    /// # Errors
+    ///
+    /// 22007 for any other text; the session keeps its zone.
+    pub fn set_time_zone(&self, zone: &str) -> Result<(), Error> {
+        let zone = session_zone(zone)?;
+        self.inner.state().zone = zone;
+        Ok(())
+    }
+
+    /// Gives the session back its home schema, its home graph and the time
+    /// zone UTC, as `SESSION RESET` does for later requests (GS04).
+    pub fn reset(&self) {
+        self.reset_schema();
+        self.reset_graph();
+        self.reset_time_zone();
+    }
+
+    /// The current schema becomes the home schema, as with `SESSION RESET
+    /// SCHEMA` (GS05).
+    pub fn reset_schema(&self) {
+        self.inner.state().current_schema = self.inner.home_schema;
+    }
+
+    /// The current graph becomes the home graph, as with `SESSION RESET
+    /// GRAPH` (GS06).
+    pub fn reset_graph(&self) {
+        self.inner.state().current_graph = self.inner.home_graph;
+    }
+
+    /// The time zone becomes UTC, as with `SESSION RESET TIME ZONE` (GS07).
+    pub fn reset_time_zone(&self) {
+        self.inner.state().zone = TimeZone::fixed(Offset::UTC);
     }
 
     /// Runs `f` on a request thread for the request of `busy`, cancelled if
@@ -1219,16 +1299,20 @@ impl Session {
     ) -> impl Future<Output = Result<Transaction, Error>> + Send {
         let TransactionOptions {
             isolation,
+            access_mode,
             limits,
             metadata,
         } = options;
         let metadata = Given(metadata);
-        async move { self.begin_given(isolation, limits, metadata).await }
+        async move {
+            self.begin_given((isolation, access_mode), limits, metadata)
+                .await
+        }
     }
 
     async fn begin_given(
         &self,
-        isolation: Isolation,
+        modes: (Isolation, AccessMode),
         limits: Option<Limits>,
         metadata: Given,
     ) -> Result<Transaction, Error> {
@@ -1246,7 +1330,7 @@ impl Session {
         let limits = limits.unwrap_or_else(|| self.limits());
         let t = self.inner.db.begin_tx(
             &self.inner.principal,
-            isolation,
+            modes,
             &limits,
             metadata,
             &busy.status,

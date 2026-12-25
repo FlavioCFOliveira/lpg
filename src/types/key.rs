@@ -17,6 +17,25 @@
 //!   complemented for a negative value. Every `i64` and every finite `f64`
 //!   is exact in this form, so equal values have equal bytes, and −0.0 and
 //!   +0.0 are both zero.
+//!
+//!   **Wider numbers** (storage format version 5, rmp #556) extend this form
+//!   and leave the keys of `i64` and `f64` as they are:
+//!   - *Mantissa.* The eight bytes are a group: the next 63 bits after the
+//!     leading one, then a flag in bit 0. An `i64` has at most 63 such bits
+//!     and an `f64` 52, so their flag is 0. A flag of 1 says that a bit
+//!     further on is set, and another group of the same shape follows; the
+//!     flag of the last bit set is 0. There are at most five groups (315
+//!     bits), which hold every binary type (at most 255 bits after the
+//!     leading one). A decimal without a finite binary form is cut after
+//!     its fifth group, whose flag is then 1 with nothing after it: two
+//!     different decimals of 39 digits differ within the first 131 bits, so
+//!     the cut form still tells them apart, and it sorts above the binary
+//!     number with the same 315 bits, which is smaller in magnitude.
+//!   - *Exponent.* The two bytes hold `exponent + 1100` when that is
+//!     between 1 and 65 534, as every `i64` and `f64` has it. Otherwise
+//!     they are 0x0000 (below) or 0xFFFF (above), and the exponent follows
+//!     in four bytes, with 2³¹ added.
+//!   - A negative value complements every one of these bytes.
 //! - **Strings, byte strings, zone names**: the bytes with 0x00 escaped as
 //!   0x00 0xFF, ended by 0x00 0x00, so a proper prefix sorts first
 //!   (`storekey` and `memcomparable` use similar escapes; studied only).
