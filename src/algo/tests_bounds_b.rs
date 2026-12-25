@@ -68,6 +68,7 @@ impl Plan {
     /// Adds an edge of type `ty` with the properties `props`.
     fn edge(&mut self, src: usize, dst: usize, ty: &str, props: &[(&str, f64)]) {
         self.edges.push(GenEdge {
+            directed: true,
             src,
             dst,
             ty: ty.to_owned(),
