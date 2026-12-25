@@ -290,6 +290,9 @@ pub(crate) struct State {
     pub(crate) spare_args: Vec<Vec<Value>>,
     /// The tables that operands of composite queries read, by index.
     pub(crate) tables: Vec<Option<combine::Table>>,
+    /// The values of the binding variable definitions in force, by slot, with
+    /// their charges.
+    pub(crate) constants: Vec<(Slot, Value, Option<charge::Charge>)>,
     /// The binding tables that the statement's spilled rows hold.
     pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
     /// Whether a value of the statement can be a graph or a binding table,
@@ -1190,6 +1193,15 @@ impl Env for Cx<'_> {
         self.table_of(sub, columns, row)
     }
 
+    fn constant(&self, slot: Slot) -> Result<Value, Error> {
+        self.st
+            .constants
+            .iter()
+            .find(|c| c.0 == slot)
+            .map(|c| c.1.clone())
+            .ok_or_else(|| super::expr::internal("a binding variable read before its definition"))
+    }
+
     fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
         graph_type_of(self.tx, id)
     }
@@ -1487,6 +1499,26 @@ impl Cursor {
         self.st.type_checks
     }
 
+    /// Runs a program of session commands to its end, and returns the values
+    /// of the session parameters it sets, its one row. The program has no
+    /// result. Any failure aborts `tx`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cursor::next_batch`].
+    pub(crate) fn session_values(&mut self, tx: &mut Transaction) -> Result<Vec<Value>, Error> {
+        // A session parameter can be a graph or a binding table.
+        self.st.references = false;
+        let mut row = Vec::new();
+        while let Some(b) = self.next_batch(tx)? {
+            if let Some(r) = b.rows().next() {
+                row = r.to_vec();
+            }
+        }
+        self.columns.clear();
+        Ok(row)
+    }
+
     /// The next batch of result rows, each with one value per column; `None`
     /// when the statement is done. Any failure aborts `tx`.
     ///
@@ -1658,15 +1690,19 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
     Error::new(codes::C22N11, format!("invalid argument: {what} {why}"))
 }
 
-/// The values of parameters `names` from `params`.
+/// The values of parameters `names` from `params`, or else those of `session`.
 ///
 /// # Errors
 ///
 /// 42002, with the cause 42N81, for a parameter not given.
-fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
+fn param_values(
+    names: &[Box<str>],
+    params: &Params,
+    session: &SessionCtx,
+) -> Result<Vec<Value>, Error> {
     let mut values = Vec::with_capacity(names.len());
     for name in names {
-        match params.get(&**name) {
+        match params.get(&**name).or_else(|| session.params.get(name)) {
             Some(v) => values.push(v.clone()),
             None => return Err(not_given(name)),
         }
@@ -1703,7 +1739,7 @@ fn prepare_cached(
     let found = tx.engine().core().plans.get(text, scope);
     if let Some(e) = found.filter(|e| e.version == version) {
         let c = &e.compiled;
-        let values = param_values(&c.param_names, params);
+        let values = param_values(&c.param_names, params, session);
         let fits = match &values {
             // A missing parameter fails as a compilation would, after
             // binding: the plan is not needed.
@@ -1832,7 +1868,7 @@ fn compile(
             None,
         )),
         Some(Body::Query(q)) => {
-            let values = param_values(&q.params, params)?;
+            let values = param_values(&q.params, params, session)?;
             let (plan, deps) = plan::plan_with_deps(&q, tx, &values)?;
             Ok((
                 Prepared {
@@ -1844,7 +1880,9 @@ fn compile(
                     catalog: false,
                     control,
                 },
-                Some((deps, q.params.clone())),
+                // The commands of a session program are not cached: whether one
+                // runs depends on the session's parameters.
+                program.session.is_empty().then(|| (deps, q.params.clone())),
             ))
         }
     }
@@ -1945,6 +1983,7 @@ fn start_prepared(
         args: Vec::new(),
         spare_args: Vec::new(),
         tables: Vec::new(),
+        constants: Vec::new(),
         pins: crate::sync::Arc::default(),
         once: p.plan.once.clone(),
         sub_values: vec![None; p.plan.subs.len()],

@@ -386,6 +386,10 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             })
         }
         Op::Eager => super::combine::eager(child()),
+        Op::Define(items) => Box::new(Define {
+            child: child(),
+            items: items.clone(),
+        }),
         Op::Table(t) => super::combine::table(*t),
         Op::Combine { op, columns, table } => {
             let left = child();
@@ -2991,6 +2995,47 @@ impl Operator for Unwind {
         self.table = None;
         self.done = false;
         self.after = Deferred::default();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+}
+
+/// The binding variable definitions of a procedure body (GP17): evaluates them
+/// in order when the body starts, for the row it runs for, and returns that
+/// row. Every other operator of the body gets its rows from this one, so none
+/// reads a definition before it has its value.
+struct Define {
+    child: Box<dyn Operator>,
+    items: Vec<(Slot, Expr)>,
+}
+
+impl Operator for Define {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let Some(b) = cx.pull(&mut *self.child)? else {
+            return Ok(None);
+        };
+        for row in b.rows() {
+            for (slot, e) in &self.items {
+                cx.st.constants.retain(|c| c.0 != *slot);
+                let mark = cx.mark();
+                let v = match eval(e, row, cx) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        cx.forget(mark);
+                        return Err(e);
+                    }
+                };
+                let charge = cx.claim(mark);
+                cx.st.constants.push((*slot, v, charge));
+            }
+        }
+        Ok(Some(b))
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
     }
 
     fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {

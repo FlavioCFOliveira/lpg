@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::Binder;
-use super::statements::{rule, undefined};
+use super::statements::rule;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -230,12 +230,9 @@ impl Binder<'_> {
                 self.record(fields, ctx)?
             }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
-            A::Parameter(p) => Expr::Param(self.param(p)),
+            A::Parameter(p) => self.parameter(p),
             A::SessionUser => Expr::SessionUser,
-            A::Variable(v) => match self.lookup(v) {
-                Some(s) => Expr::Slot(s),
-                None => return Err(undefined(v)),
-            },
+            A::Variable(v) => self.variable(v)?,
             A::Property { source, name } => {
                 let src = self.sub(source, ctx)?;
                 // A group variable (G035) holds a list of elements, not

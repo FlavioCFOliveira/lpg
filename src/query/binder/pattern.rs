@@ -532,7 +532,7 @@ impl Binder<'_> {
             return Err(self.locate(unsupported(code), *span));
         }
         for name in &gp.temporary {
-            if self.lookup(name).is_some() {
+            if self.taken(name) {
                 return Err(rule(&format!(
                     "the TEMP variable '{name}' is already bound"
                 )));
@@ -559,7 +559,7 @@ impl Binder<'_> {
                     .iter()
                     .enumerate()
                     .any(|(j, o)| j != i && o.contains_key(name));
-                if elsewhere || self.lookup(name).is_some() {
+                if elsewhere || self.taken(name) {
                     let what = if *d == Degree::Group {
                         "group variable"
                     } else {
@@ -608,7 +608,7 @@ impl Binder<'_> {
             let ends = (b.nodes[first].slot, b.nodes[last].slot);
             let path = match &p.variable {
                 Some(Spanned(name, vspan)) => {
-                    if n.local.iter().any(|(x, _)| x == name) || self.lookup(name).is_some() {
+                    if n.local.iter().any(|(x, _)| x == name) || self.taken(name) {
                         return Err(self.locate(
                             rule(&format!("the path variable '{name}' is bound twice")),
                             *vspan,
@@ -857,7 +857,7 @@ impl Binder<'_> {
                 }
                 Ok(Expr::Lit(Value::Int(v as i64)))
             }
-            ast::NonNegativeInteger::Parameter(p) => Ok(Expr::Param(b.param(p))),
+            ast::NonNegativeInteger::Parameter(p) => Ok(b.parameter(p)),
         })
     }
 
@@ -918,12 +918,21 @@ impl Binder<'_> {
         Ok(node_index(&mut b.nodes, slot, &n.fresh))
     }
 
+    /// Fails with 42000 when `name`, an element variable of a pattern, is a
+    /// binding variable definition: a pattern does not join with one.
+    fn undefined_here(&self, name: &str) -> Result<(), Error> {
+        if self.lookup(name).is_none() && self.constant(name).is_some() {
+            return Err(rule(&format!("the variable '{name}' is already bound")));
+        }
+        Ok(())
+    }
+
     /// Fails with 42000 when `name`, declared inside a quantified path
     /// primary, is also declared outside it or by an earlier statement:
     /// an implicit join on a group variable ([GPML] §4.6).
     fn check_inner(&self, name: &str, n: &Names) -> Result<(), Error> {
         if let Some(outer) = &n.outer
-            && (outer.iter().any(|x| &**x == name) || self.lookup(name).is_some())
+            && (outer.iter().any(|x| &**x == name) || self.taken(name))
         {
             return Err(rule(&format!(
                 "an implicit join on the group variable '{name}'"
@@ -1271,6 +1280,7 @@ impl Binder<'_> {
                 }
             });
         if found.is_none() {
+            self.at(*span, |b| b.undefined_here(name))?;
             self.at(*span, |b| b.check_inner(name, n))?;
         }
         if let Some(s) = found {
@@ -1323,7 +1333,7 @@ impl Binder<'_> {
                 // A path of one node inserts it: a bound variable there
                 // would insert nothing (rmp #447).
                 if let (true, Some(Spanned(name, _))) = (p.steps.is_empty(), &p.start.0.variable)
-                    && (b.lookup(name).is_some() || local.iter().any(|(n, _)| n == name))
+                    && (b.taken(name) || local.iter().any(|(n, _)| n == name))
                 {
                     return Err(rule(&format!("the variable '{name}' is already bound")));
                 }
@@ -1409,6 +1419,7 @@ impl Binder<'_> {
                 }
                 return Ok(*i);
             }
+            self.undefined_here(name)?;
             if let Some(s) = self.lookup(name) {
                 if self.slots[s].kind != VarKind::Node {
                     return Err(rule(&format!("'{name}' is not a node variable")));
@@ -1488,7 +1499,7 @@ impl Binder<'_> {
         let props = self.new_props(e.properties.as_ref())?;
         let slot = match &e.variable {
             Some(Spanned(name, _)) => {
-                if self.lookup(name).is_some() || new_names.iter().any(|(n, _)| n == name) {
+                if self.taken(name) || new_names.iter().any(|(n, _)| n == name) {
                     return Err(rule(&format!("the edge variable '{name}' is bound twice")));
                 }
                 let s = self.slot(name, VarKind::Edge, Ty::Edge, Some(graph));

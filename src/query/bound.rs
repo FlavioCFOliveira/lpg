@@ -98,6 +98,18 @@ pub(crate) enum SessionCmd {
     Graph(u64),
     /// The session's time zone becomes this zone.
     TimeZone(jiff::tz::TimeZone),
+    /// The session's parameter `name` becomes the value in `column` of the
+    /// program's one row (GS01-GS03).
+    Parameter {
+        /// Its name, without `$`.
+        name: Box<str>,
+        /// The column.
+        column: usize,
+    },
+    /// The session has no parameter any more (GS08).
+    ResetParameters,
+    /// The session has no parameter of this name any more (GS16).
+    ResetParameter(Box<str>),
 }
 
 /// A statement.
@@ -128,6 +140,9 @@ pub(crate) struct Query {
     pub(crate) fixed: Vec<usize>,
     /// The graphs used, as catalog object identifiers.
     pub(crate) graphs: Vec<u64>,
+    /// The slots of its own binding variable definitions, which have one
+    /// value for the whole statement.
+    pub(crate) constants: Vec<Slot>,
     /// Whether it has a graph or a binding table expression.
     pub(crate) references: bool,
     /// The pipeline.
@@ -151,6 +166,9 @@ pub(crate) enum Part {
         graph: usize,
         pattern: Pattern,
     },
+    /// The binding variable definitions of a procedure body (GP17), in
+    /// order: the first part of the body, which gets one row at a time.
+    Define(Vec<(Slot, Expr)>),
     /// Keeps the rows for which the predicate is TRUE.
     Filter(Expr),
     /// A projection: `RETURN`, `SELECT`, the result of a nested query.

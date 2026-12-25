@@ -235,6 +235,17 @@ impl Cx<'_> {
     }
 }
 
+/// The bytes of the rows in memory of the tables that `v` is or holds, which
+/// [`value_bytes`](super::value_bytes) leaves out.
+pub(crate) fn table_bytes(v: &Value) -> u64 {
+    match v {
+        Value::Table(t) => t.bytes(),
+        Value::List(l) => l.iter().map(table_bytes).sum(),
+        Value::Record(r) => r.iter().map(|(_, v)| table_bytes(v)).sum(),
+        _ => 0,
+    }
+}
+
 /// Whether `v` is a graph or a table, or holds one: a value that no result
 /// column has.
 pub(crate) fn holds_reference(v: &Value) -> bool {
