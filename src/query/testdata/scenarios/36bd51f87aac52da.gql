@@ -1,0 +1,1 @@
+SESSION SET BINDING TABLE $first = { MATCH (p:Person) WHERE p.age = 27 RETURN p.name AS name }

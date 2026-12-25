@@ -1,0 +1,2 @@
+-- this line is a comment
+RETURN 1 AS v

@@ -135,6 +135,54 @@ Feature: gql-compat 41-lexical
       | v    |
       | 1000 |
 
+  # gql-compat @ 9de1991, corpus/suite/41-lexical.yaml, case optional/gl06/exponent-sign (ISO subclauses 21.2)
+  @GL06 @clause-21.2
+  Scenario: [optional/gl06/exponent-sign] The exponent of a number in scientific notation may carry a sign
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN 1.5E+2M AS v
+      """
+    Then the result should be, in order:
+      | v   |
+      | 150 |
+
+  # gql-compat @ 9de1991, corpus/suite/41-lexical.yaml, case optional/gv35/byte-string-literal (ISO subclauses 21.2, 19.6)
+  @GV35 @clause-19.6 @clause-21.2
+  Scenario: [optional/gv35/byte-string-literal] An X before a quoted run of hex digits is a byte string literal
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN (X'01AF' IS TYPED BYTES) AS v
+      """
+    Then the result should be, in order:
+      | v    |
+      | true |
+
+  # gql-compat @ 9de1991, corpus/suite/41-lexical.yaml, case optional/gv35/byte-string-literal-spaced (ISO subclauses 21.2)
+  @GV35 @clause-21.2
+  Scenario: [optional/gv35/byte-string-literal-spaced] Spaces may stand between the hex digits of a byte string literal
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN (X'01 AF' IS TYPED BYTES) AS v
+      """
+    Then the result should be, in order:
+      | v    |
+      | true |
+
   # gql-compat @ 9de1991, corpus/suite/41-lexical.yaml, case mandatory/lexical/doubled-double-quote-in-a-name (ISO subclauses 21.3)
   @clause-21.3
   Scenario: [mandatory/lexical/doubled-double-quote-in-a-name] A double quote inside a double-quoted name is written twice

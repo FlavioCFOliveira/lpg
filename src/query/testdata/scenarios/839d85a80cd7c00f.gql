@@ -1,0 +1,2 @@
+MATCH REPEATABLE ELEMENTS (a:N)-[:R]->+(b:N), (a)-[:R]->+(c:N) KEEP ANY SHORTEST
+RETURN a.i AS a, b.i AS b, c.i AS c

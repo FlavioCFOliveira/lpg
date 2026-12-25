@@ -1,0 +1,2 @@
+INSERT (a:Person {name: 'Zoe'}), (b:Person {name: 'Yan'})
+RETURN a.name AS one, b.name AS two

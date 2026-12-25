@@ -1,0 +1,3 @@
+CALL { INSERT (:Note {t: 'x'}) }
+MATCH (n:Note)
+RETURN n.t AS t

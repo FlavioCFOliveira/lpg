@@ -1,0 +1,1 @@
+CREATE PROPERTY GRAPH gqlcompat_like LIKE gqlcompat_like_src

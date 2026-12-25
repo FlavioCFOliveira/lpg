@@ -1,0 +1,4 @@
+MATCH (p:Person)
+WHERE p.name = 'Erin'
+OPTIONAL { MATCH (p)-[:KNOWS]->(q:Person) MATCH (q)-[:KNOWS]->(r:Person) }
+RETURN p.name AS name, r.name AS reach

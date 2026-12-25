@@ -1,0 +1,3 @@
+MATCH (a:Peer)-/ ~FRIEND /-(b:Peer)
+WHERE a.name = 'north'
+RETURN b.name AS name

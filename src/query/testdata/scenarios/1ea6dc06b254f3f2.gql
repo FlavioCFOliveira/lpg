@@ -1,0 +1,1 @@
+RETURN CAST('a' AS CHAR(3)) AS v

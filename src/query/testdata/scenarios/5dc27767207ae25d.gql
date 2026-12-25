@@ -1,0 +1,1 @@
+RETURN VALUE { MATCH (p:Person) RETURN COUNT(*) } AS total

@@ -1,0 +1,2 @@
+INSERT (x:Person {name: 'Zoe', age: 30})
+RETURN x.name AS name, x.age AS age

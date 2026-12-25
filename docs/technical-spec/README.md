@@ -95,7 +95,7 @@ Checked between 2026-09-24 and 2026-10-08. Citations added on or after 2026-10-0
 | R-ZU | zu, <https://github.com/tamnd/zu>; `docs/gql-implementation-defined.md` states its choice for every implementation-defined item | `a821319` (2026-10-02) | Apache-2.0 |
 | R-GRAFEO | Grafeo, <https://github.com/GrafeoDB/grafeo> | `3c23dbe` (2026-10-06) | Apache-2.0 |
 | R-GQLC | gql-compat, <https://github.com/tamnd/gql-compat> | `9de1991` (2026-08-24) | Apache-2.0 |
-| R-TCK | opengql/tck, <https://github.com/opengql/tck> | `e0700a7` (2024-09-10) | Apache-2.0 |
+| R-TCK | opengql/tck, <https://github.com/opengql/tck> | `d5f9e88` (2026-10-23) | Apache-2.0 |
 | R-OCTCK | openCypher, <https://github.com/opencypher/openCypher> (its `tck/`) | `677cbaf` (2026-03-20) | Apache-2.0 |
 | R-DF | Apache DataFusion, <https://github.com/apache/datafusion> | `54a4bbf` (2026-10-08) | Apache-2.0 |
 | R-GRAMMARINATOR | grammarinator, <https://github.com/renatahodovan/grammarinator> | `3a6a745` (2026-10-02) | BSD-3-Clause |

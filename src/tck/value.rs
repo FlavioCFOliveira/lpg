@@ -6,7 +6,11 @@
 //! nodes `(:L {k: v})` and relationships `[:T {k: v}]`. A temporal value is
 //! written as a string, as the openCypher TCK does; it equals an lpg
 //! temporal value when the string parses, as a value of that type, to the
-//! same value, offset and zone included.
+//! same value, offset and zone included. A number that is neither an INT64
+//! nor a FLOAT64 (a decimal) equals the integer or float of the same value.
+//!
+//! lpg's own notation for the parameters of the translated gql-compat
+//! cases: `GRAPH 'reference'` and `TABLE {columns: […], rows: [[…]]}`.
 
 use std::collections::BTreeMap;
 
@@ -19,6 +23,8 @@ pub(super) enum Expected {
     Null,
     Bool(bool),
     Int(i64),
+    /// The digits of an integer outside INT64.
+    BigInt(String),
     Float(f64),
     String(String),
     List(Vec<Expected>),
@@ -31,6 +37,10 @@ pub(super) enum Expected {
         types: Vec<String>,
         props: BTreeMap<String, Expected>,
     },
+    /// A graph reference, as a statement writes it.
+    Graph(String),
+    /// A binding table: columns and rows.
+    Table(Vec<String>, Vec<Vec<Expected>>),
 }
 
 /// The labels and properties of an element, for comparing nodes and
@@ -223,9 +233,8 @@ impl Parser<'_> {
                 .map(Expected::Float)
                 .map_err(|e| format!("{t:?}: {e}"))
         } else {
-            t.parse::<i64>()
-                .map(Expected::Int)
-                .map_err(|e| format!("{t:?}: {e}"))
+            Ok(t.parse::<i64>()
+                .map_or_else(|_| Expected::BigInt(t.to_string()), Expected::Int))
         }
     }
 
@@ -265,12 +274,43 @@ impl Parser<'_> {
                     "true" => Ok(Expected::Bool(true)),
                     "false" => Ok(Expected::Bool(false)),
                     "nan" => Ok(Expected::Float(f64::NAN)),
+                    "graph" => match self.value()? {
+                        Expected::String(s) => Ok(Expected::Graph(s)),
+                        v => Err(format!("a graph reference {v:?}")),
+                    },
+                    "table" => match self.value()? {
+                        Expected::Map(m) => table(m),
+                        v => Err(format!("a binding table {v:?}")),
+                    },
                     _ => Err(format!("unknown value {w:?} in {:?}", self.text)),
                 }
             }
             None => Err(format!("empty value in {:?}", self.text)),
         }
     }
+}
+
+/// The binding table of `{columns: […], rows: [[…]]}`.
+fn table(mut m: BTreeMap<String, Expected>) -> Result<Expected, String> {
+    let mut list = |k: &str| match m.remove(k) {
+        Some(Expected::List(items)) => Ok(items),
+        v => Err(format!("{k} of a binding table: {v:?}")),
+    };
+    let columns = list("columns")?
+        .into_iter()
+        .map(|c| match c {
+            Expected::String(s) => Ok(s),
+            v => Err(format!("a column name {v:?}")),
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = list("rows")?
+        .into_iter()
+        .map(|r| match r {
+            Expected::List(cells) => Ok(cells),
+            v => Err(format!("a table row {v:?}")),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Expected::Table(columns, rows))
 }
 
 /// Whether `actual` equals `expected`. `element` gives the labels and
@@ -287,6 +327,16 @@ pub(super) fn equals(
         (Expected::Float(a), Value::Float(b)) => {
             a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
         }
+        (Expected::BigInt(a), Value::Numeric(b)) => b.is_integer() && b.to_string() == *a,
+        (Expected::Int(a), Value::Numeric(b)) => {
+            let text = b.to_string();
+            let digits = match text.split_once('.') {
+                Some((digits, zeros)) if zeros.bytes().all(|z| z == b'0') => digits,
+                _ => &text,
+            };
+            digits == a.to_string()
+        }
+        (Expected::Float(a), Value::Numeric(b)) => !b.is_integer() && b.to_f64() == *a,
         (Expected::String(a), Value::String(b)) => a.as_str() == &**b,
         // The TCK writes a duration in lpg's lexical form.
         (Expected::String(a), Value::Duration(_)) => {

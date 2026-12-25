@@ -1,0 +1,3 @@
+MATCH (p:Person)-[:KNOWS]->(q:Person)-[:KNOWS]->(r:Person)
+WHERE ALL_DIFFERENT(p, q, r)
+RETURN COUNT(*) AS n

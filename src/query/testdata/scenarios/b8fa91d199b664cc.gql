@@ -1,0 +1,1 @@
+RETURN CAST([1, 2, 3] AS LIST<INT>[2]) AS v

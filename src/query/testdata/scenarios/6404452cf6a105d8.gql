@@ -1,0 +1,2 @@
+MATCH (u:Solo)
+RETURN nothing AS v
