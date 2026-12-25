@@ -3,14 +3,17 @@
 //! (rmp #43).
 
 use super::Binder;
+use super::expr::ExprCtx;
 use super::projection::Clauses;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
+use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::{gate, unsupported};
 use crate::query::span::Spanned;
+use crate::sync::Arc;
 
 /// A 42000 error: a syntax or access rule the statement breaks.
 pub(super) fn rule(what: &str) -> Error {
@@ -315,45 +318,17 @@ impl Binder<'_> {
     /// Each binds to a [`Part::Project`] that adds its one slot and keeps
     /// the row, so later statements read it. A variable already bound
     /// fails with 42000, an aggregate with 42000 (`bind_value`). The
-    /// written form `VALUE x = e` is the same; `VALUE x :: type = e`,
-    /// which needs a value type check, is not supported.
+    /// written form `VALUE x = e` is the same; `VALUE x :: type = e` assigns
+    /// the value to the type ([`Conversion::Assign`], rmp #568).
     fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
         gate("GQ09")?;
         let mut new: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(d, span) in defs {
             self.at(*span, |b| {
-                let (var, value): (&Spanned<ast::Ident>, &Spanned<ast::Expr>) = match d {
-                    ast::LetVariableDef::Assign { variable, value } => (variable, value),
-                    ast::LetVariableDef::Value(v) => {
-                        if v.init.0.value_type.is_some() {
-                            return Err(Error::new(
-                                codes::C42001,
-                                "a value type in a LET definition is not supported",
-                            )
-                            .caused_by(Error::new(
-                                codes::C51N26,
-                                "a typed LET definition is not supported in this version",
-                            )));
-                        }
-                        (&v.name, &v.init.0.init)
-                    }
-                };
-                let e = b.bind_value(value)?;
-                let name = &var.0;
-                if b.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
-                    return Err(b.locate(
-                        rule(&format!("the variable '{name}' is already bound")),
-                        var.1,
-                    ));
-                }
-                let (kind, ty, graph) = match &e {
-                    Expr::Slot(s) => (b.slots[*s].kind, b.slots[*s].ty, b.slots[*s].graph),
-                    _ => (VarKind::Value, Ty::Any, None),
-                };
-                let slot = b.slot(name, kind, ty, graph);
-                new.push((name.clone(), slot));
+                let (name, slot, e) = b.let_definition(d, &new, &mut ExprCtx::plain())?;
+                new.push((name, slot));
                 b.parts.push(Part::Project(Project {
-                    items: vec![(slot, e)],
+                    items: vec![(slot, e.fold())],
                     aggregates: Vec::new(),
                     post: Vec::new(),
                     distinct: false,
@@ -365,6 +340,45 @@ impl Binder<'_> {
         }
         self.scope.extend(new);
         Ok(())
+    }
+
+    /// The definition `d` of a `LET` that has the variables `new` already: its
+    /// variable, a new slot for it and its value, assigned to the declared
+    /// type if it has one.
+    pub(super) fn let_definition(
+        &mut self,
+        d: &ast::LetVariableDef,
+        new: &[(Box<str>, Slot)],
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<(Box<str>, Slot, Expr), Error> {
+        let (var, value, ty): (&Spanned<ast::Ident>, &Spanned<ast::Expr>, _) = match d {
+            ast::LetVariableDef::Assign { variable, value } => (variable, value, None),
+            ast::LetVariableDef::Value(v) => {
+                (&v.name, &v.init.0.init, v.init.0.value_type.as_ref())
+            }
+        };
+        let e = self.at(value.1, |b| b.bind_expr(&value.0, ctx))?;
+        let name = &var.0;
+        if self.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
+            return Err(self.locate(
+                rule(&format!("the variable '{name}' is already bound")),
+                var.1,
+            ));
+        }
+        // An assignment leaves an element as it is.
+        let (kind, of, graph) = match &e {
+            Expr::Slot(s) => (self.slots[*s].kind, self.slots[*s].ty, self.slots[*s].graph),
+            _ => (VarKind::Value, Ty::Any, None),
+        };
+        let e = match ty {
+            None => e,
+            Some(t) => {
+                let t = self.at(t.1, |b| b.value_type(&t.0))?;
+                Expr::Convert(Box::new(e), Conversion::Assign, Arc::new(t))
+            }
+        };
+        let slot = self.slot(name, kind, of, graph);
+        Ok((name.clone(), slot, e))
     }
 
     /// `FOR alias IN source` (GQ10, rmp #172): the source is a value
@@ -1000,6 +1014,10 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
             Expr::Switch(x, ws, b(e, f))
         }
         Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, replace(x, f))).collect()),
+        Expr::Let(defs, x) => {
+            let defs = defs.into_iter().map(|(s, d)| (s, replace(d, f))).collect();
+            Expr::Let(defs, b(x, f))
+        }
         e @ (Expr::Lit(_)
         | Expr::Slot(_)
         | Expr::Param(_)

@@ -222,6 +222,8 @@ pub(crate) struct Binder<'a> {
     /// Whether the statement bound last returned rows without a column
     /// (`RETURN NO BINDINGS`), and not no result.
     unit_result: bool,
+    /// The variables of the `LET` expressions being bound.
+    lets: Vec<Slot>,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
     /// Its result columns.
@@ -268,6 +270,7 @@ impl<'a> Binder<'a> {
             subquery_slots: Vec::new(),
             outer: 0,
             unit_result: false,
+            lets: Vec::new(),
             parts: Vec::new(),
             columns: Vec::new(),
             scope: Vec::new(),
