@@ -537,8 +537,9 @@ impl Binder<'_> {
             ));
         }
         let mut args = Vec::with_capacity(params.len());
-        for a in &n.args {
-            args.push(self.bind_value(a)?);
+        for (a, p) in n.args.iter().zip(&params) {
+            let x = self.bind_value(a)?;
+            args.push(self.at(a.1, |b| b.argument(&name, p, x))?);
         }
         for p in &params[n.args.len()..] {
             match &p.default {

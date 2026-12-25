@@ -435,8 +435,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// 22N11 if the name is taken, empty or has a schema part, or if a
-    /// parameter without a default follows one with a default.
+    /// 22N11 if the name is taken, empty or has a schema part, if a parameter
+    /// without a default follows one with a default, if the type of a column
+    /// of a table parameter is no GQL value type, or if a default is or holds
+    /// a graph or a binding table.
     pub fn register_procedure(
         &self,
         signature: Signature,
