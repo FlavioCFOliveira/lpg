@@ -317,9 +317,9 @@ pub enum SkippedDefinition {
 }
 
 /// The types of `set`, in the order of [`TypeSet::describe`].
-fn type_specs(set: TypeSet) -> Vec<TypeSpec> {
+fn type_specs(set: &TypeSet) -> Vec<TypeSpec> {
     use PropertyType as P;
-    const TYPES: [P; 12] = [
+    const TYPES: [P; 15] = [
         P::Boolean,
         P::Integer,
         P::Float,
@@ -332,26 +332,28 @@ fn type_specs(set: TypeSet) -> Vec<TypeSpec> {
         P::Duration,
         P::Point,
         P::Bytes,
+        P::Decimal,
+        P::WideInteger,
+        P::WideFloat,
     ];
-    let holds = |one: TypeSet| set.or(one) == set;
-    let of = TYPES.into_iter().filter(|t| holds(TypeSet::of(*t)));
-    let lists = TYPES.into_iter().filter(|t| holds(TypeSet::list(*t)));
+    let of = TYPES.into_iter().filter(|t| set.has(*t, false));
+    let lists = TYPES.into_iter().filter(|t| set.has(*t, true));
+    let declared = set.declared_types().iter();
     of.map(TypeSpec::Of)
         .chain(lists.map(TypeSpec::ListOf))
+        .chain(declared.map(|t| TypeSpec::Declared(t.to_string())))
         .collect()
 }
 
 /// `types` as `SHOW CONSTRAINTS` writes them; `None` without a type.
 fn describe(types: &[TypeSpec]) -> Option<String> {
-    let one = |t: &TypeSpec| match *t {
-        TypeSpec::Of(p) => TypeSet::of(p),
-        TypeSpec::ListOf(p) => TypeSet::list(p),
+    let one = |t: &TypeSpec| match t {
+        TypeSpec::Of(p) => TypeSet::of(*p).describe(),
+        TypeSpec::ListOf(p) => TypeSet::list(*p).describe(),
+        TypeSpec::Declared(t) => t.clone(),
     };
-    types
-        .iter()
-        .map(one)
-        .reduce(TypeSet::or)
-        .map(TypeSet::describe)
+    let all: Vec<String> = types.iter().map(one).collect();
+    (!all.is_empty()).then(|| all.join(" | "))
 }
 
 /// 22N11, invalid argument (TS-26 GQLSTATUS table).

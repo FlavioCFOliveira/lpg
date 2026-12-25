@@ -40,9 +40,9 @@ use jiff::civil::{Date, DateTime, Time};
 
 use crate::sync::Arc;
 
-pub use decimal::Decimal;
+pub use decimal::{Decimal, ParseDecimalError};
 pub use duration::IsoDuration;
-pub use numeric::Numeric;
+pub use numeric::{NotAnInteger, Numeric};
 pub use spatial::{Point, Srid};
 pub use table::Table;
 

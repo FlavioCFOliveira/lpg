@@ -192,6 +192,7 @@ impl crate::ops::bulk::model::Source for Star {
                 start: (String::new(), "h".into()),
                 end: (String::new(), format!("n{}", i % STAR_LEAVES)),
                 ty: "T".into(),
+                directed: true,
                 props: Vec::new(),
             }))?;
         }

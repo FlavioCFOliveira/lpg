@@ -125,12 +125,16 @@ pub enum Entity {
 }
 
 /// One type of a property type constraint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeSpec {
     /// The property type `T`.
     Of(PropertyType),
     /// `LIST<T NOT NULL>`.
     ListOf(PropertyType),
+    /// A type as GQL writes it, with its length, precision or width:
+    /// `STRING(20)`, `DECIMAL(10, 2)`, `UINT8`, `LIST<BYTES(16) NOT NULL>`. A
+    /// type of a property, or a list of one whose elements are not null.
+    Declared(String),
 }
 
 /// The kind of a constraint (FR-IDX-002).
@@ -618,6 +622,26 @@ fn graph_at(tx: &mut crate::tx::Transaction, graph: &str) -> Result<(u64, String
             "graph reference not found: the path names no graph",
         )),
     }
+}
+
+/// The set of the property type that `text` writes.
+///
+/// # Errors
+///
+/// 22N11 for a text that is no value type, or that of no property.
+fn declared_type(
+    text: &str,
+    tx: &mut crate::tx::Transaction,
+    ctx: &SessionCtx,
+) -> Result<TypeSet, Error> {
+    let bad = || {
+        Error::new(
+            codes::C22N11,
+            format!("invalid argument: '{text}' is not a type of a property type constraint"),
+        )
+    };
+    let t = crate::query::binder::bind_value_type(text, tx, ctx).map_err(|e| bad().caused_by(e))?;
+    TypeSet::declared(t).ok_or_else(bad)
 }
 
 /// The error of a request on a closed session (08000, FR-GQL-005).
@@ -1161,6 +1185,42 @@ impl Session {
         .await
     }
 
+    /// The path of the graph that `reference`, a value of a result column
+    /// ([`Value::Graph`]), refers to: what [`Session::graph`] turns into the
+    /// same reference. The active transaction, if there is one, looks it up.
+    ///
+    /// # Errors
+    ///
+    /// 22G03 for a value that is not a graph reference; 22G11 for a graph
+    /// that was dropped; those of [`Session::execute`] for a session that is
+    /// busy or closed.
+    pub async fn graph_path(&self, reference: &Value) -> Result<String, Error> {
+        let Value::Graph(id) = *reference else {
+            return Err(crate::query::expr::invalid_type(
+                "a value that is not a graph reference has no path",
+            ));
+        };
+        let busy = self.inner.acquire().await?;
+        self.request(busy, move |s, status| {
+            let names = match s.active() {
+                Some(t) => {
+                    t.status.check()?;
+                    s.db.txs.checkout(&t)?.path(id)?
+                }
+                None => s.lookup(status, |e| {
+                    e.begin(Isolation::Snapshot)?.path(id).map_err(Error::from)
+                })?,
+            };
+            names.map(|n| format!("/{}", n.join("/"))).ok_or_else(|| {
+                Error::new(
+                    codes::C22G11,
+                    "reference value, referent deleted: the graph was dropped",
+                )
+            })
+        })
+        .await
+    }
+
     /// The current schema becomes the home schema, as with `SESSION RESET
     /// SCHEMA` (GS05).
     pub fn reset_schema(&self) {
@@ -1666,7 +1726,7 @@ impl Session {
     /// # Errors
     ///
     /// 22N79, 22N77, 22N78 if existing data violates it; 22N11 for an
-    /// empty type union or properties that do not fit; 22N51; 42NFF; 08007
+    /// empty type union, a text that is no type of a property, or properties that do not fit; 22N51; 42NFF; 08007
     /// if the constraint may exist although its commit failed, as for
     /// [`Transaction::commit`].
     pub async fn create_constraint(
@@ -1690,19 +1750,24 @@ impl Session {
                     ConstraintKind::Exists => SchemaKind::Exists,
                     ConstraintKind::NodeKey => SchemaKind::NodeKey,
                     ConstraintKind::PropertyType(specs) => {
-                        let set = specs
-                            .iter()
-                            .map(|t| match *t {
-                                TypeSpec::Of(p) => TypeSet::of(p),
-                                TypeSpec::ListOf(p) => TypeSet::list(p),
-                            })
-                            .reduce(TypeSet::or)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    codes::C22N11,
-                                    "invalid argument: a property type constraint needs a type",
-                                )
-                            })?;
+                        let mut sets = Vec::with_capacity(specs.len());
+                        for t in &specs {
+                            sets.push(match t {
+                                TypeSpec::Of(p) => TypeSet::of(*p),
+                                TypeSpec::ListOf(p) => TypeSet::list(*p),
+                                TypeSpec::Declared(text) => {
+                                    let ctx = s.ctx(&s.state());
+                                    let mut tx = e.begin(Isolation::Snapshot)?;
+                                    declared_type(text, &mut tx, &ctx)?
+                                }
+                            });
+                        }
+                        let set = sets.into_iter().reduce(TypeSet::or).ok_or_else(|| {
+                            Error::new(
+                                codes::C22N11,
+                                "invalid argument: a property type constraint needs a type",
+                            )
+                        })?;
                         SchemaKind::Type(set)
                     }
                 };
@@ -1898,6 +1963,12 @@ impl crate::ops::bulk::export::Rows for StreamRows<'_> {
             self.stream.shared().1.status.resume();
             return Ok(None);
         };
+        // No export format has a form that reads back as one.
+        if row.iter().any(exec::table::holds_reference) {
+            return Err(crate::query::expr::invalid_type(
+                "a graph or a binding table in an exported result",
+            ));
+        }
         // Between two pulls no batch holds the slot; the transaction is
         // still open, since the stream ends it only after its last batch.
         let (db, t) = self.stream.shared();

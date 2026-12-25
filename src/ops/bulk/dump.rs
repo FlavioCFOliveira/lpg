@@ -792,7 +792,7 @@ fn definitions_fit(
             d.id != 0
                 && linked(d)
                 && is_graph(d.graph)
-                && crate::index::fits(d.kind, d.entity, d.token, &d.props, &token)
+                && crate::index::fits(&d.kind, d.entity, d.token, &d.props, &token)
         })
 }
 
@@ -973,7 +973,7 @@ impl Dump<'_> {
                 _ => name(d.token).to_owned(),
             };
             let properties: Vec<String> = d.props.iter().map(|p| name(*p).to_owned()).collect();
-            let kind = match d.kind {
+            let kind = match &d.kind {
                 SchemaKind::Lookup => Ok(IndexKind::Lookup),
                 SchemaKind::Range => Ok(IndexKind::Range),
                 SchemaKind::Point => Ok(IndexKind::Point),

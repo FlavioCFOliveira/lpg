@@ -19,8 +19,8 @@
 //!   different type groups ([`crate::types::Group`]) are not comparable,
 //!   so `=` is FALSE and `<`, `<=`, `>`, `>=` are NULL; integers and floats
 //!   are one group and compare exactly. Within a group the order is
-//!   [`crate::types::total_cmp`], except that nodes, edges and paths have
-//!   none, nor have two durations or two points unless they are equal (TS-21, "Order comparison within a group"; rmp #474). NaN
+//!   [`crate::types::total_cmp`], except that nodes, edges, graphs and
+//!   tables have none, nor have two durations or two points unless they are equal (TS-21, "Order comparison within a group"; rmp #474). NaN
 //!   equals nothing and orders with nothing (Neo4j: `NaN = NaN` is false).
 //! * **Arithmetic** (IA010, IA011, IA025, ID063–ID067): exact `INT64`; an
 //!   overflow and `INT64` minimum ÷ −1 raise 22003; a zero divisor of an
@@ -723,11 +723,9 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
             }
             first_order(x.iter().zip(&y).map(|(p, q)| (&p.1, &q.1)), Ordering::Equal)
         }
-        // References have no order in a comparison (rmp #201).
-        (
-            Value::Node(_) | Value::Edge(_) | Value::Path(_) | Value::Graph(_) | Value::Table(_),
-            _,
-        ) => None,
+        // References have no order in a comparison (rmp #201). Two paths have
+        // that of their elements (GA09), in `total_cmp`.
+        (Value::Node(_) | Value::Edge(_) | Value::Graph(_) | Value::Table(_), _) => None,
         _ => Some(total_cmp(a, b)),
     }
 }

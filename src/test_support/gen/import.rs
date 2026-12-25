@@ -175,6 +175,7 @@ fn edge_out(g: &Graph, i: usize) -> EdgeOut {
         src: node_id(e.src),
         dst: node_id(e.dst),
         ty: e.ty.clone(),
+        directed: true,
         props: e.props.clone(),
     }
 }
@@ -418,6 +419,7 @@ fn jsonl_file(g: &Graph, nodes: &[Entry], edges: &[Entry], name: &str, out: &mut
                     src: node_id(from),
                     dst: MISSING + k as u64,
                     ty: "R".to_owned(),
+                    directed: true,
                     props: Vec::new(),
                 };
                 line(&mut b, &edge_object(&e, &[], &[]));

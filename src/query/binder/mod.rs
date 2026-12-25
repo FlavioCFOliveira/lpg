@@ -241,8 +241,6 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
-    /// Whether a graph or a binding table expression was bound.
-    references: bool,
     /// The visible binding variable definitions, by name: the slot stands for
     /// the definition, and no row holds it.
     constants: Vec<(Box<str>, Slot)>,
@@ -342,6 +340,24 @@ pub(crate) fn bind_external(
     b.at(span, |b| b.graph_type(&spec))
 }
 
+/// The value type that `text` writes, and nothing else.
+///
+/// # Errors
+///
+/// The errors of [`super::parser::parse_value_type`] and of a value type in a
+/// statement.
+pub(crate) fn bind_value_type(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+) -> Result<crate::types::value_type::ValueType, Error> {
+    let (Spanned(t, span), invalid) = super::parser::parse_value_type(text)?;
+    check_text(text, &invalid)?;
+    let given = Params::new();
+    let mut b = Binder::new(text, tx, session, &given);
+    b.at(span, |b| b.value_type(&t))
+}
+
 impl<'a> Binder<'a> {
     fn new(
         text: &'a str,
@@ -356,7 +372,6 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
-            references: false,
             constants: Vec::new(),
             top_constants: Vec::new(),
             session_values: Vec::new(),
@@ -679,7 +694,6 @@ impl<'a> Binder<'a> {
             fixed: std::mem::take(&mut self.fixed),
             constants: std::mem::take(&mut self.top_constants),
             graphs: std::mem::take(&mut self.graphs),
-            references: self.references,
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

@@ -299,9 +299,6 @@ pub(crate) struct State {
     pub(crate) constants: Vec<(Slot, Value, Option<charge::Charge>)>,
     /// The binding tables that the statement's spilled rows hold.
     pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
-    /// Whether a value of the statement can be a graph or a binding table,
-    /// which no result column may be.
-    pub(crate) references: bool,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Tree>>,
     /// The plan levels on the stack: those of the statement's plan and, in a
@@ -1519,8 +1516,6 @@ impl Cursor {
     ///
     /// As [`Cursor::next_batch`].
     pub(crate) fn session_values(&mut self, tx: &mut Transaction) -> Result<Vec<Value>, Error> {
-        // A session parameter can be a graph or a binding table.
-        self.st.references = false;
         let mut row = Vec::new();
         while let Some(b) = self.next_batch(tx)? {
             if let Some(r) = b.rows().next() {
@@ -1552,23 +1547,7 @@ impl Cursor {
             tx,
             st: &mut self.st,
         };
-        let references = cx.st.references;
         match cx.pull(&mut *self.root.0) {
-            Ok(Some(b))
-                if references
-                    && b.rows().any(|r| {
-                        self.columns
-                            .iter()
-                            .any(|(_, s)| table::holds_reference(&r[*s]))
-                    }) =>
-            {
-                self.done = true;
-                let e = super::expr::invalid_type(
-                    "a result column holds a graph or a binding table, which only a statement can \
-                     use",
-                );
-                Err(fail(cx.tx, e))
-            }
             Ok(Some(b)) => {
                 let mut out = Batch::new(self.columns.len());
                 out.inherit(&b);
@@ -1990,7 +1969,6 @@ fn start_prepared(
         ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
         width: p.plan.width,
         levels: p.plan.levels,
-        references: p.plan.references || p.params.iter().any(table::holds_reference),
         params: p.params,
         graphs,
         graph_types,

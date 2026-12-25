@@ -246,8 +246,8 @@ pub(crate) fn table_bytes(v: &Value) -> u64 {
     }
 }
 
-/// Whether `v` is a graph or a table, or holds one: a value that no result
-/// column has.
+/// Whether `v` is a graph or a table, or holds one: a value that no property,
+/// export or procedure result has.
 pub(crate) fn holds_reference(v: &Value) -> bool {
     match v {
         Value::Graph(_) | Value::Table(_) => true,
