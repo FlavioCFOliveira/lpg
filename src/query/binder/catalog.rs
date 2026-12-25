@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
@@ -600,7 +600,9 @@ fn edge_type(
             return Err(rule("an UNDIRECTED edge type whose ends have a direction"));
         }
         (ast::EdgeDirection::Right | ast::EdgeDirection::Left, _) => true,
-        _ => return Err(unsupported("G043")),
+        // The grammar has no other arc in an edge type (`GQL.g4`
+        // `edgeTypePattern`).
+        _ => return Err(rule("an edge type whose ends have several directions")),
     };
     if !directed {
         gate("GH02")?;

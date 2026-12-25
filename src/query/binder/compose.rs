@@ -28,6 +28,29 @@ pub(super) struct Operand {
     unit: bool,
 }
 
+/// The bound operands of a composite query so far. The operators have equal
+/// precedence and associate to the left, so they apply in order.
+pub(super) struct Chain {
+    ops: Vec<(Combination, bool)>,
+    /// Per operand, its parts and its columns, in the order of `columns`.
+    operands: Vec<(Vec<Part>, Vec<Slot>)>,
+    /// The columns of the first operand, which name those of the result.
+    columns: Vec<(Box<str>, Slot)>,
+    unit: bool,
+}
+
+impl Chain {
+    pub(super) fn new(first: Operand) -> Chain {
+        let slots = first.columns.iter().map(|(_, s)| *s).collect();
+        Chain {
+            ops: Vec::new(),
+            operands: vec![(first.parts, slots)],
+            columns: first.columns,
+            unit: first.unit,
+        }
+    }
+}
+
 /// The part that makes one row without columns of any table, after its last
 /// row.
 pub(super) fn unit_row() -> Part {
@@ -52,14 +75,14 @@ fn row_wise(parts: &[Part]) -> bool {
 }
 
 impl Binder<'_> {
-    /// Combines two bound operands. Their result columns agree by name, and
-    /// the result has the order of the left ones.
+    /// Adds the operand `right` to `chain`. The result columns of the operands
+    /// agree by name, and the result has the order of the first ones.
     pub(super) fn bind_conjunction(
         &mut self,
         Spanned(conjunction, span): &Spanned<ast::QueryConjunction>,
-        left: Operand,
+        chain: &mut Chain,
         right: Operand,
-    ) -> Result<Operand, Error> {
+    ) -> Result<(), Error> {
         use ast::SetOpKind as K;
         let all = |q: &Option<ast::SetQuantifier>| *q == Some(ast::SetQuantifier::All);
         let (code, op, distinct) = match conjunction {
@@ -76,55 +99,55 @@ impl Binder<'_> {
             }
         };
         self.at(*span, |_| gate(code))?;
-        let (lc, rc) = (left.columns, right.columns);
-        if (lc.is_empty() && !left.unit) || (rc.is_empty() && !right.unit) {
+        let (lc, rc) = (&chain.columns, right.columns);
+        if (lc.is_empty() && !chain.unit) || (rc.is_empty() && !right.unit) {
             return Err(self.locate(
                 rule("an operand of a composite query without a result"),
                 *span,
             ));
         }
-        let mut columns = Vec::with_capacity(lc.len());
-        let mut out = Vec::with_capacity(lc.len());
-        for (name, l) in &lc {
-            let Some((_, r)) = rc.iter().find(|(n, _)| n == name) else {
-                break;
-            };
-            let (a, b) = (&self.slots[*l], &self.slots[*r]);
-            let (kind, ty) = if (a.kind, a.ty) == (b.kind, b.ty) {
-                (a.kind, a.ty)
-            } else {
-                (VarKind::Value, Ty::Any)
-            };
-            let graph = a.graph.filter(|_| a.graph == b.graph);
-            let s = self.slot(name, kind, ty, graph);
-            columns.push((s, *l, *r));
-            out.push((name.clone(), s));
-        }
-        if out.len() != lc.len() || lc.len() != rc.len() {
+        let slots: Vec<Slot> = lc
+            .iter()
+            .filter_map(|(name, _)| rc.iter().find(|(n, _)| n == name))
+            .map(|(_, s)| *s)
+            .collect();
+        if slots.len() != lc.len() || lc.len() != rc.len() {
             return Err(self.locate(
                 rule("the operands of a composite query have different column names"),
                 *span,
             ));
         }
-        Ok(Operand {
-            parts: vec![Part::Combine {
-                op,
-                distinct,
-                left: left.parts,
-                right: right.parts,
-                columns,
-            }],
-            columns: out,
-            unit: left.unit,
-        })
+        chain.ops.push((op, distinct));
+        chain.operands.push((right.parts, slots));
+        Ok(())
     }
 
-    /// Ends a composite query: `done` is the result of the statement.
-    pub(super) fn composed(&mut self, mut done: Operand) {
-        self.parts.append(&mut done.parts);
-        self.unit_result = done.unit;
-        self.columns.clone_from(&done.columns);
-        self.scope = done.columns;
+    /// Ends a composite query: the result of `chain` is that of the
+    /// statement. A column has the type and the graph of the operands' columns
+    /// where they agree.
+    pub(super) fn composed(&mut self, chain: Chain) {
+        let mut out = Vec::with_capacity(chain.columns.len());
+        for (i, (name, first)) in chain.columns.into_iter().enumerate() {
+            let a = &self.slots[first];
+            let (mut kind, mut ty, mut graph) = (a.kind, a.ty, a.graph);
+            for (_, slots) in &chain.operands[1..] {
+                let b = &self.slots[slots[i]];
+                if (kind, ty) != (b.kind, b.ty) {
+                    (kind, ty) = (VarKind::Value, Ty::Any);
+                }
+                graph = graph.filter(|_| graph == b.graph);
+            }
+            let s = self.slot(&name, kind, ty, graph);
+            out.push((name, s));
+        }
+        self.parts.push(Part::Combine {
+            ops: chain.ops,
+            operands: chain.operands,
+            columns: out.iter().map(|(_, s)| *s).collect(),
+        });
+        self.unit_result = chain.unit;
+        self.columns.clone_from(&out);
+        self.scope = out;
     }
 
     /// Binds an operand with `f` over the incoming scope. `USE` in it does
@@ -133,6 +156,8 @@ impl Binder<'_> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), Error>,
     ) -> Result<Operand, Error> {
+        let many = !self.one_row();
+        let many = std::mem::replace(&mut self.many, many);
         let parts = std::mem::take(&mut self.parts);
         let graph = self.current_graph;
         self.unit_result = false;
@@ -142,6 +167,7 @@ impl Binder<'_> {
         let writes = std::mem::replace(&mut self.writes, wrote);
         self.current_graph = graph;
         let own = std::mem::replace(&mut self.parts, parts);
+        self.many = many;
         r?;
         if writes {
             return Err(rule("an operand of a composite query may not modify data"));
@@ -262,6 +288,7 @@ impl Binder<'_> {
         };
         let scope = std::mem::replace(&mut self.scope, visible);
         let outer_parts = std::mem::take(&mut self.parts);
+        let many = std::mem::replace(&mut self.many, false);
         let outer_columns = std::mem::take(&mut self.columns);
         let outer = std::mem::replace(&mut self.outer, self.slots.len());
         let graph = self.current_graph;
@@ -277,6 +304,7 @@ impl Binder<'_> {
         self.reads_only = reads_only;
         self.current_graph = graph;
         self.outer = outer;
+        self.many = many;
         self.scope = scope;
         let columns = std::mem::replace(&mut self.columns, outer_columns);
         let mut body = std::mem::replace(&mut self.parts, outer_parts);

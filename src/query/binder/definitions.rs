@@ -5,7 +5,9 @@
 //! The definitions of a body are evaluated in order, before its first
 //! statement, each over the ones before it: once for the statement, or, in
 //! the body of a `CALL { … }` or of a nested query, once per row that the
-//! body runs for. A definition is not a column of the rows, so it is visible
+//! body runs for. A body in braces after a `NEXT` runs once for all the rows
+//! before it, so its definitions read none of their variables: 42002. A
+//! definition is not a column of the rows, so it is visible
 //! in the whole body, past a `NEXT` and an aggregation, and `RETURN *` does
 //! not return it.
 //!
@@ -45,15 +47,27 @@ impl Binder<'_> {
         if defs.is_empty() {
             return Ok(());
         }
+        let one = self.one_row();
         let mut items = Vec::with_capacity(defs.len());
         for Spanned(d, span) in defs {
-            items.push(self.at(*span, |b| b.bind_definition(d))?);
+            items.push(self.at(*span, |b| b.bind_definition(d, one))?);
         }
         self.parts.push(Part::Define(items));
         Ok(())
     }
 
-    fn bind_definition(&mut self, d: &ast::BindingVariableDef) -> Result<(Slot, Expr), Error> {
+    /// Whether the pipeline being bound has one row so far: that of the
+    /// statement, or the one that its body runs for.
+    pub(super) fn one_row(&self) -> bool {
+        !self.many && self.parts.iter().all(|p| matches!(p, Part::Define(_)))
+    }
+
+    /// The definition `d`, which reads the visible variables if `rows` holds.
+    fn bind_definition(
+        &mut self,
+        d: &ast::BindingVariableDef,
+        rows: bool,
+    ) -> Result<(Slot, Expr), Error> {
         gate("GP17")?;
         let (name, init, codes): (_, _, Codes) = match d {
             ast::BindingVariableDef::Graph(d) => {
@@ -66,7 +80,14 @@ impl Binder<'_> {
                 (&d.name, Init::Value(&d.init), ["GP05", "GP06", "GP07"])
             }
         };
-        let e = self.bind_init(&init, codes)?;
+        let e = if rows {
+            self.bind_init(&init, codes)?
+        } else {
+            let scope = std::mem::take(&mut self.scope);
+            let e = self.bind_init(&init, codes);
+            self.scope = scope;
+            e?
+        };
         let Spanned(name, span) = name;
         if self.taken(name) {
             return Err(self.locate(

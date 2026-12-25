@@ -10,7 +10,7 @@ use super::statements::rule;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
-use crate::query::features::{gate, unsupported};
+use crate::query::features::gate;
 use crate::query::span::Spanned;
 use crate::types::decimal::MAX_DIGITS;
 use crate::types::value_type::{
@@ -290,10 +290,7 @@ impl Binder<'_> {
                 not_null,
             } => {
                 let n = &node_type.0;
-                if n.name.is_some() {
-                    return Err(unsupported("GG20"));
-                }
-                let t = self.element_type(n.filler.as_ref())?;
+                let t = self.element_type(n.name.as_ref(), n.filler.as_ref())?;
                 (TypeKind::Node(Some(Box::new(t))), not_null)
             }
             V::AnyEdge { not_null } => (TypeKind::Edge(None), not_null),
@@ -402,26 +399,35 @@ impl Binder<'_> {
         t.checked().map_err(invalid_descriptor)
     }
 
-    /// The labels and properties of an element reference type.
-    fn element_type(&mut self, f: Option<&Spanned<ast::TypeFiller>>) -> Result<ElementType, Error> {
-        let (labels, props) = filler(self, f)?;
+    /// The labels and properties of an element reference type. Its name (GG20)
+    /// is its label when it gives none, as in a graph type; else it says
+    /// nothing about an element, which has labels and no type name.
+    fn element_type(
+        &mut self,
+        name: Option<&Spanned<ast::Ident>>,
+        f: Option<&Spanned<ast::TypeFiller>>,
+    ) -> Result<ElementType, Error> {
+        let (mut labels, props) = filler(self, f)?;
+        if let Some(Spanned(n, _)) = name {
+            gate("GG20")?;
+            if labels.is_empty() {
+                labels.insert(n.to_string());
+            }
+        }
         Ok(ElementType { labels, props })
     }
 
     fn edge_ref_type(&mut self, e: &ast::EdgeTypeSpec) -> Result<EdgeRefType, Error> {
-        if e.name.is_some() {
-            return Err(unsupported("GG20"));
-        }
         if e.directed == Some(false) || e.direction == ast::EdgeDirection::Undirected {
             gate("GH02")?;
         }
-        let edge = self.element_type(e.filler.as_ref())?;
+        let edge = self.element_type(e.name.as_ref(), e.filler.as_ref())?;
         let mut end = |r: &Spanned<ast::NodeTypeRef>| match &r.0 {
             // A value type declares no node type that a name could mean.
             ast::NodeTypeRef::Alias(a) => {
                 Err(invalid_reference(&format!("no node type is named '{a}'")))
             }
-            ast::NodeTypeRef::Filler(f) => self.element_type(f.as_ref()),
+            ast::NodeTypeRef::Filler(f) => self.element_type(None, f.as_ref()),
         };
         let (from, to) = (end(&e.source)?, end(&e.destination)?);
         let (directed, src, dst) = match e.direction {

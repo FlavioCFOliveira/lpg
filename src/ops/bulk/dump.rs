@@ -1124,6 +1124,10 @@ fn malformed(file: &Arc<str>, pos: Pos, id: Option<&str>) -> Invalid {
 }
 
 impl Source for GraphSource<'_, '_> {
+    fn stored(&self) -> bool {
+        true
+    }
+
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let d = self.dump;
         let mut mem = RecordMemory::new(d.pool);

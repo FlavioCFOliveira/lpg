@@ -14,7 +14,7 @@
 //! | From | To | Result |
 //! |---|---|---|
 //! | string | boolean, number | the literal it spells, spaces around it aside; 22018 |
-//! | string | date, time, datetime | the lexical form of the type; 22007 |
+//! | string | date, time, datetime | the lexical form of the type, in the session's zone when it states none; 22007 |
 //! | string | duration | its lexical form, of the kind asked; 22G0H |
 //! | boolean, number, date, time, datetime, duration | string | its lexical form |
 //! | number | number | truncated towards zero for an integer, rounded to the nearest for a float, half away from zero for a decimal; 22003 |
@@ -112,7 +112,7 @@ fn not_castable(t: &ValueType) -> Error {
 
 /// Whether `e` says that the value does not go into the type, and not that
 /// the statement cannot go on.
-fn is_data_exception(e: &Error) -> bool {
+pub(crate) fn is_data_exception(e: &Error) -> bool {
     e.code().starts_with("22")
 }
 
@@ -591,6 +591,17 @@ fn to_number(v: &Value, t: &ValueType) -> Result<Value, Error> {
 /// `v` as a value of the temporal type `t`.
 fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error> {
     use TypeKind as K;
+    // A local value in the session's zone (GS15).
+    let zoned = |dt: DateTime| -> Result<Value, Error> {
+        let z: Zoned = dt.to_zoned(site.zone()?).map_err(|_| overflow())?;
+        Ok(Value::ZonedDateTime(Box::new(ZonedDateTime::new(z))))
+    };
+    let with_offset = |time: Time| -> Result<Value, Error> {
+        Ok(Value::ZonedTime(ZonedTime {
+            time,
+            offset: site.zone()?.to_offset(site.now()).seconds(),
+        }))
+    };
     if let Value::String(s) = v {
         let s = s.trim_matches(' ');
         let like = match t.kind() {
@@ -619,20 +630,26 @@ fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error
                     });
             }
         };
-        return temporal::parse(&like, s).ok_or_else(|| {
-            Error::new(
+        if let Some(v) = temporal::parse(&like, s) {
+            return Ok(v);
+        }
+        // A text that states no zone.
+        let local = match t.kind() {
+            K::ZonedTime => temporal::parse_time(s),
+            K::ZonedDateTime => temporal::parse_datetime(s),
+            _ => None,
+        };
+        return match local {
+            Some(Value::LocalTime(time)) => with_offset(time),
+            Some(Value::LocalDateTime(dt)) => zoned(dt),
+            _ => Err(Error::new(
                 codes::C22007,
                 format!(
                     "invalid date, time, or datetime format: the string is not a value of type {t}"
                 ),
-            )
-        });
+            )),
+        };
     }
-    // The clock reading of the value, and its zone if it has one.
-    let zoned = |dt: DateTime| -> Result<Value, Error> {
-        let z: Zoned = dt.to_zoned(site.zone()?).map_err(|_| overflow())?;
-        Ok(Value::ZonedDateTime(Box::new(ZonedDateTime::new(z))))
-    };
     Ok(match (v, t.kind()) {
         (Value::Date(d), K::LocalDateTime) => Value::LocalDateTime(d.to_datetime(Time::midnight())),
         (Value::Date(d), K::ZonedDateTime) => zoned(d.to_datetime(Time::midnight()))?,
@@ -647,10 +664,7 @@ fn to_temporal(v: &Value, t: &ValueType, site: &dyn Site) -> Result<Value, Error
         (Value::ZonedDateTime(z), K::LocalTime) => Value::LocalTime(z.zoned().time()),
         (Value::ZonedDateTime(z), K::LocalDateTime) => Value::LocalDateTime(z.zoned().datetime()),
         (Value::ZonedDateTime(z), K::ZonedTime) => zoned_time(z.zoned()),
-        (Value::LocalTime(time), K::ZonedTime) => Value::ZonedTime(ZonedTime {
-            time: *time,
-            offset: site.zone()?.to_offset(site.now()).seconds(),
-        }),
+        (Value::LocalTime(time), K::ZonedTime) => with_offset(*time)?,
         (Value::ZonedTime(z), K::LocalTime) => Value::LocalTime(z.time),
         _ => return Err(forbidden(v, t)),
     })
