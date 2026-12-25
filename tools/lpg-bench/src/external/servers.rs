@@ -534,8 +534,9 @@ impl Settings {
                     "--storage-wal-enabled=true".to_owned(),
                     "--storage-wal-file-flush-every-n-tx=1".to_owned(),
                     // The snapshot of the load is enough: none starts in the
-                    // middle of a phase.
-                    "--storage-snapshot-interval-sec=0".to_owned(),
+                    // middle of a phase. Memgraph refuses 0 with a log, so
+                    // the interval is its largest, a week.
+                    "--storage-snapshot-interval-sec=604800".to_owned(),
                     "--storage-snapshot-on-exit=false".to_owned(),
                 ]);
                 c
@@ -941,7 +942,9 @@ fn one_way(from: &Path, to: &Path) -> Result<u64, String> {
 /// it is. Its options are those of LDBC's own `import.sh` (ldbc_snb_bi @
 /// 47dd38b, Apache-2.0).
 fn neo4j_import(source: &GraphSource, tables: &[&Table]) -> Vec<String> {
-    let mut c: Vec<String> = ["neo4j-admin", "database", "import", "full"]
+    // The database goes before the options: `--nodes` and `--relationships`
+    // take every word after them as a file.
+    let mut c: Vec<String> = ["neo4j-admin", "database", "import", "full", "neo4j"]
         .map(str::to_owned)
         .to_vec();
     c.push(format!(
@@ -962,7 +965,6 @@ fn neo4j_import(source: &GraphSource, tables: &[&Table]) -> Vec<String> {
             TableKind::Edges(ty) => format!("--relationships={ty}=/import/{}", t.file),
         });
     }
-    c.push("neo4j".to_owned());
     c
 }
 
@@ -1233,7 +1235,7 @@ mod tests {
         assert!(c.contains(&"--id-type=integer".to_owned()));
         assert!(c.contains(&"--nodes=Place:City=/import/n.csv".to_owned()));
         assert!(c.contains(&"--relationships=T=/import/e.csv".to_owned()));
-        assert_eq!(c.last().map(String::as_str), Some("neo4j"));
+        assert_eq!(c[4], "neo4j", "before the options that take files");
     }
 
     #[test]
