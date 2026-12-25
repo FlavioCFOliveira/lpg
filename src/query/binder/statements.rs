@@ -1038,6 +1038,10 @@ pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr
             let defs = defs.into_iter().map(|(s, d)| (s, replace(d, f))).collect();
             Expr::Let(defs, b(x, f))
         }
+        Expr::Each(defs, fold, x) => {
+            let defs = defs.into_iter().map(|(s, d)| (s, replace(d, f))).collect();
+            Expr::Each(defs, fold, b(x, f))
+        }
         e @ (Expr::Lit(_)
         | Expr::Slot(_)
         | Expr::Param(_)

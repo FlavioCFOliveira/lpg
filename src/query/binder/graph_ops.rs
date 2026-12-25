@@ -33,6 +33,7 @@ impl Binder<'_> {
                 // A definition, whose value is checked when it is read.
                 return b.variable(&v.0);
             };
+            let s = b.element_of(s).unwrap_or(s);
             let info = &b.slots[s];
             if info.degree == Degree::Group {
                 return Err(Error::new(
