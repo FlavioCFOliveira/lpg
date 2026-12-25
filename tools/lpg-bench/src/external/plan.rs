@@ -759,8 +759,9 @@ fn batch_root(datasets: &Path) -> Result<PathBuf, String> {
     let extract = datasets.join("prepared/extract");
     let mut found = Vec::new();
     let mut level = vec![extract.clone()];
-    // The archive has its data at most four levels below its own directory.
-    for _ in 0..6 {
+    // The archive has its data at most five levels below its own directory,
+    // which is one below `extract`.
+    for _ in 0..7 {
         let mut next = Vec::new();
         for d in level {
             if d.join("inserts/dynamic").is_dir() && d.join("deletes/dynamic").is_dir() {

@@ -259,10 +259,12 @@ async fn datetimes(job: &J, session: &Session) -> Result<BTreeMap<String, Value>
     let mut texts = BTreeMap::new();
     datetime_texts(job, &mut texts);
     for (text, value) in &mut texts {
-        let p = Parameters::from([("text".to_owned(), Value::string(text))]);
-        let mut rows = session
-            .execute("RETURN ZONED_DATETIME($text) AS v", p)
-            .await?;
+        // GQL takes a literal here, not a parameter.
+        if text.contains(['\'', '\\']) {
+            return Err(format!("the parameter {text:?} is not a zoned date-time").into());
+        }
+        let gql = format!("RETURN ZONED_DATETIME('{text}') AS v");
+        let mut rows = session.execute(&gql, Parameters::new()).await?;
         while let Some(row) = rows.next().await? {
             *value = row.into_iter().next().unwrap_or(Value::Null);
         }
