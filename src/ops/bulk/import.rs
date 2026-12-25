@@ -11,7 +11,7 @@
 //! aborted import's report names the record that stopped it (FR-IMP-004).
 //!
 //! **Transactional import** (TS-26): one transaction through
-//! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
+//! `create_node` and `insert_edge` (`src/storage/graph.rs`); it adds all
 //! its records or none, and its writes with their old versions must fit
 //! the memory cap (FR-LIM-007). Its identifier map, its skipped
 //! identifiers and the uniqueness values it checks within the input are
@@ -45,6 +45,7 @@ use crate::storage::btree::Keys;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::Engine;
 use crate::storage::error::Error as StorageError;
+use crate::storage::graph::EdgeEnds;
 use crate::storage::memory::Reservation;
 use crate::storage::spill::{Budget, OP_KIND, RUN_KEY, SpillMap};
 use crate::sync::Arc;
@@ -769,7 +770,7 @@ pub(crate) fn transactional(
         if let Err(err) = st.constraints.check(Entity::Edge, &el) {
             return invalid(&mut st, err);
         }
-        if let Err(err) = st.types.edge(&el, ends[0], ends[1]) {
+        if let Err(err) = st.types.edge(&el, e.directed, ends[0], ends[1]) {
             return invalid(&mut st, err);
         }
         let keys = st.constraints.unique_keys(Entity::Edge, 0, &el);
@@ -780,7 +781,8 @@ pub(crate) fn transactional(
                     .into(),
             );
         }
-        match tx.create_edge(&g, ends[0].id, ends[1].id, r.tokens[0], &r.props) {
+        let between = EdgeEnds::new(ends[0].id, ends[1].id, r.tokens[0], e.directed);
+        match tx.insert_edge(&g, between, &r.props) {
             Ok(_) => {}
             Err(err @ StorageError::ConstraintViolation(_)) => {
                 return invalid(&mut st, err.into());

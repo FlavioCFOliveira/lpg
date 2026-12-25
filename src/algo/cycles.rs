@@ -20,7 +20,9 @@
 //!   [`super::paths`]): for each node `s`, a search over nodes above `s`
 //!   that records each path ending at a predecessor of `s`. Modified: over
 //!   the projection instead of a petgraph `Graph`, parallel edges counted
-//!   once, as graphalgs and NetworkX's `simple_cycles` count them.
+//!   once, as graphalgs and NetworkX's `simple_cycles` count them. An
+//!   undirected edge is a cycle of its two nodes, as a pair of opposite
+//!   edges is ([`super::projection`], Undirected edges).
 //! * **187** ports MAGE `python/mage/geography/travelling_salesman.py` and
 //!   `distance_calculator.py` (`create_distance_matrix`, `solve_greedy`,
 //!   `solve_2_approx`, `solve_1_5_approx`, `get_euler_circuit`,

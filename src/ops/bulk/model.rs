@@ -90,6 +90,9 @@ pub(crate) struct EdgeIn {
     pub(crate) start: (String, String),
     /// The id space and input identifier of its end node.
     pub(crate) end: (String, String),
+    /// Whether it is directed. The start and end node of an edge that is not
+    /// are its two ends.
+    pub(crate) directed: bool,
     /// Its edge type.
     pub(crate) ty: String,
     /// Its properties, by name.

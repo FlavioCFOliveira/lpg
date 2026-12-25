@@ -26,7 +26,8 @@
 //!   Apache-2.0, `Copyright (c) "Neo4j" Neo4j Sweden AB [http://neo4j.com]`;
 //!   notice in `LICENSE-APACHE`), ported: a node is
 //!   `{id, labels, properties}`, an edge `{id, type, start, end,
-//!   properties}` and a path the list of its nodes and edges, written in
+//!   properties}`, with a last field `directed` that is false if it is
+//!   undirected (an addition), and a path the list of its nodes and edges, written in
 //!   the record form below.
 //! - **Floats**: Rust's shortest round-trip text (`f64` `Debug`), and
 //!   `NaN`, `Infinity`, `-Infinity`, as Neo4j's CSV import reads them with
@@ -215,6 +216,11 @@ pub(crate) trait Contents {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>);
     /// The edge type, start node, end node and properties of edge `id`.
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>);
+    /// Whether edge `id` is directed; one that is not has no order of its
+    /// start and end node.
+    fn directed(&self, _: u64) -> bool {
+        true
+    }
 }
 
 /// Contents that show nothing: a node without labels or properties, an
@@ -429,6 +435,10 @@ fn write_edge(id: u64, (ty, start, end): (&str, u64, u64), c: &dyn Contents, out
     quote(ty, '\'', out);
     let _ = write!(out, ", start: {start}, end: {end}, properties: ");
     write_record(props.iter().map(|(k, v)| (k.as_str(), v)), c, out);
+    if !c.directed(id) {
+        out.push_str(", directed: ");
+        write_element(&Value::Bool(false), c, out);
+    }
     out.push('}');
 }
 

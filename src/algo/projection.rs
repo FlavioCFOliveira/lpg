@@ -144,6 +144,15 @@
 //! * **Orientation** (TS-25): `NATURAL` reads the forward array as the
 //!   outgoing edges, `REVERSE` the reverse array, `UNDIRECTED` both, so
 //!   each edge is seen from both ends and a self-loop twice.
+//! * **Undirected edges** (rmp #580). In `NATURAL` and `REVERSE` an
+//!   undirected edge can be followed from either end, as in a mixed graph:
+//!   each of its adjacency entries is a forward and a reverse entry, so the
+//!   arrays are those of two opposite directed edges with one identifier
+//!   (of one directed edge for a self-loop), and the edge counts twice in
+//!   [`DiskProjection`]'s number of edges. An algorithm for directed graphs
+//!   therefore sees a cycle of two nodes in it: it is no edge of an acyclic
+//!   graph, and its ends are strongly connected. In `UNDIRECTED` it has one
+//!   entry in each array, as a directed edge from its lower end has.
 //! * **petgraph.** `&DiskProjection` implements petgraph's visit traits,
 //!   `IntoNeighborsDirected` and `IntoEdgesDirected` included, so its
 //!   functions run on it unchanged; edge weights are the first edge
@@ -201,7 +210,9 @@ use crate::error::Error;
 use crate::index::{Entity, SchemaKind};
 use crate::query::exec::Workspace;
 use crate::storage::engine::Core;
-use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_key, element_of};
+use crate::storage::graph::{
+    Graph, IN, OUT, UND, decode_adj, decode_edge, element_key, element_of,
+};
 use crate::storage::sort::{Records, Sorted};
 #[cfg(test)]
 use crate::storage::spill::SpillDir;
@@ -1400,17 +1411,31 @@ pub(crate) fn build(
             let Some(u) = nodes.find(a.node)? else {
                 return Ok(());
             };
-            debug_assert!(a.dir == OUT || a.dir == IN);
-            let mut key = [0u8; 16];
-            key[..8].copy_from_slice(&a.nbr.to_be_bytes());
-            key[8..].copy_from_slice(&seq.to_be_bytes());
-            let mut value = [0u8; 25];
-            value[0] = a.dir;
-            value[1..9].copy_from_slice(&u.to_le_bytes());
-            value[9..17].copy_from_slice(&a.edge.to_le_bytes());
-            value[17..].copy_from_slice(&a.ty.to_le_bytes());
-            seq += 1;
-            by_nbr.push(mem, &key, &value)
+            // The arrays the entry belongs to (module documentation,
+            // Undirected edges).
+            let sides: &[u8] = match a.dir {
+                OUT => &[OUT],
+                IN => &[IN],
+                _ if orientation != Orientation::Undirected => &[OUT, IN],
+                _ => match a.node.cmp(&a.nbr) {
+                    std::cmp::Ordering::Less => &[OUT],
+                    std::cmp::Ordering::Equal => &[OUT, IN],
+                    std::cmp::Ordering::Greater => &[IN],
+                },
+            };
+            for &side in sides {
+                let mut key = [0u8; 16];
+                key[..8].copy_from_slice(&a.nbr.to_be_bytes());
+                key[8..].copy_from_slice(&seq.to_be_bytes());
+                let mut value = [0u8; 25];
+                value[0] = side;
+                value[1..9].copy_from_slice(&u.to_le_bytes());
+                value[9..17].copy_from_slice(&a.edge.to_le_bytes());
+                value[17..].copy_from_slice(&a.ty.to_le_bytes());
+                seq += 1;
+                by_nbr.push(mem, &key, &value)?;
+            }
+            Ok(())
         };
         if by_label.is_some() {
             // Each kept node's entries, by direction and type when the
@@ -1477,7 +1502,9 @@ pub(crate) fn build(
 
     // The forward rows from OUT entries and the reverse rows from IN
     // entries, in sequence order; each entry's position, by edge, to the
-    // next sort: key `edge ‖ side`, value `position`.
+    // next sort: key `edge ‖ way ‖ side`, value `position`. The way, 1 from
+    // the higher to the lower node, tells apart the two forward and the two
+    // reverse entries that an undirected edge can have.
     let (sorted, mut ws_seq) = by_seq.finish(mem)?;
     let records = sorted.len();
     let mut sorted = ahead(mem, &mut ws_seq, sorted, workers, &tasks)?;
@@ -1520,7 +1547,8 @@ pub(crate) fn build(
         }
         let mut key = [0u8; 9];
         key[..8].copy_from_slice(&edge.to_be_bytes());
-        key[8] = u8::from(!out);
+        let (from, to) = if out { (u, w) } else { (w, u) };
+        key[8] = u8::from(from > to) << 1 | u8::from(!out);
         by_edge.push(mem, &key, &len.to_le_bytes())?;
         *len += 1;
     }
@@ -1575,18 +1603,19 @@ pub(crate) fn build(
     {
         // The next pair of the sorted stream: (edge, forward, reverse).
         let next_pair = |sorted: &mut Records| -> Result<Option<(u64, u64, u64)>, Error> {
-            let mut fwd: Option<(u64, u64)> = None;
+            let mut fwd: Option<((u64, u8), u64)> = None;
             loop {
                 let Some((k, v)) = sorted.next_record()? else {
                     return Ok(None);
                 };
                 let edge = be(k, 0);
-                if k[8] == 0 {
-                    fwd = Some((edge, le(v, 0)));
+                let way = k[8] >> 1;
+                if k[8] & 1 == 0 {
+                    fwd = Some(((edge, way), le(v, 0)));
                     continue;
                 }
                 match fwd {
-                    Some((e, f)) if e == edge => return Ok(Some((edge, f, le(v, 0)))),
+                    Some((e, f)) if e == (edge, way) => return Ok(Some((edge, f, le(v, 0)))),
                     _ => return Err(corrupt("an edge without both adjacency entries")),
                 }
             }
@@ -1642,10 +1671,12 @@ pub(crate) fn build(
                     emit(mem, p, &nan)?;
                     pending = next_pair(&mut sorted)?;
                 }
-                if let Some(p) = pending
+                if pending.is_some_and(|p| p.0 == id) {
+                    edge_props(v, &mut props)?;
+                }
+                while let Some(p) = pending
                     && p.0 == id
                 {
-                    edge_props(v, &mut props)?;
                     emit(mem, p, &props)?;
                     pending = next_pair(&mut sorted)?;
                 }
@@ -1960,8 +1991,8 @@ fn adj_ranges(u: u64, types: Option<&BTreeSet<u64>>) -> Vec<(Vec<u8>, Option<Vec
             u.checked_add(1).map(|x| x.to_be_bytes().to_vec()),
         )],
         Some(ts) => {
-            let mut out = Vec::with_capacity(2 * ts.len());
-            for dir in [OUT, IN] {
+            let mut out = Vec::with_capacity(3 * ts.len());
+            for dir in [OUT, IN, UND] {
                 for &t in ts {
                     let mut lo = node.to_vec();
                     lo.push(dir);
