@@ -4,7 +4,6 @@
 //! Neo4j answers TRUE, but NULL when `a > b` is computed before the `NOT`.
 
 use super::*;
-use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::values::point;
 use crate::test_support::lpg_test;
 use crate::types::Srid;
@@ -12,10 +11,6 @@ use crate::{Entity, IndexKind};
 
 lpg_test! {
     async fn points_compare_as_in_neo4j(ctx) {
-        // The rows must not give way to 51N72.
-        ctx.env()
-            .suppress(Suppress::Cranky)
-            .suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         let mut both = param("p", point(Srid::Cartesian2D, &[1.0, 2.0]));
