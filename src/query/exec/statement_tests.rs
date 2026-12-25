@@ -360,8 +360,12 @@ fn let_and_filter() {
         "42000"
     );
     assert_eq!(
-        error(&e, "LET VALUE a :: INT64 = 1 RETURN a").code(),
-        "42001"
+        rows(&e, "LET VALUE a :: INT64 = 1 RETURN a"),
+        vec![vec![int(1)]]
+    );
+    assert_eq!(
+        error(&e, "LET VALUE a :: INT64 = 'x' RETURN a").code(),
+        "22G03"
     );
     // A non-boolean condition fails when evaluated, as in WHERE.
     assert_eq!(error(&e, "MATCH (n:L) FILTER n.k RETURN n").code(), "22G03");

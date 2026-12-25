@@ -66,7 +66,12 @@ fn ts21_boolean() {
 fn ts21_integer() {
     row(&Value::Int(i64::MIN), "INTEGER", "-9223372036854775808");
     assert_eq!(parse(&TypeName::Integer, "+5"), Some(Value::Int(5)));
-    assert_eq!(parse(&TypeName::Integer, "9223372036854775808"), None);
+    // Integers go up to UINT256 (rmp #560).
+    row(&Value::from(1u128 << 63), "INTEGER", "9223372036854775808");
+    let max = num_bigint::BigInt::from(1) << 256u32;
+    let of = |n: num_bigint::BigInt| parse(&TypeName::Integer, &n.to_string());
+    assert!(of(&max - 1).is_some());
+    assert_eq!(of(max), None);
 }
 
 #[test]

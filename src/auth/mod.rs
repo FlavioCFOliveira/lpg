@@ -932,9 +932,12 @@ fn type_read(op: &CatalogOp) -> Option<&[Box<str>]> {
     }
 }
 
+/// The path of an object that a statement may name.
+type PathOf<'a> = Option<&'a [Box<str>]>;
+
 /// The paths of the graphs that `op` reads: the one whose graph type it takes
 /// (`LIKE`, GG04) and the one whose elements it copies (GG05).
-fn graph_read(op: &CatalogOp) -> (Option<&[Box<str>]>, Option<&[Box<str>]>) {
+fn graph_read(op: &CatalogOp) -> (PathOf<'_>, PathOf<'_>) {
     match op {
         CatalogOp::CreateGraph {
             graph_type, copy, ..

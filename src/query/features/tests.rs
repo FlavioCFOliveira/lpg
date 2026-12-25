@@ -87,12 +87,10 @@ fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
             "{code} is in the insert"
         );
     }
-    let mut gates = 0;
     for f in all {
         match gate(f.code) {
             Ok(()) => assert!(is_supported(f.code)),
             Err(e) => {
-                gates += 1;
                 assert_eq!(e.code(), "42001");
                 let cause = e.cause().expect("a cause");
                 assert_eq!(cause.code(), "51N26");
@@ -100,7 +98,8 @@ fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
             }
         }
     }
-    assert_eq!(gates, 184);
+    // Full GQL support, the user's goal of 2026-12-25 (sprint 14).
+    assert_eq!(SUPPORTED.len(), 228);
 }
 
 /// The published list of supported feature identifiers (FR-GQL-002),
@@ -134,6 +133,10 @@ fn render_feature_list() -> String {
         out.push_str(&format!("| {code} | {d} |\n"));
     }
     let gates = features().len() - SUPPORTED.len();
+    if gates == 0 {
+        out.push_str("\nThese are all the optional features of the insert.\n");
+        return out;
+    }
     out.push_str(&format!(
         "\nThe other {gates} optional features of the insert are not supported. A request that \
          uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature \
