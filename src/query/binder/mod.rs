@@ -34,6 +34,7 @@
 
 mod catalog;
 mod expr;
+mod graph_ops;
 mod pattern;
 mod statements;
 #[cfg(test)]
