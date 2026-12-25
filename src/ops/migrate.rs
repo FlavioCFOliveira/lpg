@@ -28,20 +28,23 @@
 //!
 //! **Format steps.** Each supported migration is one [`Step`]: the format it
 //! reads, the page check of that format, and the page conversion. This crate
-//! writes format version 4 and migrates version 3. Version 4 changes one
-//! thing: page 0 of the data file and the trailer of each WAL segment hold
-//! the database UUID of `CONTROL` (rmp #489; user decision of 2026-12-23).
-//! The step converts no page: step 4 writes the UUID into the header page
-//! as it writes the version, and the new generation has no WAL segment yet.
-//! A version-3 data file does not name its database, so one that was
-//! exchanged before the migration is not detected here.
+//! writes format version 5 and migrates version 4, which crate version 0.1.0
+//! writes. Version 5 is a superset of version 4
+//! ([`crate::storage::engine::FORMAT_VERSION`]), so its step is
+//! [`Step::stamp_only`]: after steps 1 and 2 and a check of page 0 it writes
+//! the next `CONTROL` slot with version 5 and changes nothing else, whatever
+//! the size of the database. That slot write is the switch: a crash before
+//! it leaves a version-4 database, one after it a version-5 database. Page 0
+//! goes on naming version 4 ([`crate::storage::engine::DATA_VERSION_MIN`]):
+//! rewriting it in place could tear it, and no WAL record could repair it.
+//! SQLite's file header likewise holds a read and a write version, so that a
+//! file changes version without a change of its other pages (R-SQLITE,
+//! "Database File Format", section 1.3.3).
 //!
-//! No step reads version 2 (FR-OPS-012: only the preceding version) or
-//! version 1 (TS-28, FR-OPS-004; user decision of 2026-12-10). No released
-//! crate version migrates them, so both fail with [`Error::MigrationPath`]
-//! naming none, and nothing changes. A version-3 database may still hold
-//! durations in the two forms of version 2 (rmp #451); every value stays as
-//! it was stored.
+//! No step reads versions 1 to 3 (FR-OPS-012: only the preceding version;
+//! TS-28, FR-OPS-004). No released crate version writes or migrates them, so
+//! versions 1 and 2 fail with [`Error::MigrationPath`] naming none, version
+//! 3 naming 0.1.0, which migrates it, and nothing changes.
 //! Tests define the test-only format 0 and its step to the current format
 //! ([`Formats`]).
 
@@ -74,6 +77,10 @@ impl MetricsSink for NullSink {
 pub(crate) struct Step {
     /// The format read.
     pub(crate) from: u32,
+    /// Whether every page of format `from` is a page of format `from + 1`,
+    /// so that only the version in `CONTROL` changes (module documentation);
+    /// `convert` is then not used.
+    pub(crate) stamp_only: bool,
     /// Whether a page image of format `from` passes that format's check at
     /// page number `page_no`.
     pub(crate) verify: fn(page: &[u8], page_no: u64) -> bool,
@@ -103,17 +110,18 @@ impl Formats {
     }
 }
 
-/// The formats of this crate: version 4, written by this crate version,
-/// with a step from version 3. No crate version is named for an older one:
-/// no released version writes it.
+/// The formats of this crate: version 5, written by this crate version,
+/// with a step from version 4, written by crate version 0.1.0. No crate
+/// version is named for an older one: no released version writes it.
 pub(crate) const FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
     steps: &[Step {
-        from: 3,
+        from: 4,
+        stamp_only: true,
         verify: crate::storage::page::verify,
         convert: |_, _| {},
     }],
-    crate_versions: &[(FORMAT_VERSION, env!("CARGO_PKG_VERSION"))],
+    crate_versions: &[(4, "0.1.0"), (FORMAT_VERSION, env!("CARGO_PKG_VERSION"))],
 };
 
 /// What a migration did.
@@ -121,11 +129,12 @@ pub(crate) const FORMATS: Formats = Formats {
 pub(crate) struct Migrated {
     /// Format version before.
     pub(crate) from: u32,
-    /// Generation written.
+    /// Generation written; the one it had for a step that changes no page.
     pub(crate) generation: u64,
-    /// Bytes of the old data file and WAL: what step 3 required.
+    /// Bytes of the old data file and WAL: what step 3 required; 0 for a
+    /// step that changes no page.
     pub(crate) required: u64,
-    /// Bytes `available_space` reported.
+    /// Bytes `available_space` reported; 0 for a step that changes no page.
     pub(crate) available: u64,
     /// Pages converted.
     pub(crate) pages: u64,
@@ -214,6 +223,22 @@ pub(crate) fn migrate_with(
                 .unwrap_or("of the version that wrote it"),
         });
     }
+    if step.stamp_only {
+        check_stamp(s, location, &c, &step)?;
+        control.write(Control {
+            format_version: formats.current,
+            clean_shutdown: true,
+            ..c
+        })?;
+        return Ok(Some(Migrated {
+            from: found,
+            generation: c.generation,
+            required: 0,
+            available: 0,
+            pages: 0,
+            duration: began.elapsed(),
+        }));
+    }
     // Step 3. Files left by an interrupted migration, or of any other
     // generation, are removed first, so that the space they hold counts as
     // available (TS-28 step 3).
@@ -273,6 +298,33 @@ pub(crate) fn migrate_with(
         pages,
         duration: began.elapsed(),
     }))
+}
+
+/// Checks page 0 of the data file `c` names before a step that changes only
+/// the version in `CONTROL`: it is intact, of the format the step reads and
+/// of the same database.
+///
+/// # Errors
+///
+/// [`Error::Corruption`]; [`Error::Io`].
+fn check_stamp(s: &dyn Storage, location: &Path, c: &Control, step: &Step) -> Result<()> {
+    let path = location.join(data_name(c.generation));
+    let data = s.open(&path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Error::Corruption(format!("{} is missing", path.display())),
+        _ => Error::Io(e),
+    })?;
+    let mut page0 = vec![0u8; PAGE_SIZE];
+    if data.read_at(&mut page0, 0)? < PAGE_SIZE || !(step.verify)(&page0, 0) {
+        return Err(Error::Corruption("page 0 fails its checksum".into()));
+    }
+    let header = Header::decode(&page0)?;
+    if header.format_version != step.from || header.uuid != c.uuid {
+        return Err(Error::Corruption(format!(
+            "data file header (format {}) does not match CONTROL",
+            header.format_version
+        )));
+    }
+    Ok(())
 }
 
 /// Step 4: writes `path`, the data file of the database `uuid`, from `old`,

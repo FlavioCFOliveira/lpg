@@ -199,6 +199,7 @@ fn a_format_two_versions_older_names_the_intermediate_crate_version() {
         current: 2,
         steps: &[Step {
             from: 1,
+            stamp_only: false,
             verify: page::verify,
             convert: convert0,
         }],
