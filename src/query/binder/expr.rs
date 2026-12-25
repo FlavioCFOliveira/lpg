@@ -17,6 +17,7 @@ use crate::query::features::gate;
 use crate::query::functions::{Func, Math};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
+use crate::types::duration::interval;
 use crate::types::{Decimal, IsoDuration, Value, numeric, temporal};
 
 /// Where an expression is bound: whether aggregates may appear, and the
@@ -832,6 +833,23 @@ impl Binder<'_> {
                 IsoDuration::parse(s).map(Value::from).ok_or_else(|| {
                     Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
                 })?
+            }
+            L::Interval {
+                negative,
+                value,
+                qualifier,
+            } => {
+                gate("GL12")?;
+                gate("GV41")?;
+                let s = &value.0.value;
+                interval::parse(s, qualifier, *negative)
+                    .map(Value::from)
+                    .map_err(|e| match e {
+                        interval::Refused::Format => {
+                            Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
+                        }
+                        interval::Refused::Overflow => crate::query::functions::interval_overflow(),
+                    })?
             }
             L::Null => Value::Null,
             // They hold expressions: `bind_expr` binds them.
