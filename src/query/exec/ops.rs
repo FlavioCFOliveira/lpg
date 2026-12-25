@@ -1909,6 +1909,9 @@ impl Aggregate {
                         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate() {
                             let before = cx.mark();
                             let v = eval(e, row, cx)?;
+                            if kind.skips(&v) {
+                                cx.st.warn(codes::C01G11);
+                            }
                             cx.walked(value_size(&v))?;
                             if kind.dedupes(*d) {
                                 // `growth` and `update` each encode its key.
@@ -2104,6 +2107,9 @@ impl Aggregate {
         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
             let mark = cx.mark();
             let v = eval(e, row, cx)?;
+            if kind.skips(&v) {
+                cx.st.warn(codes::C01G11);
+            }
             if kind.apart(*d) {
                 if v.is_null() {
                     continue;

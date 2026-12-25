@@ -45,6 +45,7 @@ pub(crate) mod typed;
 
 use self::graph::GraphOp;
 use self::typed::{Conversion, convert, typed};
+use super::aggregate::{Accumulator, AggKind};
 use super::ast::NormalForm;
 use super::functions::{self, Func};
 use crate::catalog::TokenKind;
@@ -230,6 +231,12 @@ pub(crate) enum Expr {
     /// with each slot set to the value of its definition. No definition sees
     /// another one, and no slot is read outside.
     Let(Vec<(Slot, Expr)>, Box<Expr>),
+    /// An expression over each element of group variables (GE09, GQ17): the
+    /// slots hold the elements of the lists beside them, in step, and lists
+    /// inside those lists are gone through too. The values are folded by the
+    /// aggregate function, with or without `DISTINCT`, or make a list of the
+    /// shape of the groups.
+    Each(Vec<(Slot, Expr)>, Option<(AggKind, bool)>, Box<Expr>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
     /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
@@ -258,6 +265,8 @@ pub(crate) enum When {
     IsTyped(bool, Arc<ValueType>),
     /// `IS [NOT] LABELED` (G111).
     Labels(bool, LabelTest),
+    /// `IS [NOT] DIRECTED` (G110).
+    Directed(bool),
     /// `IS [NOT] SOURCE OF` an edge, or with `false` second `IS [NOT]
     /// DESTINATION OF` (G112).
     Endpoint(bool, bool, Expr),
@@ -272,6 +281,7 @@ impl When {
             w @ (When::IsNull(_)
             | When::IsNormalized(..)
             | When::Labels(..)
+            | When::Directed(_)
             | When::IsTyped(..)) => w,
         }
     }
@@ -279,7 +289,7 @@ impl When {
     /// Whether the test reads the content of the case operand, an element.
     pub(crate) fn reads_content(&self) -> bool {
         match self {
-            When::Labels(..) | When::Endpoint(..) => true,
+            When::Labels(..) | When::Endpoint(..) | When::Directed(_) => true,
             When::IsTyped(_, t) => t.reads_content(),
             When::Cmp(..) | When::IsNull(_) | When::IsNormalized(..) => false,
         }
@@ -289,7 +299,11 @@ impl When {
     pub(crate) fn operand(&self) -> Option<&Expr> {
         match self {
             When::Cmp(_, x) | When::Endpoint(_, _, x) => Some(x),
-            When::IsNull(_) | When::IsNormalized(..) | When::Labels(..) | When::IsTyped(..) => None,
+            When::IsNull(_)
+            | When::IsNormalized(..)
+            | When::Labels(..)
+            | When::Directed(_)
+            | When::IsTyped(..) => None,
         }
     }
 }
@@ -989,6 +1003,10 @@ fn switch(
                 When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
                 When::IsTyped(not, t) => typed(&v, *not, t, env)?,
                 When::Labels(not, test) => negated(labeled(&v, test, env)?, *not),
+                When::Directed(not) => negated(
+                    graph::eval(&GraphOp::Directed, std::slice::from_ref(&v), env)?,
+                    *not,
+                ),
                 When::Endpoint(not, source, x) => {
                     let args = [v.clone(), eval(x, row, env)?];
                     negated(graph::eval(&GraphOp::Endpoint(*source), &args, env)?, *not)
@@ -1155,6 +1173,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             admit(Value::Record(Arc::from(out)), env)?
         }
         Expr::Let(defs, x) => let_in(defs, x, row, env)?,
+        Expr::Each(defs, fold, x) => each(defs, *fold, x, row, env)?,
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
         Expr::TableQuery(i, columns) => env.table_query(*i, columns, row)?,
@@ -1185,6 +1204,100 @@ fn let_in(
         }
     }
     eval(x, &over, env)
+}
+
+/// The value of [`Expr::Each`] over `row`; NULL for a list of a group that
+/// the row does not bind.
+//
+// The recursion over groups of groups is that of frogql @ e0ee354
+// src/runtime/engine.rs `attr_of_pathvalue` (MIT).
+#[inline(never)]
+fn each(
+    defs: &[(Slot, Expr)],
+    fold: Option<(AggKind, bool)>,
+    x: &Expr,
+    row: &[Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let bytes = size_of_val(row) as u64;
+    if bytes >= LARGE_ROW {
+        env.charge(bytes)?;
+    }
+    let mut over = row.to_vec();
+    let mut slots = Vec::with_capacity(defs.len());
+    let mut lists = Vec::with_capacity(defs.len());
+    for (s, d) in defs {
+        slots.push(*s);
+        lists.push(eval(d, row, env)?);
+    }
+    let Some((kind, distinct)) = fold else {
+        if lists.iter().all(Value::is_null) {
+            return Ok(Value::Null);
+        }
+        return each_of(&slots, &lists, None, x, &mut over, env);
+    };
+    let mut acc = Accumulator::new(kind, distinct);
+    each_of(&slots, &lists, Some(&mut acc), x, &mut over, env)?;
+    env.charge(acc.collected_bytes() + acc.ranking_bytes())?;
+    admit(acc.finish()?, env)
+}
+
+/// Goes through `lists` in step for [`each`]: the list of the values of `x`,
+/// or NULL when `acc` takes them.
+fn each_of(
+    slots: &[Slot],
+    lists: &[Value],
+    mut acc: Option<&mut Accumulator>,
+    x: &Expr,
+    over: &mut [Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let items = lists
+        .iter()
+        .map(|l| match l {
+            Value::List(l) => Ok(&**l),
+            Value::Null => Ok(&[][..]),
+            _ => Err(internal("a group variable without a list")),
+        })
+        .collect::<Result<Vec<&[Value]>, Error>>()?;
+    let n = items.first().map_or(0, |l| l.len());
+    if items.iter().any(|l| l.len() != n) {
+        return Err(internal(
+            "group variables of one quantifier differ in length",
+        ));
+    }
+    let mut out = Vec::new();
+    if acc.is_none() {
+        env.charge(16 + (n * size_of::<Value>()) as u64)?;
+        out.reserve_exact(n);
+    }
+    for i in 0..n {
+        env.walk(size_of::<Value>() as u64)?;
+        let v = if items.iter().any(|l| matches!(l[i], Value::List(_))) {
+            let inner: Vec<Value> = items.iter().map(|l| l[i].clone()).collect();
+            each_of(slots, &inner, acc.as_deref_mut(), x, over, env)?
+        } else {
+            for (s, l) in slots.iter().zip(&items) {
+                match over.get_mut(*s) {
+                    Some(at) => *at = l[i].clone(),
+                    None => return Err(internal("an element of a group past the row")),
+                }
+            }
+            let v = eval(x, over, env)?;
+            if let Some(acc) = &mut acc {
+                env.charge(acc.growth(&v))?;
+                acc.update(&v)?;
+            }
+            v
+        };
+        if acc.is_none() {
+            out.push(v);
+        }
+    }
+    if acc.is_some() {
+        return Ok(Value::Null);
+    }
+    admit(Value::List(out.into()), env)
 }
 
 /// The size of a row whose copy is charged.
@@ -1253,18 +1366,19 @@ impl Expr {
                 e.walk(f);
             }
             Expr::Record(fs) => fs.iter().for_each(|(_, x)| x.walk(f)),
-            Expr::Let(defs, x) => {
+            Expr::Let(defs, x) | Expr::Each(defs, _, x) => {
                 defs.iter().for_each(|(_, d)| d.walk(f));
                 x.walk(f);
             }
         }
     }
 
-    /// The slots that a `LET` in the expression sets.
+    /// The slots that the expression sets itself: those of a `LET`, and the
+    /// elements of groups.
     pub(crate) fn lets(&self) -> Vec<Slot> {
         let mut out = Vec::new();
         self.walk(&mut |e| {
-            if let Expr::Let(defs, _) = e {
+            if let Expr::Let(defs, _) | Expr::Each(defs, ..) = e {
                 out.extend(defs.iter().map(|(s, _)| *s));
             }
         });
@@ -1385,6 +1499,7 @@ impl Expr {
             Expr::Let(defs, x) => {
                 Expr::Let(defs.into_iter().map(|(s, d)| (s, d.fold())).collect(), b(x))
             }
+            Expr::Each(defs, fold, x) => Expr::Each(defs, fold, b(x)),
             Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, x.fold())).collect()),
             e => e,
         }

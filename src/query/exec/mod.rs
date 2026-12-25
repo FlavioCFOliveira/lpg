@@ -107,12 +107,14 @@ use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
+use crate::gqlstatus::record::Operation;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::query::ast::EndTransaction;
 use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
+use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
 use crate::types::Value;
 use crate::types::limits::{self, Refused};
@@ -328,8 +330,8 @@ pub(crate) struct State {
     /// The graph types of the statement's external object references, by URI
     /// ([`Cursor::resolve`]).
     pub(crate) external: BTreeMap<Box<str>, GraphType>,
-    /// The first warning the statement raised ([`State::warn`]).
-    pub(crate) warning: Option<GqlStatus>,
+    /// The warnings the statement raised ([`State::warn`]).
+    pub(crate) warnings: Vec<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
     /// (the request's `peak_memory_bytes` event field, rmp #51).
     pub(crate) peak_memory: u64,
@@ -347,9 +349,12 @@ pub(crate) struct State {
 
 impl State {
     /// Raises the warning `status` (class 01): the statement goes on, and
-    /// its summary has the first warning it raised as its status.
+    /// its summary has one status object for it, however often it is raised
+    /// (GA08).
     pub(crate) fn warn(&mut self, status: GqlStatus) {
-        self.warning.get_or_insert(status);
+        if !self.warnings.contains(&status) {
+            self.warnings.push(status);
+        }
     }
 }
 
@@ -1347,6 +1352,10 @@ pub(crate) struct Control {
     pub(crate) start: Option<AccessMode>,
     pub(crate) end: Option<EndTransaction>,
     pub(crate) close: bool,
+    /// What the program does, for the diagnostic records (GA08).
+    pub(crate) operation: Operation,
+    /// The path of the schema of the statement's `AT` clause.
+    pub(crate) schema: Option<Arc<str>>,
 }
 
 /// A running statement: owned and `Send` (module documentation).
@@ -1478,9 +1487,10 @@ impl Cursor {
         &self.st.graphs
     }
 
-    /// The statement's first warning, if it raised one.
-    pub(crate) fn warning(&self) -> Option<GqlStatus> {
-        self.st.warning
+    /// The warnings the statement raised, each once, in the order in which it
+    /// first raised them.
+    pub(crate) fn warnings(&self) -> &[GqlStatus] {
+        &self.st.warnings
     }
 
     /// The statement's write counters.
@@ -1842,6 +1852,8 @@ fn compile(
         start: program.start,
         end: program.end,
         close: program.close,
+        operation: ast.operation(),
+        schema: program.schema.clone(),
     };
     match program.body {
         None => Ok((
@@ -1997,7 +2009,7 @@ fn start_prepared(
         type_checks: 0,
         counters: Counters::default(),
         external: BTreeMap::new(),
-        warning: None,
+        warnings: Vec::new(),
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),

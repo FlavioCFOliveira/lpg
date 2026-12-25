@@ -19,6 +19,7 @@ use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
 use crate::query::features::{gate, unsupported};
 use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
+use crate::sync::Arc;
 use crate::types::value_type::ValueType;
 
 /// The 42002 "invalid reference" error.
@@ -35,6 +36,12 @@ impl Binder<'_> {
             Some(p) => Ok(p.into_iter().map(Into::into).collect()),
             None => Err(invalid_reference("an object the transaction does not see")),
         }
+    }
+
+    /// The path of the current schema, such as `/public`.
+    pub(super) fn schema_text(&mut self) -> Result<Arc<str>, Error> {
+        let path = self.path_of(self.current_schema)?;
+        Ok(format!("/{}", path.join("/")).into())
     }
 
     /// The absolute path of a schema reference.

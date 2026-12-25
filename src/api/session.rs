@@ -149,6 +149,9 @@ pub enum ConstraintKind {
 /// What a session's requests run against.
 struct SessionState {
     current_schema: u64,
+    /// The path of the current schema when it became current, for the
+    /// diagnostic records (GA08): a statement does not read it again.
+    schema_path: Arc<str>,
     current_graph: u64,
     /// The time zone (GS15).
     zone: TimeZone,
@@ -193,6 +196,8 @@ pub(crate) struct SessionInner {
     pub(crate) db: Arc<DbInner>,
     pub(crate) principal: String,
     home_schema: u64,
+    /// The path of the home schema.
+    home_path: Arc<str>,
     home_graph: u64,
     /// Held for a few instructions and never while the application's code
     /// runs, so a `Drop` may take it (rmp #409).
@@ -456,6 +461,11 @@ impl SessionInner {
             params: st.params.clone(),
             procs: self.procs.clone(),
         }
+    }
+
+    /// The path of the current schema.
+    pub(crate) fn schema_path(&self) -> Arc<str> {
+        self.state().schema_path.clone()
     }
 
     /// The active transaction.
@@ -728,6 +738,16 @@ pub(crate) fn fails_as_aborted(t: &TxShared, e: &Error) -> bool {
     matches!(e.code(), "25N14" | "25N05") && !t.status.commit_begun()
 }
 
+/// `e`, the error of the request `text` that did not start, with what the
+/// request does and its working schema (GA08). The text is parsed again: most
+/// failures come before the plan that says it.
+pub(crate) fn of_request(s: &SessionInner, text: &str, e: Error) -> Error {
+    let operation = crate::query::parser::parse_program(text)
+        .map(|p| p.operation())
+        .unwrap_or_default();
+    e.within(operation, &s.schema_path(), &[])
+}
+
 /// Parses, chooses the transaction for, binds, plans and authorises the
 /// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
 /// transaction the request is made through, which must be the active one.
@@ -901,7 +921,10 @@ fn open_in(
         .and_then(|()| cursor.resolve(tx));
     if let Err(e) = asked {
         tx.fail_active();
-        return Err(e);
+        return Err(match &cursor.control().schema {
+            Some(schema) => e.in_schema(schema),
+            None => e,
+        });
     }
     let status = t.status.clone();
     cursor.set_check(Arc::new(move |_| status.check()));
@@ -922,6 +945,17 @@ fn apply(
 ) -> Result<(), Error> {
     let commands = cursor.control().session.clone();
     let sets = |c: &SessionCmd| matches!(c, SessionCmd::Parameter { .. });
+    let mut paths = Vec::new();
+    for c in &commands {
+        if let SessionCmd::Schema(id) = c {
+            paths.push(if *id == s.home_schema {
+                s.home_path.clone()
+            } else {
+                format!("/{}", tx.path(*id)?.unwrap_or_default().join("/")).into()
+            });
+        }
+    }
+    let mut paths = paths.into_iter();
     let mut held = Vec::new();
     let mut values = Vec::new();
     if commands.iter().any(sets) {
@@ -937,7 +971,12 @@ fn apply(
     let mut st = s.state();
     for cmd in commands {
         match cmd {
-            SessionCmd::Schema(id) => st.current_schema = id,
+            SessionCmd::Schema(id) => {
+                st.current_schema = id;
+                if let Some(path) = paths.next() {
+                    st.schema_path = path;
+                }
+            }
             SessionCmd::Graph(id) => st.current_graph = id,
             SessionCmd::TimeZone(zone) => st.zone = zone,
             SessionCmd::Parameter { name, column } => {
@@ -997,7 +1036,7 @@ impl Session {
     pub(crate) fn new(
         db: Arc<DbInner>,
         principal: String,
-        home_schema: u64,
+        (home_schema, home_path): (u64, Arc<str>),
         home_graph: u64,
     ) -> Session {
         let procs = Procs {
@@ -1009,9 +1048,11 @@ impl Session {
                 db,
                 principal,
                 home_schema,
+                home_path: home_path.clone(),
                 home_graph,
                 state: Mutex::new(SessionState {
                     current_schema: home_schema,
+                    schema_path: home_path,
                     current_graph: home_graph,
                     zone: TimeZone::fixed(Offset::UTC),
                     params: SessionParams::default(),
@@ -1123,7 +1164,9 @@ impl Session {
     /// The current schema becomes the home schema, as with `SESSION RESET
     /// SCHEMA` (GS05).
     pub fn reset_schema(&self) {
-        self.inner.state().current_schema = self.inner.home_schema;
+        let mut st = self.inner.state();
+        st.current_schema = self.inner.home_schema;
+        st.schema_path = self.inner.home_path.clone();
     }
 
     /// The current graph becomes the home graph, as with `SESSION RESET
@@ -1385,7 +1428,7 @@ impl Session {
         let text = gql.to_string();
         self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
-            match s.active() {
+            let plan = match s.active() {
                 Some(t) => {
                     let mut tx = s.db.txs.checkout(&t)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
@@ -1394,7 +1437,8 @@ impl Session {
                     let mut tx = e.begin(Isolation::Serializable)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
                 }),
-            }
+            };
+            plan.map_err(|e| of_request(s, &text, e))
         })
         .await
     }
@@ -2088,7 +2132,12 @@ impl Session {
     /// that of an impersonated transaction (FR-BOLT-012).
     pub(crate) fn acting_as(&self, principal: String) -> Session {
         let s = &self.inner;
-        let other = Session::new(s.db.clone(), principal, s.home_schema, s.home_graph);
+        let other = Session::new(
+            s.db.clone(),
+            principal,
+            (s.home_schema, s.home_path.clone()),
+            s.home_graph,
+        );
         other.set_limits(self.limits());
         other
     }
@@ -2131,7 +2180,10 @@ impl Session {
     /// does not name.
     pub(crate) fn go_to(&self, place: &Place) {
         let mut st = self.inner.state();
-        st.current_schema = place.schema.unwrap_or(self.inner.home_schema);
+        (st.current_schema, st.schema_path) = match place.schema {
+            Some(id) => (id, place.path.as_str().into()),
+            None => (self.inner.home_schema, self.inner.home_path.clone()),
+        };
         st.current_graph = place.graph.unwrap_or(self.inner.home_graph);
     }
 

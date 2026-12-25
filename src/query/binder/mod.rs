@@ -38,6 +38,7 @@ mod compose;
 mod definitions;
 mod expr;
 mod graph_ops;
+mod group;
 mod pattern;
 mod projection;
 mod reference;
@@ -63,6 +64,7 @@ use super::span::{Span, Spanned};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
+use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
 
 /// The parameters of a session (GS01-GS03), shared with the requests that
@@ -169,6 +171,7 @@ pub(crate) fn bind(
         body: None,
         end: None,
         close: p.session_close,
+        schema: None,
     };
     match &p.activity {
         None => {}
@@ -197,7 +200,9 @@ pub(crate) fn bind(
                 out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
-                out.body = Some(b.at(*span, |b| b.bind_procedure(proc_))?);
+                let (body, schema) = b.at(*span, |b| b.bind_procedure(proc_))?;
+                out.body = Some(body);
+                out.schema = schema;
             }
             if let Some(Spanned(end, span)) = &t.end {
                 b.at(*span, |_| gate("GT01"))?;
@@ -262,6 +267,11 @@ pub(crate) struct Binder<'a> {
     unit_result: bool,
     /// The variables of the `LET` expressions being bound.
     lets: Vec<Slot>,
+    /// The group variables bound so far ([`group::Group`]).
+    groups: HashMap<Slot, group::Group>,
+    /// While the argument of an aggregate is bound: the group variables it
+    /// reads, whose elements it stands for, with the slots of the elements.
+    each: Option<Vec<(Slot, Expr)>>,
     /// The pipeline of the statement being bound.
     parts: Vec<Part>,
     /// Its result columns.
@@ -370,6 +380,8 @@ impl<'a> Binder<'a> {
             writes: false,
             reads_only: false,
             watched: Vec::new(),
+            groups: HashMap::new(),
+            each: None,
             edge_pairs: 0,
         }
     }
@@ -491,7 +503,10 @@ impl<'a> Binder<'a> {
         let graph = self.current_graph;
         let first = self.slots.len();
         let outer = std::mem::replace(&mut self.outer, first);
+        // A subquery reads a group variable as the list it is.
+        let each = self.each.take();
         let r = self.watching(f);
+        self.each = each;
         self.outer = outer;
         self.current_graph = graph;
         self.unit_result = unit;
@@ -597,8 +612,12 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<Body, Error> {
-        self.at_schema(p.at.as_ref(), |b| b.bind_procedure_body(p))
+    /// The body of a program, and the path of the schema of its `AT` clause.
+    fn bind_procedure(&mut self, p: &ast::Procedure) -> Result<(Body, Option<Arc<str>>), Error> {
+        self.at_schema(p.at.as_ref(), |b| {
+            let schema = p.at.as_ref().map(|_| b.schema_text()).transpose()?;
+            Ok((b.bind_procedure_body(p)?, schema))
+        })
     }
 
     fn bind_procedure_body(&mut self, p: &ast::Procedure) -> Result<Body, Error> {

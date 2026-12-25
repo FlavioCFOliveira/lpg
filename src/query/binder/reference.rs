@@ -97,10 +97,11 @@ impl Binder<'_> {
         }
     }
 
-    /// The value of the visible variable `name`.
-    pub(super) fn variable(&self, name: &str) -> Result<Expr, Error> {
+    /// The value of the visible variable `name`; in the argument of an
+    /// aggregate, an element of a group variable.
+    pub(super) fn variable(&mut self, name: &str) -> Result<Expr, Error> {
         match self.lookup(name) {
-            Some(s) => Ok(Expr::Slot(s)),
+            Some(s) => Ok(Expr::Slot(self.element_of(s).unwrap_or(s))),
             None => match self.constant(name) {
                 Some(s) => Ok(Expr::Const(s)),
                 None => Err(undefined(name)),

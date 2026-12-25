@@ -23,6 +23,7 @@ use super::aggregate::AggKind;
 use super::ast::{EndTransaction, PathMode};
 use super::expr::{Expr, Slot};
 use crate::storage::graph::{IN, OUT, UND};
+use crate::sync::Arc;
 use crate::tx::AccessMode;
 
 /// The kind of a variable (TS-20 Binder).
@@ -87,6 +88,8 @@ pub(crate) struct Program {
     pub(crate) end: Option<EndTransaction>,
     /// `SESSION CLOSE`.
     pub(crate) close: bool,
+    /// The path of the schema that the `AT` clause of the body names (GP16).
+    pub(crate) schema: Option<Arc<str>>,
 }
 
 /// A session command. A `SESSION RESET` is the command that sets the
@@ -639,6 +642,9 @@ pub(crate) struct IEdge {
     pub(crate) src: usize,
     /// Its target node.
     pub(crate) dst: usize,
+    /// Whether it is directed; an undirected edge (GH02) has two ends in no
+    /// order.
+    pub(crate) directed: bool,
     /// Its edge type.
     pub(crate) ty: Name,
     /// Its properties.
