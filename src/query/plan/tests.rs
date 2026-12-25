@@ -316,7 +316,7 @@ lpg_test! {
             ("point", SchemaKind::Point, "A", &["loc"], "NodeIndexSeek"),
         ];
         for (name, kind, label, props, op) in kinds {
-            let id = index(&e, kind, label, props);
+            let id = index(&e, kind.clone(), label, props);
             assert_eq!(run_all(&e), base, "results with the {name} index");
             let (q, _) = queries.iter().find(|(_, k)| *k == name).unwrap();
             let mut p = cases[0].clone();

@@ -35,7 +35,6 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         tables: Vec::new(),
         constants: Vec::new(),
         pins: Default::default(),
-        references: false,
         once: Vec::new(),
         sub_values: Vec::new(),
         subs: Vec::new(),

@@ -123,7 +123,7 @@ pub(crate) fn group(v: &Value) -> u8 {
         Value::String(_) => 12,
         Value::Bytes(_) => 13,
         Value::Bool(_) => 14,
-        Value::Int(_) | Value::Float(_) => 15,
+        Value::Int(_) | Value::Float(_) | Value::Numeric(_) => 15,
         Value::Graph(_) => 16,
         Value::Table(_) => 17,
         Value::Null => 18,
