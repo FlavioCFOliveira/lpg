@@ -1,0 +1,264 @@
+//! Path patterns whose conditions read each other's variables inside a
+//! quantifier, a union or `?` (rmp #627). Without a selector a condition has
+//! one meaning, whichever path pattern is matched first. The answers are
+//! worked out by hand, on the path 1, 2, 3 unless a test says otherwise.
+
+use super::path_join_tests::check_on;
+use super::tests::support::{rows_in, session};
+use crate::query::exec::{Params, explain};
+use crate::query::plan::Description;
+use crate::tx::Isolation;
+use crate::tx::tests::db;
+
+const PATH: &str = "INSERT (a {k: 1})-[:R]->(b {k: 2})-[:R]->(c {k: 3})";
+
+/// Runs each case, a prefix, path patterns, what follows and the rows, with
+/// its path patterns in every order.
+fn in_every_order(graph: &str, cases: &[(&str, &[&str], &str, &str)]) {
+    fn orders(rest: &[&str]) -> Vec<Vec<String>> {
+        if rest.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::new();
+        for i in 0..rest.len() {
+            let mut others = rest.to_vec();
+            let first = others.remove(i);
+            for mut o in orders(&others) {
+                o.insert(0, first.to_string());
+                out.push(o);
+            }
+        }
+        out
+    }
+    let mut texts: Vec<(String, &str)> = Vec::new();
+    for (before, patterns, after, want) in cases {
+        for o in orders(patterns) {
+            texts.push((format!("{before} {} {after}", o.join(", ")), *want));
+        }
+    }
+    let texts: Vec<(&str, &str)> = texts.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+    check_on(graph, &texts);
+}
+
+/// The statement of seed `4AB611206C27203E:2376DA6F979C678C`.
+#[test]
+fn the_statement_of_the_seed_has_a_row() {
+    check_on(
+        "INSERT (:T)",
+        &[(
+            "OPTIONAL MATCH (n1)<-[ WHERE n3]->{2}(), () (( {b: n3, i: n1})-[]->())+ (n3) \
+             RETURN n1, n3",
+            "NULL, NULL",
+        )],
+    );
+}
+
+#[test]
+fn iterations_read_each_other() {
+    let p = "(a)((x)-[]->(y) WHERE y.k <= d.k){1,2}(b)";
+    let q = "(c)((u)-[]->(v) WHERE v.k > a.k){1,2}(d)";
+    let all = "RETURN a.k, b.k, c.k, d.k";
+    in_every_order(
+        PATH,
+        &[
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[p, q],
+                all,
+                "1, 2, 1, 2; 1, 2, 1, 3; 1, 2, 2, 3; 1, 3, 1, 3; 1, 3, 2, 3; 2, 3, 2, 3",
+            ),
+            // No edge twice.
+            ("MATCH", &[p, q], all, "1, 2, 2, 3"),
+            // Found from its last node.
+            (
+                "MATCH (b {k: 3}) MATCH REPEATABLE ELEMENTS",
+                &[
+                    "(a)((x)-[]->(y) WHERE x.k <= c.k){1,2}(b)",
+                    "(c)((u)-[]->(v) WHERE v.k > a.k){1}(d)",
+                ],
+                "RETURN a.k, c.k",
+                "1, 2; 2, 2",
+            ),
+            // A subquery reads the other variable.
+            (
+                "MATCH",
+                &[
+                    "(a)((x)-[]->(y) WHERE EXISTS { (y)-[]->({k: d.k}) }){1}(b)",
+                    "(c)((u)-[]->(v) WHERE u.k > a.k){1}(d)",
+                ],
+                all,
+                "1, 2, 2, 3",
+            ),
+            (
+                "MATCH (a) OPTIONAL MATCH REPEATABLE ELEMENTS",
+                &[
+                    "(a)((x)-[]->(y) WHERE y.k = d.k){1,2}(b)",
+                    "(c)((u)-[]->(v) WHERE v.k = b.k){1}(d)",
+                ],
+                "RETURN a.k, b.k, c.k",
+                "1, 2, 1; 2, 3, 2; 3, NULL, NULL",
+            ),
+        ],
+    );
+    check_on(
+        PATH,
+        &[(
+            "MATCH (a) WHERE EXISTS { MATCH REPEATABLE ELEMENTS \
+             (a)((x)-[]->(y) WHERE y.k = d.k){1}(b), (c)((u)-[]->(v) WHERE v.k = b.k){1}(d) } \
+             RETURN a.k",
+            "1; 2",
+        )],
+    );
+}
+
+#[test]
+fn unions_and_questioned_paths_read_each_other() {
+    let q = "(c)((u)-[]->(v) WHERE u.k >= x.k){1}(d)";
+    let all = "RETURN x.k, y.k, c.k, d.k";
+    let walks = "MATCH REPEATABLE ELEMENTS";
+    in_every_order(
+        PATH,
+        &[
+            (
+                walks,
+                &["((x WHERE x.k < c.k)-[]->(y) | (x)-[:S]->(y))", q],
+                all,
+                "1, 2, 2, 3",
+            ),
+            // One match for both operands: the second one has no condition.
+            (
+                walks,
+                &["((x WHERE x.k < c.k)-[]->(y) | (x)-[]->(y))", q],
+                all,
+                "1, 2, 1, 2; 1, 2, 2, 3; 2, 3, 2, 3",
+            ),
+            // A match for each operand.
+            (
+                walks,
+                &["((x WHERE x.k < c.k)-[]->(y) |+| (x)-[]->(y))", q],
+                all,
+                "1, 2, 1, 2; 1, 2, 2, 3; 1, 2, 2, 3; 2, 3, 2, 3",
+            ),
+            // Each operand has a condition that is true of other rows: of the
+            // path 1, 2, 3 and the end node 2, one for each edge.
+            (
+                walks,
+                &[
+                    "(a)(((x)-[]->(y) WHERE y.k <= d.k) | ((x)-[]->(y) WHERE x.k >= d.k)){1,2}(b)",
+                    "(c)((u)-[]->(v) WHERE v.k > a.k){1}(d)",
+                ],
+                "RETURN COUNT(*)",
+                "5",
+            ),
+            (
+                walks,
+                &[
+                    "(a)((x)-[]->(y) WHERE y.k = d.k)?(b)",
+                    "(c)((u)-[]->(v) WHERE v.k > a.k){1}(d)",
+                ],
+                "RETURN a.k, b.k, c.k, d.k",
+                "1, 1, 1, 2; 1, 1, 2, 3; 1, 2, 1, 2; 2, 2, 2, 3; 2, 3, 2, 3",
+            ),
+        ],
+    );
+}
+
+/// Each of three reads the next one.
+#[test]
+fn three_path_patterns_read_each_other_in_a_circle() {
+    in_every_order(
+        PATH,
+        &[(
+            "MATCH REPEATABLE ELEMENTS",
+            &[
+                "(a)((x)-[]->(y) WHERE y.k = d.k){1}(b)",
+                "(c)((u)-[]->(v) WHERE v.k <= f.k){1}(d)",
+                "(e)((p)-[]->(q) WHERE p.k >= a.k){1}(f)",
+            ],
+            "RETURN a.k, c.k, e.k",
+            "1, 1, 1; 1, 1, 2; 2, 2, 2",
+        )],
+    );
+}
+
+/// A loop at 1 and an undirected edge between 1 and 2, crossed either way.
+#[test]
+fn loops_and_undirected_edges_are_found_again() {
+    in_every_order(
+        "INSERT (n {k: 1})-[:R]->(n), (n)~[:U]~(m {k: 2})",
+        &[(
+            // The trails 1 1, 1 2, 2 1, 1 1 2 and 2 1 1, with 2, 1, 2, 1 and 2
+            // edges of the second.
+            "MATCH REPEATABLE ELEMENTS",
+            &[
+                "TRAIL (a)((x)-[]-(y) WHERE y.k <= d.k){1,2}(b)",
+                "(c)((u)-[]-(v) WHERE v.k <= b.k){1}(d)",
+            ],
+            "RETURN COUNT(*)",
+            "8",
+        )],
+    );
+}
+
+/// A selection is made for each value it reads; two cannot wait for each
+/// other.
+#[test]
+fn a_selection_waits_for_the_others() {
+    in_every_order(
+        PATH,
+        &[
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[
+                    "p = ANY SHORTEST (c WHERE c.k = a.k)-[]->+(d {k: 3})",
+                    "(a)((x)-[]->(y) WHERE y.k <= d.k){1}(b)",
+                ],
+                "RETURN a.k, b.k, d.k, PATH_LENGTH(p)",
+                "1, 2, 3, 2; 2, 3, 3, 1",
+            ),
+            // `ALL` selects nothing.
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[
+                    "ALL (a)-[]->(b WHERE b.k = d.k)",
+                    "ALL (c WHERE c.k = a.k)-[]->(d)",
+                ],
+                "RETURN a.k, d.k",
+                "1, 2; 2, 3",
+            ),
+            (
+                "MATCH",
+                &[
+                    "ANY (a)-[]->(b WHERE b.k = c.k)",
+                    "ANY (c WHERE c.k > a.k)-[]->(d)",
+                ],
+                "RETURN COUNT(*)",
+                "!42000",
+            ),
+        ],
+    );
+    let (_d, e) = db();
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let text = "MATCH ANY (a)-[]->(b WHERE b.k = c.k), ANY (c WHERE c.k > a.k)-[]->(d) RETURN a";
+    let err = rows_in(&mut tx, text, &Params::new())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("one of them reads 'c'"), "{err}");
+}
+
+/// Only what has no order is matched without its conditions.
+#[test]
+fn an_order_is_used_where_there_is_one() {
+    fn find(d: &Description) -> bool {
+        d.name == "PathCheck" || d.children.iter().any(find)
+    }
+    let (_d, e) = db();
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let mut checks = |q: &str| {
+        let text = format!("MATCH (a)((x)-[]->(y) WHERE y.k = d.k){{1,2}}(b), {q} RETURN a");
+        find(&explain(&text, &mut tx, &session(), &Params::new()).unwrap())
+    };
+    assert!(checks("(c)((u)-[]->(v) WHERE v.k > a.k){1,2}(d)"));
+    assert!(!checks("(c)((u)-[]->(v) WHERE v.k > u.k){1,2}(d)"));
+    assert!(!checks("(c)-[]->(d WHERE d.k > a.k)"));
+}

@@ -17,6 +17,10 @@
 //!   of an iteration, or of a union operand, that reads an element bound
 //!   after it is held with the values it read ([`Inst::Hold`]) until that
 //!   element is bound ([`Inst::Release`]).
+//! * **Conditions of two path patterns** that read each other's variables
+//!   ([`crate::query::bound::Later`]): the program runs without them, and the
+//!   whole program runs again over each match once those variables are bound
+//!   ([`ProductOp::again`]).
 //! * **Merging.** Under WALK with REPEATABLE ELEMENTS a selector needs only
 //!   its number of paths, or of path lengths, per search state: the state
 //!   holds the instruction, the node, the iteration counts and the slots read
@@ -133,6 +137,13 @@ pub(crate) struct ProductOp {
     /// Per instruction, the slots that the program reads from it on, when
     /// states are merged (module documentation).
     pub(crate) live: Option<Vec<Vec<Slot>>>,
+    /// The slot that keeps the places of a match ([`Inst::Place`]) for a check
+    /// of it.
+    pub(crate) mark: Option<Slot>,
+    /// Whether the operator checks the match its input row holds, with all the
+    /// conditions of the pattern: it goes along the path found, and keeps the
+    /// row if the program gives that match again.
+    pub(crate) again: bool,
 }
 
 impl ProductOp {
@@ -431,6 +442,29 @@ fn names(e: &PathExpr, named: &[Slot]) -> BTreeMap<Slot, Slot> {
     named.iter().map(of).collect()
 }
 
+/// Drops the conditions of `e` that read one of `late`.
+fn drop_checks(e: &mut PathExpr, late: &[Slot]) {
+    match e {
+        PathExpr::Node { checks, .. }
+        | PathExpr::Edge { checks, .. }
+        | PathExpr::Group { checks, .. } => {
+            checks.retain(|c| !c.reads.iter().any(|s| late.contains(s)));
+        }
+        _ => {}
+    }
+    match e {
+        PathExpr::Node { .. } | PathExpr::Edge { .. } => {}
+        PathExpr::Concat(xs) | PathExpr::Union { branches: xs, .. } => {
+            xs.iter_mut().for_each(|x| drop_checks(x, late));
+        }
+        PathExpr::Optional(x)
+        | PathExpr::Quant { body: x, .. }
+        | PathExpr::Group { body: x, .. } => {
+            drop_checks(x, late);
+        }
+    }
+}
+
 /// The slots `e` reads through conditions, and those of iterations whose
 /// lists a condition reads.
 fn reads(e: &PathExpr) -> BTreeSet<Slot> {
@@ -530,7 +564,8 @@ fn liveness(code: &[Inst], own: &BTreeSet<Slot>, read: &BTreeSet<Slot>) -> Vec<V
 }
 
 impl Planner<'_> {
-    /// Plans the path pattern `p` of `sp` over `cur` (module documentation).
+    /// Plans the path pattern `p` of `sp` over `cur` (module documentation),
+    /// and the check of its matches for the conditions that wait.
     pub(super) fn product(
         &self,
         cur: Node,
@@ -538,7 +573,7 @@ impl Planner<'_> {
         sp: &SearchPattern,
         p: &Product,
         bound: &mut BTreeSet<Slot>,
-    ) -> Result<Node, Error> {
+    ) -> Result<(Node, Option<ProductOp>), Error> {
         let (a, z) = sp.ends;
         let preds = &sp.pattern.predicates;
         let estimate = |s: Slot| self.node_estimate(g, s, preds, bound);
@@ -578,26 +613,37 @@ impl Planner<'_> {
             _ => {}
         });
         own.retain(|s| !bound.contains(s));
-        let mut c = Compiler {
-            forward,
-            code: Vec::new(),
-            outer: bound,
-            own: own.clone(),
-            bound: BTreeSet::new(),
-            read: reads(&p.expr),
-            waiting: Vec::new(),
-            held: 0,
-            operands: 0,
-            names: if p.merges {
-                names(&p.expr, &p.named)
-            } else {
-                BTreeMap::new()
-            },
+        let program = |e: &PathExpr| {
+            let mut c = Compiler {
+                forward,
+                code: Vec::new(),
+                outer: bound,
+                own: own.clone(),
+                bound: BTreeSet::new(),
+                read: reads(e),
+                waiting: Vec::new(),
+                held: 0,
+                operands: 0,
+                names: if p.merges {
+                    names(e, &p.named)
+                } else {
+                    BTreeMap::new()
+                },
+            };
+            c.expr(e);
+            debug_assert!(c.waiting.is_empty(), "every slot of the pattern is bound");
+            c.code.push(Inst::Accept);
+            (c.code, c.read)
         };
-        c.expr(&p.expr);
-        debug_assert!(c.waiting.is_empty(), "every slot of the pattern is bound");
-        c.code.push(Inst::Accept);
-        let (code, read) = (c.code, c.read);
+        let (code, read) = match &p.later {
+            None => program(&p.expr),
+            Some(l) => {
+                let mut e = p.expr.clone();
+                drop_checks(&mut e, &l.reads);
+                program(&e)
+            }
+        };
+        let whole = p.later.as_ref().map(|_| program(&p.expr).0);
         // Every selector but ALL, over walks.
         let live = (sp.selector != Selector::All && p.modes.is_empty())
             .then(|| liveness(&code, &own, &read));
@@ -612,7 +658,7 @@ impl Planner<'_> {
             } else {
                 degree.min(nodes)
             };
-        let op = Op::Product(Box::new(ProductOp {
+        let op = ProductOp {
             graph: g,
             from,
             to,
@@ -625,13 +671,25 @@ impl Planner<'_> {
             slots: own.into_iter().collect(),
             distinct: p.merges.then(|| p.named.clone()),
             live,
-        }));
-        let mut cur = Node::new(op, vec![cur], est).bounded()?;
+            mark: p.later.as_ref().map(|l| l.mark),
+            again: false,
+        };
+        // What tells the matches of one path apart, also those that are not
+        // merged.
+        let check = whole.map(|code| ProductOp {
+            into: true,
+            code,
+            distinct: Some(p.named.clone()),
+            again: true,
+            ..op.clone()
+        });
+        let mut cur = Node::new(Op::Product(Box::new(op)), vec![cur], est).bounded()?;
         bound.extend(p.expr.slots());
+        bound.extend(p.later.as_ref().map(|l| l.mark));
         bound.extend([a, z, sp.path]);
         let est = later.iter().fold(cur.est, |est, _| est * OTHER_SELECTIVITY);
         cur = filter(cur, later);
         cur.est = est;
-        cur.bounded()
+        Ok((cur.bounded()?, check))
     }
 }

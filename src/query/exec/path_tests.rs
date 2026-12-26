@@ -940,6 +940,33 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     assert!(p.is_empty(), "{p:?}");
 }
 
+/// Two path patterns whose iterations read each other's variables (rmp #627),
+/// one of which merges its matches: the matches wait on disk, their checks stay
+/// within the memory, and the rows are those of the join written out.
+#[test]
+fn spilled_matches_are_checked_for_the_other_path_pattern() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let text = "MATCH (a:S {k: 0})\
+                (((x)-[:R]->(y) WHERE y.k <= d.k) | (x)-[:Q]->(y)){2}(b:S), \
+                (c:S {k: 7})((u)-[:R]->(v) WHERE u.k < b.k){1}(d:S) \
+                RETURN b.k AS b, d.k AS d ORDER BY b, d";
+    let joined = "MATCH (a:S {k: 0})-[:R]->(m)-[:R]->(b:S), (c:S {k: 7})-[:R]->(d:S) \
+                  WHERE m.k <= d.k AND b.k <= d.k AND c.k < b.k \
+                  RETURN b.k AS b, d.k AS d ORDER BY b, d";
+    let names = plan_names(&e, text);
+    assert!(names.iter().any(|n| n == "PathCheck"), "{names:?}");
+    let (want, _) = run_mode(&e, &sink, joined, Some(48 << 20), None);
+    assert!(want.len() > 100, "{} rows", want.len());
+    let (base, _) = run_mode(&e, &sink, text, Some(48 << 20), None);
+    assert!(base == want, "{} rows of {}", base.len(), want.len());
+    let (got, spilled) = run_mode(&e, &sink, text, Some(64 << 10), None);
+    assert!(spilled > 0);
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+    let (got, _) = run_mode(&e, &sink, text, None, Some(4 << 20));
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+}
+
 /// The places where a path takes an operand of `|+|` are part of what goes to
 /// disk (rmp #572, DECISION 5072): each edge is taken by the operand or not, so
 /// a trail of one edge has two matches and one of two edges four.

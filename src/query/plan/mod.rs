@@ -2489,6 +2489,7 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
         Op::Repeat(_) => "Repeat(Trail)",
         Op::Select { .. } => "PathSelection",
+        Op::Product(p) if p.again => "PathCheck",
         Op::Product(_) => "PathMatch",
         Op::Filter(_) => "Filter",
         Op::Apply {
