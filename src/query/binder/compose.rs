@@ -254,19 +254,51 @@ impl Binder<'_> {
         stmts: &[Spanned<ast::MatchStatement>],
     ) -> Result<(), Error> {
         gate("GQ21")?;
-        let before = self.scope.len();
+        let (before, first) = (self.scope.len(), self.next);
         let outer = std::mem::take(&mut self.parts);
         let r = stmts
             .iter()
             .try_for_each(|Spanned(m, span)| self.at(*span, |b| b.bind_match(m, false)));
-        let parts = std::mem::replace(&mut self.parts, outer);
+        let mut parts = std::mem::replace(&mut self.parts, outer);
         r?;
+        let mut new = self.scope.split_off(before);
+        parts.extend(self.own_slots(&mut new, |s| s < first));
         self.parts.push(Part::Nested {
             optional: true,
             parts,
-            nulls: self.scope[before..].iter().map(|(_, s)| *s).collect(),
+            nulls: new.iter().map(|(_, s)| *s).collect(),
         });
+        self.scope.append(&mut new);
         Ok(())
+    }
+
+    /// Gives a slot of its own to each of the `new` variables of an `OPTIONAL`
+    /// whose slot is `held` by the incoming row: a second name of a node bound
+    /// before, as `m` in `(n) (m)`. Without rows, the variable is NULL and the
+    /// node stays (rmp #633). Returns the part that copies the values, which
+    /// runs over the rows of the operand.
+    pub(super) fn own_slots(
+        &mut self,
+        new: &mut [(Box<str>, Slot)],
+        held: impl Fn(Slot) -> bool,
+    ) -> Option<Part> {
+        let mut items = Vec::new();
+        for (name, s) in new.iter_mut().filter(|(_, s)| held(*s)) {
+            let (kind, ty, graph) = (self.slots[*s].kind, self.slots[*s].ty, self.slots[*s].graph);
+            let own = self.slot(name, kind, ty, graph);
+            items.push((own, Expr::Slot(*s)));
+            *s = own;
+        }
+        (!items.is_empty()).then(|| {
+            Part::Project(Project {
+                output: items.iter().map(|(s, _)| *s).collect(),
+                items,
+                aggregates: Vec::new(),
+                post: Vec::new(),
+                distinct: false,
+                having: None,
+            })
+        })
     }
 
     /// The statement `CALL …`, or several of them, which the parser reads as
