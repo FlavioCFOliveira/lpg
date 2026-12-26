@@ -27,6 +27,7 @@ mod path;
 mod path_eval;
 mod path_gen;
 mod path_tests;
+mod planted_tests;
 mod relations;
 mod run;
 mod settings;
