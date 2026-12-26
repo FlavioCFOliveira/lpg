@@ -413,6 +413,10 @@ impl GraphModel {
                 let n = g.edges.iter().filter(|e| e.ty == *ty).count();
                 vec![vec![Value::Int(n as i64)]]
             }
+            Read::EachEdge { ty } => {
+                let n = g.edges.iter().filter(|e| e.ty == *ty).count();
+                vec![vec![Value::Int(1)]; n]
+            }
             Read::Property { label, uid, key } => g
                 .nodes
                 .get(uid)

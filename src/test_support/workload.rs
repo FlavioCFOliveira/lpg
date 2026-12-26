@@ -102,6 +102,8 @@ pub(crate) struct RandomGraphWorkload {
     pub(crate) steps: usize,
     /// The planted defect, if any.
     pub(crate) plant: Option<Plant>,
+    /// Whether its values are only those that Bolt carries.
+    pub(crate) bolt_values: bool,
 }
 
 /// What a run did.
@@ -349,7 +351,8 @@ impl RandomGraphWorkload {
                 .store(true, crate::sync::atomic::Ordering::SeqCst);
         }
         let session = db.session(super::OWNER, None, None).await.unwrap();
-        let gql = GqlSchema::random(ctx.rng());
+        let mut gql = GqlSchema::random(ctx.rng());
+        gql.wide = !self.bolt_values;
         assert!(!bolt || cfg!(feature = "bolt"));
         #[cfg(feature = "bolt")]
         let bolt = {

@@ -304,7 +304,7 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     assert_eq!(codes::C42001.code(), "42001");
     assert_eq!(
         codes::C42001.description(),
-        "syntax error or access rule violation, invalid syntax"
+        "syntax error or access rule violation: invalid syntax"
     );
     assert_eq!(codes::C00000.severity(), Severity::Success);
     assert_eq!(codes::C02000.severity(), Severity::NoData);
@@ -318,12 +318,12 @@ fn a_status_shows_its_code_class_and_description() {
         ("22012".to_owned(), "GqlStatus(22012)".to_owned())
     );
     assert_eq!(s.class(), "22");
-    assert_eq!(s.description(), "data exception, division by zero");
+    assert_eq!(s.description(), "data exception: division by zero");
     // A class row has no subclass: its description is the class name.
     assert_eq!(codes::C22000.description(), "data exception");
     assert_eq!(codes::C50N05.class(), "50");
     assert_eq!(
         codes::C50N05.description(),
-        "general processing exception, deadlock detected"
+        "general processing exception: deadlock detected"
     );
 }

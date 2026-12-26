@@ -66,6 +66,7 @@ fn graph(n: usize, edges: Vec<Edge>) -> OracleGraph {
         edges: edges
             .into_iter()
             .map(|(src, dst, props)| GenEdge {
+                directed: true,
                 src,
                 dst,
                 ty: "E".to_owned(),
