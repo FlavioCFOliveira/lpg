@@ -954,9 +954,11 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
     let lengths: Vec<Vec<Value>> = (from1.iter().filter(|(k, _)| **k != 1))
         .map(|(k, l)| vec![Value::Int(*k), Value::Int(*l as i64)])
         .collect();
-    let trails: Vec<u64> = (d.trails_from(0, false, 1, Some(2)).iter())
-        .map(|p| *p.last().unwrap())
-        .collect();
+    let trails = |min| -> Vec<u64> {
+        (d.trails_from(0, false, min, Some(2)).iter())
+            .map(|p| *p.last().unwrap())
+            .collect()
+    };
     let nested = "((x)-[:R]->{1,2}(y))";
     let either = "((x)-[:R]->(y) | (x)-[:Q]->(y))";
     let shortest = |select: &str, group: &str| {
@@ -969,6 +971,8 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
         shortest("ANY", nested),
         shortest("ALL", either),
         format!("MATCH (a:S {{k: 0}}) {nested}{{1,1}} (b:S) RETURN b"),
+        // Two ways to match each path of one edge, of which one is kept.
+        "MATCH (a:S {k: 0})-[:R]->{0,1}-[:R]->{0,1}(b:S) RETURN b".to_string(),
     ] {
         assert!(
             plan_names(&e, &text).iter().any(|n| n == "PathMatch"),
@@ -993,7 +997,7 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
                     _ => panic!("{r:?}"),
                 })
                 .collect();
-            let mut want = trails.clone();
+            let mut want = trails(u64::from(!text.contains("{0,1}")));
             ends.sort_unstable();
             want.sort_unstable();
             assert!(ends == want, "{text}: {} rows", ends.len());

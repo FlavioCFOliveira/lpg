@@ -519,21 +519,6 @@ fn liveness(code: &[Inst], own: &BTreeSet<Slot>, read: &BTreeSet<Slot>) -> Vec<V
     live.into_iter().map(|s| s.into_iter().collect()).collect()
 }
 
-/// Whether equal matches of `e` are merged: with a union, a questioned path or
-/// a quantifier inside another, `e` can match one path twice with the same
-/// variables at the same places.
-fn repeats(e: &PathExpr) -> bool {
-    let mut found = false;
-    e.walk(&mut |x| match x {
-        PathExpr::Union { .. } | PathExpr::Optional(_) => found = true,
-        PathExpr::Quant { body, .. } => {
-            body.walk(&mut |y| found |= matches!(y, PathExpr::Quant { .. }));
-        }
-        _ => {}
-    });
-    found
-}
-
 impl Planner<'_> {
     /// Plans the path pattern `p` of `sp` over `cur` (module documentation).
     pub(super) fn product(
@@ -583,7 +568,6 @@ impl Planner<'_> {
             _ => {}
         });
         own.retain(|s| !bound.contains(s));
-        let merges = repeats(&p.expr);
         let mut c = Compiler {
             forward,
             code: Vec::new(),
@@ -593,7 +577,7 @@ impl Planner<'_> {
             read: reads(&p.expr),
             waiting: Vec::new(),
             held: 0,
-            names: if merges {
+            names: if p.merges {
                 names(&p.expr, &p.named)
             } else {
                 BTreeMap::new()
@@ -628,7 +612,7 @@ impl Planner<'_> {
             modes: p.modes.clone(),
             code,
             slots: own.into_iter().collect(),
-            distinct: merges.then(|| p.named.clone()),
+            distinct: p.merges.then(|| p.named.clone()),
             live,
         }));
         let mut cur = Node::new(op, vec![cur], est).bounded()?;

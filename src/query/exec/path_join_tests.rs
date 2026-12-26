@@ -41,9 +41,14 @@ fn outcome(e: &Engine, texts: &str) -> String {
 /// Fails with every case whose outcome is not the expected one. `ONE` stands
 /// for [`ONE`].
 fn check(cases: &[(&str, &str)]) {
+    check_on(GRAPH, cases);
+}
+
+/// [`check`] on what the statement `graph` inserts.
+pub(super) fn check_on(graph: &str, cases: &[(&str, &str)]) {
     let (_d, e) = db();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
-    rows_in(&mut tx, GRAPH, &Params::new()).unwrap();
+    rows_in(&mut tx, graph, &Params::new()).unwrap();
     tx.commit().unwrap();
     let mut wrong = Vec::new();
     for (text, want) in cases {
@@ -810,6 +815,11 @@ fn a_selection_shares_only_its_end_nodes() {
         "MATCH ANY SHORTEST ((x)-[]->() | ()-[]->(x)), (x:B) RETURN x.k",
         // Another name of the shared node.
         "MATCH (m:B) MATCH ANY SHORTEST (a)-[]->(q) (m)-[]->(b) RETURN m.k",
+        // The other path pattern says that it is the first node, not this one.
+        "OPTIONAL MATCH (a) (m), ANY SHORTEST (a) ~[]~> (m) <-[]- RETURN m.k",
+        "MATCH (a) (m) MATCH ANY SHORTEST (a) ~[]~> (m) <-[]- RETURN m.k",
+        // The operands differ in their first node.
+        "MATCH (m:B) MATCH ANY ((m)-[]->(b) | (a)-[]->(m)) RETURN m.k",
         // A statement before.
         "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(m)-[]->(b {k: 3}) RETURN m.k",
         "MATCH (m:B) OPTIONAL MATCH ANY (a)-[]->(m)-[]->(b) RETURN m.k",
@@ -858,6 +868,24 @@ fn a_selection_shares_only_its_end_nodes() {
             "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
              RETURN m.k",
             "",
+        ),
+        // The name stands beside an inner node that is also an end node.
+        (
+            "MATCH ANY <-[:X]- (b) ((m)-[:X]->) (b), (m) RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:A) MATCH ALL SHORTEST <-[:X]- (b) (m)-[:X]->{1,} (b) RETURN b.k",
+            "1",
+        ),
+        (
+            "MATCH (m:A) MATCH REPEATABLE ELEMENTS ANY (a)-[:X]->(b)-[:X]->(c) (a) (m) \
+             RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:B) MATCH ANY ((m)-[:X]->(b) | (m)-[:U]->(b)) RETURN b.k",
+            "3",
         ),
         // The end nodes, in both orders, under every name and from before.
         (
