@@ -17,7 +17,8 @@
 //! edge, its source, target and type token, whose bit 63 is set for an
 //! undirected edge ([`UNDIRECTED`], crate format version 5), then the TS-21 record
 //! encoding of its labels and properties (`src/types/record.rs`), with the
-//! dump's own token identifiers, which the catalog block names.
+//! dump's own token identifiers, which the catalog block names. They may
+//! have gaps: the dump of a graph names only those that it uses.
 //!
 //! A dump that fails a length, order or CRC-32C check fails the import
 //! whatever the invalid-record option ([`verify`] runs before any write;
