@@ -21,6 +21,7 @@ mod nan_unique;
 mod obs;
 mod predicates;
 mod procs;
+mod references;
 mod row_errors;
 mod session_state;
 mod statuses;

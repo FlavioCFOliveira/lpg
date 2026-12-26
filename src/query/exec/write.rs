@@ -69,7 +69,7 @@ use super::copy::copy_graph;
 use super::ops::{corrupt, too_large};
 use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, no_external, take, value_bytes};
 use crate::auth::{Action, on_graph};
-use crate::catalog::{Definition, Kind, ROOT, TokenKind};
+use crate::catalog::{Definition, INLINE_TYPE, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
@@ -1464,7 +1464,7 @@ fn in_schema<'p>(cx: &mut Cx<'_>, path: &'p [Box<str>]) -> Result<(u64, &'p str)
 
 /// The name of the graph type object of a graph's inline type.
 pub(crate) fn inline_type_name(graph: &str) -> String {
-    format!("$graph type of {graph}")
+    format!("{INLINE_TYPE}{graph}")
 }
 
 /// Drops `name` of `kind` in `parent`; 42002 if there is none.

@@ -812,6 +812,42 @@ lpg_test! {
     }
 }
 
+// rmp #592: a number that Bolt lacks is an `UnsupportedType` in the rows of
+// 6.0 and later; before it the query fails with 22N00, and the connection goes
+// on after a `RESET`.
+lpg_test! {
+    async fn bolt_sends_numbers_that_it_lacks_as_unsupported(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.direct("INSERT (:N {v: 1.5M})").await;
+        for version in Version::SUPPORTED {
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            for (gql, name) in [
+                ("RETURN 1.5M AS v", "DECIMAL"),
+                ("RETURN 9223372036854775808 AS v", "INTEGER"),
+                ("RETURN CAST('1E400' AS FLOAT256) AS v", "FLOAT"),
+                ("MATCH (n:N) RETURN n.v AS v", "DECIMAL"),
+            ] {
+                let r = p.query(gql, &Parameters::new(), none()).await;
+                if version >= Version::new(6, 0) {
+                    let rows = r.unwrap_or_else(|r| panic!("{version:?} {gql}: {r:?}")).rows;
+                    let [Data::Unsupported(u)] = &rows[0][..] else { panic!("{rows:?}") };
+                    assert_eq!((&*u.name, u.minimum), (name, (255, 255)), "{gql}");
+                } else {
+                    let codes = r.unwrap_err().codes();
+                    assert!(codes.starts_with("Neo.ClientError."), "{version:?} {gql}: {codes}");
+                    // GQLSTATUS codes are in a `FAILURE` from 5.7.
+                    let has_status = version >= Version::new(5, 7);
+                    assert_eq!(codes.contains("22N00"), has_status, "{version:?} {gql}: {codes}");
+                    p.reset().await;
+                }
+            }
+            p.rows("RETURN 1 AS x").await;
+            p.leave().await;
+        }
+        s.close().await;
+    }
+}
+
 // rmp #580: a path passes an undirected edge from either of its ends, and an
 // undirected self-loop: each step leads to the node that follows, whichever
 // end is the start of the relationship that Bolt makes of the edge.

@@ -39,8 +39,8 @@
 //! Apache-2.0, see `LICENSE-APACHE`), `crates/zu-zu1/src/catalog.rs`
 //! (`GraphType`, `closed`, `types_for`, `closed_type_of`) and
 //! `crates/zu/src/declare.rs` (`promised`: an element that no element
-//! type describes fails with G2000). Adapted: one element type per label
-//! set; property values are checked by type. The type descriptors of
+//! type describes fails with G2000). Adapted: property values are checked by
+//! type. The type descriptors of
 //! frogql @ `b5dd0f0` (MIT) `src/typing/` were studied only.
 //!
 //! **Names and tokens.** A [`GraphType`] names its labels and properties by
@@ -136,21 +136,79 @@ impl<N: Ord> NodeType<N> {
             && self.key.iter().all(|k| labels.into_iter().any(|l| l == k))
     }
 
-    /// Whether `o` describes the same nodes: a type with the same labels and
-    /// properties, whatever its name is.
-    pub(crate) fn same_content(&self, o: &NodeType<N>) -> bool {
-        (&self.key, &self.labels, &self.props) == (&o.key, &o.labels, &o.props)
+    /// What says which nodes the type describes: its labels and properties,
+    /// without its name.
+    fn content(&self) -> impl Ord + use<'_, N> {
+        (&self.key, &self.labels, &self.props)
     }
 }
 
 impl<N: Ord> EdgeType<N> {
-    /// Whether `o` describes the same edges, whatever its name is.
-    pub(crate) fn same_content(&self, o: &EdgeType<N>) -> bool {
-        self.label == o.label
-            && self.directed == o.directed
-            && ((self.src, self.dst) == (o.src, o.dst)
-                || !self.directed && (self.src, self.dst) == (o.dst, o.src))
-            && self.props == o.props
+    /// What says which edges the type describes: neither its name nor the
+    /// labels it implies, which no edge has. The ends of an undirected type
+    /// have no order.
+    fn content(&self) -> impl Ord + use<'_, N> {
+        let ends = if self.directed {
+            (self.src, self.dst)
+        } else {
+            (self.src.min(self.dst), self.src.max(self.dst))
+        };
+        (&self.label, self.directed, ends, &self.props)
+    }
+}
+
+/// An element type of a [`GraphType`], by its index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Element {
+    /// A node type.
+    Node(usize),
+    /// An edge type.
+    Edge(usize),
+}
+
+impl GraphType {
+    /// The first element type that breaks a rule of the module documentation
+    /// about a graph type as a whole, and that rule; `None` for a valid graph
+    /// type. The binder applies it to a type written in GQL and a dump to a
+    /// type that it holds (`src/ops/bulk/dump.rs`), so that every type that a
+    /// database can hold can also be imported (rmp #604).
+    pub(crate) fn broken_rule(&self) -> Option<(Element, String)> {
+        fn twice<'a>(names: &mut BTreeSet<&'a str>, name: Option<&'a String>) -> Option<String> {
+            let n = name.filter(|n| !names.insert(n.as_str()))?;
+            Some(format!("two element types are named '{n}'"))
+        }
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let broken = if n.key.len() > MAX_KEY_LABELS {
+                Some(format!(
+                    "a node type with more than {MAX_KEY_LABELS} key labels"
+                ))
+            } else if n.key.is_empty() && !n.labels.is_empty() {
+                Some("a node type with labels and no key label".into())
+            } else if !seen.insert(n.content()) {
+                Some("two node types with the same labels and properties".into())
+            } else {
+                twice(&mut names, n.name.as_ref())
+            };
+            if let Some(rule) = broken {
+                return Some((Element::Node(i), rule));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (i, e) in self.edges.iter().enumerate() {
+            let broken = if e.implied.contains(&e.label) {
+                Some("an edge type that implies its key label".into())
+            } else if !seen.insert(e.content()) {
+                Some("two edge types with the same label, end node types and properties".into())
+            } else {
+                twice(&mut names, e.name.as_ref())
+            };
+            if let Some(rule) = broken {
+                return Some((Element::Edge(i), rule));
+            }
+        }
+        None
     }
 }
 
