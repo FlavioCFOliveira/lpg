@@ -6,8 +6,9 @@
 #
 # Source of the queries: ldbc/ldbc_snb_bi @ 47dd38b, Apache-2.0, Copyright
 # [2020-]2026 Linked Data Benchmark Council; the changes to each are in
-# src/suites/ldbc_bi/bi-<n>.gql. BI15 is absent: lpg's GQL cannot express it.
-# BI19 and BI20 use precomputed paths, as the reference does.
+# src/suites/ldbc_bi/bi-<n>.gql. BI15 stores and deletes edges in its statement,
+# so it runs alone and not in the concurrent rounds.
+# BI19 and BI20 use precomputed weighted edges, as the reference does.
 #
 # Data: LDBC SNB BI SF1 (snb-bi:monster), prepared by the test
 # ldbc_bi_sf1_matches_the_reference_on_neo4j. Persistent storage only.
@@ -89,6 +90,8 @@ EvictOsCache
     { BiOp(13) } : 3
     { BiOp(14a) } : 3
     { BiOp(14b) } : 3
+    { BiOp(15a) } : 3
+    { BiOp(15b) } : 3
     { BiOp(16a) } : 3
     { BiOp(16b) } : 3
     { BiOp(17) } : 3
@@ -118,6 +121,8 @@ Warm
     { BiOp(13) } : 6
     { BiOp(14a) } : 6
     { BiOp(14b) } : 6
+    { BiOp(15a) } : 6
+    { BiOp(15b) } : 6
     { BiOp(16a) } : 6
     { BiOp(16b) } : 6
     { BiOp(17) } : 6
@@ -146,6 +151,8 @@ Warm
     { BiOp(13, explain) } : 3
     { BiOp(14a, explain) } : 3
     { BiOp(14b, explain) } : 3
+    { BiOp(15a, explain) } : 3
+    { BiOp(15b, explain) } : 3
     { BiOp(16a, explain) } : 3
     { BiOp(16b, explain) } : 3
     { BiOp(17, explain) } : 3

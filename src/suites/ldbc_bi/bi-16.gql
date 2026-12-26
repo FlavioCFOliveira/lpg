@@ -1,51 +1,37 @@
 /*
  * LDBC SNB Business Intelligence query 16 (BI16: Fake news detection) in lpg
- * GQL (rmp #515).
+ * GQL (rmp #515, #600).
  * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
  * neo4j/queries/bi-16.cypher. Copyright [2020-]2026 Linked Data Benchmark
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
  * noted.
  * STATUS: translated with a rewrite
- * * The reference runs one subquery for the two (tag, date) pairs, made by
- *   UNWIND over a list of maps, and keeps the persons with a result for both.
- *   Record constructors are GV45 and inline CALL is GP01; neither is
- *   supported. Here the pair A gives the persons and the pair B is applied to
- *   them, which keeps the same persons.
- * * `date(message.creationDate) = date($dateA)` is the range from `$dateA` to
- *   one day later: the parameter is a midnight in UTC, as the reference
- *   driver makes it, and every creation date is in UTC. The range can use the
- *   index on creationDate.
- * * The filter on the number of friends is a counting value subquery (GQ18).
- * * `messageCountSum` is the sort key `messageCountA + messageCountB`.
+ * * `[r IN results WHERE r.letter = 'A' | r.messageCount][0]` is a list
+ *   comprehension and a subscript, which GQL does not have: the count of each
+ *   letter is a conditional SUM, and `size(results) = 2` is a count of the
+ *   rows of a person, one per letter.
+ * * `date(x)` is `CAST(x AS DATE)`.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
- * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
- * a column that follows the columns of the reference is only a sort key,
- * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
- * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
- * subquery (GQ18) where that keeps the same rows.
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
  */
-MATCH (person1:Person)<-[:HAS_CREATOR]-(message1:Message)-[:HAS_TAG]->(:Tag {name: $tagA})
-WHERE $dateA <= message1.creationDate
-  AND message1.creationDate < $dateA + DURATION({days: 1})
-RETURN person1, COUNT(DISTINCT message1) AS messageCountA
+FOR param IN [{letter: 'A', tag: $tagA, day: $dateA}, {letter: 'B', tag: $tagB, day: $dateB}]
+CALL (param) {
+  MATCH (person1:Person)<-[:HAS_CREATOR]-(message1:Message)-[:HAS_TAG]->(tag:Tag {name: param.tag})
+  WHERE CAST(message1.creationDate AS DATE) = CAST(param.day AS DATE)
+  OPTIONAL MATCH (person1)-[:KNOWS]-(person2:Person)<-[:HAS_CREATOR]-(message2:Message)-[:HAS_TAG]->(tag)
+    WHERE CAST(message2.creationDate AS DATE) = CAST(param.day AS DATE)
+  RETURN person1, COUNT(DISTINCT message1) AS cm, COUNT(DISTINCT person2) AS cp2
+  NEXT
+  FILTER cp2 <= $maxKnowsLimit
+  RETURN person1, cm
+}
+RETURN person1, COUNT(*) AS results,
+       SUM(CASE param.letter WHEN 'A' THEN cm ELSE 0 END) AS messageCountA,
+       SUM(CASE param.letter WHEN 'B' THEN cm ELSE 0 END) AS messageCountB
 NEXT
-MATCH (person1)<-[:HAS_CREATOR]-(message1:Message)-[:HAS_TAG]->(:Tag {name: $tagB})
-WHERE $dateB <= message1.creationDate
-  AND message1.creationDate < $dateB + DURATION({days: 1})
-RETURN person1, messageCountA, COUNT(DISTINCT message1) AS messageCountB
-NEXT
-LET friendsA = VALUE {
-      MATCH (person1)-[:KNOWS]-(person2:Person)<-[:HAS_CREATOR]-(message2:Message)-[:HAS_TAG]->(:Tag {name: $tagA})
-      WHERE $dateA <= message2.creationDate
-        AND message2.creationDate < $dateA + DURATION({days: 1})
-      RETURN COUNT(DISTINCT person2) AS n },
-    friendsB = VALUE {
-      MATCH (person1)-[:KNOWS]-(person2:Person)<-[:HAS_CREATOR]-(message2:Message)-[:HAS_TAG]->(:Tag {name: $tagB})
-      WHERE $dateB <= message2.creationDate
-        AND message2.creationDate < $dateB + DURATION({days: 1})
-      RETURN COUNT(DISTINCT person2) AS n }
-FILTER friendsA <= $maxKnowsLimit AND friendsB <= $maxKnowsLimit
-RETURN person1.id AS person1Id, messageCountA, messageCountB,
-       messageCountA + messageCountB AS messageCountSum
-ORDER BY messageCountSum DESC, person1Id ASC
+FILTER results = 2
+RETURN person1.id AS person1Id, messageCountA, messageCountB
+ORDER BY messageCountA + messageCountB DESC, person1.id ASC
 LIMIT 20

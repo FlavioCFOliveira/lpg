@@ -32,8 +32,7 @@ row is an ISO 8601 text in UTC. src/suites/ldbc_bi/ reads the file.
 The steps are those of the reference: scripts/import.sh (neo4j-admin import),
 ddl/indices.cypher, the projections of BI19 and BI20, the queries, the batch
 (benchmark.py: inserted nodes, inserted edges, deleted nodes, deleted edges),
-the projections and the queries again. BI15 is run too: lpg cannot express it,
-and the suite does not read its lines. A query without the projection of its
+the projections and the queries again. A query without the projection of its
 precomputation uses the one of the same phase.
 
 The queries go through Neo4j's HTTP Query API with typed JSON, so that

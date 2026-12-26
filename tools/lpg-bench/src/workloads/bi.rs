@@ -16,8 +16,8 @@
 //! |---|---|---|---|
 //! | `BiOp(variant)` | one query of `variant` (`1`, `2a`, `2b`, … `20b`) with official parameters | a checksum per variant, parameter row and data version, equal on every run; a query during which a write committed is not checked and is counted (`unchecked_reads`) | 1 |
 //! | `BiOp(variant, explain)` | `Session::explain` of the query: parse, bind and plan only | the plan is produced | 1 |
-//! | `BiPrecompute` | the auxiliary paths of BI19 and BI20, on a graph without them | every weight of BI20 fits its chain | elements created |
-//! | `BiDropPrecomputed` | the removal of those paths: needed before `BiBatch` | no auxiliary node is left | elements deleted |
+//! | `BiPrecompute` | the weighted edges of BI19 and BI20, on a graph without them | none: the queries fail or differ without them | elements created |
+//! | `BiDropPrecomputed` | the removal of those edges: needed before `BiBatch`, which changes the weights | no auxiliary edge is left | elements deleted |
 //! | `BiBatch(date)` | the batch of one day (`2012-11-29` …): inserted nodes and edges, then deleted nodes and edges, one transaction per statement of at most 1000 rows | every inserted node row creates one node; the edge rows without an endpoint are counted (`unmatched_rows`) | rows of the batch |
 //!
 //! `BiOp` records `empty_results`: 1 for a result without a row, so that a
@@ -35,7 +35,10 @@
 //! operations. The properties `bi.tasks.file`, `bi.precompute.file` and
 //! `bi.updates.file` name other task files, relative to the algorithm file.
 //!
-//! BI15 has no task: lpg's GQL cannot express it (`bi-15.gql`).
+//! BI15 stores the weighted edges of its graph and deletes them in the same
+//! statement (`bi-15.gql`), so it is a write transaction that leaves the graph
+//! as it was. The data version does not change, and two of them at the same
+//! time conflict: run `BiOp(15a)` and `BiOp(15b)` alone.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,13 +68,10 @@ const BATCH_ROWS: usize = 1000;
 /// The persons of one statement of a precomputation.
 const PERSONS: usize = 64;
 
-/// The largest weight the chains of BI20 hold (`precompute.tasks`).
-const MAX_WEIGHT_20: i64 = 31;
-
 /// The variants of the queries: one parameter file each.
-const VARIANTS: [&str; 26] = [
+const VARIANTS: [&str; 28] = [
     "1", "2a", "2b", "3", "4", "5", "6", "7", "8a", "8b", "9", "10a", "10b", "11", "12", "13",
-    "14a", "14b", "16a", "16b", "17", "18", "19a", "19b", "20a", "20b",
+    "14a", "14b", "15a", "15b", "16a", "16b", "17", "18", "19a", "19b", "20a", "20b",
 ];
 
 /// The category of a variant in `bi.tasks`: `10a` is `BI10`.
@@ -543,23 +543,11 @@ impl PerfTask for BiOp {
     }
 }
 
-/// The categories of `precompute.tasks` that build the paths, in order.
-const BUILD: [&str; 6] = [
-    "PRE19_NODES",
-    "PRE19_CHAINS",
-    "PRE19_EDGES",
-    "PRE20_NODES",
-    "PRE20_CHAINS",
-    "PRE20_EDGES",
-];
+/// The categories of `precompute.tasks` that store the edges, in order.
+const BUILD: [&str; 2] = ["PRE19_EDGES", "PRE20_EDGES"];
 
-/// The categories of `precompute.tasks` that remove the paths, in order.
-const DROP: [&str; 4] = [
-    "PRE19_DROP_CHAINS",
-    "PRE19_DROP_EDGES",
-    "PRE20_DROP_CHAINS",
-    "PRE20_DROP_EDGES",
-];
+/// The categories of `precompute.tasks` that remove the edges, in order.
+const DROP: [&str; 2] = ["PRE19_DROP_EDGES", "PRE20_DROP_EDGES"];
 
 /// `BiPrecompute` and `BiDropPrecomputed` (module documentation).
 struct BiPaths {
@@ -580,14 +568,6 @@ impl PerfTask for BiPaths {
             .ok_or_else(|| fatal("BiPrecompute: not prepared"))?;
         let run = ctx.run;
         let _write = run.ext().write_guard();
-        if self.build
-            && let Some(w) = one_int(run, &s, gql.get("PRE20_MAX")?)?
-            && w > MAX_WEIGHT_20
-        {
-            return Err(fatal(format!(
-                "BI20: a weight of {w} is above the {MAX_WEIGHT_20} the chains hold"
-            )));
-        }
         let (_, persons) = super::rows(run, &s, gql.get("PRE_PERSONS")?, Parameters::new())?;
         let persons: Vec<Value> = persons.into_iter().flatten().collect();
         let mut done = 0;
@@ -599,11 +579,11 @@ impl PerfTask for BiPaths {
             }
         }
         if !self.build {
-            let left = "MATCH (n:Bi19Step|Bi20Step) RETURN COUNT(n) AS n";
+            let left = "MATCH ()-[e:BI19_INTERACTION|BI20_INTERACTION]->() RETURN COUNT(e) AS n";
             let left = one_int(run, &s, left)?;
             if left != Some(0) {
                 return Err(fatal(format!(
-                    "WRONG RESULT: BiDropPrecomputed left {left:?} auxiliary nodes"
+                    "WRONG RESULT: BiDropPrecomputed left {left:?} auxiliary edges"
                 )));
             }
         }
@@ -787,12 +767,7 @@ pub fn register(r: &mut Registry) {
             .iter()
             .copied()
             .find(|v| *v == name)
-            .ok_or_else(|| {
-                format!(
-                    "BiOp({name}): not a variant ({}); BI15 is not expressible in lpg's GQL",
-                    VARIANTS.join(", ")
-                )
-            })?;
+            .ok_or_else(|| format!("BiOp({name}): not a variant ({})", VARIANTS.join(", ")))?;
         let mut explain = false;
         for flag in parts {
             match flag {
