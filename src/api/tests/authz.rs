@@ -833,6 +833,16 @@ fn a_long_chain_asks_what_a_short_one_does() {
                 ],
                 vec![create.clone()],
             ),
+            // A pattern that joins with the element of a parameter looks for
+            // it in its graph (rmp #605).
+            (
+                "INSERT (n:X) RETURN 1 AS n NEXT",
+                [
+                    "LET v = $n RETURN 1 AS x",
+                    "USE /public/h LET v = $n MATCH (v) RETURN 2 AS x",
+                ],
+                [&[create.clone()][..], &read_h].concat(),
+            ),
             // An operand that reads the element asks for it in either chain.
             (
                 "INSERT (n:X) RETURN n NEXT",

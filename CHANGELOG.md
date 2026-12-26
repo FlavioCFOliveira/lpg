@@ -20,6 +20,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
   - *Sessions and transactions*: `SESSION SET` and `SESSION RESET`, session parameters and time zone, and `START TRANSACTION READ ONLY`, in which a write fails with 25G03.
   - Comments that start with `//` or `--`.
 - In the Rust API: `Session::time_zone`, `set_time_zone`, `reset` and the other `reset_` methods, `graph` and `graph_path`; `TransactionOptions::access_mode`; `TypeSpec::Declared`; `Parameter::table`, `Parameter::graph` and `Parameter::or_null`, with `ReadContext::rows`, `ReadContext::query_on` and `WriteContext::execute_on`, for procedures that take a table or a graph.
+- `show_catalog()` has a fifth column, `definition`: the text that re-creates a graph type.
 - Status objects with diagnostic records: `Summary::statuses`, `Error::record` and `Error::additional`. The order of the objects and the operation codes may still change before the release.
 - `GraphTypeResolver` and `Options::graph_types`, with which the application gives the graph types that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names. This interface may still change before the release.
 - `Authoriser::authenticate`, which only the Bolt server calls: it receives a scheme and credentials, and returns a principal or a refusal.

@@ -7,6 +7,7 @@ use crate::query::exec::tests::support::rows;
 use crate::storage::FsStorage;
 use crate::storage::engine::Engine;
 use crate::storage::fault::{Crash, FaultStorage};
+use crate::storage::page::PageType;
 use crate::test_support::{no_flush, test_dirs};
 
 /// What the fixtures `format4.bin` and `format4.dump` hold, written through
@@ -228,4 +229,66 @@ fn a_dump_of_0_1_0_is_imported() {
     );
     crate::ops::bulk::tests::import(&e, &req).unwrap();
     check(&e, &want, "imported");
+}
+
+/// The bytes of `data-1` in `d` without the three fields that depend on when a
+/// page was written: its checksum, checked here; its LSN, a position in the
+/// WAL; and the `max_batch` of a free-list trunk, the number of a write batch.
+/// The last two depend on how the thread that builds an index is scheduled.
+fn timeless(d: &Path) -> Vec<u8> {
+    let mut b = std::fs::read(d.join(data_name(1))).unwrap();
+    for (n, page) in b.chunks_mut(PAGE_SIZE).enumerate() {
+        if page.iter().any(|x| *x != 0) {
+            assert!(crate::storage::page::verify(page, n as u64), "page {n}");
+            page[..12].fill(0);
+            if page[20] == PageType::FreeListTrunk as u8 {
+                page[40..48].fill(0);
+            }
+        }
+    }
+    b
+}
+
+/// rmp #577: a database without the new forms of data has the bytes that 0.1.0
+/// writes. The same statements write the same pages ([`timeless`]), byte by
+/// byte, once the three known differences are applied to those of 0.1.0: the
+/// version stamp, the identifier of the database, and the ends of the edge type
+/// whose arrow points to the left, which 0.1.0 stored the wrong way round (rmp
+/// #602). `CONTROL` has the same fields but for the version, the identifier and
+/// the WAL position of the checkpoint.
+#[test]
+fn a_database_of_the_old_forms_has_the_bytes_of_0_1_0() {
+    let dir = test_dirs().remove(0);
+    let [old, new] = ["old", "new"].map(|n| dir.path().join(n));
+    for d in [&old, &new] {
+        std::fs::create_dir(d).unwrap();
+    }
+    write_sectors(&old, FORMAT_4);
+    let e = Engine::create(&new, no_flush(), CAP, crate::test_support::OWNER, sink()).unwrap();
+    fill_format_4(&e);
+    e.close().unwrap();
+    let (was, is) = (read_control(&old), read_control(&new));
+    assert_eq!((was.format_version, is.format_version), (4, 5));
+    let uuid = is.uuid;
+    let same = Control {
+        format_version: was.format_version,
+        uuid: was.uuid,
+        redo_point: was.redo_point,
+        ..is
+    };
+    assert_eq!(format!("{same:?}"), format!("{was:?}"));
+
+    let (mut a, b) = (timeless(&old), timeless(&new));
+    let mut change = |page: usize, at: usize, from: &[u8], to: &[u8]| {
+        let field = &mut a[page * PAGE_SIZE + at..][..from.len()];
+        assert_eq!(field, from, "page {page}, byte {at}");
+        field.copy_from_slice(to);
+    };
+    change(0, 32, &4u32.to_le_bytes(), &5u32.to_le_bytes());
+    change(0, 80, &was.uuid, &uuid);
+    // The label `L`, then the places of its source and destination.
+    change(2, 277, b"\x01L\x01\x00", b"\x01L\x00\x01");
+    assert_eq!(a.len(), b.len());
+    let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).take(40).collect();
+    assert!(differ.is_empty(), "the first bytes that differ: {differ:?}");
 }

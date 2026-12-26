@@ -20,6 +20,7 @@
     "value.uuid_literal": "A UUID made by the statement.",
     "value.elements": "Nodes and a relationship as created: labels, type, properties, and that the ends match.",
     "value.path": "A path of one relationship, forwards and backwards, and a path of one node.",
+    "value.path_undirected": "Paths that hold an undirected relationship, from both ends, and one that is a loop. A server without them records the reason.",
     "value.elements_nested": "Nodes inside a list.",
     "value.node_as_parameter": "A node sent as a parameter.",
     "tx.autocommit": "An auto-commit write is visible to the next session.",

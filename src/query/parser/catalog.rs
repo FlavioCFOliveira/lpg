@@ -395,14 +395,26 @@ impl Parser<'_> {
 
     /// Records the path tokens as expected and fails.
     fn fail_path<V>(&mut self, what: &'static str) -> PResult<V> {
-        // The furthest point a path reached: after its last path token.
+        // The furthest point a path reached: after its last path token. A
+        // name follows another one only where a schema with a `/` ends
+        // (`schemaReference SOLIDUS?`), and once: `g2 g3` ends at `g3`.
         let mut i = self.pos;
-        while self.name_at(i)
-            || matches!(
-                self.kind_at(i),
-                T::Solidus | T::Period | T::DoublePeriod | T::SubstitutedParameter
-            )
-        {
+        let (mut after_name, mut slash, mut parted) = (false, false, false);
+        loop {
+            let name = self.name_at(i);
+            if name && after_name {
+                if !slash || parted {
+                    break;
+                }
+                parted = true;
+            }
+            match self.kind_at(i) {
+                T::Solidus => slash = true,
+                T::Period | T::DoublePeriod | T::SubstitutedParameter => {}
+                _ if name => {}
+                _ => break,
+            }
+            after_name = name;
             i += 1;
         }
         let saved = self.pos;
