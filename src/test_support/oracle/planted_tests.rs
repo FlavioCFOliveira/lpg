@@ -29,7 +29,7 @@ lpg_test! {
         let db = rt.block_on(ctx.new_database());
         let mut lpg = Lpg::new(&rt, db, &Graph::default());
         let mut long = Vec::new();
-        let others = ["G080", "GA05", "GA06", "GQ16", "GQ17", "GQ22"];
+        let others = ["G080", "G110", "G111", "GA05", "GA06", "GF11", "GP10", "GQ01", "GQ16", "GQ17", "GQ22", "GQ23"];
         for name in COMBINED.into_iter().flatten().copied().chain(others) {
             // lpg, but a statement with the construct loses its last row.
             let judged = |rt: &Runtime, lpg: &mut Lpg, g: &Graph, s: &Statement| {

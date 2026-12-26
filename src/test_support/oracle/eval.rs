@@ -3254,6 +3254,10 @@ fn percentile(cont: bool, p: u8, values: Vec<Vec<Value>>) -> Eval<Cell> {
         return Err(Fault::Skip("a percentile of NaN or infinity"));
     }
     if row % 100 == 0 {
+        if neo4j() {
+            // It gives the value of the input, an integer too.
+            return Ok(Cell::Exact(sorted[row / 100][0].clone()));
+        }
         return Ok(Cell::Exact(Value::Float(a)));
     }
     let share = (row % 100) as f64 / 100.0;

@@ -367,6 +367,16 @@ fn edits(q: &Query) -> Vec<Query> {
                         }
                     });
                 }
+                for n in 0..scope.as_ref().map_or(0, Vec::len) {
+                    with(&|x| {
+                        if let Clause::Call {
+                            scope: Some(vars), ..
+                        } = &mut x.clauses[i]
+                        {
+                            vars.remove(n);
+                        }
+                    });
+                }
                 for b in smaller(body) {
                     with(&|x| {
                         if let Clause::Call { body, .. } = &mut x.clauses[i] {
