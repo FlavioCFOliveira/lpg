@@ -294,7 +294,9 @@ impl Parser<'_> {
         };
         let mode = self.opt_path_mode();
         self.path_or_paths();
-        if self.eat_kw(K::Group) || self.eat_kw(K::Groups) {
+        // After `KEEP` in a `SELECT`, `GROUP BY` may follow the prefix.
+        let by = self.at_kw(K::Group) && self.peek_nth(1) == T::Keyword(K::By);
+        if !by && (self.eat_kw(K::Group) || self.eat_kw(K::Groups)) {
             return Ok(PathSearch::CountedShortestGroup { number, mode });
         }
         match number {

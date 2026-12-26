@@ -32,3 +32,23 @@ fn a_definition_is_a_grouping_variable() {
     let q = "VALUE v = 'x' MATCH (n:B) RETURN COUNT(*) AS n GROUP BY v";
     assert_eq!(rows(&e, q), Vec::<Vec<Value>>::new());
 }
+
+/// The `GROUP` of a `GROUP BY` is no part of the path prefix before it.
+#[test]
+fn a_group_by_follows_a_kept_path_prefix() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A {k: 1})-[:R]->(:B), (:A {k: 1})-[:R]->(:B)");
+    for kept in [
+        "SHORTEST 1",
+        "SHORTEST 1 PATHS",
+        "SHORTEST 1 GROUP",
+        "SHORTEST GROUPS",
+    ] {
+        let q = format!(
+            "SELECT a.k AS k, COUNT(*) AS n FROM CURRENT_GRAPH \
+             MATCH (a)-[]->(b) KEEP {kept} GROUP BY a"
+        );
+        let one = vec![Value::Int(1), Value::Int(1)];
+        assert_eq!(rows(&e, &q), [one.clone(), one], "{q}");
+    }
+}
