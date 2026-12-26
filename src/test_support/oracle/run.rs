@@ -8,6 +8,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Dialect, Query, print, quote_plain};
 use super::eval::{Answer, Codes, Edge, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
+use super::path_eval::apart;
 use super::value::Eval;
 use crate::api::{Database, Parameters, Session, Transaction};
 use crate::test_support::OWNER;
@@ -53,17 +54,18 @@ pub(crate) struct Lpg {
 }
 
 /// The code of a statement that lpg did not finish in [`PATIENCE`] on a
-/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow.
+/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow, or
+/// as many combinations of the walks of the path patterns that are joined.
 pub(crate) const UNFINISHED: &str = "unfinished";
 /// Why such a statement is not judged.
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
 /// The MiB that one statement may add to the process.
-const MOST_MEMORY: u64 = 1024;
+pub(super) const MOST_MEMORY: u64 = 1024;
 
 /// The resident memory of this process, in MiB.
-fn resident() -> u64 {
+pub(super) fn resident() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -332,8 +334,13 @@ impl Lpg {
             for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
                 walks(&self.ends, at, most, 0, repeats, &mut left);
             }
+            // The walks of several path patterns of one `MATCH` are joined.
+            let mut patterns = Vec::new();
+            q.patterns(&mut patterns);
+            let joined = patterns.iter().map(|p| p.len() as u32).max().unwrap_or(1);
+            let visited = (MANY_WALKS - left).saturating_pow(joined.max(1));
             assert!(
-                left == 0,
+                visited >= MANY_WALKS,
                 "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
                 self.ends
             );
@@ -507,6 +514,24 @@ pub(crate) fn extra(s: &Statement) -> Codes {
     }
 }
 
+/// What the refusal of a selection that shares an inner variable says.
+const SHARES: &str = "only the variables of its end nodes";
+
+/// Judges a statement that GQL refuses for a selection that shares a variable
+/// between its end nodes ([`apart`]; rmp #614); `None` for any other.
+pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Verdict> {
+    if apart(&s.query) {
+        return None;
+    }
+    Some(match run() {
+        Err(e) if e.code == "42000" && e.text.contains(SHARES) => Verdict::Failed,
+        got => Verdict::Wrong(
+            "a shared inner variable is not refused".to_owned(),
+            format!("{got:?}"),
+        ),
+    })
+}
+
 /// Judges what lpg returned for `s` against the reference's answer.
 pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
     let (what, text) = match got {
@@ -611,6 +636,9 @@ pub(crate) fn graph_difference(is: &Graph, must: &Graph) -> Option<String> {
 /// Runs `s` on lpg and judges its rows, and for a statement that writes the
 /// graph it leaves, which is rolled back.
 pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
+    }
     let (want, after) = match expected(g, s) {
         Ok(want) => want,
         Err(Fault::Skip(why)) => return Verdict::Skipped(why),
