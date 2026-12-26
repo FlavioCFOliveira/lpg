@@ -65,6 +65,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State};
 use crate::storage::graph::{IN, OUT, UND};
+use crate::sync::Arc;
 use crate::tx::Transaction;
 use crate::types::Value;
 
@@ -88,7 +89,7 @@ pub(crate) enum Op {
     Argument,
     /// Evaluates the binding variable definitions of a procedure body, in
     /// order, once for each run of the body, and returns its rows (GP17).
-    Define(Vec<(Slot, Expr)>),
+    Define(Arc<[(Slot, Expr)]>),
     /// Every node of a graph.
     AllNodesScan { graph: usize, slot: Slot },
     /// The nodes of a label, through a label lookup index.
@@ -1217,6 +1218,12 @@ impl Planner<'_> {
                         from == pe.src,
                         &outer,
                         est,
+                        // A shortest path is chosen among all of them.
+                        if rep.shortest.is_none() {
+                            distinct_from(&p.predicates, pe.slot, bound)
+                        } else {
+                            Vec::new()
+                        },
                     )?;
                     newly.extend(rep.groups.iter().map(|(_, s)| *s));
                 } else {
@@ -1311,7 +1318,7 @@ impl Planner<'_> {
                 }
                 Part::Define(items) => {
                     let est = cur.est;
-                    over(Op::Define(items.clone()), cur, est)
+                    over(Op::Define(items.as_slice().into()), cur, est)
                 }
                 Part::Filter(e) => {
                     let est = cur.est * OTHER_SELECTIVITY;
@@ -2057,6 +2064,22 @@ fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     })
 }
 
+/// The slots of `bound` whose edges `preds` keep apart from those of the walk
+/// `walk` ([`Func::EdgesDisjoint`]).
+fn distinct_from(preds: &[Expr], walk: Slot, bound: &BTreeSet<Slot>) -> Vec<Slot> {
+    let other = |e: &Expr| match e {
+        Expr::Call(super::functions::Func::EdgesDisjoint, args) => match args[..] {
+            [Expr::Slot(a), Expr::Slot(b)] if b == walk => Some(a),
+            [Expr::Slot(a), Expr::Slot(b)] if a == walk => Some(b),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out: Vec<Slot> = preds.iter().filter_map(other).collect();
+    out.retain(|s| *s != walk && bound.contains(s));
+    out
+}
+
 /// Whether a pattern declares `slot`: a node or edge it does not join, a
 /// slot of a quantified step (its walk, its group variables, its body's
 /// elements), a path value, or a slot of a selective path pattern.
@@ -2347,7 +2370,8 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
         },
         Op::Product(p) => p.exprs(f),
-        Op::Project(items) | Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
             aggs,
@@ -2489,6 +2513,7 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
         Op::Repeat(_) => "Repeat(Trail)",
         Op::Select { .. } => "PathSelection",
+        Op::Product(p) if p.again => "PathCheck",
         Op::Product(_) => "PathMatch",
         Op::Filter(_) => "Filter",
         Op::Apply {

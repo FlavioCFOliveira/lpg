@@ -757,17 +757,27 @@ impl Repeat {
             let z = self.zero(source);
             self.emit(cx, &base, &z)?;
         }
+        // The edges that other parts of the path pattern took (rmp #572).
+        let taken = |s: &Slot| match &base[*s] {
+            Value::Edge(e) => vec![*e],
+            Value::Path(ids) => ids.iter().skip(1).step_by(2).copied().collect(),
+            _ => Vec::new(),
+        };
+        let used: HashSet<u64> = self.spec.apart.iter().flat_map(taken).collect();
+        // As the edges of the trail are charged.
+        let trail = 16 * used.len() as u64;
+        self.ws.must_grow(cx, trail)?;
         let mut w = Walks {
             target,
             found: self.zero(source),
-            used: HashSet::new(),
+            used,
             stack: Vec::new(),
             spilled: 0,
             frames: None,
             granted: 0,
             applied: Vec::new(),
             errors: Vec::new(),
-            trail: 0,
+            trail,
             base,
         };
         if self.spec.max != Some(0) {

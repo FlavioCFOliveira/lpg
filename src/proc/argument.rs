@@ -214,7 +214,7 @@ pub(super) fn check(sig: &Signature) -> Result<(), Error> {
                     p.name
                 )));
             }
-            crate::query::parser::parse_value_type(text).map_err(|e| {
+            crate::query::parser::parse_value_type(text, None).map_err(|e| {
                 bad(format!(
                     "the type of the column {column} of the parameter {} is no value type",
                     p.name

@@ -15,7 +15,7 @@
 //! the shape assertions. Adapted: the input is `GQL.g4`'s lexer rules,
 //! not the ISO BNF, and the output is an enum with a sorted lookup table.
 
-use super::{TokenKind as T, only_ends_transaction, tokenize};
+use super::{LexError, TokenKind as T, only_ends_transaction, tokenize};
 use crate::gqlstatus::tests::{check_generated, rustfmt};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -343,7 +343,7 @@ fn identifier_sets_have_the_measured_sizes() {
 }
 
 fn kinds(text: &str) -> Vec<T> {
-    tokenize(text)
+    tokenize(text, None)
         .expect("tokens")
         .iter()
         .map(|t| t.kind)
@@ -474,15 +474,17 @@ fn longest_match_and_rule_order() {
         kinds("a\u{3000}\u{00A0}\u{2007}b"),
         [T::RegularIdentifier, T::RegularIdentifier]
     );
-    assert!(tokenize("a\u{0085}b").is_err());
+    assert!(tokenize("a\u{0085}b", None).is_err());
 }
 
 #[test]
 fn an_unknown_character_is_an_error_at_its_position() {
-    let e = tokenize("MATCH\n  #").expect_err("no rule matches #");
-    assert_eq!((e.at.line, e.at.column, e.at.offset), (2, 3, 8));
+    let Err(LexError::Character(at)) = tokenize("MATCH\n  #", None) else {
+        panic!("no rule matches #");
+    };
+    assert_eq!((at.line, at.column, at.offset), (2, 3, 8));
     for bad in [";", "^", "#", "\u{FEFF}"] {
-        assert!(tokenize(bad).is_err(), "{bad:?}");
+        assert!(tokenize(bad, None).is_err(), "{bad:?}");
     }
 }
 

@@ -359,7 +359,7 @@ pub(crate) fn bind_external(
     tx: &mut Transaction,
     session: &SessionCtx,
 ) -> Result<super::graph_type::GraphType, Error> {
-    let (Spanned(spec, span), invalid) = super::parser::parse_graph_type(text)?;
+    let (Spanned(spec, span), invalid) = super::parser::parse_graph_type(text, tx.status())?;
     check_text(text, &invalid)?;
     let given = Params::new();
     let mut b = Binder::new(text, tx, session, &given);
@@ -377,7 +377,7 @@ pub(crate) fn bind_value_type(
     tx: &mut Transaction,
     session: &SessionCtx,
 ) -> Result<crate::types::value_type::ValueType, Error> {
-    let (Spanned(t, span), invalid) = super::parser::parse_value_type(text)?;
+    let (Spanned(t, span), invalid) = super::parser::parse_value_type(text, tx.status())?;
     check_text(text, &invalid)?;
     let given = Params::new();
     let mut b = Binder::new(text, tx, session, &given);

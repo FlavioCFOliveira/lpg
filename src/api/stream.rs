@@ -23,8 +23,7 @@ use std::time::Instant;
 use super::contents::{ContentBatch, Hold, Reader};
 use super::database::{DbInner, InUse, Kept, TxShared};
 use super::session::{
-    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, of_request, open_request,
-    stoppable,
+    Busy, Opened, Owned, Remote, SessionInner, fails_as_aborted, open_request, stoppable,
 };
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
@@ -477,8 +476,7 @@ impl ResultStream {
             Lane::Request
         };
         let work = threads::blocking_on(lane, move || {
-            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)
-                .map_err(|e| of_request(&busy.session, &text, e))?;
+            let mut o = open_request(&busy, &text, &params, profiling, via2.as_ref(), remote)?;
             // Dropped unused, the statement and its transaction end before
             // the session is free.
             o.owned.busy = Some(busy);

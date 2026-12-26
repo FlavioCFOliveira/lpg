@@ -59,7 +59,7 @@ related:
 
 ### Status objects
 
-A `StatusObject` is a condition, its standard description and a `DiagnosticRecord` (`src/gqlstatus/record.rs`; rmp #591). The order of the objects and the operation codes are lpg's own choice, confirmed by the user on 2026-12-26.
+A `StatusObject` is a condition, its standard description and a `DiagnosticRecord` (`src/gqlstatus/record.rs`; rmp #591). The order of the objects and the operation codes are lpg's own choice, which the user confirmed on 2026-12-26.
 
 - **Order**: exception, no data, warning, success, informational; one object per condition. Neo4j's result summary puts no data before a warning and a warning before success.
 - **`CURRENT_SCHEMA`**: the path of the statement's `AT` clause, else of the session's current schema; `/` outside a request.
@@ -272,7 +272,7 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
 
 ## External graph types (ABS-006)
 
-**Waits for the user's confirmation** (rmp #588). `CREATE GRAPH TYPE … AS COPY OF '<uri>'` (GH01) names a graph type outside the database, which the application gives through the trait `GraphTypeResolver` (`src/api/external.rs`).
+Confirmed by the user on 2026-12-26 (rmp #588). `CREATE GRAPH TYPE … AS COPY OF '<uri>'` (GH01) names a graph type outside the database, which the application gives through the trait `GraphTypeResolver` (`src/api/external.rs`).
 
 - **Contract**: `graph_type(principal, uri)` returns, in a boxed future, the text of a graph type specification in braces, or `None`. `None`, or no resolver in `Options`, fails the statement with 42002; an error of the resolver fails it as it is.
 - The crate opens no file and no connection. It reads the text with the limits of a statement and never runs it.

@@ -57,6 +57,8 @@ mod copy;
 mod criteria_tests;
 pub(crate) mod deferred;
 #[cfg(test)]
+mod define_tests;
+#[cfg(test)]
 mod duration_tests;
 #[cfg(test)]
 mod element_cache_tests;
@@ -78,6 +80,8 @@ mod oracle_tests;
 mod path;
 #[cfg(test)]
 mod path_join_tests;
+#[cfg(test)]
+mod path_order_tests;
 #[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
@@ -1908,7 +1912,7 @@ fn compile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
-    let ast = super::parser::parse_program(text)?;
+    let ast = super::parser::parse_request(text, tx.status())?;
     let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),
