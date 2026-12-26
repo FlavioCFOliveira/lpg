@@ -432,6 +432,15 @@ pub(crate) trait Env {
         let _ = edge;
         Err(internal("an edge read without a graph"))
     }
+    /// Whether the node or edge `element` is in the graph with index `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn is_in(&mut self, element: &Value, graph: usize) -> Result<bool, Error> {
+        let _ = (element, graph);
+        Err(internal("an element read without a graph"))
+    }
     /// Fails when the transaction deleted `element` in a graph of the
     /// statement.
     ///

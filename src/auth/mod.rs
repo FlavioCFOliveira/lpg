@@ -476,6 +476,16 @@ pub(crate) fn requests(
                     }
                 }
             }
+            // A graph pattern that joins with a value (rmp #605): it shows
+            // whether the graph has that element, as a scan does.
+            Op::Project(items) => {
+                for (_, x) in items {
+                    if let Expr::Graph(GraphOp::Element { graph, .. }, _) = x {
+                        acts.insert((Action::Traverse, *graph));
+                        acts.insert((Action::Read, *graph));
+                    }
+                }
+            }
             // They only transform rows; what their expressions read is
             // asked about below.
             Op::Argument
@@ -486,7 +496,6 @@ pub(crate) fn requests(
             | Op::Define(_)
             | Op::Table(_)
             | Op::Combine { .. }
-            | Op::Project(_)
             | Op::Aggregate { .. }
             | Op::Distinct(_)
             | Op::Sort(_)
