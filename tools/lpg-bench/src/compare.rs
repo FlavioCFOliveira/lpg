@@ -1080,6 +1080,7 @@ fn profile_competitor(
         all.push(CheckSet {
             side: format!("{side} (profiled process)"),
             iteration: 0,
+            unordered: pr.unordered,
             checks: pr.checks,
         });
         verify(&all).map_err(|e| format!("{e}; the profile is void"))?;
@@ -1409,6 +1410,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
                 check_sets.push(CheckSet {
                     side: names[k].to_owned(),
                     iteration: i,
+                    unordered: pr.unordered,
                     checks: pr.checks,
                 });
             }
