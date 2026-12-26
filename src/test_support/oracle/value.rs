@@ -1115,6 +1115,14 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             }
             _ => return Err(TYPE),
         },
+        Fun::PathCardinality => match &xs[0] {
+            Value::Path(p) => count(p.len()),
+            _ => return Err(TYPE),
+        },
+        Fun::Fields => match &xs[0] {
+            Value::Record(r) => count(r.len()),
+            _ => return Err(TYPE),
+        },
         Fun::PathLength => match &xs[0] {
             Value::Path(p) => count(p.len() / 2),
             _ => return Err(TYPE),

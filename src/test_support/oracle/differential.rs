@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print};
+use super::ast::{Clause, Dialect, Expr, Page, Query, Return, holds_numeric, print};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
@@ -85,6 +85,14 @@ fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
         Err(e) if e.code.starts_with("Neo.DatabaseError") => {
             return Finding::Known("an internal error of Neo4j");
         }
+        // Neo4j bounds a duration by its length in seconds, lpg each of its
+        // components (TS-21).
+        Err(e)
+            if e.text
+                .starts_with("Invalid value for duration, will cause overflow") =>
+        {
+            return Finding::Known("a duration beyond Neo4j's range");
+        }
         // Before it runs: an element of `[n.w] || [n.w]` is a Boolean to
         // Neo4j's type check, which so refuses `x + 1` for it (observed).
         Err(e)
@@ -97,8 +105,10 @@ fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
         }
         // A text that Neo4j does not accept confirms no failure of a row.
         Err(e) if e.code == "Neo.ClientError.Statement.SyntaxError" => {
+            // The shrunk statement is refused for the same reason.
+            let reason: Vec<&str> = e.text.split([' ', '\'', '`']).take(4).collect();
             return Finding::Differs(
-                "refused text".to_owned(),
+                format!("refused text: {}", reason.join(" ")),
                 format!("Neo4j refuses the text: {}", e.text),
             );
         }
@@ -267,15 +277,22 @@ fn with_filters_turned(q: &Query) -> Query {
     q
 }
 
-/// For each result of `q` with `LIMIT 0` and an order or an offset, the
-/// statement that ends there and returns every row.
+/// For each result of `q` with `LIMIT 0`, and an order or an offset there or
+/// an order before it, the statement that ends there and returns every row.
 fn above_empty_pages(q: &Query) -> Vec<Query> {
+    let sorts = |c: &Clause| match c {
+        Clause::Return(r) => !r.page.keys.is_empty(),
+        Clause::Order(p) => !p.keys.is_empty(),
+        _ => false,
+    };
     let mut out = Vec::new();
     for i in 0..q.clauses.len() {
         let mut clauses = q.clauses[..=i].to_vec();
         if let Some(Clause::Return(r)) = clauses.last_mut()
             && r.page.limit == Some(0)
-            && (r.page.offset.is_some() || !r.page.keys.is_empty())
+            && (r.page.offset.is_some()
+                || !r.page.keys.is_empty()
+                || q.clauses[..i].iter().any(sorts))
         {
             (r.page.offset, r.page.limit) = (None, None);
             out.push(Query { clauses });
@@ -468,6 +485,8 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    // The agreements on a statement with each construct.
+    let mut agreed: BTreeMap<String, usize> = BTreeMap::new();
     let mut wrong: Vec<String> = Vec::new();
     'graphs: for n in 0..graphs {
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
@@ -486,6 +505,9 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
                     Gen::write_shared(ctx.rng())
                 } else if i % 5 == 3 {
                     Gen::failing(ctx.rng())
+                } else if i % 5 == 0 {
+                    // With the constructs that only a translation gives.
+                    Gen::read(ctx.rng())
                 } else {
                     Gen::read_shared(ctx.rng())
                 };
@@ -511,6 +533,11 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
                 (_, Finding::Differs(class, _)) => format!("Neo4j differs: {class}"),
             };
             *counts.entry(key).or_default() += 1;
+            if theirs == Finding::Agree {
+                for f in s.query.features() {
+                    *agreed.entry(f).or_default() += 1;
+                }
+            }
             if let Verdict::Wrong(class, _) = ours {
                 let judge = &mut |rt: &_, lpg: &mut _, g: &_, s: &_| check(rt, lpg, g, s);
                 wrong.push(report(&rt, &mut lpg, g.clone(), s.clone(), &class, judge));
@@ -527,7 +554,7 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
             }
         }
     }
-    println!("{counts:#?}");
+    println!("{counts:#?}agreements by construct: {agreed:#?}");
     finish(ctx, &rt, lpg);
     assert!(wrong.is_empty(), "{} differences", wrong.len());
 }
@@ -554,6 +581,9 @@ fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
     }
     let bytes =
         |v: &Value| matches!(v, Value::List(l) if matches!(l.first(), Some(Value::Bytes(_))));
+    if s.params.values().any(holds_numeric) {
+        return Err("Neo4j has no decimal and no integer above 64 bits");
+    }
     if s.params.values().any(bytes) {
         return Err("Neo4j stores no list of byte strings");
     }
@@ -582,6 +612,10 @@ fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
             "DATE({epochMillis: $p0})",
             "date(datetime({epochMillis: $p0}))",
         );
+    // A group variable: GQL counts its elements, Cypher the rows.
+    if text.contains("]->{1}()") {
+        text = text.replace("count(e)", "size(e)");
+    }
     if let Some((a, b)) = text.clone().split_once("VALUE {") {
         let (b, c) = b.rsplit_once('}').unwrap();
         text = format!("{a}COLLECT {{{b}}}[0]{c}");
