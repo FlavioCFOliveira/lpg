@@ -134,19 +134,13 @@ pub(crate) fn format(v: &Value) -> Option<String> {
         Value::LocalTime(t) => t.to_string(),
         Value::LocalDateTime(dt) => dt.to_string(),
         Value::ZonedTime(z) => format!("{}{}", z.time, offset_text(z.offset)),
-        Value::ZonedDateTime(z) => match z.zone_name() {
-            Some(name) if z.kept.is_some() => format!(
-                "{}{}[{name}]",
-                z.zoned.datetime(),
-                offset_text(z.zoned.offset().seconds())
-            ),
-            Some(_) => z.zoned.to_string(),
-            None => format!(
-                "{}{}",
-                z.zoned.datetime(),
-                offset_text(z.zoned.offset().seconds())
-            ),
-        },
+        Value::ZonedDateTime(z) => {
+            // With its seconds, which jiff rounds to the minute: the two
+            // offsets of a repeated local time may round to one (rmp #623).
+            let offset = offset_text(z.zoned.offset().seconds());
+            let zone = z.zone_name().map(|n| format!("[{n}]"));
+            format!("{}{offset}{}", z.zoned.datetime(), zone.unwrap_or_default())
+        }
         Value::Duration(d) => d.text(),
         _ => return None,
     })
@@ -381,8 +375,9 @@ pub(crate) fn parse_datetime(text: &str) -> Option<Value> {
 }
 
 /// The offset of `tz` at local time `dt` that `given` names: the same, or,
-/// for one with seconds, the same rounded to the minute, as jiff writes it
-/// (0.2.38 `src/fmt/temporal/printer.rs:774-788`; [`format`]).
+/// for one with seconds, the same rounded to the minute, as RFC 9557 writers
+/// such as jiff write it (0.2.38 `src/fmt/temporal/printer.rs:774-788`) and
+/// as lpg 0.1.0 did.
 fn zone_offset(tz: &TimeZone, dt: DateTime, given: Offset) -> Option<Offset> {
     let offsets = match tz.to_ambiguous_timestamp(dt).offset() {
         AmbiguousOffset::Unambiguous { offset } => [offset, offset],
