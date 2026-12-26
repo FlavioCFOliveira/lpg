@@ -136,8 +136,18 @@ fn definitions_below_a_page_of_no_rows_are_evaluated_in_order() {
             vec![vec![Value::Null]],
         ),
         (
+            "VALUE v = NULL RETURN NULL AS a LIMIT 0 NEXT OPTIONAL { MATCH () } NEXT \
+             LET x = v RETURN x",
+            vec![vec![Value::Null]],
+        ),
+        // Without a result, the row has no column, with a definition or not.
+        (
             "VALUE v = NULL RETURN NULL AS a LIMIT 0 NEXT OPTIONAL { MATCH () } NEXT LET x = v",
-            vec![],
+            vec![vec![]],
+        ),
+        (
+            "RETURN NULL AS a LIMIT 0 NEXT OPTIONAL { MATCH () } NEXT LET x = NULL",
+            vec![vec![]],
         ),
         (
             "VALUE v = 3 VALUE w = v + 4 LIMIT 0 RETURN COUNT(*) + w AS a",
