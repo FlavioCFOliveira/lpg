@@ -132,6 +132,27 @@ const COMPUTED: &[(&str, Compute)] = &[
             .map(|(e, l)| vec![int(*e), int(l.len().min(2))])
             .collect()
     }),
+    // Paths in their order (TS-21, "Order within a group"): the first node,
+    // then each edge, by identifier.
+    ("GA09_PathOrder", |g, _| {
+        let hops = |v: usize, ty: u32| -> Vec<usize> {
+            let edges = g.out[v].iter().copied();
+            edges.filter(|&e| g.edges[e].ty == ty).collect()
+        };
+        let mut paths: Vec<(usize, usize)> = (0..g.nodes.len())
+            .flat_map(|a| hops(a, 0))
+            .flat_map(|e| hops(g.edges[e].end, 1).into_iter().map(move |f| (e, f)))
+            .collect();
+        paths.sort_by_cached_key(|&(e, f)| {
+            (loaded(g.edges[e].start), g.loaded_edge(e), g.loaded_edge(f))
+        });
+        let row = |(e, f): (usize, usize)| {
+            let (e, f) = (&g.edges[e], &g.edges[f]);
+            let (w, x) = (Value::Float(e.weight), Value::Float(f.weight));
+            vec![int(e.start), int(e.end), int(f.end), w, x]
+        };
+        paths.into_iter().map(row).collect()
+    }),
     ("G017_AllShortest", |g, s| {
         let d = g.shortest(s, 4);
         d.iter()
@@ -281,6 +302,11 @@ const COMPUTED: &[(&str, Compute)] = &[
         x.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         x.iter().take(100).map(|(_, i)| vec![int(*i)]).collect()
     }),
+    // The keys 0 to 19 999, each with a text of 1 KiB.
+    ("GE02_SpilledTable", |_, _| {
+        let n = 20_000;
+        vec![vec![int(n), int(n), int(n * (n - 1) / 2), int(n * 1024)]]
+    }),
     ("GQ21_OptionalMatch", |g, _| {
         let matched = g.edges.iter().filter(|e| e.ty == 0).count();
         let alone = (0..g.nodes.len())
@@ -304,6 +330,13 @@ pub fn computes(category: &str) -> bool {
 
 fn int(n: usize) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// The place of node `v` in the order of the identifiers that the fast
+/// initial load gives: that of the texts of its input identifiers (TS-26,
+/// lpg `src/ops/bulk/fast.rs`, step 2).
+fn loaded(v: usize) -> String {
+    v.to_string()
 }
 
 /// One row per end node: the node and the number of its paths.
@@ -418,6 +451,12 @@ impl Graph {
             Some(v) => return Err(format!("$id = {v:?} is no node")),
         };
         Ok(f(self, start))
+    }
+
+    /// The place of edge `e` in the order of the identifiers that the fast
+    /// initial load gives: by its end node ([`loaded`]), then by input order.
+    fn loaded_edge(&self, e: usize) -> (String, usize) {
+        (loaded(self.edges[e].end), e)
     }
 
     /// The edges of a type below `types` that leave `v`, or touch it with

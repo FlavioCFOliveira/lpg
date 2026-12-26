@@ -77,11 +77,15 @@ mod ops;
 mod oracle_tests;
 mod path;
 #[cfg(test)]
+mod path_join_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_tests;
 mod product;
 pub(crate) mod profile;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod row_error_tests;
 #[cfg(test)]

@@ -581,7 +581,7 @@ lpg_test! {
 }
 
 /// The operators of the plan of `text`.
-fn operators(e: &Engine, text: &str) -> Vec<String> {
+pub(super) fn operators(e: &Engine, text: &str) -> Vec<String> {
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     let d = explain(text, &mut tx, &session(), &Params::new()).unwrap();
     let mut out = Vec::new();
