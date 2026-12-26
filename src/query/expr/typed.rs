@@ -10,10 +10,11 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::graph_type::GraphType;
-use crate::types::Value;
-use crate::types::cast::{self, Site};
+use crate::sync::Arc;
+use crate::types::cast::{self, RowChange, Site};
 use crate::types::record::value_size;
 use crate::types::value_type::{Elements, ValueType};
+use crate::types::{Table, Value};
 
 /// How a value goes to a declared type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,10 @@ impl Site for InGraph<'_> {
             .zone()
             .cloned()
             .ok_or_else(|| internal("a time zone read without a session"))
+    }
+    fn table(&mut self, t: &Arc<Table>, change: &mut RowChange<'_>) -> Result<Arc<Table>, Error> {
+        self.0
+            .change_table(t, &mut |row, env| change(row, &mut InGraph(env)))
     }
 }
 

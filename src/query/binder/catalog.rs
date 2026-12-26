@@ -156,6 +156,11 @@ impl Binder<'_> {
                     p
                 }
             },
+            // A definition hides the graph of its name in the catalog.
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
             ast::GraphExpr::Name(n) => {
                 let mut p = self.path_of(self.current_schema)?;
                 p.push(n.clone());

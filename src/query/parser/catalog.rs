@@ -795,9 +795,21 @@ impl Parser<'_> {
     /// (openGraphType | ofGraphType) graphSource?`.
     fn create_graph_statement(&mut self) -> PResult<CreateGraphStatement> {
         let kind = self.create_kind(false)?;
+        // `CREATE GRAPH TYPE t AS COPY OF u` is also a graph named `TYPE` of
+        // the type `t`, the lower alternative of the grammar. It copies a
+        // graph type here, the one exception to that rule (TS-19): the
+        // statement says so, and another reading would create a graph.
+        let copies_a_type = self.at_kw(K::Type)
+            && !matches!(
+                self.peek_nth(1),
+                T::DoubleColon | T::LeftBrace | T::Period | T::Keyword(K::Typed | K::Any | K::Like)
+            );
         let path = self.catalog_object_parent_and_name(&starts_of_graph_type, "a graph name")?;
         let graph_type = self.of_graph_type()?;
         let source = if self.at_kw(K::As) {
+            if copies_a_type {
+                return self.fail_rule("a graph type");
+            }
             Some(self.graph_source()?)
         } else {
             None

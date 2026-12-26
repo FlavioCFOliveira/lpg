@@ -209,7 +209,7 @@ impl Binder<'_> {
     ///
     /// 42002 for a parameter that is not given.
     pub(super) fn fixed_param(&mut self, name: &str) -> Result<Value, Error> {
-        if let Some(e) = self.session_value(name) {
+        if let Some((_, e)) = self.session_value(name) {
             return match e {
                 Expr::Lit(v) => Ok(v.clone()),
                 _ => Err(Error::new(

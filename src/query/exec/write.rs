@@ -1569,8 +1569,16 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             copy,
         } => {
             let (schema, name) = in_schema(cx, path)?;
-            // What the statement reads is resolved first: it may be the graph
-            // that it replaces.
+            let old = match existing {
+                OnExisting::Fail => None,
+                _ => cx.tx.lookup(schema, name)?,
+            };
+            let old = old.filter(|o| o.kind == Kind::Graph);
+            if *existing == OnExisting::Keep && old.is_some() {
+                return Ok(());
+            }
+            // What the statement reads is resolved before anything changes: it
+            // may be the graph that it replaces.
             let source = match copy {
                 None => None,
                 Some(h) => Some(
@@ -1584,15 +1592,7 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             // The name of the new graph until the graph it replaces, from
             // which it is copied, is dropped.
             let mut made = name.to_string();
-            if *existing != OnExisting::Fail
-                && let Some(old) = cx
-                    .tx
-                    .lookup(schema, name)?
-                    .filter(|o| o.kind == Kind::Graph)
-            {
-                if *existing == OnExisting::Keep {
-                    return Ok(());
-                }
+            if let Some(old) = old {
                 if source == Some(old.id) {
                     made = free_name(cx, schema)?;
                 } else {

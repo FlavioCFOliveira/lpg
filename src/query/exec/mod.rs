@@ -124,8 +124,8 @@ use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
-use crate::types::Value;
 use crate::types::limits::{self, Refused};
+use crate::types::{Table, Value};
 use charge::{Charges, Ledger};
 
 /// The most rows of a batch (TS-20).
@@ -1203,6 +1203,25 @@ impl Env for Cx<'_> {
         row: &[Value],
     ) -> Result<Value, Error> {
         self.table_of(sub, columns, row)
+    }
+
+    fn change_table(
+        &mut self,
+        t: &Arc<Table>,
+        change: &mut crate::query::expr::RowChange<'_>,
+    ) -> Result<Arc<Table>, Error> {
+        let mut rows = table::Reader::new(t.clone(), self)?;
+        let mut out = table::Builder::new(t.columns().into());
+        loop {
+            let mark = self.mark();
+            let Some(mut row) = rows.row(self)? else {
+                return out.finish(self);
+            };
+            change(&mut row, self)?;
+            out.push(&row, self)?;
+            drop(row);
+            self.forget(mark);
+        }
     }
 
     fn constant(&self, slot: Slot) -> Result<Value, Error> {
