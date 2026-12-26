@@ -104,6 +104,8 @@ pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod unread_tests;
+#[cfg(test)]
 mod value_query_tests;
 pub(crate) mod write;
 #[cfg(test)]
