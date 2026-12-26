@@ -896,6 +896,233 @@
       "expect": {
         "/5.8": "<error 08N06>"
       }
+    },
+    {
+      "id": "undirected",
+      "requirement": "GH02 (rmp #577, #580); bolt.md, An undirected edge",
+      "reason": "Neo4j has no undirected relationship, so its record holds the reason instead of a result. lpg sends one as a relationship whose start and end are its two ends in stored order, the older node first, also in a path that goes through it from the other end.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "value.path_undirected"
+      ],
+      "expect": {
+        "": {
+          "path_undirected": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e0",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e2",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e3",
+                        "type": "R",
+                        "start": "e0",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "relationship": {
+                        "id": "e4",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e2",
+                        "properties": {
+                          "w": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ],
+          "path_undirected_reversed": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e2",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e0",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e4",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e2",
+                        "properties": {
+                          "w": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "relationship": {
+                        "id": "e3",
+                        "type": "R",
+                        "start": "e0",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ],
+          "path_undirected_loop": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e5",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ]
+        }
+      }
     }
   ]
 }

@@ -1558,7 +1558,8 @@ impl Reference {
             Expr::Lit(v, _) => v.clone(),
             Expr::Var(v) => get(env, v)?,
             Expr::Each(v, x) => {
-                if !self.groups.contains(v) {
+                let read = super::path_eval::reads(x, |y| y == v);
+                if !read || !self.groups.contains(v) {
                     return Err(Fault::Skip("a list that is not of a group"));
                 }
                 let l = get(env, v)?;
@@ -1633,6 +1634,11 @@ impl Reference {
             }
             Expr::Neg(x) => negate(&self.expr(x, env)?)?,
             Expr::Concat(a, b) => {
+                let each = |e: &Expr| matches!(e, Expr::Each(..));
+                if (each(a) && !list_by_form(b)) || (each(b) && !list_by_form(a)) {
+                    // `||` of each element (TS-20).
+                    return Err(Fault::Skip("|| of the elements of a group"));
+                }
                 let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
                 concat(&a, &b)?
             }
@@ -2151,9 +2157,13 @@ impl Reference {
                     "a failing row under the order of an expression",
                 ));
             }
-            return Ok(Answer::failed(all_codes(
-                &(a.faults.into_iter().map(|b| Err(b.codes))).collect::<Vec<Row<()>>>(),
-            )));
+            // An engine may compute the values of a row after the sort, and
+            // so give good rows before the error.
+            a.faults.iter_mut().for_each(|b| b.keys = None);
+            a.rows.iter_mut().for_each(|row| row.truncate(shown));
+            a.columns.truncate(shown);
+            a.ordered = false;
+            return Ok(a);
         }
         for row in &a.rows {
             let open = |c: &Cell| !matches!(c, Cell::Exact(_) | Cell::OneOf(_));
@@ -2578,6 +2588,16 @@ fn elements(vars: &[String], lists: &[Value], env: &Env, out: &mut Vec<Env>) -> 
         }
     }
     Ok(())
+}
+
+/// Whether every value of `e` is a list whatever its parts are, or it has none.
+fn list_by_form(e: &Expr) -> bool {
+    match e {
+        Expr::List(_) | Expr::Lit(Value::List(_), false) => true,
+        Expr::Call(f, _) => matches!(f, Fun::TrimList),
+        Expr::Concat(a, b) => list_by_form(a) || list_by_form(b),
+        _ => false,
+    }
 }
 
 fn truth(t: Option<bool>) -> Value {

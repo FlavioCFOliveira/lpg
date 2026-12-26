@@ -20,6 +20,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
   - *Sessions and transactions*: `SESSION SET` and `SESSION RESET`, session parameters and time zone, and `START TRANSACTION READ ONLY`, in which a write fails with 25G03.
   - Comments that start with `//` or `--`.
 - In the Rust API: `Session::time_zone`, `set_time_zone`, `reset` and the other `reset_` methods, `graph` and `graph_path`; `TransactionOptions::access_mode`; `TypeSpec::Declared`; `Parameter::table`, `Parameter::graph` and `Parameter::or_null`, with `ReadContext::rows`, `ReadContext::query_on` and `WriteContext::execute_on`, for procedures that take a table or a graph.
+- `show_catalog()` has a fifth column, `definition`: the text that re-creates a graph type.
 - Status objects with diagnostic records: `Summary::statuses`, `Error::record` and `Error::additional`. The order of the objects and the operation codes may still change before the release.
 - `GraphTypeResolver` and `Options::graph_types`, with which the application gives the graph types that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names. This interface may still change before the release.
 - `Authoriser::authenticate`, which only the Bolt server calls: it receives a scheme and credentials, and returns a principal or a refusal.
@@ -38,6 +39,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 ### Fixed
 
 - **An edge type written with a left arrow keeps its direction** (#602). Version 0.1.0 stored `(:B)<-[:T]-(:A)` and `CONNECTING (b <- a)` in a graph type with the two ends exchanged, so a closed graph of that type accepts edges from `B` to `A` and refuses those from `A` to `B` with G2000. The stored type stays so after an upgrade, because it does not say how it was written. If you created such a type with version 0.1.0, follow the [known limitations of 0.1.0](docs/releases/0.1.0.md#known-limitations).
+- **`MATCH` no longer loses rows when a path search binds one of two names of a node** (#611). Before, a statement gave fewer rows than it should, or none, without an error; `OPTIONAL MATCH` gave a row of nulls. This happened when two parenthesized path patterns met in a node that each of them named, and a path pattern with `ANY` or `ANY SHORTEST`, written before them in the same `MATCH`, used the second name: `MATCH ANY SHORTEST (a)-[:S]->(n), ((c)-[:R]->(m)) ((n)-[:R]->(d))`. Version 0.1.0 has this defect. With that version, write the path pattern with `ANY` or `ANY SHORTEST` last in the `MATCH`.
 - `point.distance` gives the distance of opposite points of the globe (#609). Before, rounding made it NaN for some pairs, and a search by distance did not find such a point.
 - A statement returns the rows that come before a row that fails, and then the error. Before, those rows were lost, and a `LIMIT` that did not need the failing row failed too.
 - A row that `OFFSET` or `LIMIT` leaves out can no longer fail the statement through an expression of `RETURN`.

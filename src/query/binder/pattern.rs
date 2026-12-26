@@ -61,9 +61,10 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::{
-    Check, Degree, Dirs, IEdge, INode, InsertPattern, Name, PEdge, PNode, PathExpr, Pattern,
-    Product, Repeat, SearchPattern, Selector, Ty, VarKind,
+    Check, Degree, Dirs, IEdge, INode, InsertPattern, Name, PEdge, PNode, Part, PathExpr, Pattern,
+    Product, Project, Repeat, SearchPattern, Selector, Ty, VarKind,
 };
+use crate::query::expr::graph::GraphOp;
 use crate::query::expr::{CmpOp, Expr, LabelTest, Slot};
 use crate::query::features::gate;
 use crate::query::functions::Func;
@@ -727,6 +728,7 @@ impl Binder<'_> {
                 }
             }
         }
+        let shadows = self.join_values(&per_path, graph);
         // Gates, prefixes and the form of each path pattern.
         let names: Vec<&str> = per_path
             .iter()
@@ -801,6 +803,7 @@ impl Binder<'_> {
                         ));
                     }
                     let s = self.slot(name, VarKind::Value, Ty::Any, None);
+                    self.plain.insert(s);
                     n.local.push((name.clone(), s));
                     n.fresh.push(s);
                     Some(s)
@@ -857,13 +860,17 @@ impl Binder<'_> {
         }
         // Element predicates. A condition of the joined path patterns that
         // reads an element of one matched after them waits for it.
-        let mut post = Vec::new();
+        let mut post: Vec<Expr>;
         let main_slots: BTreeSet<Slot> = main.slots().into_iter().collect();
         let after: BTreeSet<Slot> = searches
             .iter()
             .flat_map(|s| s.build.slots())
             .filter(|s| !main_slots.contains(s))
             .collect();
+        // The equality of a node with one of them waits too.
+        let equal = std::mem::take(&mut main.predicates);
+        (post, main.predicates) =
+            (equal.into_iter()).partition(|e| e.slots().iter().any(|s| after.contains(s)));
         for c in self.finish_build(&mut main, start_slot)? {
             if c.reads.iter().any(|s| after.contains(s)) {
                 post.push(c.expr);
@@ -874,6 +881,9 @@ impl Binder<'_> {
         let mut done: Vec<SearchPattern> = Vec::with_capacity(searches.len());
         let mut bound: Vec<Search<'_>> = Vec::with_capacity(searches.len());
         for mut s in searches {
+            for e in &s.build.predicates {
+                s.reads.extend(e.slots());
+            }
             let plain = self.finish_search(&mut s, start_slot, different)?;
             bound.push(s);
             done.push(plain);
@@ -988,7 +998,58 @@ impl Binder<'_> {
         let mut pattern = main.into_pattern();
         pattern.searches = searches;
         pattern.post = post;
+        self.scope.drain(shadows);
         Ok(pattern)
+    }
+
+    /// The variables bound before a graph pattern in `graph` that it declares
+    /// and that may hold no element of that graph: those that no pattern of the
+    /// graph bound (`FOR x IN nodes MATCH (x)-[]->(y)`, rmp #605). For the
+    /// pattern, each is another variable: its value where it is such an
+    /// element and NULL where it is not, so the pattern joins with it by
+    /// identity. Gives their places in the scope, which hide the first ones;
+    /// the caller removes them.
+    ///
+    /// A variable that is an element in no row is left for
+    /// [`Binder::element_var`] to refuse.
+    fn join_values(&mut self, declared: &[Decls], graph: usize) -> std::ops::Range<usize> {
+        let first = self.scope.len();
+        let mut items: Vec<(Slot, Expr)> = Vec::new();
+        for (name, (kind, _)) in declared.iter().flatten() {
+            let ty = match kind {
+                VarKind::Node => Ty::Node,
+                VarKind::Edge => Ty::Edge,
+                VarKind::Value => continue,
+            };
+            let Some(of) = self.lookup(name) else {
+                continue;
+            };
+            let info = &self.slots[of];
+            let joins = match info.kind {
+                VarKind::Value => !self.plain.contains(&of),
+                k => k == *kind && info.graph != Some(graph),
+            };
+            if !joins || self.scope[first..].iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let slot = self.slot(name, *kind, ty, Some(graph));
+            let node = *kind == VarKind::Node;
+            let op = GraphOp::Element { node, graph };
+            items.push((slot, Expr::Graph(op, vec![Expr::Slot(of)])));
+            self.scope.push((name.clone(), slot));
+        }
+        if !items.is_empty() {
+            let output = items.iter().map(|(s, _)| *s).collect();
+            self.parts.push(Part::Project(Project {
+                items,
+                aggregates: Vec::new(),
+                post: Vec::new(),
+                distinct: false,
+                having: None,
+                output,
+            }));
+        }
+        first..self.scope.len()
     }
 
     /// Counts the pairs of `n` elements, which grow with its square: a
