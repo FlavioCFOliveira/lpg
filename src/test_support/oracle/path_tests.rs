@@ -300,3 +300,23 @@ lpg_test! {
         }
     }
 }
+
+lpg_test! {
+    /// Path patterns without a selection whose conditions read each other are
+    /// matched (rmp #627; seeds A2EA36214865AFD0 and 774CD478C91A12C2). On one
+    /// node without edges no operand matches, so `OPTIONAL` keeps the row.
+    async fn conditions_of_the_seeds_read_each_other(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let s = db.session("owner", None, None).await.unwrap();
+        execute(&s, "INSERT ()", Parameters::new()).await.unwrap();
+        for operand in [
+            "(n5)<-[ {i: n6, b: NULL}]-{2,}(), (n6) (()<-[]-()<-[ WHERE n5]-()){2,3} ()",
+            "() (()-[]->()<-[]->( WHERE n2)){2} (n6), (n2)-[ {s: n6}]-{0,2}()",
+        ] {
+            let text = format!("MATCH () OPTIONAL {{ MATCH {operand} }} RETURN 1 AS one");
+            let got = execute(&s, &text, Parameters::new()).await.unwrap();
+            assert_eq!(got, [[Value::Int(1)]], "{text}");
+        }
+    }
+}
