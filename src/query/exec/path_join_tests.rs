@@ -290,7 +290,8 @@ fn a_name_joins_two_path_patterns() {
         // Two names of one node.
         (M, "ONE", "(y)(z)", "RETURN z.k", "3"),
         (M, "ONE", "(z)(y)", "RETURN z.k", "3"),
-        (M, "((x)(y) | (y)(x))", "(x:A)", "RETURN y.k", "1"),
+        // Two matches: the pairs of name and node are in another order.
+        (M, "((x)(y) | (y)(x))", "(x:A)", "RETURN y.k", "1; 1"),
     ]);
     let three = |last: &str| {
         [
@@ -555,6 +556,107 @@ fn a_match_is_returned_once_per_way_that_counts() {
             "2",
         ),
     ]);
+}
+
+/// Two matches are one when they bind the same variables at the same places
+/// of the path, in the same order ("Graph Pattern Matching in GQL and
+/// SQL/PGQ", SIGMOD 2022, section 6.5; rmp #572). `LOOP` is edge 5, from node
+/// 1 to itself, so a variable at its start and one at its end have one value.
+#[test]
+fn matches_differ_by_the_places_of_their_variables() {
+    let cases = [
+        // First or last.
+        ("MATCH (x)LOOP() | ()LOOP(x) RETURN x.k", "1; 1"),
+        ("MATCH (x)LOOP() | (x)LOOP() RETURN x.k", "1"),
+        ("MATCH (x)LOOP(x) | (x)LOOP() RETURN x.k", "1; 1"),
+        (
+            "MATCH (x)LOOP(x) | (x)LOOP() | ()LOOP(x) RETURN x.k",
+            "1; 1; 1",
+        ),
+        (
+            "MATCH (x)~[:U {w: 6}]~() | ()~[:U {w: 6}]~(x) RETURN x.k",
+            "3; 3",
+        ),
+        ("MATCH (x)-[:Y]->() | ()-[:Y]->(x) RETURN x.k", "1; 3"),
+        // The names of one node, in either order.
+        (
+            "MATCH (x)(y)LOOP() | (y)(x)LOOP() RETURN x.k, y.k",
+            "1, 1; 1, 1",
+        ),
+        ("MATCH (x)(y)LOOP() | (x)(y)LOOP() RETURN x.k, y.k", "1, 1"),
+        // With an edge variable.
+        (
+            "MATCH (x)-[e:X {w: 5}]->() | ()-[e:X {w: 5}]->(x) RETURN x.k, e.w",
+            "1, 5; 1, 5",
+        ),
+        (
+            "MATCH (x)-[e:X {w: 5}]->() | (x)-[e:X {w: 5}]->() RETURN x.k, e.w",
+            "1, 5",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             (-[e:X {w: 5}]->()LOOP | LOOP()-[e:X {w: 5}]->) RETURN e.w",
+            "5; 5",
+        ),
+        // Operands that bind different variables.
+        (
+            "MATCH (x)LOOP() | ()LOOP(y) | (y)LOOP() RETURN x.k, y.k",
+            "1, NULL; NULL, 1; NULL, 1",
+        ),
+        (
+            "MATCH (x)-[:Y]->(y) | (x)-[:Y]->() | (x)-[:Y]->(y) RETURN x.k, y.k",
+            "1, 3; 1, NULL",
+        ),
+        // Inside a quantifier.
+        ("MATCH ((x)LOOP() | ()LOOP(x)){1} RETURN SIZE(x)", "1; 1"),
+        (
+            "MATCH REPEATABLE ELEMENTS ((x)LOOP() | ()LOOP(x)){2} RETURN SIZE(x)",
+            "2; 2; 2; 2",
+        ),
+        // The iterations of two quantifiers bind one name.
+        (
+            "MATCH ((x)-[:Y]->()){1} | ((x)-[:Y]->()){1,2} RETURN SIZE(x)",
+            "1",
+        ),
+        (
+            "MATCH ((x)LOOP()){1} | (()LOOP(x)){1} RETURN SIZE(x)",
+            "1; 1",
+        ),
+        // A subpath.
+        (
+            "MATCH REPEATABLE ELEMENTS ((p = LOOP)LOOP | LOOP(p = LOOP)) RETURN PATH_LENGTH(p)",
+            "1; 1",
+        ),
+        // The matches are merged before the selection.
+        ("MATCH ANY SHORTEST ((x)LOOP() | ()LOOP(x)) RETURN x.k", "1"),
+        (
+            "MATCH ALL SHORTEST ((x)LOOP() | ()LOOP(x)) RETURN x.k",
+            "1; 1",
+        ),
+        (
+            "MATCH SHORTEST 3 PATHS ((x)LOOP() | ()LOOP(x) | (x)LOOP()) RETURN x.k",
+            "1; 1",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             ANY SHORTEST (a {k: 1}) (((x)LOOP() | ()LOOP(x)) -[:Y]->()){1,} (b {k: 3}) \
+             FOR v IN x RETURN v.k",
+            "1",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             ALL SHORTEST (a {k: 1}) (((x)LOOP() | ()LOOP(x)) -[:Y]->()){1,} (b {k: 3}) \
+             FOR v IN x RETURN v.k",
+            "1; 1",
+        ),
+        // From the last node, which is bound.
+        (
+            "MATCH (b {k: 1}) MATCH ((x)LOOP() | ()LOOP(x)) (b) RETURN x.k",
+            "1; 1",
+        ),
+    ];
+    let texts = cases.map(|(t, want)| (t.replace("LOOP", "-[:X {w: 5}]->"), want));
+    check(&texts.each_ref().map(|(t, want)| (t.as_str(), *want)));
 }
 
 /// A selection, over the matches and not over the paths.
