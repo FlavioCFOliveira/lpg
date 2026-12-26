@@ -1,0 +1,32 @@
+# gql/composition.tasks - the composition of statements, the statements of
+# gql/composition.alg (rmp #598). Form, category names and result checks:
+# gql/paths.tasks.
+GQ20_Next: MATCH (n:N) WHERE n.num < 500 RETURN n.id AS id, n.num AS num NEXT RETURN count(*) AS n, sum(num) AS s # same as: MATCH (n:N) WHERE n.num < 500 RETURN count(*) AS n, sum(n.num) AS s
+GQ20_NextJoin: MATCH (n:N) WHERE n.num < 500 RETURN n NEXT MATCH (n)-[:T0]->(m:N) RETURN count(*) AS n # same as: MATCH (n:N)-[:T0]->(m:N) WHERE n.num < 500 RETURN count(*) AS n
+GQ21_OptionalMatch: MATCH (a:N) OPTIONAL MATCH (a)-[:T0]->(b:N) RETURN count(*) AS n, count(b) AS m # expected: computed
+GQ21_OptionalBlock: MATCH (a:N {id: $id}) OPTIONAL { MATCH (a)-[:T0|T1]->(b:N) MATCH (b)-[:T0|T1]->(c:N) } RETURN count(c) AS n # same as: MATCH (a:N {id: $id})-[:T0|T1]->(b:N)-[:T0|T1]->(c:N) RETURN count(*) AS n
+GQ22_Exists: MATCH (a:N) WHERE EXISTS { MATCH (a)-[:T0]->(b:N) WHERE b.num > 500 } RETURN count(*) AS n # expected: computed
+GQ22_ExistsTwoMatches: MATCH (a:N) WHERE EXISTS { MATCH (a)-[:T0]->(b:N) MATCH (b)-[:T1]->(c:N) } RETURN count(*) AS n # same as: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) RETURN count(DISTINCT a.id) AS n
+GQ18_ScalarSubquery: MATCH (a:N) RETURN sum(VALUE { MATCH (a)-[:T0]->(b:N) RETURN count(*) }) AS n # same as: MATCH (:N)-[:T0]->(:N) RETURN count(*) AS n
+GQ10_ForList: MATCH (n:N) FOR x IN [1, 2, 3, 4] RETURN sum(x) AS s, count(*) AS n # same as: MATCH (n:N) RETURN 10 * count(*) AS s, 4 * count(*) AS n
+GQ11_ForOrdinality: MATCH (n:N) FOR x IN [7, 8, 9] WITH ORDINALITY i RETURN sum(x - i) AS s # same as: MATCH (n:N) RETURN 18 * count(*) AS s
+GQ24_ForOffset: MATCH (n:N) FOR x IN [7, 8, 9] WITH OFFSET i RETURN sum(x - i) AS s # same as: MATCH (n:N) RETURN 21 * count(*) AS s
+GQ23_ForBindingTable: CALL { BINDING TABLE t = { MATCH (q:N) WHERE q.num < 500 RETURN q.num AS num } FOR r IN t RETURN r.num AS num } RETURN count(*) AS n, sum(num) AS s # same as: MATCH (q:N) WHERE q.num < 500 RETURN count(*) AS n, sum(q.num) AS s
+GQ09_Let: MATCH (n:N) LET a = n.num * 2, b = n.num + 1 RETURN sum(a - b) AS s # same as: MATCH (n:N) RETURN sum(n.num) - count(*) AS s
+GQ08_Filter: MATCH (n:N) FILTER WHERE n.num < 100 RETURN n.id AS id # same as: MATCH (n:N) WHERE n.num < 100 RETURN n.id AS id
+GQ02_Otherwise: MATCH (n:N) WHERE n.num < 0 RETURN n.id AS id OTHERWISE MATCH (n:N) WHERE n.num < 100 RETURN n.id AS id # same as: MATCH (n:N) WHERE n.num < 100 RETURN n.id AS id
+GQ03_UnionDistinct: MATCH (n:N) WHERE n.num < 600 RETURN n.num AS v UNION MATCH (n:N) WHERE n.num >= 400 RETURN n.num AS v # same as: MATCH (n:N) RETURN DISTINCT n.num AS v
+GQ03_UnionAll: MATCH (n:N) WHERE n.num < 500 RETURN n.id AS v UNION ALL MATCH (n:N) WHERE n.num >= 500 RETURN n.id AS v # same as: MATCH (n:N) RETURN n.id AS v
+GQ04_ExceptDistinct: MATCH (n:N) RETURN n.num AS v EXCEPT DISTINCT MATCH (n:N) WHERE n.num >= 500 RETURN n.num AS v # same as: MATCH (n:N) WHERE n.num < 500 RETURN DISTINCT n.num AS v
+GQ05_ExceptAll: MATCH (n:N) RETURN n.num AS v EXCEPT ALL MATCH (n:N) WHERE n.num >= 500 RETURN n.num AS v # same as: MATCH (n:N) WHERE n.num < 500 RETURN n.num AS v
+GQ06_IntersectDistinct: MATCH (n:N) WHERE n.num < 600 RETURN n.num AS v INTERSECT DISTINCT MATCH (n:N) WHERE n.num >= 400 RETURN n.num AS v # same as: MATCH (n:N) WHERE n.num >= 400 AND n.num < 600 RETURN DISTINCT n.num AS v
+GQ07_IntersectAll: MATCH (n:N) WHERE n.num < 600 RETURN n.num AS v INTERSECT ALL MATCH (n:N) WHERE n.num >= 400 RETURN n.num AS v # same as: MATCH (n:N) WHERE n.num >= 400 AND n.num < 600 RETURN n.num AS v
+GQ19_Yield: MATCH (a:N)-[e:T0]->(b:N) YIELD a, b RETURN count(*) AS n, sum(b.num - a.num) AS s # same as: MATCH (a:N)-[:T0]->(b:N) RETURN count(*) AS n, sum(b.num) - sum(a.num) AS s
+GQ01_UseGraph: USE CURRENT_PROPERTY_GRAPH MATCH (a:N) USE CURRENT_PROPERTY_GRAPH MATCH (a)-[:T0]->(b:N) RETURN count(*) AS n # same as: MATCH (:N)-[:T0]->(:N) RETURN count(*) AS n
+GP02_CallImplicitScope: MATCH (a:N) CALL { MATCH (a)-[:T0]->(b:N) RETURN b.num AS num } RETURN count(*) AS n, sum(num) AS s # same as: MATCH (a:N)-[:T0]->(b:N) RETURN count(*) AS n, sum(b.num) AS s
+GP03_CallExplicitScope: MATCH (a:N) OPTIONAL CALL (a) { MATCH (a)-[:T0]->(b:N) RETURN b.num AS num } RETURN count(num) AS n, sum(num) AS s # same as: MATCH (a:N)-[:T0]->(b:N) RETURN count(*) AS n, sum(b.num) AS s
+GP05_LocalValue: CALL { VALUE low = 500 MATCH (n:N) WHERE n.num >= low RETURN n.id AS id } RETURN count(*) AS n # same as: MATCH (n:N) WHERE n.num >= 500 RETURN count(*) AS n
+GP07_LocalValueSubquery: CALL { VALUE top = VALUE { MATCH (q:N) RETURN max(q.num) } MATCH (n:N) WHERE n.num = top RETURN n.id AS id } RETURN id # same as: MATCH (n:N) WHERE n.num = VALUE { MATCH (q:N) RETURN max(q.num) } RETURN n.id AS id
+GP10_LocalBindingTable: CALL { BINDING TABLE t = { MATCH (q:N) RETURN q.id AS id, q.num AS num } BINDING TABLE u = t FOR r IN u RETURN r.id AS id, r.num AS num } RETURN sum(id) AS a, sum(num) AS b # same as: MATCH (q:N) RETURN sum(q.id) AS a, sum(q.num) AS b
+GP12_LocalGraph: CALL { PROPERTY GRAPH g = CURRENT_PROPERTY_GRAPH USE g MATCH (n:N) RETURN count(*) AS n } RETURN n # same as: MATCH (n:N) RETURN count(*) AS n
+GE02_BindingTableValue: RETURN CARDINALITY(BINDING TABLE { MATCH (n:N) RETURN n.id AS id }) AS n # same as: MATCH (n:N) RETURN count(*) AS n
