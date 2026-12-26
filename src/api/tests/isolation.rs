@@ -10,7 +10,7 @@ use super::*;
 use crate::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
 use crate::test_support::lpg_test;
 use crate::types::{Point, Srid};
-use crate::{Entity, IndexKind, Isolation, Transaction, TransactionOptions};
+use crate::{ConstraintKind, Entity, IndexKind, Isolation, Transaction, TransactionOptions};
 
 const HOME: &str = "/public/lpg";
 
@@ -475,6 +475,21 @@ const PROCEDURES: &[(&str, &str, &str)] = &[
     ),
     (
         "",
+        "CALL gds.pageRank.stream({nodeLabels: ['D']}) YIELD nodeId, score RETURN COUNT(*) AS n",
+        "INSERT (:D)",
+    ),
+    (
+        "",
+        "CALL gds.pageRank.stream({nodeLabels: ['D']}) YIELD nodeId, score RETURN COUNT(*) AS n",
+        "MATCH (x:A {i: 1}) SET x:D",
+    ),
+    (
+        "",
+        "CALL gds.degree.stream({nodeLabels: ['A'], relationshipTypes: ['K']}) YIELD nodeId, score RETURN SUM(score) AS n",
+        "MATCH (x:A {i: 3}), (y:A {i: 1}) INSERT (x)-[:K]->(y)",
+    ),
+    (
+        "",
         "CALL gds.pageRank.stream({}) YIELD nodeId, score RETURN COUNT(*) AS n",
         "INSERT (:D)",
     ),
@@ -544,6 +559,25 @@ const SEEKS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Reads through an index on edges.
+const EDGE_SEEKS: &[(&str, &str, &str)] = &[
+    (
+        "",
+        "MATCH ()-[e:K {w: 5}]->() RETURN COUNT(*) AS n",
+        "MATCH (x:D) INSERT (x)-[:K {w: 5}]->(x)",
+    ),
+    (
+        "",
+        "MATCH ()-[e:K]->() WHERE e.w > 3 RETURN COUNT(*) AS n",
+        "MATCH (:A {i: 2})-[e:K]->() SET e.w = 4",
+    ),
+    (
+        "",
+        "MATCH ()-[e:K {w: 1}]->() RETURN COUNT(*) AS n",
+        "MATCH (:A {i: 2})-[e:K]->() DELETE e",
+    ),
+];
+
 lpg_test! {
     /// Patterns, elements held as values, subqueries, pages and graphs, each
     /// without and with an index.
@@ -557,6 +591,9 @@ lpg_test! {
         let id = s.create_index(HOME, IndexKind::Range, Entity::Node, "A", &["i"]).await.unwrap();
         db.engine_handle().wait_index(id).unwrap();
         found.extend(wrong(&db, SEEKS, "25N11", true).await);
+        let id = s.create_index(HOME, IndexKind::Range, Entity::Relationship, "K", &["w"]).await.unwrap();
+        db.engine_handle().wait_index(id).unwrap();
+        found.extend(wrong(&db, EDGE_SEEKS, "25N11", true).await);
         none(&found);
         db.close().await.unwrap();
     }
@@ -617,6 +654,164 @@ lpg_test! {
             ("", "MATCH (d:D) RETURN d.n# AS n", "MATCH (x:F {i: 7}) SET x.n# = 1"),
             ("CREATE GRAPH g# ANY", "MATCH (n) RETURN COUNT(*) AS n", "USE g# INSERT (:A)"),
         ], "both", false).await);
+        db.close().await.unwrap();
+    }
+}
+
+/// Writes that find nothing to change: what they found is a read.
+const NOTHING_TO_DO: &[(&str, &str, &str)] = &[
+    ("", "MATCH (d:D) REMOVE d.v", "MATCH (x:D) SET x.v = 1"),
+    ("", "MATCH (d:D) REMOVE d.n#", "MATCH (x:D) SET x.n# = 1"),
+    ("", "MATCH (d:D) REMOVE d:Q", "MATCH (x:D) SET x:Q"),
+    ("", "MATCH (d:D) REMOVE d:N#", "MATCH (x:D) SET x:N#"),
+    ("", "MATCH (d:D) SET d.i = 9", "MATCH (x:D) SET x.i = 1"),
+    ("", "MATCH (d:D) SET d:D", "MATCH (x:D) SET x:Q"),
+    ("", "MATCH (d:D) SET d.v = NULL", "MATCH (x:D) SET x.v = 1"),
+    (
+        "",
+        "MATCH (d:D) WHERE d.v = 1 DELETE d",
+        "MATCH (x:D) SET x.v = 1",
+    ),
+    (
+        "",
+        "MATCH (a:A {i: 1})-[e:L]->() DELETE e",
+        "MATCH (x:A {i: 1}), (y:D) INSERT (x)-[:L]->(y)",
+    ),
+    (
+        "",
+        "MATCH (d:D) DETACH DELETE d",
+        "MATCH (x:D), (y:Mark) INSERT (x)-[:L]->(y)",
+    ),
+];
+
+lpg_test! {
+    /// `O` waits where `T` locked the element, and fails; else `T` fails.
+    async fn a_write_that_changes_nothing_takes_part(ctx) {
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        let mut found = Vec::new();
+        for (i, (_, read, change)) in NOTHING_TO_DO.iter().enumerate() {
+            let p = data(&s).await;
+            let (read, change) = (named(read, i), named(change, i));
+            let got = skew(&db, Isolation::Serializable, &read, &change, &p).await;
+            if got != "25N11" && got != "waits, 25N11" {
+                found.push(format!("{read} ;; {change}: {got}"));
+            }
+        }
+        none(&found);
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// The graph of the session, which no statement names. It is empty, so
+    /// that no node of it is there to conflict.
+    async fn the_graph_of_a_session_takes_part(ctx) {
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let admin = session(&db, OWNER).await;
+        rows(&admin, "INSERT (:Mark)").await;
+        let mut run = 0;
+        for change in ["DROP GRAPH g#", "CREATE OR REPLACE GRAPH g# ANY", "USE g# INSERT (:D)"] {
+            for (isolation, want) in [(Isolation::Serializable, Some("25N11")), (Isolation::Snapshot, None)] {
+                run += 1;
+                rows(&admin, &named("CREATE GRAPH g# ANY", run)).await;
+                let (s, r) = (session(&db, OWNER).await, session(&db, OWNER).await);
+                rows(&s, &named("SESSION SET GRAPH g#", run)).await;
+                let options = TransactionOptions { isolation, ..TransactionOptions::default() };
+                let (t, o) = (s.begin(options.clone()).await.unwrap(), r.begin(options).await.unwrap());
+                let p = Parameters::new();
+                all(&t, "MATCH (n) RETURN COUNT(*) AS n", &p).await.unwrap();
+                all(&t, "USE /public/lpg INSERT (:Mark)", &p).await.unwrap();
+                all(&o, "MATCH (m:Mark) RETURN COUNT(*)", &p).await.unwrap();
+                all(&o, &named(change, run), &p).await.unwrap();
+                o.commit().await.unwrap();
+                assert_eq!(code(t.commit().await).as_deref(), want, "{isolation:?}: {change}");
+            }
+        }
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// A uniqueness constraint and a closed graph type hold for what two
+    /// transactions write together, in both isolation levels.
+    async fn no_two_transactions_break_a_rule(ctx) {
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        const JOIN: &str = "MATCH (a:A {i: 1}), (b:B) INSERT (a)-[:K {i: 2}]->(b)";
+        const LOOP: &str = "MATCH (x:A {i: 1}) INSERT (x)-[:K {i: 5}]->(x)";
+        let mut found = Vec::new();
+        let mut run = 0;
+        for (entity, name, cases) in [
+            (Some(Entity::Node), "A", &[
+                ("INSERT (:A {i: 5})", "INSERT (:A {i: 5})"),
+                ("INSERT (:A {i: 5})", "MATCH (x:B) SET x:A"),
+                ("MATCH (x:B) SET x:A", "INSERT (:A {i: 5})"),
+                ("INSERT (:A {i: 5})", "MATCH (x:A {i: 1}) SET x.i = 5"),
+                ("MATCH (x:A {i: 1}) SET x.i = 6", "MATCH (x:A {i: 2}) SET x.i = 6"),
+                ("MATCH (x:A {i: 1}) SET x.i = 6", "INSERT (:A {i: 1})"),
+                ("MATCH (x:A {i: 1}) DETACH DELETE x", "INSERT (:A {i: 1})"),
+            ][..]),
+            (Some(Entity::Relationship), "K", &[
+                (LOOP, "MATCH (x:A {i: 2}) INSERT (x)-[:K {i: 5}]->(x)"),
+                (LOOP, "MATCH ()-[e:K]->() SET e.i = 5"),
+            ][..]),
+            (None, "", &[
+                (JOIN, "MATCH (b:B) SET b:C"),
+                ("MATCH (b:B) SET b:C", JOIN),
+                (JOIN, "MATCH (b:B) DELETE b"),
+                ("MATCH (b:B) DELETE b", JOIN),
+            ][..]),
+        ] {
+            for ((first, second), isolation) in cases.iter().flat_map(|c| {
+                [Isolation::Serializable, Isolation::Snapshot].map(|i| (c, i))
+            }) {
+                run += 1;
+                let graph = named("USE r# ", run);
+                if let Some(entity) = entity {
+                    rows(&s, &named("CREATE GRAPH r# ANY", run)).await;
+                    rows(&s, &format!("{graph}INSERT (x:A {{i: 1}})-[:K {{i: 1}}]->(x), (:A {{i: 2}}), (:B {{i: 5}})")).await;
+                    let path = named("/public/r#", run);
+                    s.create_constraint(&path, ConstraintKind::Unique, entity, name, &["i"]).await.unwrap();
+                } else {
+                    rows(&s, &named("CREATE GRAPH r# {(a:A {i INT}), (b:B {i INT}), (a)-[:K {i INT}]->(b), (:B&C {i INT})}", run)).await;
+                    rows(&s, &format!("{graph}INSERT (:A {{i: 1}}), (:B {{i: 5}})")).await;
+                }
+                let options = TransactionOptions { isolation, ..TransactionOptions::default() };
+                let (a, b) = (session(&db, OWNER).await, session(&db, OWNER).await);
+                let (t, o) = (a.begin(options.clone()).await.unwrap(), b.begin(options).await.unwrap());
+                let p = Parameters::new();
+                // Both snapshots are taken before either writes.
+                all(&o, "MATCH (m:Mark) RETURN COUNT(*)", &p).await.unwrap();
+                all(&t, &format!("{graph}{first}"), &p).await.unwrap();
+                let text = format!("{graph}{second}");
+                let mut changing = Box::pin(all(&o, &text, &p));
+                let early = tokio::time::timeout(std::time::Duration::from_millis(100), &mut changing).await;
+                let ended = code(t.commit().await);
+                let done = match early {
+                    Ok(r) => r,
+                    Err(_) => (&mut changing).await,
+                };
+                drop(changing);
+                let last = match done {
+                    Err(e) => Some(e.code().to_owned()),
+                    Ok(_) => code(o.commit().await),
+                };
+                // Every pair of nodes or edges that breaks the rule.
+                let broken = match entity {
+                    Some(Entity::Node) => "MATCH (x:A), (y:A) WHERE x.i = y.i AND NOT SAME(x, y) RETURN COUNT(*) AS n",
+                    Some(_) => "MATCH ()-[x:K]->(), ()-[y:K]->() WHERE x.i = y.i AND NOT SAME(x, y) RETURN COUNT(*) AS n",
+                    None => "MATCH (x)-[]->(y) WHERE NOT (x IS LABELED A AND y IS LABELED B AND y IS NOT LABELED C) RETURN COUNT(*) AS n",
+                };
+                let left = rows(&s, &format!("{graph}{broken}")).await;
+                if left != [[Value::Int(0)]] || (ended.is_some() && last.is_some()) {
+                    found.push(format!("{isolation:?}: {first} ;; {second}: {ended:?}, {last:?}, {left:?} broken"));
+                }
+            }
+        }
+        none(&found);
+        let report = db.check_integrity().await.unwrap();
+        assert!(report.is_ok(), "{:?}", report.problems);
         db.close().await.unwrap();
     }
 }
