@@ -251,8 +251,8 @@ fn the_brute_force_agrees_with_the_nested_loops() {
 }
 
 lpg_test! {
-    /// Two matches are one only with the same path and the same names at the
-    /// same places. The numbers are worked out by hand from "Graph Pattern
+    /// Two matches are one only with the same path and the same names and
+    /// operands of `|+|` at the same places. The numbers are worked out by hand from "Graph Pattern
     /// Matching in GQL and SQL/PGQ" (arXiv 2112.06217), sections 6.3 to 6.5
     /// (decisions of rmp #572).
     async fn a_reduced_path_binding_is_one_match(ctx) {
@@ -275,6 +275,12 @@ lpg_test! {
                 ("(()-[]->()){1,2}(()-[]->()){0,1}", 3),
                 // Their splits: one, two and three.
                 ("()-[]->*(x)-[]->*()", 10),
+                // An operand of `|+|` counts with its place: on the path of
+                // two edges, both edges or either one, or neither.
+                ("((-[:R]-> |+| -[:S]->) | -[:R]->){2}", 4),
+                // Two operands, for two paths of one edge, and at either
+                // edge of the path of two.
+                ("()-[]->*() (-[]-> |+| -[]->) ()-[]->*()", 8),
                 ("()-[e]->*()-[f]->*()", 10),
             ]),
         ] {

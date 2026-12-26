@@ -65,6 +65,17 @@ pub(crate) fn as_neo4j<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
     r
 }
 
+/// Neo4j does not compute the columns of an `EXISTS` (observed), so an error
+/// of one is not an error of its statement.
+pub(crate) const COLUMNS: &str = "a failing column of an EXISTS";
+
+/// Under [`as_neo4j`]: Neo4j's answer is not determined, for the reason `why`.
+pub(super) fn open_in_neo4j(why: &'static str) {
+    if neo4j() {
+        NEO4J_OPEN.set(Some(why));
+    }
+}
+
 pub(crate) fn neo4j() -> bool {
     NEO4J.get()
 }
