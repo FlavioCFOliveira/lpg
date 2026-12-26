@@ -645,41 +645,82 @@ fn rename(p: &mut Pat, from: &str, to: &str) {
     p.parts_mut().into_iter().for_each(|p| rename(p, from, to));
 }
 
-/// The variables that name an end node of every walk that `p` matches:
-/// node patterns side by side match one node.
-pub(super) fn ends(p: &Pat) -> BTreeSet<&String> {
-    /// Those of the first or the last node, and whether `p` matches walks of
-    /// that node alone.
-    fn side(p: &Pat, last: bool) -> (BTreeSet<&String>, bool) {
-        match p {
-            Pat::Node(e) => (e.var.iter().collect(), true),
-            Pat::Group { body, .. } => side(body, last),
-            Pat::Concat(xs) => {
-                let mut names = BTreeSet::new();
-                for i in 0..xs.len() {
-                    let x = &xs[if last { xs.len() - 1 - i } else { i }];
-                    let (more, node) = side(x, last);
-                    names.extend(more);
-                    if !node {
-                        return (names, false);
-                    }
+/// The names of the first or the last node of every walk that `p` matches,
+/// and whether `p` matches walks of that node alone: node patterns side by
+/// side match one node.
+fn side(p: &Pat, last: bool) -> (BTreeSet<&String>, bool) {
+    match p {
+        Pat::Node(e) => (e.var.iter().collect(), true),
+        Pat::Group { body, .. } => side(body, last),
+        Pat::Concat(xs) => {
+            let mut names = BTreeSet::new();
+            for i in 0..xs.len() {
+                let x = &xs[if last { xs.len() - 1 - i } else { i }];
+                let (more, node) = side(x, last);
+                names.extend(more);
+                if !node {
+                    return (names, false);
                 }
-                (names, true)
             }
-            Pat::Union(_, xs) => {
-                let sides: Vec<_> = xs.iter().map(|x| side(x, last)).collect();
-                let in_all = |v: &&String| sides.iter().all(|(names, _)| names.contains(*v));
-                let names = sides[0].0.iter().copied().filter(in_all).collect();
-                (names, sides.iter().all(|(_, node)| *node))
-            }
-            Pat::Edge(..) | Pat::Opt(_) | Pat::Quant(..) | Pat::Simplified(..) => {
-                (BTreeSet::new(), false)
-            }
+            (names, true)
+        }
+        Pat::Union(_, xs) => {
+            let sides: Vec<_> = xs.iter().map(|x| side(x, last)).collect();
+            let in_all = |v: &&String| sides.iter().all(|(names, _)| names.contains(*v));
+            let names = sides[0].0.iter().copied().filter(in_all).collect();
+            (names, sides.iter().all(|(_, node)| *node))
+        }
+        Pat::Edge(..) | Pat::Opt(_) | Pat::Quant(..) | Pat::Simplified(..) => {
+            (BTreeSet::new(), false)
         }
     }
-    let (mut names, _) = side(p, false);
+}
+
+/// The names of each node that lies between two parts of `p`, in order; the
+/// parts of a union, a question mark or a quantifier are not looked into.
+fn places<'p>(p: &'p Pat, out: &mut Vec<BTreeSet<&'p String>>) {
+    match p {
+        Pat::Group { body, .. } => places(body, out),
+        Pat::Concat(xs) => {
+            let mut here = BTreeSet::new();
+            for x in xs {
+                let (names, node) = side(x, false);
+                here.extend(names);
+                if !node {
+                    out.push(here);
+                    places(x, out);
+                    here = side(x, true).0;
+                }
+            }
+            out.push(here);
+        }
+        _ => {}
+    }
+}
+
+/// The variables that name an end node of every walk that `p` matches, also
+/// at another place: in `(a)-[]->(b)(x)-[]->(b)`, `x` is the last node. A
+/// selection chooses among the paths of one pair of end nodes, so a variable
+/// that always equals an end node cannot change the choice when it is shared.
+pub(super) fn ends(p: &Pat) -> BTreeSet<&String> {
+    let mut names = side(p, false).0;
     names.extend(side(p, true).0);
-    names
+    let mut nodes = Vec::new();
+    places(p, &mut nodes);
+    loop {
+        let before = names.len();
+        for n in nodes
+            .iter()
+            .filter(|n| !n.is_disjoint(&names))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            names.extend(n);
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
 }
 
 /// Whether the path patterns keep the rules of the declarations, and match a

@@ -1019,23 +1019,32 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
 
 /// rmp #570: the states of a search under `REPEATABLE ELEMENTS` that hold the
 /// values of a condition until a later node is bound can double with each
-/// edge. They go to disk under a cap of 4 MiB, with the rows of a larger cap.
+/// edge. They go to disk under a cap of 4 MiB. The reference evaluator drew
+/// the graph and the statement with `FILTER NULL` (rmp #594); without the
+/// filter, the rows are those of the search alone under a larger cap.
 #[test]
-fn states_that_hold_conditions_go_to_disk() {
-    let text = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
-                (<-[e10 WHERE e10 = n12]->+ (n12)){0,1} RETURN q3";
-    let run = |cap: u64| {
+fn a_drawn_search_whose_states_hold_conditions_fits_in_four_mebibytes() {
+    let search = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
+                  (<-[e10 WHERE (e10 = n12)]->+ (n12)){0,1}";
+    let run = |cap: u64, text: &str| {
         let (_d, e, sink) = sunk(cap);
         rows(
             &e,
-            "INSERT (a:N)-[:R]->(b:N)-[:R]->(c:N)-[:R]->(d:N)-[:R]->(a), (a)-[:R]->(c), (b)-[:R]->(b)",
+            "INSERT (n1 {uid: 1}), (n3 {uid: 3}), (n5 {uid: 5}), (n6 {uid: 6}), \
+             (n3)-[:S {uid: 102}]->(n5), (n3)-[:R {uid: 103}]->(n5), (n5)-[:R {uid: 104}]->(n6), \
+             (n1)-[:S {uid: 105}]->(n5), (n6)-[:S {uid: 106}]->(n5), (n5)-[:S {uid: 108}]->(n1)",
         );
         run_mode(&e, &sink, text, None, None)
     };
-    let (want, _) = run(64 << 20);
-    let (got, spilled) = run(4 << 20);
-    assert!(got == want, "{} rows instead of {}", got.len(), want.len());
-    assert!(spilled > 0);
+    let (want, _) = run(64 << 20, &format!("{search} RETURN q3 AS c9"));
+    assert_eq!(want.len(), 12);
+    for (filter, want) in [("", &want[..]), ("FILTER NULL", &[])] {
+        let text =
+            format!("{search} RETURN q3 AS c9 INTERSECT ALL {search} {filter} RETURN q3 AS c9");
+        let (got, spilled) = run(4 << 20, &text);
+        assert!(got == want, "{filter}: {} rows", got.len());
+        assert!(spilled > 0, "{filter}");
+    }
 }
 
 /// Runs `text` under the measured memory limit ([`bounded`]) with the

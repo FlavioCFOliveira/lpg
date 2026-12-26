@@ -74,7 +74,7 @@ fn offset_at(ts: Timestamp, seconds: i32) -> Value {
 
 /// The edge cases that a property can hold.
 #[allow(clippy::too_many_lines)]
-fn edge_values() -> Vec<Value> {
+pub(super) fn edge_values() -> Vec<Value> {
     let mut v = vec![Value::Bool(true), Value::Bool(false)];
     let two53 = 1i64 << 53;
     v.extend(
@@ -580,7 +580,11 @@ fn literal(v: &Value, escaped: bool) -> Option<String> {
     })
 }
 
-async fn rows(s: &Session, gql: &str, p: &[(&str, Value)]) -> Result<Vec<Vec<Value>>, Error> {
+pub(super) async fn rows(
+    s: &Session,
+    gql: &str,
+    p: &[(&str, Value)],
+) -> Result<Vec<Vec<Value>>, Error> {
     let p: Parameters = p
         .iter()
         .map(|(k, v)| ((*k).to_owned(), v.clone()))
@@ -593,7 +597,7 @@ async fn rows(s: &Session, gql: &str, p: &[(&str, Value)]) -> Result<Vec<Vec<Val
     Ok(out)
 }
 
-fn short(v: &impl std::fmt::Debug) -> String {
+pub(super) fn short(v: &impl std::fmt::Debug) -> String {
     let t = format!("{v:?}");
     if t.len() > 300 {
         format!("{}…", t.chars().take(300).collect::<String>())
@@ -604,15 +608,15 @@ fn short(v: &impl std::fmt::Debug) -> String {
 
 /// The differences found, listed at the end of the test.
 #[derive(Default)]
-struct Wrong(Vec<String>);
+pub(super) struct Wrong(Vec<String>);
 
 impl Wrong {
-    fn add(&mut self, what: impl Into<String>) {
+    pub(super) fn add(&mut self, what: impl Into<String>) {
         self.0.push(what.into());
     }
 
     /// `got` must be the single value `want`.
-    fn one(&mut self, how: &str, want: &Value, got: &Result<Vec<Vec<Value>>, Error>) {
+    pub(super) fn one(&mut self, how: &str, want: &Value, got: &Result<Vec<Vec<Value>>, Error>) {
         match got {
             Ok(r) if matches!(&r[..], [row] if row.len() == 1 && bit_eq(&row[0], want)) => {}
             Ok(r) => self.add(format!("{how}: {} came out as {}", short(want), short(r))),
@@ -624,7 +628,7 @@ impl Wrong {
         }
     }
 
-    fn end(self) {
+    pub(super) fn end(self) {
         let n = self.0.len();
         let shown: Vec<_> = self.0.into_iter().take(40).collect();
         assert!(n == 0, "{n} wrong:\n{}", shown.join("\n"));
@@ -708,7 +712,7 @@ async fn through(
     r.map(|_| path)
 }
 
-async fn new_database(ctx: &mut TestContext) -> (Database, Session) {
+pub(super) async fn new_database(ctx: &mut TestContext) -> (Database, Session) {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
@@ -999,7 +1003,7 @@ lpg_test! {
 
 /// `name` as a delimited identifier, its line ends escaped: the grammar has
 /// none in a quoted sequence.
-fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     names::quote(name).replace('\n', "\\n").replace('\r', "\\r")
 }
 

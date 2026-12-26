@@ -325,8 +325,7 @@ struct Watched {
     foreign: std::cell::RefCell<Vec<Slot>>,
 }
 
-/// Refuses a text whose comments need a feature lpg has not, or that has an
-/// invalid literal or name.
+/// Refuses a text that has an invalid literal or name.
 fn check_text(text: &str, invalid: &[(ast::Invalid, Span)]) -> Result<(), Error> {
     if let Some((invalid, span)) = invalid.first() {
         let e = match invalid {
