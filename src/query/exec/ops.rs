@@ -399,6 +399,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             operands,
             columns,
             table,
+            names: _,
         } => {
             let mut inputs = std::mem::take(&mut kids);
             let input = table.and_then(|t| Some((t, inputs.pop()?)));

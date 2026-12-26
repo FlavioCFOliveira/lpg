@@ -143,23 +143,6 @@ fn sample_operation(ty: OpType) -> &'static str {
     }
 }
 
-/// The statements of one type: its file, then its element files.
-fn files_of(ty: OpType) -> Vec<String> {
-    let mut v = vec![ty.name()];
-    match ty {
-        OpType::Update(1) => {
-            for s in ["tags", "universities", "companies"] {
-                v.push(format!("interactive-update-1-add-person-{s}"));
-            }
-        }
-        OpType::Update(4) => v.push("interactive-update-4-add-forum-tags".to_owned()),
-        OpType::Update(6) => v.push("interactive-update-6-add-post-tags".to_owned()),
-        OpType::Update(7) => v.push("interactive-update-7-add-comment-tags".to_owned()),
-        _ => {}
-    }
-    v
-}
-
 /// Whether `text` holds a statement: anything but white space after its
 /// leading `/* … */` comment.
 fn has_statement(text: &str) -> bool {
@@ -192,22 +175,10 @@ lpg_test! {
             }
             let op: J = serde_json::from_str(sample_operation(ty)).expect("a sample operation");
             let op = op.as_object().expect("an object");
-            let mut params = params_of(ty, op).unwrap_or_else(|e| panic!("{}: {e}", ty.code()));
-            // The element statements' own parameters.
-            for (k, v) in [
-                ("tagId", Value::Int(7)),
-                ("organisationId", Value::Int(8)),
-                ("classYear", Value::Int(2001)),
-                ("workFrom", Value::Int(2002)),
-            ] {
-                params.entry(k.to_owned()).or_insert(v);
-            }
-            for file in files_of(ty) {
-                let text = format!("USE {GRAPH}\n{}", gql(&file));
-                s.explain(&text, params.clone())
-                    .await
-                    .unwrap_or_else(|e| panic!("{file} does not bind: {e}"));
-            }
+            let params = params_of(ty, op).unwrap_or_else(|e| panic!("{}: {e}", ty.code()));
+            s.explain(&format!("USE {GRAPH}\n{}", gql(&ty.name())), params)
+                .await
+                .unwrap_or_else(|e| panic!("{} does not bind: {e}; {:?}", ty.code(), e.cause()));
         }
         assert_eq!(
             count,
@@ -529,17 +500,30 @@ struct Drawn {
 type Runs = Vec<(Vec<String>, Vec<Vec<Value>>)>;
 
 /// Runs `d` twice on `graphs[0]`, then once on each other graph, all on
-/// session `s`. The error says whether a statement was refused by the
-/// memory cap (51N72).
+/// session `s`, whose current graph is `graphs[0]` again afterwards. The
+/// graph is the session's, because `USE` holds up to the first `NEXT` only,
+/// and the statement after it reads the session's graph. The error says
+/// whether a statement was refused by the memory cap (51N72).
 async fn run_drawn(s: &Session, graphs: &[String], d: &Drawn) -> Result<Runs, (bool, String)> {
-    let mut out = Vec::new();
+    let mut out = Runs::new();
+    let mut failed = None;
     for g in std::iter::once(&graphs[0]).chain(graphs) {
-        let r = run_read(On::Session(s), g, d.ty, d.params.clone())
-            .await
-            .map_err(|e| (e.starts_with("51N72"), format!("{} on {g}: {e}", d.what)))?;
-        out.push(r);
+        current_graph(s, g).await;
+        match run_read(On::Session(s), g, d.ty, d.params.clone()).await {
+            Ok(r) => out.push(r),
+            Err(e) => {
+                failed = Some((e.starts_with("51N72"), format!("{} on {g}: {e}", d.what)));
+                break;
+            }
+        }
     }
-    Ok(out)
+    current_graph(s, &graphs[0]).await;
+    failed.map_or(Ok(out), Err)
+}
+
+/// Makes `graph` the current graph of session `s`.
+async fn current_graph(s: &Session, graph: &str) {
+    query(s, &format!("SESSION SET GRAPH {graph}"), Parameters::new()).await;
 }
 
 /// Step 4 (module documentation): `samples` drawn operations of every
@@ -825,12 +809,29 @@ lpg_test! {
     }
 }
 
+/// IC9 without quantified paths and NEXT, as it was before rmp #600: a person
+/// is a friend when a one-hop or a two-hop EXISTS reaches it.
+const FRIENDS_BY_EXISTS: &str = "\
+MATCH (person:Person {id: $personId}), (friend:Person)
+WHERE friend <> person
+  AND (EXISTS { (person)-[:KNOWS]->(friend) }
+       OR EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) })
+MATCH (message:Message)-[:HAS_CREATOR]->(friend)
+WHERE message.creationDate < $maxDate
+RETURN friend.id AS personId, friend.firstName AS personFirstName,
+       friend.lastName AS personLastName, message.id AS commentOrPostId,
+       COALESCE(message.content, message.imageFile) AS commentOrPostContent,
+       message.creationDate AS commentOrPostCreationDate
+ORDER BY commentOrPostCreationDate DESC, commentOrPostId ASC
+LIMIT 20";
+
 lpg_test! {
-    /// rmp #180, #185: the friend set of IC3, IC5, IC6, IC9 and IC11 (one
-    /// clause, the same in the five files) holds each person one or two
-    /// KNOWS hops away once, the only friend of a person with one KNOWS
+    /// rmp #180, #185, #600: the friend set of IC3, IC5, IC6, IC9 and IC11
+    /// (`-[:KNOWS]->{1,2}(friend)` and DISTINCT) holds each person one or
+    /// two KNOWS hops away once, the only friend of a person with one KNOWS
     /// neighbour included: IC9 from `q`, who knows only `x`, returns the
-    /// messages of `x` and of `w` (two hops), once each.
+    /// messages of `x` and of `w` (two hops), once each. Its rows are also
+    /// those of [`FRIENDS_BY_EXISTS`], from every person.
     ///
     /// The workload (one INSERT of 6 nodes and 10 edges, then IC9) needs
     /// more than [`MIN_CAP`](crate::test_support::env::MIN_CAP), the cap
@@ -846,14 +847,9 @@ lpg_test! {
             .suppress(Suppress::Cranky);
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
-        let clause = |ty: u8| {
+        for ty in [3, 5, 6, 9, 11] {
             let text = gql(&OpType::Complex(ty).name());
-            let at = text.find("MATCH (person:Person").expect("the friend set");
-            let end = text[at..].find("\nMATCH").expect("the next MATCH");
-            text[at..at + end].to_owned()
-        };
-        for ty in [5, 6, 9, 11] {
-            assert_eq!(clause(ty), clause(3), "IC{ty}");
+            assert!(text.contains(")-[:KNOWS]->{1,2}(friend"), "IC{ty}");
         }
         // Reciprocal KNOWS edges, as the SNB converter writes them.
         query(
@@ -869,18 +865,23 @@ lpg_test! {
             Parameters::new(),
         )
         .await;
-        let params = Parameters::from([
-            ("personId".to_owned(), Value::Int(10)),
-            ("maxDate".to_owned(), Value::Int(1000)),
-        ]);
-        let got = query(
-            &s,
-            &format!("USE {GRAPH}\n{}", gql(&OpType::Complex(9).name())),
-            params,
-        )
-        .await;
-        let ids: Vec<(i64, i64)> = got.iter().map(|r| (int(&r[0]), int(&r[3]))).collect();
-        assert_eq!(ids, vec![(3, 300), (1, 100)]);
+        let ids = async |text: &str, person: i64| -> Vec<(i64, i64)> {
+            let params = Parameters::from([
+                ("personId".to_owned(), Value::Int(person)),
+                ("maxDate".to_owned(), Value::Int(1000)),
+            ]);
+            let rows = query(&s, &format!("USE {GRAPH}\n{text}"), params).await;
+            rows.iter().map(|r| (int(&r[0]), int(&r[3]))).collect()
+        };
+        let direct = gql(&OpType::Complex(9).name());
+        assert_eq!(ids(direct, 10).await, vec![(3, 300), (1, 100)]);
+        for person in [10, 1, 3, 4] {
+            assert_eq!(
+                ids(direct, person).await,
+                ids(FRIENDS_BY_EXISTS, person).await,
+                "person {person}"
+            );
+        }
         drop(s);
         db.close().await.expect("close");
     }

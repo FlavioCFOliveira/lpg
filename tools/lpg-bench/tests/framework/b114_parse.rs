@@ -341,7 +341,7 @@ fn check_reports_a_placeholder_without_a_parameter_source() {
         dir.path().join("s.tasks"),
         "IC1: MATCH (p:Person {id: $personId}) WHERE p.firstName = $firstName RETURN p.id AS k\n\
          IS1: MATCH (p:Person {id: $personId}) WHERE p.x = $planted RETURN p.id AS k\n\
-         IU1_tags: MATCH (p:Person {id: $personId}), (t:Tag {id: $tagId}) RETURN p.id AS k\n",
+         IU4: MATCH (p:Person {id: $moderatorPersonId}) FOR t IN $tagIds RETURN p.id AS k\n",
     )
     .unwrap();
     let alg = "tasks.file=q.tasks\n\

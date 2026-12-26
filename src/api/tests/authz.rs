@@ -781,6 +781,97 @@ fn an_element_in_a_parameter_is_authorised() {
     });
 }
 
+/// The operands of a long chain of set operators share columns, and a variable
+/// of one is not that of another: the statement asks what a short one asks,
+/// and not `READ` on a graph that only an operand without a read has an
+/// element of. Version 0.1.0 has no set operator, so it refuses each of these
+/// statements with 42001.
+#[test]
+fn a_long_chain_asks_what_a_short_one_does() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        let [a, ..] = nodes(&owner).await;
+        const H: &str = "/public/h";
+        let create = on(Action::Create, G);
+        let read_h = [on(Action::Traverse, H), on(Action::Read, H)];
+        // What comes before the chain, its two last operands, what it asks.
+        let cases = [
+            // An element of the default graph, and the read of one of `h`.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "LET v = [n] RETURN 1 AS x",
+                    "USE /public/h MATCH (m) LET v = [m] FOR e IN v RETURN e.secret AS x",
+                ],
+                [&[create.clone()][..], &read_h].concat(),
+            ),
+            // The element of a parameter, and the field of a record.
+            (
+                "INSERT (n:X) RETURN 1 AS n NEXT",
+                [
+                    "LET v = $n RETURN 1 AS x",
+                    "LET v = {secret: 7} RETURN v.secret AS x",
+                ],
+                vec![create.clone()],
+            ),
+            // The same in the body of a value query and in a nested chain.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "RETURN VALUE { LET v = [n] RETURN CARDINALITY(v) AS k } AS x",
+                    "RETURN VALUE { LET v = [{secret: 7}] FOR e IN v RETURN e.secret AS k } AS x",
+                ],
+                vec![create.clone()],
+            ),
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "{ LET v = [n] RETURN 1 AS x UNION ALL LET v = [n] RETURN 2 AS x }",
+                    "{ LET v = {secret: 7} RETURN v.secret AS x UNION ALL RETURN 2 AS x }",
+                ],
+                vec![create.clone()],
+            ),
+            // An operand that reads the element asks for it in either chain.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "LET v = [n] FOR e IN v RETURN e.secret AS x",
+                    "LET v = {secret: 7} RETURN v.secret AS x",
+                ],
+                vec![create.clone(), on(Action::Read, G)],
+            ),
+        ];
+        for (before, last, needs) in cases {
+            for padding in [0, 1, 40] {
+                let mut operands = vec!["RETURN 0 AS x"; padding];
+                operands.extend(last);
+                for turned in [false, true] {
+                    if turned {
+                        operands[padding..].reverse();
+                    }
+                    let gql = format!("{before} {}", operands.join(" UNION ALL "));
+                    let params = if gql.contains("$n") {
+                        param("n", a.clone())
+                    } else {
+                        Parameters::new()
+                    };
+                    auth.allow_only(&needs);
+                    auth.clear();
+                    let tx = p.begin(TransactionOptions::default()).await.unwrap();
+                    let ran = drain(&tx, &gql, params).await;
+                    let asked = auth.take_pairs(P);
+                    assert!(ran.is_ok(), "{gql}: {:?}, asked {asked:?}", ran.err());
+                    assert_eq!(asked, needs.iter().cloned().collect(), "{gql}");
+                    tx.rollback().await.unwrap();
+                }
+            }
+        }
+        db.close().await.unwrap();
+    });
+}
+
 /// rmp #381: parameters without an element ask no `READ`, so a principal
 /// allowed only `CREATE` loads records.
 #[test]

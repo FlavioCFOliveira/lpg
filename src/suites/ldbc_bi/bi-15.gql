@@ -1,23 +1,49 @@
 /*
  * LDBC SNB Business Intelligence query 15 (BI15: Weighted interaction paths)
- * in lpg GQL (rmp #515).
+ * in lpg GQL (rmp #515, #600).
  * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
  * neo4j/queries/bi-15.cypher. Copyright [2020-]2026 Linked Data Benchmark
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
  * noted.
- * STATUS: not expressible
- * * This text is the direct form of the reference's call. It binds, but its
- *   rows are not those of the reference, so the suite does not compare them and
- *   it is not in `bi.tasks`.
- * * The weight `1 / (w + 1)` depends on
- *   `$startDate` and `$endDate`, and lpg has no projection of a graph from a
- *   query (`gds.graph.project.cypher`), so the weights would first have to be
- *   stored as a property of new edges. GQL itself has no cheapest-path
- *   search: ANY SHORTEST counts edges.
- * * The rewrite of BI19 and BI20 (an edge of weight w as a path of w edges)
- *   needs integer weights. These are fractions `2 / (k + 2)` whose
- *   denominators have no common bound.
+ * STATUS: translated with a rewrite
+ * * The reference projects a graph whose weights depend on `$startDate` and
+ *   `$endDate`, and calls Dijkstra on it. lpg has no projection of a graph
+ *   from a query, so the statement stores the weighted edges as
+ *   BI15_INTERACTION edges, calls Dijkstra on them, and deletes them: it
+ *   leaves the graph as it was, and no other transaction sees them.
+ * * `1/(w+1)` divides FLOAT64 values, as in the reference.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
  */
-MATCH (person1:Person {id: $person1Id}), (person2:Person {id: $person2Id})
-CALL gds.shortestPath.dijkstra.stream({sourceNode: person1, targetNode: person2, relationshipWeightProperty: 'weight'}) YIELD totalCost
-RETURN totalCost AS weight
+MATCH (pA:Person)-[:KNOWS]-(pB:Person)
+OPTIONAL MATCH (pA)<-[:HAS_CREATOR]-(m1:Message)-[:REPLY_OF]-(m2:Message)-[:HAS_CREATOR]->(pB)
+OPTIONAL MATCH (m1)-[:REPLY_OF]->{0,}(:Post)<-[:CONTAINER_OF]-(forum:Forum)
+  WHERE forum.creationDate >= $startDate AND forum.creationDate <= $endDate
+RETURN pA, pB,
+       SUM(CASE WHEN forum IS NULL THEN 0.0E0
+                WHEN m1 IS LABELED Post OR m2 IS LABELED Post THEN 1.0E0
+                ELSE 0.5E0 END) AS w
+NEXT
+INSERT (pA)-[:BI15_INTERACTION {weight: 1 / (w + 1)}]->(pB)
+RETURN COUNT(*) AS interactions
+NEXT
+CALL {
+  MATCH (person1:Person {id: $person1Id}), (person2:Person {id: $person2Id})
+  CALL gds.shortestPath.dijkstra.stream({
+    nodeLabels: ['Person'],
+    relationshipTypes: ['BI15_INTERACTION'],
+    sourceNode: person1,
+    targetNode: person2,
+    relationshipWeightProperty: 'weight'
+  }) YIELD totalCost
+  RETURN totalCost
+  UNION ALL
+  RETURN -1.0E0 AS totalCost
+}
+RETURN MAX(totalCost) AS totalCost
+NEXT
+OPTIONAL MATCH (:Person)-[interaction:BI15_INTERACTION]->(:Person)
+DELETE interaction
+RETURN DISTINCT totalCost

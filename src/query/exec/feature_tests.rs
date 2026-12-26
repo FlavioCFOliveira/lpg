@@ -340,11 +340,111 @@ fn a_row_of_a_long_chain_has_the_columns_of_a_short_one() {
         let short = width(&e, &chain(30));
         assert_eq!(width(&e, &chain(300)), short, "{operand}");
     }
+    // The names of the variables do not matter.
+    let named = |n: usize| {
+        let operand =
+            |i| format!("MATCH (a{i}:P)-[e{i}]->(b{i}) LET v{i} = b{i}.x RETURN v{i} AS x");
+        (0..n)
+            .map(operand)
+            .collect::<Vec<_>>()
+            .join(" INTERSECT ALL ")
+    };
+    assert_eq!(width(&e, &named(300)), width(&e, &named(3)));
     // Two kinds of operand in turn.
     let two = |n: usize| {
         vec!["MATCH (a:P) RETURN a.x AS x EXCEPT ALL FOR i IN [1] RETURN i AS x"; n].join(" UNION ")
     };
     assert_eq!(width(&e, &two(150)), width(&e, &two(20)));
+}
+
+/// What the binder knows of a variable of one operand does not hold for the
+/// variable of the same name, in the same column, in a later one: a group
+/// variable, its elements, and a plain value.
+#[test]
+fn a_name_of_two_operands_is_two_variables() {
+    let (_d, e) = db();
+    rows(&e, CHAIN);
+    let kinds = [
+        ("MATCH (a {step: 0})-[e]->{2}(b) RETURN SUM(e.k) AS x", "3"),
+        ("MATCH (a {step: 1})-[z]->{2}(e) RETURN e.step AS x", "3"),
+        (
+            "MATCH (a {step: 0}) ((e)-[z]->(b)){2} RETURN SUM(e.step) + SUM(z.k) AS x",
+            "4",
+        ),
+        (
+            "LET e = 5 RETURN CASE WHEN e = 5 THEN 1 ELSE 0 END AS x",
+            "1",
+        ),
+        ("FOR e IN [10, 20] RETURN SUM(e) AS x", "30"),
+        ("LET e = [7, 8] FOR z IN e RETURN SUM(z) AS x", "15"),
+        ("LET e = {k: 6} RETURN e.k AS x", "6"),
+    ];
+    let none = Params::new();
+    for (text, want) in kinds {
+        assert_eq!(outcome(&e, text, &none, MEMORY, false), want, "{text}");
+    }
+    for (first, x) in kinds {
+        for (second, y) in kinds {
+            let mut operands = vec!["RETURN 0 AS x"; 20];
+            operands.extend([first, second]);
+            let mut want = vec!["0"; 20];
+            want.extend([x, y]);
+            want.sort_unstable();
+            for mode in [MEMORY, quota(0)] {
+                let got = outcome(&e, &operands.join(" UNION ALL "), &none, mode, false);
+                assert_eq!(got, want.join("; "), "{first}\n{second}\n{mode:?}");
+            }
+        }
+    }
+}
+
+/// The plan of each operand has the names of its own variables, in a nested
+/// chain and in a subquery too, and so has what follows the chain.
+#[test]
+fn explain_names_the_variables_of_each_operand() {
+    fn scans(d: &crate::query::plan::Description, out: &mut Vec<String>) {
+        if d.name == "NodeByLabelScan" || d.name == "AllNodesScan" {
+            out.push(d.details.clone());
+        }
+        d.children.iter().for_each(|c| scans(c, out));
+    }
+    let (_d, e) = db();
+    let text = "MATCH (z:P) CALL { \
+                MATCH (a:P) RETURN a.x AS x \
+                UNION ALL MATCH (b:P) RETURN b.x AS x \
+                UNION ALL { MATCH (c:P) RETURN c.x AS x \
+                    UNION ALL MATCH (d:P) RETURN d.x AS x \
+                    UNION ALL MATCH (e:P) RETURN e.x AS x } \
+                UNION ALL RETURN VALUE { MATCH (f:P) RETURN COUNT(f.x) AS n } AS x \
+                } MATCH (g:P) RETURN x, z.x + g.x AS y";
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
+    let mut got = Vec::new();
+    scans(&p.plan.describe(), &mut got);
+    let mut names: Vec<String> = got
+        .iter()
+        .map(|d| d.chars().filter(char::is_ascii_lowercase).take(1).collect())
+        .collect();
+    names.sort();
+    assert_eq!(names.concat(), "abcdefgz", "{got:?}");
+}
+
+/// The elements of a group variable of the rows before a chain have a column in
+/// each operand, which a variable of another operand can have too.
+#[test]
+fn an_outer_group_variable_keeps_its_elements_in_each_operand() {
+    let (_d, e) = db();
+    rows(&e, CHAIN);
+    let chain = "MATCH (a {step: 0})-[e]->{2}(b) CALL (e) { \
+                 RETURN SUM(e.k) AS x \
+                 UNION ALL RETURN SUM(e.k * 10) AS x \
+                 UNION ALL MATCH ({step: 3})-[f]->(c) RETURN SUM(e.k + f.k) AS x \
+                 UNION ALL MATCH ({step: 4})-[g]->(c) LET h = 1 RETURN SUM(e.k + g.k + h) AS x \
+                 } RETURN x";
+    for mode in [MEMORY, quota(0)] {
+        let got = outcome(&e, chain, &Params::new(), mode, false);
+        assert_eq!(got, "11; 15; 3; 30", "{mode:?}");
+    }
 }
 
 lpg_test! {
