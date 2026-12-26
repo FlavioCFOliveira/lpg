@@ -1584,6 +1584,85 @@ lpg_test! {
     }
 }
 
+// rmp #628: what stops a statement stops the parse of its text.
+lpg_test! {
+    async fn bolt_stops_the_parse_of_a_long_text(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        // Full of decisions, with an error at its end.
+        let item = "1 IS TYPED ANY < TRUE, ";
+        let long = format!("RETURN [{}1] ]", item.repeat(TEXT / item.len()));
+        let params = Parameters::new();
+        let mut p = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+        let started = std::time::Instant::now();
+        let r = p.query(&long, &params, none()).await.unwrap_err().codes();
+        let whole = started.elapsed();
+        assert_eq!(r, "Neo.ClientError.Statement.SyntaxError 42001>42I06");
+        p.reset().await;
+        let soon = Duration::from_millis(20);
+        let limit = map(&[("tx_timeout", Value::Int(20))]);
+        let timed = "Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration 25N14";
+        let stopped = "Neo.ClientError.Transaction.Terminated 25N14";
+        let mut faults = Vec::new();
+        for explicit in [false, true] {
+            // The time limit.
+            let extra = if explicit {
+                p.ask(tag::BEGIN, std::slice::from_ref(&limit)).await.success();
+                none()
+            } else {
+                limit.clone()
+            };
+            let r = p.query(&long, &params, extra).await.unwrap_err().codes();
+            if r != timed {
+                faults.push(format!("time limit, {explicit}: {r}"));
+            }
+            p.reset().await;
+            // RESET.
+            if explicit {
+                p.ask(tag::BEGIN, &[none()]).await.success();
+            }
+            p.send(tag::RUN, &[text(&long), none(), none()]).await;
+            tokio::time::sleep(soon).await;
+            p.send(tag::RESET, &[]).await;
+            let r = p.reply().await.codes();
+            if r != stopped {
+                faults.push(format!("RESET, {explicit}: {r}"));
+            }
+            p.reply().await.success();
+            // The end of the connection.
+            let mut q = Peer::connect(&s.server, V61, OWNER, ctx.rng()).await;
+            if explicit {
+                q.ask(tag::BEGIN, &[none()]).await.success();
+            }
+            q.send(tag::RUN, &[text(&long), none(), none()]).await;
+            tokio::time::sleep(soon).await;
+            let started = std::time::Instant::now();
+            q.leave().await;
+            let took = started.elapsed();
+            if took > whole / 2 {
+                faults.push(format!("end, {explicit}: {took:?} of {whole:?}"));
+            }
+        }
+        // A termination: only an open transaction is listed.
+        p.ask(tag::BEGIN, &[none()]).await.success();
+        p.send(tag::RUN, &[text(&long), none(), none()]).await;
+        tokio::time::sleep(soon).await;
+        let session = s.session().await;
+        let id = session.list_transactions().await.unwrap()[0].id;
+        assert!(session.terminate_transaction(id).await.unwrap());
+        let r = p.reply().await.codes();
+        if r != stopped {
+            faults.push(format!("termination: {r}"));
+        }
+        p.leave().await;
+        assert!(faults.is_empty(), "{whole:?}: {faults:#?}");
+        s.idle().await;
+        s.close().await;
+    }
+}
+
+/// How long that text is, in bytes.
+const TEXT: usize = 1 << 20;
+
 // The fifth acceptance criterion: a connection that ends, in any state and
 // at any byte, leaves no lock, no write and no memory.
 lpg_test! {

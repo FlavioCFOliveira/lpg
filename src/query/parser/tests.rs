@@ -6,7 +6,10 @@
 //! checked against the ANTLR oracle: `differential.rs`
 //! (`test_texts_match_the_oracle_labels`) collects them from this file.
 
-use super::{MAX_DEPTH, Parser, STACK_BUDGET, parse_program, stack_address, tokenize};
+use super::{
+    LexError, MAX_DEPTH, Parser, Reason, STACK_BUDGET, Status, parse_program, parse_request,
+    reread_budget, stack_address, tokenize,
+};
 use crate::error::{Error, Position};
 use crate::query::ast::{
     AmbientLinearQueryStatement, BinaryOp, CatalogModifyingStatement, CompositeQueryExpr,
@@ -17,6 +20,7 @@ use crate::query::ast::{
     SessionSetParameterKind, SimpleQueryStatement, Statement, UnaryFunction, UnaryOp,
 };
 use crate::query::span::{Span, Spanned};
+use crate::sync::Arc;
 
 /// The program `text`, which must parse.
 fn parse(text: &str) -> Program {
@@ -351,8 +355,8 @@ fn a_text_of_many_wrong_first_readings_parses() {
     };
     for kind in 0..=8 {
         let one = text(kind, 1);
-        let tokens = tokenize(&one).expect("tokens");
-        let mut p = Parser::new(&one, &tokens, stack_address());
+        let tokens = tokenize(&one, None).expect("tokens");
+        let mut p = Parser::new(&one, &tokens, stack_address(), None);
         p.settled.budget = 0;
         assert!(p.gql_program().is_err(), "no wrong reading: {one}");
         for n in [1, 257, 4_096] {
@@ -373,6 +377,45 @@ fn a_text_of_many_decisions_and_an_error_is_refused() {
     }
 }
 
+/// A text of up to 4 096 tokens can be read again as a whole 256 times, and
+/// a long one a few times.
+#[test]
+fn the_tokens_read_again_are_bounded() {
+    for (tokens, times) in [(1, 1 << 20), (4_096, 256), (65_536, 16), (1 << 20, 8)] {
+        assert_eq!(reread_budget(tokens) / tokens, times);
+    }
+}
+
+/// rmp #628: a stop ends the reading of the tokens and the parse, each on its
+/// own. A short text is not worth a look at the status.
+#[test]
+fn a_stopped_request_ends_the_parse() {
+    let status = Status::new(Arc::default());
+    status.stop(Reason::Cancelled);
+    let mut texts = hostile_texts(64 << 10);
+    // Without an error.
+    texts.push(format!("RETURN [{}1] AS x", "GRAPH /a/b, ".repeat(5_000)));
+    texts.push("MATCH (a) RETURN a.b AS x NEXT ".repeat(2_000) + "RETURN x");
+    for text in &texts {
+        let e = parse_request(text, Some(&status)).expect_err("it is stopped");
+        assert_eq!(e.code(), "25N14", "{}", &text[..60]);
+        // The parser alone, unless it ends at the first item.
+        if text.contains("/b 1") {
+            continue;
+        }
+        let tokens = tokenize(text, None).expect("tokens");
+        let mut p = Parser::new(text, &tokens, stack_address(), Some(&status));
+        assert!(p.gql_program().is_err());
+        assert_eq!(p.error().code(), "25N14", "{}", &text[..60]);
+    }
+    let comments = "/**/".repeat(5_000);
+    assert_eq!(
+        tokenize(&comments, Some(&status)),
+        Err(LexError::Stopped(Reason::Cancelled))
+    );
+    parse_request("RETURN 1 AS x", Some(&status)).expect("it is short");
+}
+
 /// Texts of about `bytes` bytes that are full of decisions, all useless.
 fn hostile_texts(bytes: usize) -> Vec<String> {
     let fill = |item: &str| item.repeat(bytes / item.len());
@@ -381,6 +424,9 @@ fn hostile_texts(bytes: usize) -> Vec<String> {
         format!("RETURN [{}1] ]", fill("GRAPH /a/b, ")),
         format!("RETURN [{}1] ]", fill("1 IS TYPED ANY < TRUE, ")),
         format!("{}CREATE", fill("CREATE GRAPH /s/g /s/t ")),
+        // The error is in the construct that holds them.
+        format!("RETURN [{}1 1]", fill("1 IS TYPED ANY < TRUE, ")),
+        format!("RETURN [{}1 1]", fill("GRAPH /a/b, ")),
         // One in each item.
         format!("RETURN [{}1]", fill("GRAPH /a/b 1, ")),
         // Constructs in constructs.

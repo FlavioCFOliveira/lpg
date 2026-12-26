@@ -17,6 +17,7 @@ use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
+use crate::gqlstatus::record::Operation;
 use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
 use crate::query::ast::{EndTransaction, ProgramActivity};
@@ -640,7 +641,12 @@ fn declared_type(
             format!("invalid argument: '{text}' is not a type of a property type constraint"),
         )
     };
-    let t = crate::query::binder::bind_value_type(text, tx, ctx).map_err(|e| bad().caused_by(e))?;
+    let t = crate::query::binder::bind_value_type(text, tx, ctx).map_err(|e| {
+        if e.code() == "25N14" {
+            return e;
+        }
+        bad().caused_by(e)
+    })?;
     TypeSet::declared(t).ok_or_else(bad)
 }
 
@@ -708,7 +714,7 @@ fn controls_remotely(text: &str) -> Error {
 
 /// The span of the `SESSION CLOSE` that ends `text`: its last two tokens.
 fn session_close(text: &str) -> Option<Span> {
-    let tokens = crate::query::lexer::tokenize(text).ok()?;
+    let tokens = crate::query::lexer::tokenize(text, None).ok()?;
     let at = tokens.len().checked_sub(3)?;
     Some(tokens[at].span)
 }
@@ -765,17 +771,15 @@ pub(crate) fn fails_as_aborted(t: &TxShared, e: &Error) -> bool {
 /// `e`, the error of the request `text` that did not start, with what the
 /// request does and its working schema (GA08). The text is parsed again: most
 /// failures come before the plan that says it.
-pub(crate) fn of_request(s: &SessionInner, text: &str, e: Error) -> Error {
-    let operation = crate::query::parser::parse_program(text)
+fn of_request(s: &SessionInner, status: &Status, text: &str, e: Error) -> Error {
+    let operation = crate::query::parser::parse_request(text, Some(status))
         .map(|p| p.operation())
         .unwrap_or_default();
     e.within(operation, &s.schema_path(), &[])
 }
 
-/// Parses, chooses the transaction for, binds, plans and authorises the
-/// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
-/// transaction the request is made through, which must be the active one.
-/// Runs on a request thread.
+/// Opens the request `text` ([`open`]). Its error says what the request does
+/// and its working schema (GA08). Runs on a request thread.
 pub(crate) fn open_request(
     busy: &Busy,
     text: &str,
@@ -783,6 +787,26 @@ pub(crate) fn open_request(
     profiling: bool,
     via: Option<&Arc<TxShared>>,
     remote: Option<Remote>,
+) -> Result<Opened, Error> {
+    let mut operation = None;
+    open(busy, text, params, profiling, via, remote, &mut operation).map_err(|e| match operation {
+        Some(o) => e.within(o, &busy.session.schema_path(), &[]),
+        None => of_request(&busy.session, &busy.status, text, e),
+    })
+}
+
+/// Parses, chooses the transaction for, binds, plans and authorises the
+/// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
+/// transaction the request is made through, which must be the active one.
+/// If it parses the text, it leaves in `operation` what the text does.
+fn open(
+    busy: &Busy,
+    text: &str,
+    params: &Parameters,
+    profiling: bool,
+    via: Option<&Arc<TxShared>>,
+    remote: Option<Remote>,
+    operation: &mut Option<Operation>,
 ) -> Result<Opened, Error> {
     let (s, status) = (&busy.session, &busy.status);
     // A failed statement aborts its transaction (TS-20).
@@ -803,7 +827,23 @@ pub(crate) fn open_request(
     let (start, end, session) = match cached {
         Some(a) => a,
         None => {
-            let ast = crate::query::parser::parse_program(text).map_err(fail)?;
+            // `close` awaits the parse and the time limit stops it (rmp #628):
+            // the active transaction sees to both, if there is one.
+            let _awaited = match s.active() {
+                Some(_) => None,
+                None => {
+                    let given = remote.as_ref().and_then(|r| r.limits.as_ref());
+                    let time = given.map_or_else(|| s.limits().time, |l| l.time);
+                    Some(s.db.begin_unlisted(time, false, status)?)
+                }
+            };
+            // A ROLLBACK ends a stopped transaction, however many comments
+            // it has.
+            let watched = (!only_ends_transaction(text)).then_some(&**status);
+            let ast = crate::query::parser::parse_request(text, watched);
+            // A text that does not parse does nothing that is known.
+            *operation = Some(ast.as_ref().map(|p| p.operation()).unwrap_or_default());
+            let ast = ast.map_err(fail)?;
             let close = ast.session_close;
             match &ast.activity {
                 Some(Spanned(ProgramActivity::Transaction(t), _)) => {
@@ -1490,17 +1530,18 @@ impl Session {
         let text = gql.to_string();
         self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
+            // Its error says what the text does while the time limit counts.
+            let explain = |tx: &mut crate::tx::Transaction| {
+                exec::explain(&text, tx, &ctx, &parameters)
+                    .map_err(|e| of_request(s, status, &text, e))
+            };
             let plan = match s.active() {
-                Some(t) => {
-                    let mut tx = s.db.txs.checkout(&t)?;
-                    exec::explain(&text, &mut tx, &ctx, &parameters)
-                }
+                Some(t) => s.db.txs.checkout(&t).map(|mut tx| explain(&mut tx)),
                 None => s.lookup(status, |e| {
-                    let mut tx = e.begin(Isolation::Serializable)?;
-                    exec::explain(&text, &mut tx, &ctx, &parameters)
+                    Ok(explain(&mut e.begin(Isolation::Serializable)?))
                 }),
             };
-            plan.map_err(|e| of_request(s, &text, e))
+            plan.unwrap_or_else(|e| Err(of_request(s, status, &text, e)))
         })
         .await
     }
