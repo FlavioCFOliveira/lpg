@@ -191,6 +191,14 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Plans;
     }
+    // Above an `OPTIONAL MATCH` of several path patterns, a plan made for a
+    // larger graph gives NULL for the constant `1`.
+    if s.query.features().contains("OPTIONAL MATCH")
+        && let Ok(got) = ask("replan=force")
+        && let Finding::Agree = verdict(want.clone(), &got)
+    {
+        return Finding::Plans;
+    }
     // Under a DISTINCT, Neo4j 2026.09.0 leaves a pattern whose variables
     // are not read out of an `OPTIONAL MATCH`, also when that pattern
     // matches nothing and so decides the answer.

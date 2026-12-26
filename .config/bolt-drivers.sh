@@ -25,7 +25,7 @@
 # Needs docker, jq, python3 with venv and pip, and for its suites go, java (22
 # or later, with the module jdk.compiler), node (18) with npm, and dotnet (8).
 # The drivers are fetched at the pinned versions, checked by hash, into the
-# temporary directory and the module cache of go.
+# temporary directory; nothing is written to the user's home.
 set -u
 cd "$(dirname "$0")/.."
 here=$PWD/tools/bolt-drivers
@@ -92,6 +92,12 @@ fail() {
 # Processes of these suites get a bounded memory.
 export NODE_OPTIONS=--max-old-space-size=1024 DOTNET_GCHeapHardLimit=0x40000000
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 NUGET_PACKAGES=$tmp/nuget
+# Nothing is left in the user's home: pip keeps no cache, and the caches of the
+# other tools are in the temporary directory. curl fetches the jars, not Maven.
+export PIP_NO_CACHE_DIR=1 npm_config_cache=$tmp/npm-cache
+export NUGET_HTTP_CACHE_PATH=$tmp/nuget-http DOTNET_CLI_HOME=$tmp/dotnet-home
+# -modcacherw: a module cache is read-only by default, and could not be deleted.
+export GOCACHE=$tmp/go-build GOMODCACHE=$tmp/go-mod GOFLAGS=-modcacherw
 agent="lpg (https://github.com/FlavioCFOliveira/lpg)"
 
 # The drivers. The raw client needs the Python one. `venv` alone, because
