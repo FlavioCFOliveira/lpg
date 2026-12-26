@@ -21,6 +21,7 @@ mod references;
 mod sites;
 mod stored;
 mod unions;
+mod writes;
 
 use super::*;
 use crate::TransactionOptions;
