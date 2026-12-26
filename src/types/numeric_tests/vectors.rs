@@ -630,3 +630,132 @@ fn texts_at_the_ends_of_the_range() {
     let small = exact(&numeric::wide(number(false, 1u8, -5))).unwrap();
     assert!(small.cmp(&dyadic(1.into(), -5)).is_eq());
 }
+
+/// SplitMix64, as `mpfr_vectors.py` has it.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ self.0 >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ z >> 31
+    }
+}
+
+/// The bits of a finite number other than zero of `format`: `Format.draw` of
+/// `mpfr_vectors.py`. A third of them are subnormal or at an end of the
+/// range, others near `near`, and some have few digits, which gives ties.
+fn drawn(r: &mut SplitMix, format: Format, near: Option<&BigUint>) -> BigUint {
+    let (p, emax, _) = parameters(format);
+    let width: u32 = if format == Format::B128 { 128 } else { 256 };
+    let fields = 2 * emax as u64 + 1;
+    let kind = r.next();
+    let raw = (0..4).fold(BigUint::ZERO, |raw, _| {
+        raw << 64u8 | BigUint::from(r.next())
+    });
+    let ones = (BigUint::from(1u8) << (p - 1)) - 1u8;
+    let mut fraction = raw & &ones;
+    match kind >> 8 & 7 {
+        0 => fraction = BigUint::ZERO,
+        1 => fraction = ones,
+        2 => fraction = fraction >> (p / 2) << (p / 2),
+        _ => {}
+    }
+    let pick = r.next();
+    let field = match (kind & 7, near) {
+        (0, _) => pick % fields,
+        (1, _) => 0,
+        (2, _) => 1 + pick % 200,
+        (3, _) => fields - 1 - pick % 4,
+        (_, None) => emax as u64 - 300 + pick % 600,
+        (_, Some(near)) => {
+            let around = u64::try_from(near >> (p - 1)).unwrap() % (1 << (i64::from(width) - p));
+            let around = around as i64 + (pick % (2 * p as u64)) as i64 - p;
+            around.clamp(0, fields as i64 - 1) as u64
+        }
+    };
+    if field == 0 && fraction == BigUint::ZERO {
+        fraction = BigUint::from(1u8);
+    }
+    BigUint::from(kind >> 63) << (width - 1) | BigUint::from(field) << (p - 1) | fraction
+}
+
+/// 10 000 results of each operation in each format, computed by GNU MPFR
+/// 4.2.2 at 113 and 237 bits: `docs/evidence/sprint-14/mpfr_vectors.py`
+/// draws the operands that this test draws, and prints these FNV-1a digests
+/// of the bits of the results. Given an operation and a format it prints the
+/// vectors, to find one that differs.
+#[test]
+fn the_arithmetic_agrees_with_mpfr() {
+    let ops = ["add", "sub", "mul", "div", "sqrt", "parse"];
+    for (format, width, digests) in [
+        (
+            Format::B128,
+            128u32,
+            [
+                0x5a90_3cee_1260_1e63_u64,
+                0x013c_e98f_3e1c_92e9,
+                0xfd7e_16e2_7c1b_2e9d,
+                0xcc0a_5b86_67d0_9c7b,
+                0x4d08_a80d_3f45_a68b,
+                0x5f1d_7591_a3e5_33b8,
+            ],
+        ),
+        (
+            Format::B256,
+            256,
+            [
+                0x0680_cbea_afed_3800,
+                0x2142_7e5b_4d1a_1126,
+                0x5d54_b1f1_37cb_cf4a,
+                0x50f1_3180_a93c_df24,
+                0x2a8f_1127_69ab_c0a2,
+                0x730b_9529_2e0a_8333,
+            ],
+        ),
+    ] {
+        let (p, emax, _) = parameters(format);
+        for (i, (op, want)) in ops.into_iter().zip(digests).enumerate() {
+            let mut r = SplitMix(u64::from(width) * 100 + i as u64);
+            let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+            for _ in 0..10_000 {
+                let a = drawn(&mut r, format, None);
+                let x = WideFloat::from_bits(a.clone(), format).unwrap();
+                let result = match op {
+                    "parse" => {
+                        let digits =
+                            (0..3).fold(BigUint::ZERO, |d, _| d << 64u8 | BigUint::from(r.next()));
+                        let digits = digits >> (r.next() % 190);
+                        let span = if width == 128 { 5_100 } else { 79_200 };
+                        let exp = (r.next() % (2 * span)) as i64 - span as i64;
+                        WideFloat::parse(&format!("{digits}E{exp}"), format).unwrap()
+                    }
+                    "sqrt" => x.sqrt(format),
+                    op => {
+                        let y = drawn(&mut r, format, Some(&a));
+                        let y = WideFloat::from_bits(y, format).unwrap();
+                        match op {
+                            "add" => x.add(&y, format),
+                            "sub" => x.add(&y.negate(), format),
+                            "mul" => x.mul(&y, format),
+                            _ => x.div(&y, format),
+                        }
+                    }
+                };
+                let sign = |negative| BigUint::from(u8::from(negative)) << (width - 1);
+                let bits = match result {
+                    Rounded::Zero(n) => sign(n),
+                    Rounded::Overflow(n) => sign(n) | BigUint::from(2 * emax as u64 + 1) << (p - 1),
+                    Rounded::Finite(w) => w.to_bits(format),
+                };
+                let mut bytes = bits.to_bytes_le();
+                bytes.resize(width as usize / 8, 0);
+                for b in bytes {
+                    digest = (digest ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            assert_eq!(digest, want, "{op} in {format:?}: got {digest:016x}");
+        }
+    }
+}

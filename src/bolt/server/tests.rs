@@ -747,9 +747,10 @@ lpg_test! {
         s.direct("INSERT (:A&B {k: 1, s: 'x'})-[:R {w: 25e-1}]->(:C)").await;
         for version in [V50, V58, V61] {
             let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
-            let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k";
+            let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k, \
+                       ELEMENT_ID(n) AS i, ELEMENT_ID(r) AS j";
             let rows = p.rows(gql).await;
-            let [Data::Node(n), Data::Edge(r), Data::Path(_), Data::List(l), k] = &rows[0][..]
+            let [Data::Node(n), Data::Edge(r), Data::Path(_), Data::List(l), k, i, j] = &rows[0][..]
             else {
                 panic!("{rows:?}")
             };
@@ -765,6 +766,9 @@ lpg_test! {
                 (Arc::from("s"), value(text("x"))),
             ]);
             assert_eq!(*n.element_id, *n.id.to_string());
+            // ELEMENT_ID (G100) names an element as the protocol does.
+            assert_eq!(*i, value(text(&n.element_id)));
+            assert_eq!(*j, value(text(&r.element_id)));
             assert_eq!(&*r.kind, "R");
             assert_eq!(r.properties, [(Arc::from("w"), value(Value::Float(2.5)))]);
             assert_eq!(l[0], rows[0][0]);
@@ -804,6 +808,42 @@ lpg_test! {
         assert_eq!(p.pull(tag::DISCARD, -1).await.0.len(), 0);
         p.leave().await;
         assert_eq!(s.nodes().await, 3);
+        s.close().await;
+    }
+}
+
+// rmp #592: a number that Bolt lacks is an `UnsupportedType` in the rows of
+// 6.0 and later; before it the query fails with 22N00, and the connection goes
+// on after a `RESET`.
+lpg_test! {
+    async fn bolt_sends_numbers_that_it_lacks_as_unsupported(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.direct("INSERT (:N {v: 1.5M})").await;
+        for version in Version::SUPPORTED {
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            for (gql, name) in [
+                ("RETURN 1.5M AS v", "DECIMAL"),
+                ("RETURN 9223372036854775808 AS v", "INTEGER"),
+                ("RETURN CAST('1E400' AS FLOAT256) AS v", "FLOAT"),
+                ("MATCH (n:N) RETURN n.v AS v", "DECIMAL"),
+            ] {
+                let r = p.query(gql, &Parameters::new(), none()).await;
+                if version >= Version::new(6, 0) {
+                    let rows = r.unwrap_or_else(|r| panic!("{version:?} {gql}: {r:?}")).rows;
+                    let [Data::Unsupported(u)] = &rows[0][..] else { panic!("{rows:?}") };
+                    assert_eq!((&*u.name, u.minimum), (name, (255, 255)), "{gql}");
+                } else {
+                    let codes = r.unwrap_err().codes();
+                    assert!(codes.starts_with("Neo.ClientError."), "{version:?} {gql}: {codes}");
+                    // GQLSTATUS codes are in a `FAILURE` from 5.7.
+                    let has_status = version >= Version::new(5, 7);
+                    assert_eq!(codes.contains("22N00"), has_status, "{version:?} {gql}: {codes}");
+                    p.reset().await;
+                }
+            }
+            p.rows("RETURN 1 AS x").await;
+            p.leave().await;
+        }
         s.close().await;
     }
 }

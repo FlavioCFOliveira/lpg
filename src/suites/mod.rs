@@ -26,6 +26,7 @@ mod kill;
 mod ldbc_bi;
 mod ram_bound;
 mod read_faults;
+mod survival;
 mod values;
 
 /// The directories a suite runs in, each with the file system that holds

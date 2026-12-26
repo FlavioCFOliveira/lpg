@@ -34,7 +34,7 @@ use super::files::{ITEM, RecordMemory};
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
 use super::{SkippedDefinition, invalid_input, type_specs};
 use crate::api::{ConstraintKind, IndexKind};
-use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, parent_allowed};
+use crate::catalog::{Kind, ROOT, TokenKind, name_fits, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
@@ -748,7 +748,7 @@ const UNFIT: &str = "an index or constraint that does not fit the catalog";
 
 /// Whether `b` is a graph type definition as the catalog holds it: it
 /// decodes, is written as [`GraphType::encode`] writes it, and keeps the
-/// rules of a graph type (`crate::query::graph_type`), which the binder
+/// rules of a graph type ([`GraphType::broken_rule`]), which the binder
 /// applies to a type written in GQL.
 fn is_graph_type(b: &[u8]) -> bool {
     let Some(g) = GraphType::decode(b) else {
@@ -757,15 +757,10 @@ fn is_graph_type(b: &[u8]) -> bool {
     let props_ok = |ps: &[(String, ValueType)]| {
         ps.is_sorted_by(|a, b| a.0 < b.0) && ps.iter().all(|(_, t)| t.is_property_type())
     };
-    let mut labels = HashSet::new();
-    let mut types = HashSet::new();
     g.encode() == b
-        && g.nodes
-            .iter()
-            .all(|n| !n.labels.is_empty() && labels.insert(&n.labels) && props_ok(&n.props))
-        && g.edges
-            .iter()
-            .all(|e| types.insert(&e.label) && props_ok(&e.props))
+        && g.nodes.iter().all(|n| props_ok(&n.props))
+        && g.edges.iter().all(|e| props_ok(&e.props))
+        && g.broken_rule().is_none()
 }
 
 /// Whether the definitions `defs` fit the graphs of their dump, which
@@ -876,7 +871,7 @@ impl Dump<'_> {
         let kind = |id: u64| objects.get(&id).map(|o| o.kind);
         let mut names: HashSet<(u64, &str)> = HashSet::with_capacity(objects.len());
         for o in &c.objects {
-            if o.name.is_empty() || o.name.len() > MAX_NAME {
+            if !name_fits(o.kind, &o.name) {
                 return Err(damaged("an object name empty or too long"));
             }
             // As the catalog refuses them (TS-17; rmp #445).
