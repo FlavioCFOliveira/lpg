@@ -401,6 +401,8 @@ pub(crate) enum Clause {
     },
     /// `OPTIONAL { … }` of pattern statements.
     Block(Box<Query>),
+    /// `{ … }`: an operand of a set operator that has another operator.
+    Braces(Box<Query>),
     /// `NEXT [YIELD name AS alias, …]`, after a result.
     Next(Option<Vec<(String, String)>>),
     /// A new node, or an edge between two ends: `(a)-[:T {…}]->(b)`.
@@ -1057,6 +1059,8 @@ impl Printer {
                 }
                 Clause::Block(_) if self.cypher => return Err("OPTIONAL with a block"),
                 Clause::Block(q) => format!("OPTIONAL {{ {} }}", self.query(q)?),
+                Clause::Braces(_) if self.cypher => return Err("an operand in braces"),
+                Clause::Braces(q) => format!("{{ {} }}", self.query(q)?),
                 Clause::Order(p) if self.cypher => format!("WITH *{}", self.page(p)?),
                 Clause::Order(p) => self.page(p)?.trim_start().to_owned(),
                 Clause::Return(r) => {
@@ -1338,7 +1342,7 @@ impl Clause {
                 .chain(r.page.keys.iter_mut().map(|k| &mut k.by))
                 .collect(),
             Clause::Order(p) => p.keys.iter_mut().map(|k| &mut k.by).collect(),
-            Clause::Call { body: q, .. } | Clause::Block(q) => {
+            Clause::Call { body: q, .. } | Clause::Block(q) | Clause::Braces(q) => {
                 q.clauses.iter_mut().flat_map(Clause::exprs_mut).collect()
             }
             Clause::Insert(a, rest) => {
@@ -1473,7 +1477,9 @@ impl Query {
         for c in &self.clauses {
             match c {
                 Clause::Match { paths, .. } => out.push(paths),
-                Clause::Call { body: q, .. } | Clause::Block(q) => q.patterns(out),
+                Clause::Call { body: q, .. } | Clause::Block(q) | Clause::Braces(q) => {
+                    q.patterns(out);
+                }
                 _ => {}
             }
         }
@@ -1641,6 +1647,11 @@ impl Query {
                 }
                 Clause::Block(q) => {
                     add("GQ21");
+                    q.clause_features(out);
+                    continue;
+                }
+                Clause::Braces(q) => {
+                    add("operand in braces");
                     q.clause_features(out);
                     continue;
                 }

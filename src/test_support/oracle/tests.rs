@@ -745,6 +745,7 @@ const CONSTRUCTS: &[&str] = &[
     "GP03",
     "GP05",
     "GQ02",
+    "operand in braces",
     "GQ03 ALL",
     "GQ03 DISTINCT",
     "GQ04",

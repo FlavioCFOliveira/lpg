@@ -845,16 +845,23 @@ impl Reference {
 
     fn query(&mut self, q: &Query, outer: Env) -> Eval<Answer> {
         let groups = self.groups.clone();
-        let answer = self.clauses(q, outer, &groups);
+        let rows = vec![Ok(outer.clone())];
+        let answer = self.clauses(q, outer, (rows, true), &groups);
         self.groups = groups;
         answer
     }
 
-    /// Runs the clauses of `q`; `groups`: the group variables around it.
-    fn clauses(&mut self, q: &Query, outer: Env, groups: &BTreeSet<String>) -> Eval<Answer> {
-        let mut rows: Vec<Row<Env>> = vec![Ok(outer.clone())];
-        // Whether the place of each row is defined ([`Answer::ordered`]).
-        let mut ordered = true;
+    /// Runs the clauses of `q` on the rows `table`, whose flag says whether
+    /// the place of each is defined ([`Answer::ordered`]); `groups`: the
+    /// group variables around it.
+    fn clauses(
+        &mut self,
+        q: &Query,
+        outer: Env,
+        table: (Vec<Row<Env>>, bool),
+        groups: &BTreeSet<String>,
+    ) -> Eval<Answer> {
+        let (mut rows, mut ordered) = table;
         let mut answer = Answer::default();
         // The incoming table of the operands of set operators, and the
         // result to the left of one.
@@ -1016,8 +1023,14 @@ impl Reference {
                     ordered = false;
                 }
                 Clause::Op(_) => out = rows,
-                Clause::Return(r) => {
-                    answer = self.result(r, rows, ordered)?;
+                Clause::Return(_) | Clause::Braces(_) => {
+                    answer = match c {
+                        Clause::Braces(q) => {
+                            self.clauses(q, outer.clone(), (rows, ordered), groups)?
+                        }
+                        Clause::Return(r) => self.result(r, rows, ordered)?,
+                        _ => unreachable!("a result"),
+                    };
                     if let Some((before, op)) = left.take() {
                         answer = self.combined(before, op, answer)?;
                     }
@@ -1067,7 +1080,11 @@ impl Reference {
             }
         }
         // A statement without a result reads all of its rows.
-        if !matches!(q.clauses.last(), Some(Clause::Return(_))) && rows.iter().any(Result::is_err) {
+        if !matches!(
+            q.clauses.last(),
+            Some(Clause::Return(_) | Clause::Braces(_))
+        ) && rows.iter().any(Result::is_err)
+        {
             return Ok(Answer::failed(all_codes(&rows)));
         }
         Ok(answer)
@@ -2556,7 +2573,10 @@ impl Reference {
 /// `q` with a result, as `EXISTS { MATCH … }` has none.
 fn closed(q: &Query) -> Query {
     let mut q = q.clone();
-    if !matches!(q.clauses.last(), Some(Clause::Return(_))) {
+    if !matches!(
+        q.clauses.last(),
+        Some(Clause::Return(_) | Clause::Braces(_))
+    ) {
         q.clauses.push(Clause::Return(Return {
             distinct: false,
             items: vec![(Expr::Lit(Value::Int(1), false), "one".to_owned())],
@@ -3192,7 +3212,7 @@ pub(crate) fn pushed(q: &Query) -> Codes {
             }
             Clause::Filter(e) => conjuncts(e, &mut filters),
             Clause::Return(_) => close(&mut filters, &mut late, &mut out),
-            Clause::Call { body, .. } | Clause::Block(body) => {
+            Clause::Call { body, .. } | Clause::Block(body) | Clause::Braces(body) => {
                 late.clear();
                 out.extend(pushed(body));
                 for c in &mut body.clone().clauses {
