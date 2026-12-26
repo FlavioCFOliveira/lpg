@@ -2200,15 +2200,17 @@ impl<'a> Gen<'a> {
             return;
         }
         let left = clauses[from..].to_vec();
+        // One composite query has one operator (TS-20).
+        let all = self.rng.random();
+        let op = match self.rng.random_range(0..4) {
+            _ if self.shared => SetOp::Union(all),
+            0 => SetOp::Union(all),
+            1 => SetOp::Except(all),
+            2 => SetOp::Intersect(all),
+            _ => SetOp::Otherwise,
+        };
         for _ in 0..*pick(self.rng, &[1, 1, 2]) {
-            let all = self.rng.random();
-            clauses.push(Clause::Op(match self.rng.random_range(0..4) {
-                _ if self.shared => SetOp::Union(all),
-                0 => SetOp::Union(all),
-                1 => SetOp::Except(all),
-                2 => SetOp::Intersect(all),
-                _ => SetOp::Otherwise,
-            }));
+            clauses.push(Clause::Op(op));
             if self.chance(45) {
                 // Some of the rows of the left operand.
                 self.scope.clone_from(&inside);
