@@ -81,6 +81,7 @@ fn simpler(e: &Expr) -> Vec<Expr> {
         // Its expressions are reached by the walk over the statement.
         Expr::Exists(q) => out.extend(edits(q).into_iter().map(|q| Expr::Exists(Box::new(q)))),
         Expr::Scalar(q) => out.extend(edits(q).into_iter().map(|q| Expr::Scalar(Box::new(q)))),
+        Expr::Rows(q) => out.extend(edits(q).into_iter().map(|q| Expr::Rows(Box::new(q)))),
         _ => {}
     }
     for v in [
@@ -571,7 +572,7 @@ fn scalar(q: &Query) -> bool {
     };
     let mut found = here(q);
     q.walk(&mut |e| {
-        if let Expr::Exists(sub) | Expr::Scalar(sub) = e {
+        if let Expr::Exists(sub) | Expr::Scalar(sub) | Expr::Rows(sub) = e {
             found |= here(sub);
         }
     });

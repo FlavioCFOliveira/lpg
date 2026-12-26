@@ -1765,6 +1765,19 @@ impl Reference {
                     .and_then(Result::ok)
                     .map_or(Value::Null, |mut r| r.remove(0))
             }
+            Expr::Rows(q) => {
+                let group = self.group.take();
+                let mut env = env.clone();
+                env.remove(TAINT);
+                let answer = self.query(q, env);
+                self.group = group;
+                let rows = settled(&answer?)?.0;
+                let codes = all_codes(&rows);
+                if !codes.is_empty() {
+                    return Err(self.fault(codes));
+                }
+                Value::Int(rows.len() as i64)
+            }
             Expr::PathOf(vars) => {
                 let mut walk = Vec::new();
                 for v in vars {
@@ -3258,7 +3271,7 @@ pub(crate) fn pushed(q: &Query) -> Codes {
     }
     // The predicates of the subqueries.
     q.walk(&mut |e| {
-        if let Expr::Exists(q) | Expr::Scalar(q) = e {
+        if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
             out.extend(pushed(q));
         }
     });

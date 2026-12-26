@@ -1269,6 +1269,7 @@ impl<'a> Gen<'a> {
             8 if self.chance(50) && !self.groups().is_empty() => {
                 self.fold().unwrap_or_else(|| self.leaf(&Int))
             }
+            7 | 8 if self.chance(35) => self.cardinality(depth),
             7 | 8 => {
                 let f = if self.rng.random() {
                     Fun::Size
@@ -1537,6 +1538,43 @@ impl<'a> Gen<'a> {
         self.nested -= 1;
         self.scope = scope;
         Expr::Exists(Box::new(Query { clauses }))
+    }
+
+    /// `CARDINALITY` of a path, a record or a binding table (rmp #496).
+    fn cardinality(&mut self, depth: u32) -> Expr {
+        let paths = [self.vars(&Ty::Path), self.vars(&Ty::Length)].concat();
+        if !paths.is_empty() && self.chance(50) {
+            let path = var(pick(self.rng, &paths));
+            return Expr::Call(Fun::PathCardinality, vec![path]);
+        }
+        if self.nested >= 2 || self.rng.random() {
+            let fields = (0..self.rng.random_range(1..5))
+                .map(|i| (format!("f{i}"), pick(self.rng, &[Int, Str]).clone()));
+            let ty = Ty::Record(fields.collect());
+            return Expr::Call(Fun::Fields, vec![*self.sub(&ty, depth)]);
+        }
+        let scope = self.scope.clone();
+        self.nested += 1;
+        let c = self.pattern(true);
+        let alias = self.fresh("c");
+        let ty = pick(self.rng, &[Int, Str]).clone();
+        let item = self.leaf(&ty);
+        let distinct = self.rng.random();
+        self.nested -= 1;
+        self.scope = scope;
+        Expr::Rows(Box::new(Query {
+            clauses: vec![
+                c,
+                Clause::Return(Return {
+                    distinct,
+                    items: vec![(item, alias)],
+                    group: None,
+                    having: None,
+                    select: false,
+                    page: Page::default(),
+                }),
+            ],
+        }))
     }
 
     /// `VALUE { … }` of at most one row.

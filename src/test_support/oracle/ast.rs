@@ -88,6 +88,10 @@ pub(crate) enum Fun {
     Normalize(Form),
     Size,
     Cardinality,
+    /// `CARDINALITY` of a path: its nodes and edges.
+    PathCardinality,
+    /// `CARDINALITY` of a record: its fields.
+    Fields,
     TrimList,
     PathLength,
     Elements,
@@ -153,6 +157,8 @@ pub(crate) enum Expr {
     Exists(Box<Query>),
     /// `VALUE { … }`.
     Scalar(Box<Query>),
+    /// `CARDINALITY(TABLE { … })`: the number of rows.
+    Rows(Box<Query>),
     /// `PATH [n, e, n, …]` of variables.
     PathOf(Vec<String>),
     /// An aggregate; only in the items and the `HAVING` of a result.
@@ -691,6 +697,8 @@ impl Printer {
                     format!("VALUE {{ {q} }}")
                 }
             }
+            Expr::Rows(q) if self.cypher => format!("COUNT {{ {} }}", self.query(q)?),
+            Expr::Rows(q) => format!("CARDINALITY(TABLE {{ {} }})", self.query(q)?),
             Expr::PathOf(vars) => {
                 if self.cypher {
                     return Err("path value constructor");
@@ -816,6 +824,10 @@ impl Printer {
                 Fun::Normalize(form) => format!("normalize({args}, {})", form.text()),
                 Fun::Size | Fun::Cardinality => format!("size({args})"),
                 Fun::PathLength => format!("length({args})"),
+                Fun::PathCardinality => {
+                    format!("(size(nodes({args})) + size(relationships({args})))")
+                }
+                Fun::Fields => format!("size(keys({args}))"),
                 Fun::Between => format!("duration.between({args})"),
                 Fun::BetweenMonths => format!("duration.inMonths({args})"),
                 Fun::BetweenSeconds => format!("duration.inSeconds({args})"),
@@ -834,7 +846,9 @@ impl Printer {
             Fun::Right => format!("RIGHT({args})"),
             Fun::Normalize(form) => format!("NORMALIZE({args}, {})", form.text()),
             Fun::Size => format!("SIZE({args})"),
-            Fun::Cardinality => format!("CARDINALITY({args})"),
+            Fun::Cardinality | Fun::PathCardinality | Fun::Fields => {
+                format!("CARDINALITY({args})")
+            }
             Fun::PathLength => format!("PATH_LENGTH({args})"),
             Fun::Elements => format!("ELEMENTS({args})"),
             Fun::Between => format!("DURATION_BETWEEN({args})"),
@@ -1465,7 +1479,12 @@ impl Expr {
     /// The direct subexpressions that do not belong to a nested query.
     pub(crate) fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Lit(..) | Expr::Var(_) | Expr::Exists(_) | Expr::Scalar(_) | Expr::PathOf(_) => {
+            Expr::Lit(..)
+            | Expr::Var(_)
+            | Expr::Exists(_)
+            | Expr::Scalar(_)
+            | Expr::Rows(_)
+            | Expr::PathOf(_) => {
                 vec![]
             }
             Expr::Prop(x, _)
@@ -1509,7 +1528,12 @@ impl Expr {
 
     pub(super) fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
-            Expr::Lit(..) | Expr::Var(_) | Expr::Exists(_) | Expr::Scalar(_) | Expr::PathOf(_) => {
+            Expr::Lit(..)
+            | Expr::Var(_)
+            | Expr::Exists(_)
+            | Expr::Scalar(_)
+            | Expr::Rows(_)
+            | Expr::PathOf(_) => {
                 vec![]
             }
             Expr::Prop(x, _)
@@ -1556,7 +1580,7 @@ impl Expr {
     pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Exists(q) | Expr::Scalar(q) => q.walk(f),
+            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.walk(f),
             _ => self.children().into_iter().for_each(|x| x.walk(f)),
         }
     }
@@ -1564,7 +1588,7 @@ impl Expr {
     pub(crate) fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         f(self);
         match self {
-            Expr::Exists(q) | Expr::Scalar(q) => q.walk_mut(f),
+            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.walk_mut(f),
             _ => self.children_mut().into_iter().for_each(|x| x.walk_mut(f)),
         }
     }
@@ -1725,7 +1749,7 @@ impl Query {
                 out.insert("GQ22".to_owned());
             }
             match e {
-                Expr::Exists(q) | Expr::Scalar(q) => q.clause_features(&mut out),
+                Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.clause_features(&mut out),
                 Expr::Cast(_, t) | Expr::IsTyped(_, _, t) => t.features(&mut |s| {
                     out.insert(s.to_owned());
                 }),
@@ -1757,6 +1781,7 @@ impl Query {
                 Expr::NullIf(..) => "NULLIF".to_owned(),
                 Expr::Exists(_) => "EXISTS".to_owned(),
                 Expr::Scalar(_) => "VALUE".to_owned(),
+                Expr::Rows(_) => "function Rows".to_owned(),
                 Expr::PathOf(_) => "PATH".to_owned(),
                 Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
                 Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
@@ -1822,7 +1847,7 @@ impl Query {
         };
         let mut longest = of(self);
         self.walk(&mut |e| {
-            if let Expr::Exists(q) | Expr::Scalar(q) = e {
+            if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
                 longest = longest.max(of(q));
             }
         });

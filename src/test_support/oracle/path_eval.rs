@@ -137,7 +137,7 @@ pub(super) fn reads(e: &Expr, vars: impl Fn(&str) -> bool) -> bool {
         Expr::Var(v) => found |= vars(v),
         Expr::PathOf(vs) => found |= vs.iter().any(|v| vars(v)),
         // What its patterns join.
-        Expr::Exists(q) | Expr::Scalar(q) => {
+        Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => {
             found |= super::eval::query_variables(q).iter().any(|v| vars(v));
         }
         _ => {}
@@ -220,7 +220,7 @@ fn apart_after(q: &Query, bound: &mut BTreeSet<String>) -> bool {
         let mut inside = true;
         for e in c.clone().exprs_mut() {
             e.walk(&mut |e| {
-                if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
                     inside &= apart_after(q, &mut bound.clone());
                 }
             });
