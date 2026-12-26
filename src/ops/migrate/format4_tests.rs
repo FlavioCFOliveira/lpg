@@ -231,6 +231,56 @@ fn a_dump_of_0_1_0_is_imported() {
     check(&e, &want, "imported");
 }
 
+/// rmp #555: a graph of a closed type that 0.1.0 wrote still refuses what the
+/// type does not allow, and takes what it does. The edge type `L` is not used:
+/// 0.1.0 stored the ends of an arrow to the left the wrong way round (rmp #602).
+#[test]
+fn a_closed_graph_of_0_1_0_is_enforced() {
+    use crate::query::exec::tests::support::error;
+    let dir = test_dirs().remove(0);
+    let d = dir.path().join("db");
+    std::fs::create_dir(&d).unwrap();
+    write_sectors(&d, FORMAT_4);
+    migrate(&d, &FsStorage).unwrap().unwrap();
+    let e = Engine::open(&d, no_flush(), CAP, sink()).unwrap();
+    let elements = || {
+        let count = |p: &str| {
+            let r = rows(
+                &e,
+                &format!("USE /public/family MATCH {p} RETURN COUNT(*) AS n"),
+            );
+            match r[0][0] {
+                crate::types::Value::Int(n) => n,
+                ref v => panic!("{v:?}"),
+            }
+        };
+        (count("(n)"), count("()-[r]->()"))
+    };
+    assert_eq!(elements(), (2, 1));
+    for wrong in [
+        "INSERT (:Other)",
+        "INSERT (:B {k: 1})",
+        "INSERT (:A {k: 'text'})",
+        "INSERT (:A {other: 1})",
+        "INSERT (:A)-[:M]->(:B&C)",
+        "INSERT (:B&C)-[:K]->(:A)",
+        "MATCH (a:A) SET a.k = 'text'",
+        "MATCH (a:A) SET a:B",
+        "MATCH (a:A) REMOVE a:A",
+        "MATCH ()-[r:K]->() SET r.k = 'text'",
+    ] {
+        let err = error(&e, &format!("USE /public/family {wrong}"));
+        assert_eq!(err.code(), "G2000", "{wrong}: {err}");
+        assert_eq!(elements(), (2, 1), "{wrong}");
+    }
+    rows(
+        &e,
+        "USE /public/family INSERT (:A {k: 2, x: 1.5E0, b: TRUE})-[:K]->(:B&C {s: 't'})",
+    );
+    assert_eq!(elements(), (4, 2));
+    e.close().unwrap();
+}
+
 /// The bytes of `data-1` in `d` without the three fields that depend on when a
 /// page was written: its checksum, checked here; its LSN, a position in the
 /// WAL; and the `max_batch` of a free-list trunk, the number of a write batch.

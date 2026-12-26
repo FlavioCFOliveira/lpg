@@ -779,18 +779,9 @@ fn run_mode(
     (r, spilled)
 }
 
-/// Commit `43a80ec` (DECISION 1655 on rmp #200): with a tiny
-/// per-operator quota, and with a small memory cap (all but 3 MiB of the
-/// cap held by another reservation), each search returns the rows of its
-/// in-memory run, in the same order: trail enumeration, the bidirectional
-/// search between two bound ends (`ANY` and `ALL SHORTEST`), the search
-/// from one end (`ANY` and `ALL SHORTEST`), and closed trails. The graph
-/// has 4 000 nodes, 12 000 random edges and three hubs with 2 000 more each, so
-/// that the searches that hold more than a workspace's 128 KiB minimum
-/// write spill files under the tiny quota.
-#[test]
-fn spilled_searches_return_the_in_memory_rows_in_order() {
-    let (_d, e, sink) = sunk(64 << 20);
+/// Fills `e` with 4 000 nodes `(:S {k})`, 12 000 random edges and three hubs
+/// with 2 000 more each.
+fn with_hubs(e: &Engine) {
     let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(0x5eed_1999);
     let n = 4_000i64;
     let ks: Vec<Value> = (0..n).map(Value::Int).collect();
@@ -844,6 +835,21 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     )
     .unwrap();
     tx.commit().unwrap();
+}
+
+/// Commit `43a80ec` (DECISION 1655 on rmp #200): with a tiny
+/// per-operator quota, and with a small memory cap (all but 3 MiB of the
+/// cap held by another reservation), each search returns the rows of its
+/// in-memory run, in the same order: trail enumeration, the bidirectional
+/// search between two bound ends (`ANY` and `ALL SHORTEST`), the search
+/// from one end (`ANY` and `ALL SHORTEST`), and closed trails. The graph
+/// has 4 000 nodes, 12 000 random edges and three hubs with 2 000 more each, so
+/// that the searches that hold more than a workspace's 128 KiB minimum
+/// write spill files under the tiny quota.
+#[test]
+fn spilled_searches_return_the_in_memory_rows_in_order() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e);
     let d = dump(&e, "R");
     let from1 = d.distances(1, false);
     let (&far, _) = from1.iter().max_by_key(|(k, l)| (**l, -**k)).unwrap();
@@ -933,6 +939,75 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     );
     let p = e.check_integrity().unwrap();
     assert!(p.is_empty(), "{p:?}");
+}
+
+/// rmp #570: the path matcher, which runs the patterns that no other path
+/// operator can, completes by writing spill files under the quota in use and
+/// under a tiny one, with the rows of its in-memory run in their order. The rows are those that the edges give: the breadth-first distances
+/// and the trails.
+#[test]
+fn spilled_path_matches_return_the_in_memory_rows_in_order() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e);
+    let d = dump(&e, "R");
+    let from1 = d.distances(1, false);
+    let lengths: Vec<Vec<Value>> = (from1.iter().filter(|(k, _)| **k != 1))
+        .map(|(k, l)| vec![Value::Int(*k), Value::Int(*l as i64)])
+        .collect();
+    let trails: Vec<u64> = (d.trails_from(0, false, 1, Some(2)).iter())
+        .map(|p| *p.last().unwrap())
+        .collect();
+    let nested = "((x)-[:R]->{1,2}(y))";
+    let either = "((x)-[:R]->(y) | (x)-[:Q]->(y))";
+    let shortest = |select: &str, group: &str| {
+        format!(
+            "MATCH REPEATABLE ELEMENTS p = {select} SHORTEST (a:S {{k: 1}}) {group}{{1,}} (b:S) \
+             RETURN b.k AS k, PATH_LENGTH(p) AS l"
+        )
+    };
+    for text in [
+        shortest("ANY", nested),
+        shortest("ALL", either),
+        format!("MATCH (a:S {{k: 0}}) {nested}{{1,1}} (b:S) RETURN b"),
+    ] {
+        assert!(
+            plan_names(&e, &text).iter().any(|n| n == "PathMatch"),
+            "{text}"
+        );
+        let (base, _) = run_mode(&e, &sink, &text, Some(48 << 20), None);
+        let mut got = base.clone();
+        if text.contains("SHORTEST") {
+            // `ALL SHORTEST` gives a node once for each of its paths, and the
+            // closed paths of the first node have no distance.
+            got.retain(|r| r[0] != Value::Int(1));
+            got.sort_by_key(|r| match r[0] {
+                Value::Int(k) => k,
+                _ => panic!("{r:?}"),
+            });
+            got.dedup();
+            assert!(got == lengths, "{text}: {} rows", got.len());
+        } else {
+            let mut ends: Vec<u64> = (got.iter())
+                .map(|r| match r[0] {
+                    Value::Node(id) => id,
+                    _ => panic!("{r:?}"),
+                })
+                .collect();
+            let mut want = trails.clone();
+            ends.sort_unstable();
+            want.sort_unstable();
+            assert!(ends == want, "{text}: {} rows", ends.len());
+        }
+        // A sixteenth of the cap, as in use, and then the least.
+        for quota in [None, Some(1)] {
+            let (got, spilled) = run_mode(&e, &sink, &text, quota, None);
+            println!("{text}: {} rows, {spilled} spill bytes", got.len());
+            // The quota in use holds the matches of two edges.
+            let holds = quota.is_none() && !text.contains("SHORTEST");
+            assert_eq!(spilled == 0, holds, "{text} {quota:?}: {spilled} bytes");
+            assert!(got == base, "{text} {quota:?}: {} rows", got.len());
+        }
+    }
 }
 
 /// Runs `text` under the measured memory limit ([`bounded`]) with the
