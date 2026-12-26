@@ -486,7 +486,8 @@ impl Build<'_> {
 /// path pattern before it. Where that is possible for none, one without a
 /// selector comes next, with the slots its conditions still wait for
 /// ([`Later`]): preferably one whose length has a bound. A selection has to be
-/// made with all its conditions, so it cannot.
+/// made with all its conditions, so it cannot. `start`: the first slot of the
+/// graph pattern.
 ///
 /// # Errors
 ///
@@ -494,6 +495,7 @@ impl Build<'_> {
 fn in_order(
     searches: &[Search<'_>],
     main: &BTreeSet<Slot>,
+    start: Slot,
 ) -> Result<Vec<(usize, Vec<Slot>)>, Slot> {
     let mut order: Vec<(usize, Vec<Slot>)> = Vec::with_capacity(searches.len());
     let slots: Vec<BTreeSet<Slot>> = searches
@@ -503,7 +505,7 @@ fn in_order(
     // Those that no path pattern in `order` binds yet; a slot of the join plan
     // or of an earlier statement is never one.
     let mut unbound: BTreeSet<Slot> = slots.iter().flatten().copied().collect();
-    unbound.retain(|s| !main.contains(s));
+    unbound.retain(|s| *s >= start && !main.contains(s));
     while order.len() < searches.len() {
         let mut rest: Vec<(usize, Vec<Slot>)> = (0..searches.len())
             .filter(|i| !order.iter().any(|(x, _)| x == i))
@@ -902,7 +904,7 @@ impl Binder<'_> {
         let after: BTreeSet<Slot> = searches
             .iter()
             .flat_map(|s| s.build.slots())
-            .filter(|s| !main_slots.contains(s))
+            .filter(|s| *s >= start_slot && !main_slots.contains(s))
             .collect();
         // The equality of a node with one of them waits too.
         let equal = std::mem::take(&mut main.predicates);
@@ -933,7 +935,7 @@ impl Binder<'_> {
         }
         // Each after those whose elements its conditions read, or before them
         // without these conditions.
-        let order = in_order(&bound, &main_slots).map_err(|s| {
+        let order = in_order(&bound, &main_slots, start_slot).map_err(|s| {
             let span = gp.patterns.first().map_or_else(Span::default, |p| p.1);
             self.locate(
                 rule(&format!(

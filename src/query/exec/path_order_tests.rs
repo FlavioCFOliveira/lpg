@@ -237,6 +237,39 @@ fn a_selection_waits_for_the_others() {
             ),
         ],
     );
+    // The end node `v` of the last one is bound without it: before, by a path
+    // pattern without a selector, or by a selection that reads nothing.
+    let a = "ANY (a WHERE a.k <= v.k)-[]->(b)";
+    let c = "ANY (c WHERE c.k = a.k)-[]->(v)";
+    in_every_order(
+        PATH,
+        &[
+            (
+                "MATCH (v {k: 2}) MATCH REPEATABLE ELEMENTS",
+                &[a, c],
+                "RETURN a.k, c.k",
+                "1, 1",
+            ),
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[a, c, "(v {k: 2})"],
+                "RETURN a.k, c.k",
+                "1, 1",
+            ),
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[a, c, "((v {k: 2})-[]->() | (v {k: 2})<-[]-())"],
+                "RETURN a.k, c.k",
+                "1, 1; 1, 1",
+            ),
+            (
+                "MATCH REPEATABLE ELEMENTS",
+                &[a, c, "ANY (z)-[]->(v)"],
+                "RETURN a.k, v.k",
+                "1, 2; 2, 3",
+            ),
+        ],
+    );
     let (_d, e) = db();
     let mut tx = e.begin(Isolation::Snapshot).unwrap();
     let text = "MATCH ANY (a)-[]->(b WHERE b.k = c.k), ANY (c WHERE c.k > a.k)-[]->(d) RETURN a";
