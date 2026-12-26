@@ -81,6 +81,8 @@ mod path;
 #[cfg(test)]
 mod path_join_tests;
 #[cfg(test)]
+mod path_order_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_split_tests;

@@ -1218,6 +1218,12 @@ impl Planner<'_> {
                         from == pe.src,
                         &outer,
                         est,
+                        // A shortest path is chosen among all of them.
+                        if rep.shortest.is_none() {
+                            distinct_from(&p.predicates, pe.slot, bound)
+                        } else {
+                            Vec::new()
+                        },
                     )?;
                     newly.extend(rep.groups.iter().map(|(_, s)| *s));
                 } else {
@@ -2058,6 +2064,22 @@ fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     })
 }
 
+/// The slots of `bound` whose edges `preds` keep apart from those of the walk
+/// `walk` ([`Func::EdgesDisjoint`]).
+fn distinct_from(preds: &[Expr], walk: Slot, bound: &BTreeSet<Slot>) -> Vec<Slot> {
+    let other = |e: &Expr| match e {
+        Expr::Call(super::functions::Func::EdgesDisjoint, args) => match args[..] {
+            [Expr::Slot(a), Expr::Slot(b)] if b == walk => Some(a),
+            [Expr::Slot(a), Expr::Slot(b)] if a == walk => Some(b),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out: Vec<Slot> = preds.iter().filter_map(other).collect();
+    out.retain(|s| *s != walk && bound.contains(s));
+    out
+}
+
 /// Whether a pattern declares `slot`: a node or edge it does not join, a
 /// slot of a quantified step (its walk, its group variables, its body's
 /// elements), a path value, or a slot of a selective path pattern.
@@ -2491,6 +2513,7 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
         Op::Repeat(_) => "Repeat(Trail)",
         Op::Select { .. } => "PathSelection",
+        Op::Product(p) if p.again => "PathCheck",
         Op::Product(_) => "PathMatch",
         Op::Filter(_) => "Filter",
         Op::Apply {

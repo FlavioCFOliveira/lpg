@@ -53,17 +53,13 @@ fn the_edges_of_an_undirected_networkx_graph_are_undirected() {
     }
 }
 
-/// The key `label`, whose default gives a type to every edge.
-const TYPE_R: &str =
-    r#"<key id="label" for="edge" attr.name="label" attr.type="string"><default>R</default></key>"#;
-
 /// Files that NetworkX wrote (`networkx/README.md`), a graph and a multigraph
-/// by each of its two writers. Its edges have no type, so lpg refuses the files
-/// as they are and stores nothing. With a type every edge is undirected and
-/// every value is that of the script, also where two edges have one `id`,
-/// which NetworkX writes for a multigraph.
+/// by each of its two writers. Its edges have no type: without
+/// [`InputFile::edge_type`] lpg refuses the files and stores nothing. With it
+/// every edge is undirected and every value is that of the script, also where
+/// two edges have one `id`, which NetworkX writes for a multigraph.
 #[test]
-fn files_of_networkx_need_only_an_edge_type() {
+fn files_of_networkx_import_with_an_edge_type() {
     let str = |s: &str| Value::String(s.into());
     let (ana, bo, zoe) = (str("Ana"), str("Bo"), str("Zoë & <Co>"));
     let (int, float, null) = (Value::Int, Value::Float, Value::Null);
@@ -123,28 +119,22 @@ fn files_of_networkx_need_only_an_edge_type() {
             &multigraph,
         ),
     ] {
-        assert_eq!(text.matches("<graph ").count(), 1);
-        let typed = text.replace("<graph ", &format!("{TYPE_R}<graph "));
         for mode in [ImportMode::Transactional, ImportMode::FastLoad] {
             let (d, e) = crate::tx::tests::db();
             let dir = files_dir(&d, "x");
-            std::fs::write(dir.join("as-written.graphml"), text).unwrap();
-            std::fs::write(dir.join("typed.graphml"), &typed).unwrap();
-            let import = |name: &str, report: &str| {
-                let names = [format!("{name}.graphml")];
+            std::fs::write(dir.join("g.graphml"), text).unwrap();
+            let import = |ty: Option<&str>, report: &str| {
+                let names = ["g.graphml".to_owned()];
                 let mut req = request(Format::GraphMl, "/public/lpg", &dir, &names, report);
                 req.mode = mode;
+                req.nodes[0].edge_type = ty.map(str::to_owned);
                 import(&e, &req)
             };
-            let refused = import("as-written", "r0").unwrap_err();
+            let refused = import(None, "r0").unwrap_err();
             assert_eq!(refused.code(), "22N05", "{mode:?}: {refused}");
-            assert_eq!(
-                report_lines(&dir, "r0")[0]["reason"],
-                "input failed validation: an edge without a type"
-            );
             let all = "MATCH (n) RETURN COUNT(*) AS n";
             assert_eq!(rows(&e, all), [[int(0)]], "{mode:?}");
-            let s = import("typed", "r1").unwrap();
+            let s = import(Some("R"), "r1").unwrap();
             assert_eq!((s.nodes, s.edges, s.invalid), (nodes, 3, 0), "{mode:?}");
             for (query, want) in want {
                 assert_eq!(&rows(&e, query), want, "{mode:?}: {query}");

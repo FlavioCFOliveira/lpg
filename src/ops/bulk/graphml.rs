@@ -1360,11 +1360,13 @@ fn attribute_is(a: &str, data: &str) -> bool {
     a == data || a == in_attribute(data)
 }
 
-/// The edge record of element `el` of file `name`.
+/// The edge record of element `el` of file `name`, of type `edge_type` if
+/// neither its data nor the default of the key `label` gives one.
 fn edge_record(
     name: &Arc<str>,
     keys: &Keys,
     el: &Element,
+    edge_type: Option<&str>,
     check: Check<'_>,
 ) -> Result<EdgeIn, Invalid> {
     let invalid = |e: Error| Invalid {
@@ -1383,12 +1385,12 @@ fn edge_record(
             "an edge without source or target",
         )));
     };
-    let Some(ty) = ty else {
-        return Err(invalid(super::invalid_input("an edge without a type")));
+    let Some(ty) = ty.or_else(|| edge_type.map(str::to_owned)) else {
+        return Err(invalid(super::invalid_input(super::NO_TYPE)));
     };
     if el.label.as_ref().is_some_and(|l| !attribute_is(l, &ty)) {
         return Err(invalid(super::invalid_input(
-            "an edge whose label attribute is not its label data",
+            "an edge whose label attribute is not its type",
         )));
     }
     Ok(EdgeIn {
@@ -1408,6 +1410,7 @@ pub(crate) struct Input<'s> {
     storage: &'s dyn Storage,
     location: PathBuf,
     name: Arc<str>,
+    edge_type: Option<&'s str>,
     pool: &'s Pool,
     check: Check<'s>,
 }
@@ -1416,7 +1419,7 @@ impl<'s> Input<'s> {
     pub(crate) fn new(
         storage: &'s dyn Storage,
         location: &Path,
-        name: &str,
+        file: &'s super::InputFile,
         pool: &'s Pool,
         check: &'s dyn Fn() -> Result<(), Error>,
     ) -> Input<'s> {
@@ -1425,7 +1428,8 @@ impl<'s> Input<'s> {
             pool,
             check,
             location: location.to_path_buf(),
-            name: Arc::from(name),
+            name: Arc::from(&*file.name),
+            edge_type: file.edge_type.as_deref(),
         }
     }
 }
@@ -1453,7 +1457,7 @@ impl Source for Input<'_> {
             if !el.edge {
                 return Ok(());
             }
-            let item = edge_record(&name, keys, &el, check);
+            let item = edge_record(&name, keys, &el, self.edge_type, check);
             check()?;
             give(f, item)
         })
@@ -1468,7 +1472,7 @@ pub(crate) fn read_all(data: &[u8]) -> u64 {
     let mut n = 0u64;
     let _ = parse_document(data, &name, None, &|| Ok(()), &mut |keys, el| {
         let ok = if el.edge {
-            edge_record(&name, keys, &el, &|| Ok(())).is_ok()
+            edge_record(&name, keys, &el, None, &|| Ok(())).is_ok()
         } else {
             node_record(&name, keys, &el, &|| Ok(())).is_ok()
         };
