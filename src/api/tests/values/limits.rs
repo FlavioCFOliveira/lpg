@@ -320,6 +320,8 @@ lpg_test! {
                 }
             }
         }
+        let items = join(4096, ", ", &|_| "1 IS TYPED ANY < TRUE".into());
+        assert_eq!(int(&s, &format!("FOR x IN [{items}] RETURN COUNT(*)")).await, 4096);
         assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
     }
 }
