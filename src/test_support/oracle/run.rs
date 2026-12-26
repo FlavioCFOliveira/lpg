@@ -515,20 +515,23 @@ pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
         Ruling::Failed => Verdict::Failed,
         Ruling::Free(why) => Verdict::Early(why),
         Ruling::Wrong(class, why) if text.is_empty() => Verdict::Wrong(class, why),
-        Ruling::Wrong(class, why) => {
-            // The message without the place and the names.
-            let most = if text.starts_with("42") { 16 } else { 5 };
-            let message: Vec<&str> = (text.split([' ', '\'']))
-                .take_while(|w| *w != "(at")
-                .filter(|w| !w.contains(|c: char| c.is_ascii_digit()) || text.starts_with("42002"))
-                .take(most)
-                .collect();
-            Verdict::Wrong(
-                format!("{class}: {}", message.join(" ")),
-                format!("{text}\n  {why}"),
-            )
-        }
+        Ruling::Wrong(class, why) => Verdict::Wrong(
+            format!("{class}: {}", class_of(text)),
+            format!("{text}\n  {why}"),
+        ),
     }
+}
+
+/// The message `text` without the place and the names: two failures with one
+/// cause have one class.
+pub(super) fn class_of(text: &str) -> String {
+    let most = if text.starts_with("42") { 16 } else { 5 };
+    let message: Vec<&str> = (text.split([' ', '\'']))
+        .take_while(|w| *w != "(at")
+        .filter(|w| !w.contains(|c: char| c.is_ascii_digit()) || text.starts_with("42002"))
+        .take(most)
+        .collect();
+    message.join(" ")
 }
 
 /// Whether `s` writes the graph.

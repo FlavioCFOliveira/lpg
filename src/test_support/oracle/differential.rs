@@ -455,15 +455,6 @@ fn reduced(neo: &mut Neo4j, g: Graph, s: Statement, class: &str) -> String {
     )
 }
 
-/// `g` without its byte strings (`bs`), which Neo4j's rows do not order.
-fn without_bytes(mut g: Graph) -> Graph {
-    let nodes = g.nodes.values_mut().map(|n| &mut n.props);
-    for p in nodes.chain(g.edges.values_mut().map(|e| &mut e.props)) {
-        p.remove("bs");
-    }
-    g
-}
-
 /// Compares `graphs` graphs of `statements` statements each.
 fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usize) {
     let Some(mut neo) = Neo4j::from_env() else {
@@ -482,18 +473,21 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
             lpg = renewed(ctx, &rt, lpg);
         }
-        let g = without_bytes(graph(ctx.rng()));
+        let mut g = graph(ctx.rng()).without("bs").without("n");
+        for e in g.edges.values_mut() {
+            e.directed = true;
+        }
         neo.load(&g);
         lpg.load(&rt, &g);
         for i in 0..statements {
             // Many draws hold a construct that Cypher lacks.
             let s = loop {
                 let s = if i % 5 == 4 {
-                    Gen::write(ctx.rng())
+                    Gen::write_shared(ctx.rng())
                 } else if i % 5 == 3 {
                     Gen::failing(ctx.rng())
                 } else {
-                    Gen::read(ctx.rng())
+                    Gen::read_shared(ctx.rng())
                 };
                 if print(&s.query, Dialect::Cypher).is_ok() {
                     break s;

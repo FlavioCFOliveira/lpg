@@ -50,6 +50,17 @@ pub(crate) struct Graph {
     pub(crate) edges: BTreeMap<u64, Edge>,
 }
 
+impl Graph {
+    /// The graph without the property `key`.
+    pub(crate) fn without(mut self, key: &str) -> Graph {
+        let nodes = self.nodes.values_mut().map(|n| &mut n.props);
+        for p in nodes.chain(self.edges.values_mut().map(|e| &mut e.props)) {
+            p.remove(key);
+        }
+        self
+    }
+}
+
 /// The variables in scope.
 pub(crate) type Env = BTreeMap<String, Value>;
 
@@ -67,9 +78,10 @@ pub(super) type Row<T> = Result<T, Codes>;
 const TAINT: &str = "\u{0}";
 
 /// Every code the reference gives.
-const CODES: [&str; 15] = [
-    "22000", "22003", "22008", "22011", "22012", "22015", "22G03", "22G05", "22G07", "22G0C",
-    "22G0M", "22G0Z", "22G11", "22G14", "G1001",
+const CODES: [&str; 23] = [
+    "22001", "22004", "22018", "22G0B", "22G0V", "22G0X", "22G0Y", "22G0W", "22000", "22003",
+    "22008", "22011", "22012", "22015", "22G03", "22G05", "22G07", "22G0C", "22G0M", "22G0Z",
+    "22G11", "22G14", "G1001",
 ];
 
 /// Marks the match `env` with the codes of a predicate that failed.
@@ -763,7 +775,11 @@ impl Reference {
         let mut codes = Codes::new();
         let mut left: Vec<&Expr> = parts.to_vec();
         while let Some(e) = left.pop() {
-            left.extend(e.children());
+            match e {
+                // Its last operand reads variables that `env` lacks.
+                Expr::Let(defs, _) => left.extend(defs.iter().map(|(_, e)| e)),
+                e => left.extend(e.children()),
+            }
             if e.aggregates() && self.group.is_none() {
                 continue;
             }
@@ -1508,6 +1524,11 @@ impl Reference {
         let (node, id) = match v {
             Value::Node(id) => (true, *id),
             Value::Edge(id) => (false, *id),
+            // A field that a record lacks is NULL.
+            Value::Record(r) => {
+                let field = r.iter().find(|(n, _)| **n == *k);
+                return Ok(field.map_or(Value::Null, |(_, v)| v.clone()));
+            }
             other => return component(other, k),
         };
         if self.dead.contains(&(node, id)) {
@@ -1698,6 +1719,22 @@ impl Reference {
                     }
                 }
                 Value::Path(walk.into())
+            }
+            Expr::Let(defs, x) => {
+                let mut inside = env.clone();
+                for (v, e) in defs {
+                    inside.insert(v.clone(), self.expr(e, env)?);
+                }
+                self.expr(x, &inside)?
+            }
+            Expr::Cast(x, t) => t.cast(&self.expr(x, env)?)?,
+            Expr::IsTyped(x, not, t) => Value::Bool(t.holds(&self.expr(x, env)?) != *not),
+            Expr::Record(fs) => {
+                let mut out = Vec::new();
+                for (n, x) in fs {
+                    out.push((n.as_str().into(), self.expr(x, env)?));
+                }
+                Value::Record(out.into())
             }
             Expr::Agg(..) | Expr::Fold(..) => match self.cell(e, env)? {
                 Cell::Exact(v) => v,
@@ -3029,6 +3066,9 @@ fn risks(e: &Expr, out: &mut Codes) {
                 &["22G14", "22008"]
             }
             Expr::Scalar(_) => &["22000"],
+            Expr::Cast(..) => &[
+                "22003", "22018", "22G03", "22001", "22004", "22G0B", "22G0C", "22G0X", "22G0Y",
+            ],
             Expr::Concat(..) => &["22G0Z"],
             _ => &[],
         };
