@@ -5,8 +5,9 @@ use super::*;
 use crate::test_support::r#gen::values::{offset_zoned, point, random_value, zoned};
 use crate::test_support::lpg_test;
 use crate::types::duration::tests::dur;
-use crate::types::{Srid, ZonedTime};
+use crate::types::{Srid, ZonedDateTime, ZonedTime, temporal};
 use jiff::civil::{Date, DateTime, Time};
+use jiff::{SignedDuration, Timestamp};
 
 /// Node 12 with label `A` and property `name`, edge 7 of type `R` from 12
 /// to 13, and edge 5 of type `R` from 1 to 2: the contents of the TS-21
@@ -181,6 +182,44 @@ fn ts21_zoned_datetime() {
         "ZONED DATETIME",
         "2015-07-21T21:40:32+01:00",
     );
+}
+
+/// rmp #623: a repeated local time whose two offsets round to one minute, or
+/// one to the other, reads back as the instant that it is; so does every
+/// instant beside a change of a zone's offset.
+#[test]
+fn the_text_of_a_zoned_datetime_tells_its_two_offsets_apart() {
+    for text in [
+        "1854-06-27T23:59:55+05:53:28[Asia/Kolkata]",
+        "1854-06-27T23:59:55+05:53:20[Asia/Kolkata]",
+        "1883-11-18T12:00:02-06:59:56[America/Denver]",
+        "1883-11-18T12:00:02-07:00[America/Denver]",
+    ] {
+        let v = temporal::parse_datetime(text).unwrap();
+        row(&v, "ZONED DATETIME", text);
+    }
+    let end: Timestamp = "2040-01-01T00:00:00Z".parse().unwrap();
+    let mut changes = 0;
+    for name in jiff::tz::db().available() {
+        let Some(tz) = temporal::zone(name.as_str()) else {
+            continue;
+        };
+        for t in tz.following(Timestamp::MIN) {
+            if t.timestamp() > end {
+                break;
+            }
+            changes += 1;
+            for beside in [-3_600, -4, -1, 0, 4, 3_599] {
+                let at = t.timestamp() + SignedDuration::from_secs(beside);
+                let z = ZonedDateTime::new(at.to_zoned(tz.clone()));
+                let v = Value::ZonedDateTime(Box::new(z));
+                let text = lexical(&v);
+                let back = parse(&TypeName::ZonedDateTime, &text);
+                assert!(back.is_some_and(|b| bit_eq(&b, &v)), "{text}");
+            }
+        }
+    }
+    assert!(changes > 1_000, "{changes} changes of offset");
 }
 
 #[test]

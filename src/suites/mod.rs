@@ -26,6 +26,7 @@ mod kill;
 mod ldbc_bi;
 mod ram_bound;
 mod read_faults;
+mod roundtrip;
 mod survival;
 mod values;
 
