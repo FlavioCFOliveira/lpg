@@ -15,6 +15,7 @@ mod limits;
 mod nan_unique;
 mod obs;
 mod procs;
+mod references;
 mod row_errors;
 mod stop;
 mod unknown;
