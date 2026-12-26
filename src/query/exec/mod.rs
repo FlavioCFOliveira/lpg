@@ -1908,7 +1908,7 @@ fn compile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
-    let ast = super::parser::parse_program(text)?;
+    let ast = super::parser::parse_request(text, tx.status())?;
     let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),

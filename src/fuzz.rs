@@ -31,7 +31,8 @@ fn stored(v: &crate::types::Value) {
 /// that the error points at a character of the text.
 pub fn lexer(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
-    match crate::query::lexer::tokenize(&text) {
+    use crate::query::lexer::LexError;
+    match crate::query::lexer::tokenize(&text, None) {
         Ok(tokens) => {
             let mut end = 0;
             for t in &tokens {
@@ -41,8 +42,9 @@ pub fn lexer(data: &[u8]) {
                 end = stop;
             }
         }
-        Err(e) => {
-            let at = e.at.offset as usize;
+        Err(LexError::Stopped(_)) => unreachable!("no request is stopped"),
+        Err(LexError::Character(at)) => {
+            let at = at.offset as usize;
             assert!(at < text.len() && text.is_char_boundary(at));
         }
     }
