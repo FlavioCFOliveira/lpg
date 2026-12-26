@@ -313,8 +313,9 @@ impl Draw<'_> {
     /// A graph pattern, `None` when what was drawn breaks a rule.
     fn pattern(&mut self, bound: &[String]) -> Option<Drawn> {
         let repeatable = match self.rng.random_range(0..100) {
-            0..35 => Some(true),
-            35..45 => Some(false),
+            // DIFFERENT EDGES hides an error of a path mode.
+            0..55 => Some(true),
+            55..62 => Some(false),
             _ => None,
         };
         let keep = self.chance(12).then(|| self.prefix());

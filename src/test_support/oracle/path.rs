@@ -579,14 +579,21 @@ impl Pat {
 
     /// The most edges of a match, `u32::MAX` for no bound.
     pub(crate) fn longest(&self) -> u32 {
+        self.length(&|_| u32::MAX)
+    }
+
+    /// The most edges of a match whose unbounded quantifiers take the
+    /// iterations that `open` gives.
+    pub(crate) fn length(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
+        let of = |x: &Pat| x.length(open);
         match self {
             Pat::Node(_) => 0,
             Pat::Edge(..) => 1,
-            Pat::Concat(xs) => xs.iter().map(Pat::longest).fold(0, u32::saturating_add),
-            Pat::Union(_, xs) => xs.iter().map(Pat::longest).max().unwrap_or(0),
-            Pat::Quant(x, q) => x.longest().saturating_mul(q.max.unwrap_or(u32::MAX)),
-            Pat::Opt(x) | Pat::Group { body: x, .. } => x.longest(),
-            Pat::Simplified(..) => self.full().longest(),
+            Pat::Concat(xs) => xs.iter().map(of).fold(0, u32::saturating_add),
+            Pat::Union(_, xs) => xs.iter().map(of).max().unwrap_or(0),
+            Pat::Quant(x, q) => of(x).saturating_mul(q.max.unwrap_or_else(|| open(q))),
+            Pat::Opt(x) | Pat::Group { body: x, .. } => of(x),
+            Pat::Simplified(..) => self.full().length(open),
         }
     }
 
