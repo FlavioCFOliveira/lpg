@@ -577,6 +577,20 @@ impl Pat {
         }
     }
 
+    /// The fewest edges of a match that takes the longest way through every
+    /// union and enters every optional part.
+    pub(crate) fn through(&self) -> u32 {
+        match self {
+            Pat::Node(_) => 0,
+            Pat::Edge(..) => 1,
+            Pat::Concat(xs) => xs.iter().map(Pat::through).sum(),
+            Pat::Union(_, xs) => xs.iter().map(Pat::through).max().unwrap_or(0),
+            Pat::Quant(x, q) => x.through() * q.min.max(1),
+            Pat::Opt(x) | Pat::Group { body: x, .. } => x.through(),
+            Pat::Simplified(..) => self.full().through(),
+        }
+    }
+
     /// The most edges of a match, `u32::MAX` for no bound.
     pub(crate) fn longest(&self) -> u32 {
         self.length(&|_| u32::MAX)

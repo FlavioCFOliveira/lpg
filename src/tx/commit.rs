@@ -366,8 +366,9 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// As [`Engine::commit_transaction`]; [`Error::InvalidArgument`] for a
-    /// bulk install by a transaction whose write set spilled.
+    /// As [`Engine::commit_transaction`]; [`Error::MemoryLimit`], with
+    /// nothing applied, for a bulk install by a transaction whose write set
+    /// spilled.
     pub(crate) fn commit_transaction_installing(
         &self,
         tx: &mut Transaction,
@@ -389,9 +390,11 @@ impl Engine {
             if built.is_empty() {
                 self.commit_large(tx)
             } else {
-                Err(Error::InvalidArgument(
-                    "a transaction whose write set spilled cannot install a bulk-built tree",
-                ))
+                // The commit that installs a tree applies its write set from
+                // memory, which did not hold it.
+                Err(Error::MemoryLimit {
+                    requested: super::ws_quota(self.core().accountant.cap()),
+                })
             }
         } else {
             match self.commit_small(tx, &mut charge, built) {

@@ -53,6 +53,8 @@ pub(crate) mod bounds_tests;
 pub(crate) mod charge;
 mod combine;
 mod copy;
+#[cfg(test)]
+mod criteria_tests;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;
@@ -74,6 +76,8 @@ mod ops;
 #[cfg(test)]
 mod oracle_tests;
 mod path;
+#[cfg(test)]
+mod path_join_tests;
 #[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
@@ -1296,6 +1300,18 @@ impl Env for Cx<'_> {
 
     fn live(&mut self, element: &Value) -> Result<(), Error> {
         self.referent(element)
+    }
+
+    fn is_in(&mut self, element: &Value, graph: usize) -> Result<bool, Error> {
+        if self.st.graphs.len() == 1 {
+            return self.with_record(element, |r| !matches!(r, ElementRecord::Missing));
+        }
+        let g = self.st.graph(graph)?;
+        Ok(match *element {
+            Value::Node(id) => self.tx.node_bytes(&g, id)?.is_some(),
+            Value::Edge(id) => self.tx.edge(&g, id)?.is_some(),
+            _ => false,
+        })
     }
 
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {

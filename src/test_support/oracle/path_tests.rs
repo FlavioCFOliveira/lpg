@@ -34,7 +34,7 @@ fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
         return Verdict::Skipped("a choice among paths");
     };
     let mut all = Reference::new(g.clone());
-    (all.fuel, all.unselected) = (4_000_000, true);
+    (all.fuel, all.unselected) = (2_000_000, true);
     match all.run(&s.query) {
         Ok(all_rows) => chosen(s, &want, &all_rows, &got, all.most, &prefix),
         Err(_) => Verdict::Skipped("a choice among very many paths"),

@@ -84,6 +84,21 @@ fn a_created_graph_is_a_value() {
     assert_eq!(error(&e, q).code(), "42002");
 }
 
+/// A pattern of a graph that the program created joins with a value where it
+/// is an element of that graph (rmp #605).
+#[test]
+fn a_pattern_of_a_created_graph_joins_with_a_value() {
+    let (_d, e) = db();
+    let q = "INSERT (h:Home) RETURN h \
+         NEXT CREATE GRAPH /public/g ANY \
+         NEXT USE /public/g INSERT (n:A) \
+         NEXT USE /public/g MATCH (n:A) RETURN n \
+         NEXT MATCH (h:Home) RETURN n, h \
+         NEXT FOR x IN [n, h] RETURN x \
+         NEXT USE /public/g MATCH (x) RETURN COUNT(*) AS n";
+    assert_eq!(rows(&e, q), vec![vec![int(1)]]);
+}
+
 /// A statement never reads a graph that the program replaced or dropped,
 /// and finds the one that is there.
 #[test]

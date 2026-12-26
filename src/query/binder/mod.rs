@@ -14,8 +14,8 @@
 //!   tokens (absent tokens stay names: no element has them, and an insert
 //!   creates them when it runs); graphs and schemas by path; procedures
 //!   are #50's registry (round C): until then a `CALL` fails with 42N08.
-//! * **Feature gates**: every construct outside the approved set fails
-//!   with [`super::features::unsupported`].
+//! * **Feature gates**: each construct of an optional feature asks the gate
+//!   of its code ([`super::features::gate`]).
 //! * **Parameters** are [`super::expr::Expr::Param`] indexes, never values.
 //!
 //! The binder's layout (one `bind_*` function per AST rule over a
@@ -54,7 +54,7 @@ mod types;
 
 pub(crate) use catalog::invalid_reference;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast;
 use super::bound::{
@@ -155,8 +155,7 @@ pub(crate) fn session_zone(text: &str) -> Result<Zone, Error> {
 ///
 /// # Errors
 ///
-/// The "feature not supported" error of an unsupported construct
-/// (42001 with cause 51N26); 42002 for a name that resolves to nothing;
+/// 42002 for a name that resolves to nothing;
 /// 42000 for a rule of the bound form that the program breaks (a
 /// duplicate binding, an implicit join on a conditional singleton, an
 /// aggregate where none is allowed); the data exceptions of literals;
@@ -252,6 +251,8 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The slots of values that hold no node and no edge in any row.
+    plain: HashSet<Slot>,
     /// The paths that the catalog-modifying statements bound so far change,
     /// and whether each leaves an object there.
     touched: BTreeMap<Path, bool>,
@@ -395,6 +396,7 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            plain: HashSet::new(),
             touched: BTreeMap::new(),
             late: Vec::new(),
             constants: Vec::new(),
@@ -468,6 +470,7 @@ impl<'a> Binder<'a> {
                 let slot = self.next + i;
                 self.slots[slot] = new;
                 self.known_graphs.remove(&slot);
+                self.plain.remove(&slot);
                 self.groups.remove(&slot);
                 slot
             }

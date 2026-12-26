@@ -41,8 +41,9 @@ impl Binder<'_> {
             ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
             ast::CompositeQueryExpr::Conjunction { first, rest } => (first, rest),
         };
+        let op = self.conjunction(rest.iter().map(|(c, _)| c))?;
         let scope = self.scope.clone();
-        let mut chain = Chain::new(self.operand(|b| b.bind_linear_query(first))?);
+        let mut chain = Chain::new(op, self.operand(|b| b.bind_linear_query(first))?);
         let start = self.next;
         let mut end = start;
         for (conjunction, right) in rest {
@@ -57,7 +58,7 @@ impl Binder<'_> {
             let names = self.slots[start..self.next].iter().map(|i| i.name.clone());
             right.names = (start, names.collect());
             end = end.max(self.next);
-            self.bind_conjunction(conjunction, &mut chain, right)?;
+            self.add_operand(conjunction.1, &mut chain, right)?;
         }
         self.next = end;
         self.composed(chain);
@@ -445,7 +446,7 @@ impl Binder<'_> {
             }
         };
         let slot = self.slot(name, kind, of, graph);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         Ok((name.clone(), slot, e))
     }
 
@@ -466,6 +467,9 @@ impl Binder<'_> {
             ));
         }
         let alias = self.slot(name, VarKind::Value, Ty::Any, None);
+        if self.holds_plain(&source) {
+            self.plain.insert(alias);
+        }
         self.scope.push((name.clone(), alias));
         let mut position = None;
         if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
@@ -483,6 +487,7 @@ impl Binder<'_> {
                 ));
             }
             let slot = self.slot(name, VarKind::Value, Ty::Any, None);
+            self.plain.insert(slot);
             self.scope.push((name.clone(), slot));
             position = Some((slot, first));
         }
