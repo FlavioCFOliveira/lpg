@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 use super::ast::{Clause, Dialect, Query, print, quote_plain};
-use super::eval::{Answer, Codes, Edge, Fault, Got, Graph, Node, Reference, Ruling, pushed};
+use super::eval::{Answer, Codes, Edge, FUEL, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
 use super::path_eval::apart;
 use super::value::Eval;
@@ -585,7 +585,13 @@ const SHUFFLES: usize = 40;
 
 /// The answer to `s` and the graph it leaves, by the reference evaluator.
 pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
+    expected_within(g, s, FUEL)
+}
+
+/// [`expected`], given up after `fuel` steps of the reference.
+pub(crate) fn expected_within(g: &Graph, s: &Statement, fuel: u32) -> Eval<(Answer, Graph)> {
     let mut reference = Reference::new(g.clone());
+    reference.fuel = fuel;
     let want = reference.run(&s.query)?;
     if reference.open {
         return Err(Fault::Skip("a choice among paths"));
@@ -599,6 +605,7 @@ pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
     let shuffles = if reference.set_rows > 2 { SHUFFLES } else { 0 };
     for i in 0..reference.set_rows + shuffles {
         let mut other = Reference::new(g.clone());
+        other.fuel = fuel;
         if i < reference.set_rows {
             (other.rotated, other.reversed) = (i, i == 0);
         } else {
