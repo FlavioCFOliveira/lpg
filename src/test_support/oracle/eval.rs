@@ -1271,6 +1271,13 @@ impl Reference {
             codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env)?);
         }
         match c {
+            // An edge with a NULL end.
+            Clause::Insert(a, Some((_, _, b))) => {
+                let null = |e: &NewEnd, env: &Env| matches!(e, NewEnd::Bound(v) if env.get(v).is_some_and(Value::is_null));
+                if envs.iter().any(|env| null(&a, env) || null(&b, env)) {
+                    codes.insert("22004");
+                }
+            }
             Clause::Set(_) => codes.extend(["22G0M"]),
             Clause::Delete(detach, _) => {
                 codes.extend(["22G11"]);
@@ -2371,7 +2378,7 @@ impl Reference {
                     if let Some((ty, props, to)) = edge {
                         let to = self.insert(to);
                         let (Some(from), Some(to)) = (from, to) else {
-                            return Err(Fault::Skip("an edge with a null end"));
+                            return Err(Fault::Code("22004"));
                         };
                         self.next += 1;
                         self.graph.edges.insert(
