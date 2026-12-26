@@ -222,11 +222,6 @@ impl Case<'_> {
             if e.code == UNFINISHED {
                 return Verdict::Skipped(TOO_MANY_WALKS);
             }
-            // The walks are without number, and so is the search when no
-            // walk that it finds satisfies a condition.
-            if e.code == "51N72" && q.repeats() && q.longest_path() == u32::MAX {
-                return Verdict::Skipped("a search without an end");
-            }
             wrong(
                 &format!("error {}", class_of(&e.text)),
                 format!("{}\n  in: {q:?}", e.text),

@@ -357,9 +357,12 @@ fn edits(q: &Query) -> Vec<Query> {
                 }
             }
             Clause::Braces(body) => {
-                // Without the braces, when nothing else is in the statement.
-                if q.clauses.len() == 1 {
-                    with(&|x| x.clone_from(body));
+                // Without the braces, unless it is an operand.
+                let op = |c: Option<&Clause>| matches!(c, Some(Clause::Op(_)));
+                if !op(q.clauses.get(i + 1)) && (i == 0 || !op(q.clauses.get(i - 1))) {
+                    with(&|x| {
+                        x.clauses.splice(i..=i, body.clauses.clone());
+                    });
                 }
                 for b in smaller(body) {
                     with(&|x| x.clauses[i] = Clause::Braces(Box::new(b.clone())));
@@ -369,6 +372,16 @@ fn edits(q: &Query) -> Vec<Query> {
                             x.clauses.splice(i..=i, b.clauses.clone());
                         });
                     }
+                }
+            }
+            Clause::Next(Some(names)) => {
+                with(&|x| x.clauses[i] = Clause::Next(None));
+                for n in (0..names.len()).filter(|_| names.len() > 1) {
+                    with(&|x| {
+                        if let Clause::Next(Some(names)) = &mut x.clauses[i] {
+                            names.remove(n);
+                        }
+                    });
                 }
             }
             Clause::Block(body) => {
