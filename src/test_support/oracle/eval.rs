@@ -2714,6 +2714,7 @@ fn truth(t: Option<bool>) -> Value {
 pub(super) fn has(l: &Label, labels: &BTreeSet<String>) -> bool {
     match l {
         Label::Is(n) => labels.contains(n),
+        Label::Any => !labels.is_empty(),
         Label::Not(x) => !has(x, labels),
         Label::And(a, b) => has(a, labels) && has(b, labels),
         Label::Or(a, b) => has(a, labels) || has(b, labels),

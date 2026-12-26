@@ -219,7 +219,9 @@ impl Draw<'_> {
 
     fn label(&mut self, names: &[&str]) -> Label {
         let one = |rng: &mut ChaCha8Rng| Box::new(Label::Is((*pick(rng, names)).to_owned()));
-        match self.rng.random_range(0..10) {
+        match self.rng.random_range(0..12) {
+            10 => Label::Any,
+            11 => Label::Not(Box::new(Label::Any)),
             0 => Label::Not(one(self.rng)),
             1 => Label::Or(one(self.rng), one(self.rng)),
             2 => Label::And(one(self.rng), one(self.rng)),

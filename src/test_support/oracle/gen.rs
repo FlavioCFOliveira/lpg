@@ -1630,7 +1630,10 @@ impl<'a> Gen<'a> {
 
     fn label(&mut self, names: &[&str], depth: u32) -> Label {
         if depth == 0 || self.chance(55) {
-            return Label::Is((*pick(self.rng, names)).to_owned());
+            return match self.chance(8) {
+                true => Label::Any,
+                false => Label::Is((*pick(self.rng, names)).to_owned()),
+            };
         }
         let mut sub = || Box::new(self.label(names, depth - 1));
         let (a, b) = (sub(), sub());
@@ -2101,8 +2104,8 @@ impl<'a> Gen<'a> {
             scope.push((alias.clone(), kept(&e, ty)));
             items.push((e, alias));
         };
+        let every = self.scope.clone();
         if grouped {
-            let every = self.scope.clone();
             if let Some(keys) = &group {
                 self.scope.retain(|(v, _)| keys.contains(v));
             }
@@ -2111,7 +2114,7 @@ impl<'a> Gen<'a> {
                 let e = self.expr(&ty, 1);
                 push(self, e, ty);
             }
-            self.scope = every;
+            self.scope.clone_from(&every);
             for _ in 0..self.rng.random_range(1..3) {
                 let (e, ty) = self.aggregate();
                 push(self, e, ty);
@@ -2181,6 +2184,14 @@ impl<'a> Gen<'a> {
             }
             let at = self.rng.random_range(0..=keys.len());
             keys.insert(at, self.sort());
+        }
+        if grouped && !distinct && self.chance(15) {
+            // An aggregate over the rows before the grouping (GF20).
+            let mut key = Sort::var("", self.chance(40));
+            self.scope = every;
+            key.by = self.aggregate().0;
+            let at = self.rng.random_range(0..=keys.len());
+            keys.insert(at, key);
         }
         self.nulls(&mut keys);
         let page = self.page(keys);

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -1036,6 +1037,15 @@ lpg_test! {
             let n = alone.get(*c).copied().unwrap_or(0);
             if n < 100 / share {
                 rare.push(format!("{c}: {n}"));
+            }
+        }
+        // Every optional feature that the coverage table gives to a generator.
+        let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/features/coverage.tsv");
+        for line in std::fs::read_to_string(table).unwrap().lines() {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let n = alone.get(cells[0]).copied().unwrap_or(0);
+            if cells[2].starts_with("test_support::oracle::") && n < 100 / share {
+                rare.push(format!("{}: {n}", cells[0]));
             }
         }
         for inner in SetOp::ALL {

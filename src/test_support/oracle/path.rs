@@ -705,8 +705,14 @@ impl Pat {
                     add("G049");
                     add(mode_code(*m));
                 }
-                if cond.is_some() {
+                if let Some(c) = cond {
                     add("G050");
+                    let own = self.variables();
+                    let mut other = false;
+                    c.walk(&mut |x| other |= matches!(x, Expr::Var(v) if !own.contains(v)));
+                    if other {
+                        add("G051");
+                    }
                 }
             }
             Pat::Simplified(w, s) => {

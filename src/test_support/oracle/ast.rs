@@ -182,6 +182,8 @@ pub(crate) enum Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Label {
     Is(String),
+    /// `%`, any label.
+    Any,
     Not(Box<Label>),
     And(Box<Label>, Box<Label>),
     Or(Box<Label>, Box<Label>),
@@ -993,9 +995,6 @@ impl Printer {
     /// A result with `GROUP BY` in Cypher, which groups by the items: the
     /// groups first, then the items over them.
     fn grouped(&mut self, r: &Return, keys: &[String]) -> Text {
-        if r.page.keys.iter().any(|k| k.by.aggregates()) {
-            return Err("an aggregate in a sort key");
-        }
         let (mut groups, mut items) = (keys.to_vec(), Vec::new());
         // One group without a key, also of no row.
         groups.push("count(*) AS size__".to_owned());
@@ -1025,6 +1024,10 @@ impl Printer {
     }
 
     fn result(&mut self, r: &Return) -> Text {
+        // Cypher sorts only by an aggregate that the result has.
+        if self.cypher && r.page.keys.iter().any(|k| k.by.aggregates()) {
+            return Err("an aggregate in a sort key");
+        }
         if let (true, Some(keys)) = (self.cypher, &r.group) {
             return self.grouped(r, keys);
         }
@@ -1462,6 +1465,7 @@ pub(crate) fn quote_plain(name: &str) -> String {
 pub(super) fn label(l: &Label) -> String {
     match l {
         Label::Is(n) => quote_plain(n),
+        Label::Any => "%".to_owned(),
         Label::Not(x) => format!("!{}", label_atom(x)),
         Label::And(a, b) => format!("{}&{}", label_atom(a), label_atom(b)),
         Label::Or(a, b) => format!("{}|{}", label_atom(a), label_atom(b)),
@@ -1470,7 +1474,7 @@ pub(super) fn label(l: &Label) -> String {
 
 fn label_atom(l: &Label) -> String {
     match l {
-        Label::Is(_) => label(l),
+        Label::Is(_) | Label::Any => label(l),
         _ => format!("({})", label(l)),
     }
 }
@@ -1598,6 +1602,45 @@ impl Expr {
         matches!(self, Expr::Agg(..)) || self.children().into_iter().any(Expr::aggregates)
     }
 }
+
+/// The optional features of GQL that a construct of [`Query::features`] with
+/// another name is.
+const CODES: &[(&str, &str)] = &[
+    ("path variable", "G004"),
+    ("GQ16", "GA07"),
+    ("fold Count", "GE09"),
+    ("fold Max", "GE09"),
+    ("fold Min", "GE09"),
+    ("fold Sum", "GE09"),
+    ("DELETE VALUE", "GD03"),
+    ("PATH", "GE06"),
+    ("function PathLength", "GF04"),
+    ("function Elements", "GF04"),
+    ("aggregate Collect", "GF10"),
+    ("aggregate Collect DISTINCT", "GF10"),
+    ("aggregate StddevPop", "GF10"),
+    ("aggregate StddevPop DISTINCT", "GF10"),
+    ("aggregate StddevSamp", "GF10"),
+    ("aggregate StddevSamp DISTINCT", "GF10"),
+    ("function Cardinality", "GF12"),
+    ("function PathCardinality", "GF12"),
+    ("function Fields", "GF12"),
+    ("function Rows", "GF12"),
+    ("function Size", "GF13"),
+    ("GP02", "GP01"),
+    ("GP03", "GP01"),
+    ("GP05", "GP17"),
+    ("FILTER", "GQ08"),
+    ("LET", "GQ09"),
+    ("FOR", "GQ10"),
+    ("GQ11", "GQ10"),
+    ("GQ24", "GQ10"),
+    ("OFFSET", "GQ12"),
+    ("LIMIT", "GQ13"),
+    ("VALUE", "GQ18"),
+    ("NEXT", "GQ20"),
+    ("NEXT YIELD", "GQ20"),
+];
 
 impl Element {
     pub(super) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
@@ -1785,7 +1828,7 @@ impl Query {
                 Expr::PathOf(_) => "PATH".to_owned(),
                 Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
                 Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
-                Expr::Fold(k, ..) => format!("GE09 {k:?}"),
+                Expr::Fold(k, ..) => format!("fold {k:?}"),
                 Expr::Each(..) => "GQ17".to_owned(),
                 Expr::Let(..) => "GE03".to_owned(),
                 Expr::Cast(..) => "GA05".to_owned(),
@@ -1793,6 +1836,9 @@ impl Query {
                 Expr::Record(_) => "record".to_owned(),
             });
         });
+        let codes = CODES.iter().filter(|(name, _)| out.contains(*name));
+        let codes: Vec<String> = codes.map(|(_, code)| (*code).to_owned()).collect();
+        out.extend(codes);
         out
     }
 
@@ -1934,6 +1980,7 @@ impl Query {
                         for e in p.clone().elements_mut() {
                             match &e.label {
                                 Some(Label::Is(_)) => add("label"),
+                                Some(Label::Any) => add("G074"),
                                 Some(Label::Not(_)) => add("label NOT"),
                                 Some(Label::And(..)) => add("label AND"),
                                 Some(Label::Or(..)) => add("label OR"),
@@ -1955,7 +2002,17 @@ impl Query {
                     Some((false, _)) => "GQ11",
                     Some((true, _)) => "GQ24",
                 }),
-                Clause::Define(_) => add("GP05"),
+                Clause::Define(defs) => {
+                    add("GP05");
+                    for (_, e) in defs {
+                        let mut subquery = false;
+                        e.walk(&mut |e| {
+                            subquery |=
+                                matches!(e, Expr::Exists(_) | Expr::Scalar(_) | Expr::Rows(_));
+                        });
+                        add(if subquery { "GP07" } else { "GP06" });
+                    }
+                }
                 Clause::Op(op) => add(op.code()),
                 Clause::Call {
                     optional,
@@ -2018,6 +2075,9 @@ impl Query {
                     if before {
                         add("GQ16");
                     }
+                    if r.page.keys.iter().any(|k| k.by.aggregates()) {
+                        add("GF20");
+                    }
                 }
                 Clause::Next(None) => add("NEXT"),
                 Clause::Next(Some(_)) => add("NEXT YIELD"),
@@ -2028,6 +2088,9 @@ impl Query {
                     add(if *detach { "DETACH DELETE" } else { "DELETE" });
                     if items.iter().any(|x| matches!(x, Expr::Scalar(_))) {
                         add("DELETE VALUE");
+                    }
+                    if (items.iter()).any(|x| !matches!(x, Expr::Scalar(_) | Expr::Var(_))) {
+                        add("GD04");
                     }
                 }
             }
