@@ -12,11 +12,12 @@ use std::path::Path;
 use std::process::Command;
 
 use lpg_bench::competition::{
-    CheckSet, InProcess, Metric, Moments, Sample, median, significance, summarize, verify,
+    CheckSet, InProcess, Metric, Moments, ProcessResults, Sample, median, significance, summarize,
+    verify,
 };
 use serde_json::{Value, json};
 
-use crate::support::{Scratch, results_base};
+use crate::support::{Scratch, bin, results_base, synthetic};
 
 fn sample(name: &str, run: u64, start_ns: u64, elapsed_ns: u64) -> Sample {
     Sample::from_json(&json!({
@@ -197,6 +198,7 @@ fn verification_names_the_key_and_both_values() {
     let set = |side: &str, i: usize, v: &str| CheckSet {
         side: side.into(),
         iteration: i,
+        unordered: 0,
         checks: BTreeMap::from([("QueryAll | A | q | data v1".to_owned(), v.to_owned())]),
     };
     let ok = verify(&[set("baseline", 1, "x"), set("candidate", 1, "x")]).unwrap();
@@ -208,6 +210,106 @@ fn verification_names_the_key_and_both_values() {
             && e.contains("candidate iteration 1: y"),
         "{e}"
     );
+}
+
+/// A run of `body` on a small graph, as `compare` reads its process's
+/// results file.
+fn process(name: &str, side: &str, body: &str, sets: &[&str]) -> (CheckSet, Vec<Value>) {
+    let work = Scratch::ram(&format!("b121-{name}"));
+    let input = Scratch::results(&format!("b121-{name}-tasks"));
+    let tasks = input.path().join("q.tasks");
+    std::fs::write(&tasks, "C: MATCH (n:N) RETURN count(n) AS c\n").unwrap();
+    let text = synthetic(500, 500).replace("batch.size=5000", "batch.size=10")
+        + &format!(
+            "tx.size=10\nsource.forever=true\ntasks.file={}\n\
+             CreateDatabase\nBulkImport\nOpenSession\n{body}CloseSession\n",
+            tasks.display()
+        );
+    let args: Vec<&str> = sets.iter().flat_map(|s| ["--set", s]).collect();
+    let r = bin(&format!("b121-{name}"), &text, work.path(), &args, &[]);
+    assert!(r.ok, "{}", r.all());
+    let p = ProcessResults::from_lines(&r.lines).unwrap();
+    let set = CheckSet {
+        side: side.to_owned(),
+        iteration: 1,
+        unordered: p.unordered,
+        checks: p.checks,
+    };
+    (set, r.lines)
+}
+
+/// rmp #601: when several threads write at once, two processes can hold
+/// different data at the same data version, so the reads of that data are
+/// counted and not compared across processes. Every other read is: a wrong
+/// result planted in one, in the same algorithm, still fails the comparison.
+#[test]
+fn reads_beside_several_writers_are_not_compared_and_the_others_are() {
+    let mixed = "{ \"Quiet\" TxRead(snapshot) } : 3\n\
+                 { \"Mixed\"\n  { \"W\" AddNodes } : * : 20/sec &\n\
+                 { \"L\" SetLabel(label=Hot) } : * : 20/sec &\n  [ \"R\" { QueryAll } : 1s ] : 2\n}\n\
+                 { \"After\" QueryAll } : 3\n";
+    let (base, _) = process("mixed-a", "baseline", mixed, &[]);
+    let (same, lines) = process("mixed-b", "candidate", mixed, &[]);
+    // The reads after the writers stopped read data they wrote.
+    assert!(base.unordered >= 1 && same.unordered >= 1, "{base:?}");
+    let v = verify(&[base.clone(), same.clone()]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(v.unordered, base.unordered + same.unordered);
+    let quiet = |s: &CheckSet| s.checks.keys().filter(|k| k.starts_with("TxRead")).count();
+    assert_eq!((quiet(&base), quiet(&same)), (1, 1), "{base:?}");
+    // The results file keeps the checks that are not compared.
+    let marked = lines
+        .iter()
+        .filter(|l| l["type"] == "check" && l["unordered_writes"] == true)
+        .count();
+    assert_eq!(marked, same.unordered);
+
+    let (wrong, _) = process(
+        "mixed-c",
+        "candidate",
+        mixed,
+        &["planted.task=TxRead(snapshot)", "planted.wrong=true"],
+    );
+    let e = verify(&[base, wrong]).expect_err("the planted wrong result must fail");
+    assert!(
+        e.contains("result mismatch on TxRead") && e.contains("(planted wrong result)"),
+        "{e}"
+    );
+}
+
+/// rmp #601: the writes of one thread have one order, in the background
+/// or not, so every check stays in the comparison, and a wrong result
+/// planted in a read of written data fails it.
+///
+/// The end of a sequence stops its background tasks, so the foreground waits
+/// far longer than the three small writes take: every process then makes all
+/// three.
+#[test]
+fn reads_after_one_writer_are_compared() {
+    for (name, write) in [
+        ("serial", "{ \"W\" AddNodes } : 3\n"),
+        (
+            "background",
+            "{ \"M\"\n  { \"W\" AddNodes } : 3 &\n  Wait(2)\n}\n",
+        ),
+    ] {
+        let body = format!("{write}{{ \"After\" QueryAll }} : 3\n");
+        let run =
+            |side: &str, sets: &[&str]| process(&format!("one-{name}-{side}"), side, &body, sets).0;
+        let base = run("baseline", &[]);
+        assert_eq!(base.unordered, 0, "{name}: {base:?}");
+        assert!(
+            base.checks.keys().any(|k| k.starts_with("QueryAll")),
+            "{name}: {base:?}"
+        );
+        let same = run("candidate", &[]);
+        assert!(verify(&[base.clone(), same]).is_ok(), "{name}");
+        let wrong = run(
+            "candidate",
+            &["planted.task=QueryAll", "planted.wrong=true"],
+        );
+        let e = verify(&[base, wrong]).expect_err(name);
+        assert!(e.contains("result mismatch on QueryAll"), "{name}: {e}");
+    }
 }
 
 // ------------------------------------------------------------ comparisons

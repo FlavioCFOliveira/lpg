@@ -20,8 +20,8 @@ use super::ast::{
 use super::path::Rules;
 pub(crate) use super::value::Fault;
 use super::value::{
-    Eval, ExactSum, TYPE, arithmetic, as_float, call, compare, component, concat, equal, list,
-    negate, negated_order, neo4j, normal, not_distinct, same, total,
+    COLUMNS, Eval, ExactSum, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
+    list, negate, negated_order, neo4j, normal, not_distinct, open_in_neo4j, same, total,
 };
 use crate::types::{IsoDuration, Value};
 
@@ -671,6 +671,9 @@ enum End {
     New(Node),
 }
 
+/// The steps after which the reference gives up on a statement.
+pub(super) const FUEL: u32 = 400_000;
+
 /// The state of an evaluation: the graph, and the work left before the
 /// reference gives up.
 pub(crate) struct Reference {
@@ -729,7 +732,7 @@ impl Reference {
             rotated: 0,
             shuffled: None,
             set_rows: 0,
-            fuel: 400_000,
+            fuel: FUEL,
             open: false,
             brute: false,
             unselected: false,
@@ -1851,6 +1854,7 @@ impl Reference {
         if a.limit == Some(0) || a.faults.is_empty() {
             return Ok(Value::Bool(n > 0));
         }
+        open_in_neo4j(COLUMNS);
         let unmade = a.unmade();
         let every: Codes = (a.faults.iter())
             .flat_map(|b| b.codes.iter().copied())

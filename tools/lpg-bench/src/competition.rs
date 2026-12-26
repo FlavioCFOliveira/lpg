@@ -576,6 +576,10 @@ pub struct ProcessResults {
     pub samples: Vec<Sample>,
     /// The result checks, by key.
     pub checks: BTreeMap<String, String>,
+    /// The checks left out of `checks`: reads of data that several threads
+    /// wrote at once ([`crate::ext::RunExt::unordered_from`]), which
+    /// another process need not hold at the same data version.
+    pub unordered: usize,
     /// The `run` header line.
     pub header: Value,
     /// The cache diagnosis and attribution of the process
@@ -648,7 +652,11 @@ impl ProcessResults {
                     .get("value")
                     .and_then(Value::as_str)
                     .ok_or("check without value")?;
-                self.checks.insert(k.to_owned(), v.to_owned());
+                if l.get("unordered_writes") == Some(&Value::Bool(true)) {
+                    self.unordered += 1;
+                } else {
+                    self.checks.insert(k.to_owned(), v.to_owned());
+                }
             }
             _ => {}
         }
@@ -1260,6 +1268,9 @@ pub struct CheckSet {
     pub iteration: usize,
     /// The checks, by key.
     pub checks: BTreeMap<String, String>,
+    /// The checks of the process that are not compared
+    /// ([`ProcessResults::unordered`]).
+    pub unordered: usize,
 }
 
 /// What the result verification covered.
@@ -1272,6 +1283,9 @@ pub struct Verification {
     /// Keys not recorded by every process, with the number of processes
     /// that recorded them.
     pub partial: Vec<(String, usize)>,
+    /// Checks not compared, over all processes: reads of data that several
+    /// threads wrote at once (rmp #601).
+    pub unordered: usize,
 }
 
 /// Verifies that every result key has one value across `sets` (luceneutil
@@ -1310,6 +1324,7 @@ pub fn verify(sets: &[CheckSet]) -> Result<Verification, String> {
             .filter(|(_, n)| *n < sets.len())
             .map(|(k, n)| (k.to_owned(), n))
             .collect(),
+        unordered: sets.iter().map(|s| s.unordered).sum(),
     })
 }
 
@@ -1790,6 +1805,14 @@ impl Report {
                 ));
             }
         }
+        if v.unordered > 0 {
+            l.push(format!(
+                "result verification: {} read check(s) of all processes NOT compared across \
+                 processes: several threads wrote the data they read, in an order that differs \
+                 from process to process; each was checked within its process only",
+                v.unordered
+            ));
+        }
         l
     }
 
@@ -2001,6 +2024,7 @@ impl Report {
                 "verified": self.verification.verified,
                 "partial": self.verification.partial.iter()
                     .map(|(k, n)| json!({ "key": k, "processes": n })).collect::<Vec<_>>(),
+                "unordered": self.verification.unordered,
             },
             "alpha": ALPHA,
             "rows": rows,

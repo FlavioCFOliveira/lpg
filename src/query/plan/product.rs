@@ -75,11 +75,9 @@ pub(crate) enum Inst {
     Split(Vec<usize>),
     /// Goes on at the instruction.
     Jump(usize),
-    /// Records the operand of a multiset alternation, by a number that no
-    /// other operand of the pattern has.
-    Tag(u32),
-    /// Records that a variable is bound at this place of the path: a number
-    /// for it, which no operand has, then the count of the edges so far.
+    /// Records what is at this place of the path, a variable that is bound or
+    /// the operand taken of a multiset alternation: its number, then the count
+    /// of the edges so far.
     Place(u32),
     /// Starts a quantified path with `lists` group variables.
     Loop { lists: usize },
@@ -127,8 +125,8 @@ pub(crate) struct ProductOp {
     /// The slots of the pattern that no earlier part bound.
     pub(crate) slots: Vec<Slot>,
     /// The slots two matches differ by, besides the path, the places of the
-    /// variables ([`Inst::Place`]) and the operands of alternations, when the
-    /// pattern can match one path twice; `None` when every match is returned.
+    /// variables and of the operands of alternations ([`Inst::Place`]), when
+    /// the pattern can match one path twice; `None` when every match is returned.
     /// With the path and the places, only the lists of nested quantifiers
     /// still tell two matches apart.
     pub(crate) distinct: Option<Vec<Slot>>,
@@ -175,6 +173,8 @@ struct Compiler<'a> {
     read: BTreeSet<Slot>,
     waiting: Vec<Waiting>,
     held: u32,
+    /// The operands of multiset alternations so far.
+    operands: u32,
     /// The variable of each named slot, when matches are merged: the slot of
     /// that name outside every quantifier, so that the iterations of all
     /// quantifiers share it. Empty when every match is returned.
@@ -206,7 +206,7 @@ impl Compiler<'_> {
     /// Records the place of `slot`, when matches are merged and it is named.
     fn place(&mut self, slot: Option<Slot>, edge: bool) {
         if let Some(name) = slot.and_then(|s| self.names.get(&s)) {
-            // Apart from the operands, which are places of this program.
+            // Apart from the operands.
             let name = u32::try_from(2 * *name + usize::from(edge)).unwrap_or(u32::MAX);
             self.code.push(Inst::Place(name | 1 << 31));
         }
@@ -323,14 +323,18 @@ impl Compiler<'_> {
                 for b in branches {
                     starts.push(self.code.len());
                     self.bound = before.clone();
-                    if *multiset {
-                        // Its own place names the operand in the whole
-                        // pattern, not only in its alternation.
-                        let at = self.code.len();
-                        self.code
-                            .push(Inst::Tag(u32::try_from(at).unwrap_or(u32::MAX)));
+                    // The number names the operand in the whole pattern, not
+                    // only in its alternation. Its place is where it starts,
+                    // from whichever end the search comes.
+                    let operand = Inst::Place(self.operands);
+                    self.operands += u32::from(*multiset);
+                    if *multiset && self.forward {
+                        self.code.push(operand.clone());
                     }
                     self.part(|c| c.expr(b));
+                    if *multiset && !self.forward {
+                        self.code.push(operand);
+                    }
                     after.append(&mut self.bound);
                     ends.push(self.code.len());
                     self.code.push(Inst::Jump(0));
@@ -390,12 +394,18 @@ impl Compiler<'_> {
                 if scope {
                     let read = path.is_some_and(|p| self.read.contains(&p));
                     self.code.push(Inst::Open(*mode, read));
+                    // The place of a subpath is its last node, from whichever
+                    // end the search comes; its value says where it starts.
+                    if !self.forward {
+                        self.place(*path, false);
+                    }
                 }
                 self.expr(body);
                 if scope {
                     self.code.push(Inst::Close(*path));
-                    // Its value says where it starts.
-                    self.place(*path, false);
+                    if self.forward {
+                        self.place(*path, false);
+                    }
                 }
                 self.bound.extend(*path);
                 self.checks(checks);
@@ -577,6 +587,7 @@ impl Planner<'_> {
             read: reads(&p.expr),
             waiting: Vec::new(),
             held: 0,
+            operands: 0,
             names: if p.merges {
                 names(&p.expr, &p.named)
             } else {
