@@ -23,7 +23,7 @@ pub enum Workload {
     Interactive,
     /// LDBC SNB Business Intelligence: BI1 to BI20, without BI15.
     Bi,
-    /// BI15 alone, on Neo4j: neither lpg nor Memgraph supports it ([`BI15`]).
+    /// BI15 alone, on lpg and Neo4j ([`BI15`]).
     Bi15,
     /// The layout micro-workloads L1 to L5.
     Micro,
@@ -518,11 +518,8 @@ fn interactive(g: &GraphSource, datasets: &Path, sizes: Sizes) -> Result<Plan, S
                 let query = at(&ty.code())?;
                 let what = format!("update {i}");
                 let plan = UpdatePlan::new(&gql, *ty, op, &what).map_err(|e| e.to_string())?;
-                let (steps, creates) = plan.steps();
-                let statements = steps
-                    .into_iter()
-                    .map(|(t, p)| Ok((t.to_owned(), json_params(p)?)))
-                    .collect::<Result<_, String>>()?;
+                let (statement, params, creates) = plan.statement();
+                let statements = vec![(statement.to_owned(), json_params(params)?)];
                 let text = queries[query].cypher.clone()?;
                 let mut all = op.clone();
                 // The driver's key, and the reference implementation's.
@@ -586,11 +583,13 @@ fn stream_dir(g: &GraphSource, datasets: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Why BI15 is in no comparison (user decision of 2026-12-25). It projects a
-/// graph of one fixed name, so that two connections cannot run it at once.
-const BI15: &str = "BI15: not supported by lpg: it needs a cheapest path over weights that the \
-     query computes, and lpg refuses the record constructor (feature GV45) of an equivalent CALL; \
-     nor by Memgraph without its MAGE library; the workload bi15 measures it on Neo4j alone";
+/// Why BI15 is a workload of its own (user decision of 2026-12-25). The
+/// reference projects a graph of one fixed name, and lpg stores the weighted
+/// edges and deletes them in the same statement (rmp #600), so that two
+/// connections cannot run it at once.
+const BI15: &str = "BI15: a workload of its own, bi15, with one connection: Neo4j projects a graph \
+     of one name, and lpg stores the weighted edges in the transaction of the query; Memgraph does \
+     not support it without its MAGE library";
 
 /// BI1 to BI20 with the parameters of LDBC's files: `bi-<n>.csv`, or
 /// `bi-<n>a.csv` and `bi-<n>b.csv` for the queries with two variants, each
@@ -642,9 +641,7 @@ fn bi(workload: Workload, g: &GraphSource, datasets: &Path, sizes: Sizes) -> Res
                 cypher: cypher.clone(),
                 memgraph: memgraph.clone(),
                 ordered: true,
-                // `bi.tasks`: "Compare the first 3 columns of BI8 and of
-                // BI16."
-                first: if matches!(n, 8 | 16) { 3 } else { 0 },
+                first: 0,
                 columns: &[],
                 sets: &[],
             });
@@ -725,8 +722,8 @@ fn bi_stages(algs: &Path, variants: &Path, persons: &[i64]) -> Result<[Stages; 3
     let for_persons = |drop: bool| -> Vec<Step> {
         tasks
             .iter()
-            // The others return the persons and the largest weight.
-            .filter(|(c, _)| !matches!(c.as_str(), "PRE_PERSONS" | "PRE20_MAX"))
+            // It returns the persons.
+            .filter(|(c, _)| c != "PRE_PERSONS")
             .filter(|(c, _)| c.contains("_DROP_") == drop)
             .flat_map(|(_, text)| {
                 persons.chunks(PERSONS).map(move |ids| {

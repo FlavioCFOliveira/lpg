@@ -1,17 +1,19 @@
 /*
- * LDBC SNB Interactive v1 interactive-complex-2 (IC2: Recent messages by your friends) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-complex-2 (IC2: Recent messages by your
+ * friends) in lpg GQL (rmp #110, #600).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
- * cypher/queries/interactive-complex-2.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
- * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * cypher/queries/interactive-complex-2.cypher. Copyright [2020-]2025 Linked
+ * Data Benchmark Council, Apache License 2.0 (LICENSE-APACHE); translated to
+ * GQL and changed as noted.
  * STATUS: translated
- * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
- * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * Rules of every translation (rmp #110 DECISION, query translation; #600):
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
- * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
- * sort keys are result columns (GQ14).
+ * converter (one edge per friendship and direction); `toInteger(x.id)` is
+ * `x.id` (ids are INT64, `--id-type=INTEGER`); `WITH … MATCH` is `RETURN …
+ * NEXT MATCH` (GQ20); GQL has no `IN` predicate on lists; a pattern as a
+ * predicate is EXISTS.
  */
-MATCH (:Person {id: $personId})-[:KNOWS]->(friend:Person),
-      (message:Message)-[:HAS_CREATOR]->(friend)
+MATCH (:Person {id: $personId})-[:KNOWS]->(friend:Person)<-[:HAS_CREATOR]-(message:Message)
 WHERE message.creationDate <= $maxDate
 RETURN friend.id AS personId, friend.firstName AS personFirstName,
        friend.lastName AS personLastName, message.id AS postOrCommentId,

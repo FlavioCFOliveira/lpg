@@ -313,3 +313,5 @@ Acme|1
 == parameters/bi-15a.csv
 person1Id:ID|person2Id:ID|startDate:DATE|endDate:DATE
 1|5|2010-01-01|2012-12-31
+2|5|2010-01-01|2010-02-15
+3|6|2010-01-01|2012-12-31
