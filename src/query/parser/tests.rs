@@ -6,7 +6,7 @@
 //! checked against the ANTLR oracle: `differential.rs`
 //! (`test_texts_match_the_oracle_labels`) collects them from this file.
 
-use super::{MAX_DEPTH, STACK_BUDGET, parse_program};
+use super::{MAX_DEPTH, Parser, STACK_BUDGET, parse_program, stack_address, tokenize};
 use crate::error::{Error, Position};
 use crate::query::ast::{
     AmbientLinearQueryStatement, BinaryOp, CatalogModifyingStatement, CompositeQueryExpr,
@@ -319,6 +319,81 @@ fn texts_within_the_limits_parse() {
     // A chain of 200 operators, under MAX_DEPTH, parses.
     const { assert!(MAX_DEPTH > 200) };
     parse_program(&format!("RETURN a{}", " OR a".repeat(200))).expect("200 operators");
+}
+
+/// A text with any number of places where the parser first takes the wrong
+/// reading parses (rmp #620): each construct corrects its own.
+#[test]
+fn a_text_of_many_wrong_first_readings_parses() {
+    let list = |item: &str, n| format!("RETURN [{}]", vec![item; n].join(", "));
+    let elements = |item: &str, n| {
+        let items = vec![item; n].join(", ");
+        format!("CREATE GRAPH TYPE /s/t {{ {items} }}")
+    };
+    let text = |kind: usize, n: usize| match kind {
+        // `<` after a type.
+        0 => list("1 IS TYPED ANY < TRUE", n),
+        1 => list("1 IS TYPED ANY < NULL > TRUE", n),
+        2 => list("[1 IS TYPED LIST < TRUE]", n),
+        // An open element type, and not a closed one with a label.
+        3 => list("x IS TYPED NODE IS TRUE", n),
+        // `label` as the name of the type.
+        4 => elements("NODE label LABEL Person", n),
+        // A variable, and not the keyword before a path.
+        5 => list("graph / x IS NULL", n),
+        6 => vec!["RETURN 1 IS TYPED ANY < TRUE AS x"; n].join(" NEXT "),
+        7 => format!(
+            "RETURN CASE {} END",
+            "WHEN 1 IS TYPED ANY < TRUE THEN 1 ".repeat(n)
+        ),
+        // Several in one expression.
+        _ => list("1 IS TYPED ANY < TRUE AND 1 IS TYPED ANY < TRUE", n),
+    };
+    for kind in 0..=8 {
+        let one = text(kind, 1);
+        let tokens = tokenize(&one).expect("tokens");
+        let mut p = Parser::new(&one, &tokens, stack_address());
+        p.settled.budget = 0;
+        assert!(p.gql_program().is_err(), "no wrong reading: {one}");
+        for n in [1, 257, 4_096] {
+            if let Err(e) = parse_program(&text(kind, n)) {
+                panic!("{n} times: {one}: {e}");
+            }
+        }
+    }
+}
+
+/// A text whose error no other reading corrects is read again a bounded
+/// number of times, however many decisions it holds.
+#[test]
+fn a_text_of_many_decisions_and_an_error_is_refused() {
+    for text in hostile_texts(4 << 10) {
+        let e = syntax_error(&text);
+        assert_eq!(e.code(), "42001");
+    }
+}
+
+/// Texts of about `bytes` bytes that are full of decisions, all useless.
+fn hostile_texts(bytes: usize) -> Vec<String> {
+    let fill = |item: &str| item.repeat(bytes / item.len());
+    vec![
+        // The error is after all of them.
+        format!("RETURN [{}1] ]", fill("GRAPH /a/b, ")),
+        format!("RETURN [{}1] ]", fill("1 IS TYPED ANY < TRUE, ")),
+        format!("{}CREATE", fill("CREATE GRAPH /s/g /s/t ")),
+        // One in each item.
+        format!("RETURN [{}1]", fill("GRAPH /a/b 1, ")),
+        // Constructs in constructs.
+        fill(&format!(
+            "RETURN {}GRAPH /a/b 1 ",
+            "[GRAPH /a/b, ".repeat(60)
+        )),
+        fill(&format!(
+            "RETURN {}GRAPH /a/b{} 1 NEXT ",
+            "[GRAPH /a/b, ".repeat(60),
+            "]".repeat(60)
+        )),
+    ]
 }
 
 // ---- Spans ----------------------------------------------------------------

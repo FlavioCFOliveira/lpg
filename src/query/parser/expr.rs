@@ -12,7 +12,7 @@
 //! (`LeftRecursiveRuleAnalyzer`). The predicates of 19.2 are primaries:
 //! `x IS NULL` binds to the primary before it.
 
-use super::{Expected, Fail, PResult, Parser};
+use super::{Construct, Expected, Fail, PResult, Parser};
 use crate::query::ast::{
     Aggregate, BinaryFunction, BinaryOp, Case, DatetimeFunction, Exists, Expr, Field, Function,
     GeneralSetFunction, LabelExpr, Literal, NormalForm, NumericLiteral, NumericLiteralKind,
@@ -137,7 +137,7 @@ impl Parser<'_> {
     /// `booleanValueExpression`, `aggregatingValueExpression` and the
     /// other rules that are one `valueExpression`).
     pub(super) fn value_expression(&mut self) -> PResult<Spanned<Expr>> {
-        self.value_expression_bp(0)
+        self.settle(Construct::Expression, |p| p.value_expression_bp(0))
     }
 
     fn value_expression_bp(&mut self, min: u8) -> PResult<Spanned<Expr>> {
