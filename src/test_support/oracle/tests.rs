@@ -965,7 +965,7 @@ lpg_test! {
 
 /// Ten constructs that have an operator of their own, each by one of its
 /// names in [`Query::features`].
-const COMBINED: [&[&str]; 10] = [
+pub(super) const COMBINED: [&[&str]; 10] = [
     &[
         "GQ02",
         "GQ03 ALL",
