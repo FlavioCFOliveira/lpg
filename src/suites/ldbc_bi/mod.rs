@@ -663,7 +663,7 @@ lpg_test! {
                 Err(e) => {
                     let cause = e.cause().map(|c| format!("{} {}", c.code(), c.message()));
                     eprintln!("NOTE: ldbc-bi: {what}: {} {e}; {cause:?}", e.code());
-                    if e.code() != "42001" || cause.is_some_and(|c| c.starts_with("51N26")) {
+                    if e.code() != "42001" || e.message().contains("is not supported") {
                         wrong.push(format!("{what}: {} {e}", e.code()));
                     }
                 }
