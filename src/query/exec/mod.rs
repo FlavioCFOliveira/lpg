@@ -76,6 +76,8 @@ mod limit_tests;
 mod number_tests;
 mod ops;
 #[cfg(test)]
+mod optional_tests;
+#[cfg(test)]
 mod oracle_tests;
 mod path;
 #[cfg(test)]
@@ -105,6 +107,8 @@ mod statement_tests;
 pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod unread_tests;
 #[cfg(test)]
 mod value_query_tests;
 pub(crate) mod write;

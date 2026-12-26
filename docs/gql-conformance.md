@@ -85,7 +85,7 @@ The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corr
 | GA05 | Cast specification | `gql-compat:optional/ga05/cast-string-to-integer`; `gql-compat:optional/ga05/cast-integer-to-string` | `GA05_CastDate`; `GA05_CastToString` |
 | GA06 | Value type predicate | `gql-compat:optional/ga06/value-type-predicate`; `gql-compat:optional/ga06/node-reference-value-type` | `GA06_IsTyped` |
 | GA07 | Ordering by discarded binding variables | `gql-compat:optional/ga07/order-by-discarded-variable` | `GA07_DiscardedSortKey` |
-| GA08 | GQL-status objects with diagnostic records | `gql-compat:condition/42002/diagnostic-record-names-the-subject`; `gql-compat:condition/42001/diagnostic-record-points-at-the-place` | None: built once for a statement, beside its execution |
+| GA08 | GQL-status objects with diagnostic records | `gql-compat:condition/42002/diagnostic-record-names-the-subject`; `gql-compat:condition/42001/diagnostic-record-points-at-the-place` | `GA08_SkippedNulls` |
 | GA09 | Comparison of paths | `gql-compat:optional/ga09/comparing-two-paths`; `gql-compat:optional/ge06/path-value-construction` | `GA09_PathOrder` |
 | GB01 | Long identifiers | `gql-compat:optional/gb01/long-identifier` | `GB01_LongIdentifiers` |
 | GB02 | Double minus sign comments | `gql-compat:optional/gb02/double-minus-comment` | None: the comments of GB03, with another start |

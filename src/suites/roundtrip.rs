@@ -10,6 +10,7 @@
 //! Values are compared by type and bits ([`bit_eq`]), never by `=`. What a way
 //! cannot carry it must refuse.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -21,10 +22,11 @@ use rand::seq::SliceRandom;
 use super::values::{Wrong, edge_values, new_database, quote, rows, short};
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::obs::recording::RecordingSink;
+use crate::ops::bulk::export::{each_edge, each_node};
 use crate::ops::bulk::import::graph_at;
 use crate::ops::bulk::jsonl::from_json;
-use crate::ops::bulk::tests::{Content, assert_same_in, content, ends, request};
-use crate::ops::bulk::{ExportScope, Format, ImportMode, ImportRequest, ImportTarget};
+use crate::ops::bulk::tests::{Content, assert_same_in, content, ends, report_lines, request};
+use crate::ops::bulk::{ExportScope, Format, ImportMode, ImportRequest, ImportTarget, OnInvalid};
 use crate::ops::migrate::migrate_with;
 use crate::ops::migrate::tests::{TEST_FORMATS, downgrade_to_format_0};
 use crate::storage::FsStorage;
@@ -34,10 +36,11 @@ use crate::test_support::algo::AllowAll;
 use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::values::{mixed_property_value, offset_zoned};
 use crate::test_support::{OWNER, lpg_test};
+use crate::tx::Isolation;
 use crate::types::decimal::Decimal;
 use crate::types::lexical::{bit_eq, parse_annotated};
 use crate::types::{IsoDuration, Value};
-use crate::{Database, Options, Parameters, Session};
+use crate::{ConstraintKind, Database, Entity, Options, Parameters, Session};
 
 const MODES: [ImportMode; 2] = [ImportMode::Transactional, ImportMode::FastLoad];
 const FORMATS: [Format; 4] = [
@@ -604,6 +607,280 @@ lpg_test! {
             drop(s);
             db.close().await.expect("close");
         }
+    }
+}
+
+/// Declared types that adjust a value, or refuse it, each with values on both
+/// sides: those that fit, those that are adjusted and those that are refused.
+fn assigned() -> Vec<(&'static str, Vec<Value>)> {
+    let decimal = |n: i128, scale| Value::from(Decimal::new(n, scale).expect("a decimal"));
+    let strings = |v: &[&str]| -> Vec<Value> { v.iter().map(|s| Value::string(s)).collect() };
+    let bytes =
+        |v: &[&[u8]]| -> Vec<Value> { (v.iter().map(|b| Value::Bytes(Arc::from(*b)))).collect() };
+    let list = |v: Vec<Value>| Value::List(v.into());
+    vec![
+        ("CHAR(3)", strings(&["", "a", "abc", "abc  ", "abcd", "é𝄞"])),
+        (
+            "STRING(3)",
+            strings(&["a", "a ", "abc ", "   ", "    ", "ab c"]),
+        ),
+        ("STRING(2, 3)", strings(&["a", "ab", "ab  ", "abcd"])),
+        ("BINARY(2)", bytes(&[b"", b"a", b"ab", b"ab\0", b"abc"])),
+        ("BYTES(2)", bytes(&[b"", b"a\0", b"a\0\0", b"abc"])),
+        (
+            "DECIMAL(4, 2)",
+            vec![
+                Value::Int(1),
+                Value::Int(100),
+                decimal(1, 0),
+                decimal(1005, 3),
+                decimal(99_994, 3),
+                decimal(99_995, 3),
+                decimal(100, 2),
+                Value::Float(1.5),
+            ],
+        ),
+        (
+            "FLOAT32",
+            vec![
+                Value::Float(0.1),
+                Value::Float(1.5),
+                Value::Float(-0.0),
+                Value::Float(1e39),
+                Value::Float(1e-50),
+                Value::Int(1),
+            ],
+        ),
+        (
+            "FLOAT16",
+            vec![
+                Value::Float(0.1),
+                Value::Float(65_520.0),
+                Value::Float(65_519.0),
+            ],
+        ),
+        (
+            "INT8",
+            vec![Value::Int(127), Value::Int(128), decimal(10, 1)],
+        ),
+        (
+            "LIST<DECIMAL(4, 2)>",
+            vec![
+                list(vec![]),
+                list(vec![Value::Int(1), Value::Int(2)]),
+                list(vec![decimal(15, 1), decimal(1005, 3)]),
+                list(vec![decimal(100, 2)]),
+                list(vec![Value::Int(100)]),
+            ],
+        ),
+        (
+            "LIST<CHAR(2)>",
+            vec![
+                list(strings(&["a", "ab", "ab  "])),
+                list(strings(&["a", "abc"])),
+                Value::string("ab"),
+            ],
+        ),
+    ]
+}
+
+lpg_test! {
+    /// A graph of an open type goes into a closed one as `INSERT` writes the
+    /// same values (rmp #557): each format, by each import mode, stores the
+    /// same bits, and refuses the same elements with the same GQLSTATUS.
+    async fn an_open_graph_goes_into_a_closed_one_as_insert_writes_it(ctx) {
+        let mut rng = ctx.stream("assigned");
+        let n = ctx.at_least(3);
+        let types = assigned();
+        let declared: Vec<String> = (types.iter().enumerate()).map(|(i, (t, _))| format!("p{i} {t}")).collect();
+        let declared = declared.join(", ");
+        let (db, s) = new_database(ctx).await;
+        let run = async |gql: String| rows(&s, &gql, &[]).await.unwrap_or_else(|e| panic!("{gql}: {e}"));
+        run(format!(
+            "CREATE GRAPH TYPE t {{(a:A {{uid INT, {declared}}}), (a)-[:R {{eid INT, {declared}}}]->(a), \
+             (a)~[:U {{eid INT, {declared}}}]~(a)}}"
+        ))
+        .await;
+        run("CREATE GRAPH want TYPED t".into()).await;
+        run("CREATE GRAPH loose ANY".into()).await;
+        for g in ["want", "loose"] {
+            run(format!("USE {g} INSERT (:A {{uid: 0}})")).await;
+        }
+        // The code of each refused element: a node by its `uid`, an edge by its
+        // `eid`, negated.
+        let mut codes: BTreeMap<i64, String> = BTreeMap::new();
+        let (mut uid, mut stored) = (0i64, [0usize; 2]);
+        for (i, (ty, values)) in types.iter().enumerate() {
+            let drawn: Vec<Value> = (0..n).map(|_| mixed_property_value(&mut rng)).collect();
+            for v in values.iter().chain(&drawn) {
+                uid += 1;
+                for (k, text) in [
+                    format!("INSERT (:A {{uid: $id, p{i}: $v}})"),
+                    if uid % 2 == 0 {
+                        format!("MATCH (a {{uid: 0}}) INSERT (a)-[:R {{eid: $id, p{i}: $v}}]->(a)")
+                    } else {
+                        format!("MATCH (a {{uid: 0}}) INSERT (a)~[:U {{eid: $id, p{i}: $v}}]~(a)")
+                    },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let p = [("id", Value::Int(uid)), ("v", v.clone())];
+                    let open = rows(&s, &format!("USE loose {text}"), &p).await;
+                    open.unwrap_or_else(|e| panic!("{ty} {}: {e}", short(v)));
+                    match rows(&s, &format!("USE want {text}"), &p).await {
+                        Ok(_) => stored[k] += 1,
+                        Err(e) => {
+                            codes.insert([uid, -uid][k], e.code().to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        for c in ["22001", "22003", "22G03", "G2000"] {
+            assert!(codes.values().any(|x| x == c), "no value fails with {c}: {codes:?}");
+        }
+        let e = db.engine_handle();
+        // Each element of the source by its identifier, which the files hold.
+        let mut named: BTreeMap<String, i64> = BTreeMap::new();
+        // The refused edges in the order of the files.
+        let mut edges = Vec::new();
+        {
+            let of = |props: &[(String, Value)], key: &str| {
+                let found = props.iter().find(|p| p.0 == key).map(|p| p.1.clone());
+                let Some(Value::Int(i)) = found else { panic!("{key}: {props:?}") };
+                i
+            };
+            let mut tx = e.begin(Isolation::Snapshot).expect("a transaction");
+            let g = tx.graph(graph_at(&e, "/public/loose").expect("a graph").0).expect("a graph");
+            each_node(&e, &mut tx, &g, &mut |n| {
+                named.insert(n.id.to_string(), of(&n.props, "uid"));
+                Ok(())
+            })
+            .expect("the nodes");
+            each_edge(&e, &mut tx, &g, &mut |x| {
+                let id = -of(&x.props, "eid");
+                named.insert(x.id.to_string(), id);
+                edges.extend(codes.contains_key(&id).then_some(id));
+                Ok(())
+            })
+            .expect("the edges");
+            tx.abort();
+        }
+        let of = |name: &str| content(&e, graph_at(&e, &format!("/public/{name}")).expect("a graph").0);
+        let want = of("want");
+        assert_eq!((want.nodes.len(), want.edges.len()), (stored[0] + 1, stored[1]));
+
+        let dir = ctx.temp_dir().join("files");
+        std::fs::create_dir(&dir).expect("a directory");
+        for (i, format) in FORMATS.into_iter().enumerate() {
+            let files = match format {
+                Format::Csv => vec![format!("{i}n"), format!("{i}e")],
+                _ => vec![format!("{i}")],
+            };
+            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+            let scope = ExportScope::Graph("/public/loose".into());
+            s.export(scope, format, &dir, &refs).await.expect("an export");
+            for mode in MODES {
+                let what = format!("{format:?} {mode:?}");
+                run("CREATE GRAPH back TYPED t".into()).await;
+                let mut req = request(format, "/public/back", &dir, &files, "aborted");
+                req.mode = mode;
+                let err = s.import(req).await.expect_err(&what);
+                assert!(codes.values().any(|c| c == err.code()), "{what}: {err}");
+                assert!(of("back").ids.is_empty(), "{what}");
+                let mut req = request(format, "/public/back", &dir, &files, "report");
+                req.mode = mode;
+                req.on_invalid = OnInvalid::Skip;
+                let r = s.import(req).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(r.invalid, codes.len() as u64, "{what}");
+                assert_same_in(&want, &of("back"), &what, false);
+                // A dump also lists the definitions that it did not create.
+                let mut lines = report_lines(&dir, "report");
+                lines.retain(|l| l.get("definition").is_none());
+                assert_eq!(lines.len(), codes.len(), "{what}");
+                assert!(lines.iter().all(|l| !l["record"].is_null()), "{what}: {lines:?}");
+                // An edge of a CSV file has no identifier.
+                lines.sort_by_key(|l| l["record"].as_u64());
+                let mut unnamed = edges.iter();
+                let got: BTreeMap<i64, String> = (lines.iter())
+                    .map(|l| {
+                        let of = match l["id"].as_str() {
+                            // GraphML writes `n1` and `e1`.
+                            Some(id) => named[id.trim_start_matches(['n', 'e'])],
+                            None => *unnamed.next().unwrap_or_else(|| panic!("{what}: {l}")),
+                        };
+                        (of, l["gqlstatus"].as_str().expect("a code").to_owned())
+                    })
+                    .collect();
+                assert_eq!(got, codes, "{what}");
+                run("DROP GRAPH back".into()).await;
+                for f in ["aborted", "report"] {
+                    std::fs::remove_file(dir.join(f)).expect("a report");
+                }
+            }
+        }
+        drop(s);
+        db.close().await.expect("close");
+    }
+}
+
+lpg_test! {
+    /// A uniqueness constraint and an index of a closed graph see the values
+    /// that an import stores, not those of the file: two strings that only
+    /// their padding tells apart are one value, as for `INSERT`.
+    async fn a_constraint_sees_the_adjusted_values_of_an_import(ctx) {
+        let (db, s) = new_database(ctx).await;
+        let run = async |gql: String| rows(&s, &gql, &[]).await.unwrap_or_else(|e| panic!("{gql}: {e}"));
+        run("CREATE GRAPH loose ANY".into()).await;
+        let nodes = ["(:A {uid: 1, s: 'abc'})", "(:A {uid: 2, s: 'abc  '})", "(:A {uid: 3, s: 'ab'})"];
+        for n in nodes {
+            run(format!("USE loose INSERT {n}")).await;
+        }
+        let closed = async |name: &str| {
+            run(format!("CREATE GRAPH {name} {{(:A {{uid INT, s STRING(3)}})}}")).await;
+            let path = format!("/public/{name}");
+            s.create_constraint(&path, ConstraintKind::Unique, Entity::Node, "A", &["s"])
+                .await
+                .expect("a constraint");
+        };
+        closed("want").await;
+        run(format!("USE want INSERT {}, {}", nodes[0], nodes[2])).await;
+        let refused = rows(&s, &format!("USE want INSERT {}", nodes[1]), &[]).await;
+        let code = refused.expect_err("a value in use").code().to_owned();
+        assert_eq!(code, "22N79");
+        let e = db.engine_handle();
+        let of = |name: &str| content(&e, graph_at(&e, &format!("/public/{name}")).expect("a graph").0);
+        let dir = ctx.temp_dir().join("files");
+        std::fs::create_dir(&dir).expect("a directory");
+        for (i, format) in FORMATS.into_iter().enumerate() {
+            let files = match format {
+                Format::Csv => vec![format!("{i}n"), format!("{i}e")],
+                _ => vec![format!("{i}")],
+            };
+            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+            let scope = ExportScope::Graph("/public/loose".into());
+            s.export(scope, format, &dir, &refs).await.expect("an export");
+            for mode in MODES {
+                let what = format!("{format:?} {mode:?}");
+                closed("back").await;
+                let mut req = request(format, "/public/back", &dir, &files, "report");
+                req.mode = mode;
+                req.on_invalid = OnInvalid::Skip;
+                let r = s.import(req).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(r.invalid, 1, "{what}");
+                assert_eq!(report_lines(&dir, "report")[0]["gqlstatus"], code.as_str(), "{what}");
+                assert_same_in(&of("want"), &of("back"), &what, false);
+                let found = run("USE back MATCH (n:A {s: 'abc'}) RETURN n.uid AS u".into()).await;
+                assert_eq!(found, [[Value::Int(1)]], "{what}");
+                run("DROP GRAPH back".into()).await;
+                std::fs::remove_file(dir.join("report")).expect("a report");
+            }
+        }
+        let problems = db.check_integrity().await.expect("the check").problems;
+        assert!(problems.is_empty(), "{problems:?}");
+        drop(s);
+        db.close().await.expect("close");
     }
 }
 

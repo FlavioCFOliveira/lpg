@@ -484,8 +484,7 @@ fn an_edge_committed_during_a_relabelling_is_checked() {
 /// rmp #576: a string for types of other lengths: one that a type takes as it
 /// is stays whole, whichever is declared first; one too long for each by
 /// spaces only is cut for the first type that then takes it; one too long by
-/// other characters is refused. Imports store what `INSERT` stores; the values
-/// of a dump are checked and never changed (TS-26).
+/// other characters is refused. Imports store what `INSERT` stores (TS-26).
 #[test]
 fn a_string_takes_the_first_of_several_types_that_fits() {
     let (d, e) = crate::tx::tests::db();
@@ -533,20 +532,8 @@ fn a_string_takes_the_first_of_several_types_that_fits() {
             let mut req = request(format, &path, &dir, &names, &format!("r{j}{k}"));
             req.mode = mode;
             let what = format!("{format:?} {mode:?}");
-            let dump = format == Format::Dump;
-            if dump {
-                assert_eq!(import(&e, &req).unwrap_err().code(), "G2000", "{what}");
-                req = request(format, &path, &dir, &names, &format!("s{j}{k}"));
-                req.mode = mode;
-                req.on_invalid = OnInvalid::Skip;
-            }
             let s = import(&e, &req).unwrap_or_else(|x| panic!("{what}: {x}"));
-            let (invalid, want) = if dump {
-                (2, &want[..3])
-            } else {
-                (0, &want[..])
-            };
-            assert_eq!(s.invalid, invalid, "{what}");
+            assert_eq!(s.invalid, 0, "{what}");
             let to = graph_at(&e, &path).unwrap().0;
             assert_eq!(strings(to), want, "{what}");
         }

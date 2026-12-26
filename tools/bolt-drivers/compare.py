@@ -99,8 +99,8 @@ class Rules:
     """A file of allowed differences: for the scenarios, suites and paths that
     match (shell patterns), and, with `got` or `like`, only when the server
     under test gives that value, or a text of that pattern, there. A rule with `expect` allows nothing: it replaces
-    the record, so the server must give that value, and Neo4j's fails; see
-    is_error for the value "<error>". "<database>" is the database's name."""
+    the record, so the server must give that value, and Neo4j's fails, also where
+    `paths` of another rule match; see is_error for the value "<error>". "<database>" is the database's name."""
 
     def __init__(self, path, database=""):
         text = Path(path).read_text() if path else '{"rules": []}'
@@ -126,6 +126,9 @@ class Rules:
         return value
 
     def allow(self, suite, scenario, path, got):
+        if any("expect" in r and self.applies(r, suite, scenario)
+               and any(path == p or path.startswith(p + "/") for p in r["expect"]) for r in self.rules):
+            return False
         for r in self.rules:
             if ("paths" in r and self.applies(r, suite, scenario)
                     and any(fnmatchcase(path, p) for p in r["paths"])

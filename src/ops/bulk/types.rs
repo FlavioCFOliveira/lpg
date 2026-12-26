@@ -8,8 +8,9 @@
 //! to the declared types as those of `INSERT` are
 //! ([`crate::query::graph_type::fit_props`]): a string or byte string is cut
 //! of padding or padded, an exact number takes the scale and a float the
-//! precision. The values of a native dump are what a graph stored: they are
-//! checked and not changed ([`super::model::Source::stored`]).
+//! precision. A value that has them already is not changed. The dump of a
+//! database brings its graphs with their types: its values are checked and
+//! not changed ([`super::model::Source::stored`]).
 //!
 //! The type is read once, in the import's transaction, and its names become
 //! tokens once, so that a record is compared by its tokens. A graph of an
@@ -130,8 +131,8 @@ impl Site for Record {
 }
 
 impl TypeCheck {
-    /// The check for graph `graph` as transaction `tx` sees it, for values
-    /// that a graph stored if `stored` holds. The names of
+    /// The check for graph `graph` as transaction `tx` sees it, which leaves
+    /// the values as they are if `stored` holds. The names of
     /// a closed type that are not tokens yet become tokens, as those of the
     /// records do.
     ///
