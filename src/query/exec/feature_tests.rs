@@ -1710,3 +1710,77 @@ fn a_closed_graph_requires_its_properties() {
         ],
     );
 }
+
+/// rmp #529: what lpg does on points that Cor 1 of the standard changes. The
+/// table of OQ-005 names the reference projects that do the same, or differ.
+#[test]
+fn the_points_of_corrigendum_1() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:P {name: 'a', x: 1}), (:P {name: 'b', x: 2}), (:Q {name: 'c'})",
+    );
+    // GG26: the same property has two types.
+    rows(
+        &e,
+        "CREATE GRAPH g { (:P {x INT}), (:Q {x STRING}), (:P)-[:R]->(:Q) }",
+    );
+    check(
+        &e,
+        &[
+            // 21.3: TYPE is not reserved.
+            ("LET type = 1 RETURN type", "1"),
+            ("MATCH (TYPE:Q) RETURN TYPE.name AS type", "'c'"),
+            // 18.9: a closed dynamic union may have one member.
+            (
+                "RETURN 1 IS TYPED ANY<INT> AS a, 'x' IS TYPED ANY VALUE<INT> AS b, CAST('3' AS ANY<INT>) AS c",
+                "TRUE, FALSE, 3",
+            ),
+            // 14.10: a sort key may hold an aggregate that no item has.
+            (
+                "FOR x IN [1, 2, 2] RETURN x ORDER BY COUNT(*) DESC",
+                "> 2; 1",
+            ),
+            // 14.11 and 14.12: a grouping key holds no aggregate.
+            ("MATCH (p:P) RETURN COUNT(*) AS k GROUP BY k", "42000"),
+            (
+                "SELECT COUNT(*) AS k FROM CURRENT_GRAPH MATCH (p:P) GROUP BY k",
+                "42000",
+            ),
+            // 15.1: a body without a result keeps each row, and a column may
+            // not have the name of a variable, imported or not.
+            (
+                "FOR x IN [1, 2] CALL { MATCH (p:P) FINISH } RETURN x",
+                "1; 2",
+            ),
+            ("LET x = 1 CALL { RETURN 2 AS x } RETURN x", "42000"),
+            ("LET x = 1 CALL () { RETURN 2 AS x } RETURN x", "42000"),
+            // 16.8 and 18.1: a label that a closed graph type has not, or has
+            // for the other kind of element, matches nothing.
+            (
+                "USE g INSERT (:P {x: 1})-[:R]->(:Q {x: 'a'}) ;; USE g MATCH (n:P|Z) RETURN n.x AS x",
+                "1",
+            ),
+            (
+                "USE g INSERT (:P {x: 1})-[:R]->(:Q {x: 'a'}) ;; USE g MATCH (n:R) RETURN n.x AS x",
+                "",
+            ),
+            (
+                "USE g INSERT (:P {x: 1})-[:R]->(:Q {x: 'a'}) ;; USE g MATCH ()-[r:P]->() RETURN 1 AS x",
+                "",
+            ),
+            // 20.7: an element is the operand of a simple CASE, beside values
+            // and parts of predicates.
+            (
+                "MATCH (p:P) RETURN p.name AS n, CASE p WHEN IS LABELED Q THEN 1 WHEN p THEN 2 ELSE 3 END AS c",
+                "'a', 2; 'b', 2",
+            ),
+            // 22.17, with GG26: each element type keeps its own type.
+            (
+                "USE g INSERT (:P {x: 1}), (:Q {x: 'a'}) ;; USE g MATCH (n) RETURN n.x AS x",
+                "'a'; 1",
+            ),
+            ("USE g INSERT (:P {x: 'a'})", "G2000"),
+        ],
+    );
+}
