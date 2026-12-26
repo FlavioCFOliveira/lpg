@@ -1347,8 +1347,8 @@ impl Reference {
                 .filter(|s| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..)));
             parts.count() > 1 && !neo4j()
         };
-        // A condition of a quantified part that reads another path pattern may
-        // be refused (TS-20, `in_order`): `graph_pattern` finds out.
+        // A condition of a quantified part may read another path pattern, which
+        // `graph_pattern` orders.
         let reads = |p: &Path| {
             let part = |s: &Step| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..));
             paths.len() > 1 && p.steps.iter().any(part) && !p.clone().exprs_mut().is_empty()

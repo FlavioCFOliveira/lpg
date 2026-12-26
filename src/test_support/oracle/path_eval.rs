@@ -186,56 +186,98 @@ pub(super) fn isolated(rules: &Rules, paths: &[Path], bound: impl Fn(&str) -> bo
     })
 }
 
-/// Whether no selection of `q` shares an inner variable ([`isolated`]): GQL
-/// refuses the statement otherwise.
-pub(super) fn apart(q: &Query) -> bool {
-    apart_after(q, &mut BTreeSet::new())
+/// The order in which the path patterns are matched, `None` when there is
+/// none: a selection is made among the paths that meet the conditions inside
+/// its pattern, so what these read must be known before it. A path pattern
+/// without a selection comes first and leaves them for the joined row
+/// ("Graph Pattern Matching in GQL and SQL/PGQ", arXiv 2112.06217, sections
+/// 5.2 and 6.5; rmp #627). The variables `bound` are known at the start.
+pub(super) fn order(
+    rules: &Rules,
+    paths: &[Path],
+    bound: impl Fn(&str) -> bool,
+) -> Option<Vec<usize>> {
+    let mut pats: Vec<Pat> = paths.iter().map(expression).collect();
+    let declared: Vec<BTreeSet<String>> = (pats.iter().zip(paths))
+        .map(|(pat, path)| {
+            let decls = pat.decls(true).unwrap_or_default();
+            decls.into_keys().chain(path.var.clone()).collect()
+        })
+        .collect();
+    let selective = |i: &usize| rules.prefix(&paths[*i]).selective();
+    let (mut left, mut out): (Vec<usize>, Vec<usize>) = (0..paths.len()).partition(selective);
+    while !left.is_empty() {
+        let ready = left.iter().position(|&i| {
+            let unknown = |v: &str| {
+                let known = |j: &usize| declared[*j].contains(v);
+                !bound(v) && !known(&i) && !out.iter().any(known) && left.iter().any(known)
+            };
+            !pats[i].exprs_mut().iter().any(|e| reads(e, unknown))
+        });
+        out.push(left.remove(ready?));
+    }
+    Some(out)
 }
 
-/// [`apart`] for `q` after the variables `bound`.
-fn apart_after(q: &Query, bound: &mut BTreeSet<String>) -> bool {
+/// Why GQL refuses the pattern of a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A selection shares an inner variable ([`isolated`]).
+    Shares,
+    /// Selections need each other ([`order`]).
+    Circle,
+}
+
+/// What GQL refuses in the graph patterns of `q`: nothing in most statements.
+pub(super) fn refusals(q: &Query) -> Vec<Refusal> {
+    let mut out = Vec::new();
+    refusals_after(q, &mut BTreeSet::new(), &mut out);
+    out
+}
+
+/// [`refusals`] for `q` after the variables `bound`.
+fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal>) {
     let outer = bound.clone();
     // The variables that every operand of a set operator starts with.
     let mut start = bound.clone();
-    q.clauses.iter().all(|c| {
+    for c in &q.clauses {
         let before = bound.clone();
-        let nested = |q: &Query| apart_after(q, &mut before.clone());
-        let here = match c {
+        match c {
             Clause::Match { rules, paths, .. } => {
                 bound.extend(super::eval::pattern_variables(paths));
-                isolated(rules, paths, |v| before.contains(v))
+                if !isolated(rules, paths, |v| before.contains(v)) {
+                    out.push(Refusal::Shares);
+                }
+                if order(rules, paths, |v| before.contains(v)).is_none() {
+                    out.push(Refusal::Circle);
+                }
             }
-            Clause::Call { body, .. } | Clause::Braces(body) => nested(body),
-            Clause::Block(body) => apart_after(body, bound),
+            Clause::Call { body, .. } | Clause::Braces(body) => {
+                refusals_after(body, &mut before.clone(), out);
+            }
+            Clause::Block(body) => refusals_after(body, bound, out),
             Clause::Return(r) => {
                 bound.clone_from(&outer);
                 bound.extend(r.items.iter().map(|(_, v)| v.clone()));
-                true
             }
-            Clause::Op(_) => {
-                bound.clone_from(&start);
-                true
-            }
+            Clause::Op(_) => bound.clone_from(&start),
             Clause::Next(names) => {
                 if let Some(names) = names {
                     bound.clone_from(&outer);
                     bound.extend(names.iter().map(|(_, v)| v.clone()));
                 }
                 start.clone_from(bound);
-                true
             }
-            _ => true,
-        };
-        let mut inside = true;
+            _ => {}
+        }
         for e in c.clone().exprs_mut() {
             e.walk(&mut |e| {
                 if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
-                    inside &= apart_after(q, &mut bound.clone());
+                    refusals_after(q, &mut bound.clone(), out);
                 }
             });
         }
-        here && inside
-    })
+    }
 }
 
 /// The scopes of path modes that a walk is in, each with its first place.
@@ -275,6 +317,9 @@ impl Reference {
         if !isolated(rules, paths, |v| env.contains_key(v)) {
             return Err(Fault::Skip("a selection that shares an inner variable"));
         }
+        let Some(order) = order(rules, paths, |v| env.contains_key(v)) else {
+            return Err(Fault::Skip("selections that need each other"));
+        };
         let mut parts = Vec::new();
         for path in paths {
             let pat = expression(path);
@@ -290,48 +335,7 @@ impl Reference {
         }
         let declares =
             |p: &Part<'_>, v: &str| p.decls.contains_key(v) || p.path.var.as_deref() == Some(v);
-        // Path patterns whose conditions read each other's variables may be
-        // refused (TS-20).
-        let mut read_by: Vec<BTreeSet<usize>> = (parts.iter())
-            .map(|p| {
-                let mut pat = p.pat.clone();
-                let inside = pat.exprs_mut();
-                let of = |q: &Part<'_>| {
-                    (inside.iter()).any(|e| reads(e, |v| declares(q, v) && !declares(p, v)))
-                };
-                (0..parts.len()).filter(|j| of(&parts[*j])).collect()
-            })
-            .collect();
-        for _ in 0..parts.len() {
-            for i in 0..parts.len() {
-                let more: Vec<usize> = (read_by[i].iter())
-                    .flat_map(|j| read_by[*j].iter().copied())
-                    .collect();
-                read_by[i].extend(more);
-            }
-        }
-        if (read_by.iter().enumerate()).any(|(i, all)| all.contains(&i)) {
-            self.hidden.insert("42000");
-        }
-        // The selective ones after the others, each after those that its
-        // conditions read.
-        let mut order: Vec<&Part<'_>> = Vec::new();
-        let mut left: Vec<&Part<'_>> = parts.iter().collect();
-        left.sort_by_key(|p| p.prefix.selective());
-        while !left.is_empty() {
-            let ready = left.iter().position(|p| {
-                !p.prefix.selective()
-                    || (p.pat.clone().exprs_mut().iter()).all(|e| {
-                        !reads(e, |v| {
-                            !declares(p, v) && left.iter().any(|other| declares(other, v))
-                        })
-                    })
-            });
-            let Some(at) = ready else {
-                return Err(Fault::Skip("selections that read each other"));
-            };
-            order.push(left.remove(at));
-        }
+        let order: Vec<&Part<'_>> = order.into_iter().map(|i| &parts[i]).collect();
         let mut found = vec![Found {
             env: env.clone(),
             used: BTreeSet::new(),

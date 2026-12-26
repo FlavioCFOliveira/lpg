@@ -874,6 +874,10 @@ pub(crate) fn arithmetic(op: Op, a: &Value, b: &Value) -> Eval<Value> {
         return r;
     }
     if let (Some(x), Some(y)) = (as_float(a), as_float(b)) {
+        // Neo4j fails for an integer 0, but not when both are literals.
+        if op == Op::Div && y == 0.0 && matches!(b, Value::Int(_)) && neo4j() {
+            return Err(Fault::Skip("a float divided by the integer 0"));
+        }
         // IEEE 754 (GA01): only an exact division by zero fails.
         return Ok(Value::Float(match op {
             Op::Add => x + y,

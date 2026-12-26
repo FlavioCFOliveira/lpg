@@ -9,6 +9,7 @@ use super::ast::{Clause, Dialect, print};
 use super::eval::{Graph, Reference};
 use super::r#gen::{Gen, Statement, graph};
 use super::path::Prefix;
+use super::path_eval::{Refusal, refusals};
 use super::path_gen::{small_graph, statement};
 use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, execute, judge, refused, resident};
 use super::tests::{Through, against, rounds};
@@ -154,10 +155,12 @@ fn every_form_of_a_path_pattern_is_drawn() {
     let mut rng = ChaCha8Rng::seed_from_u64(1);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
+    let mut circles = 0;
     for _ in 0..3_000 {
         let s = statement(&mut rng);
         print(&s.query, Dialect::Gql).unwrap();
         seen.extend(s.query.features());
+        circles += usize::from(refusals(&s.query).contains(&Refusal::Circle));
         let mut r = Reference::new(small_graph(&mut rng));
         r.fuel = 200_000;
         let end = match r.run(&s.query) {
@@ -215,6 +218,7 @@ fn every_form_of_a_path_pattern_is_drawn() {
     ] {
         assert!(seen.contains(code), "{code} is not drawn: {seen:?}");
     }
+    assert!(circles > 0, "no selections that need each other (rmp #627)");
     let rows = skipped.get("rows").copied().unwrap_or(0);
     assert!(rows > 700, "too few statements have rows: {skipped:?}");
 }

@@ -8,7 +8,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Dialect, Query, print, quote_plain};
 use super::eval::{Answer, Codes, Edge, FUEL, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
-use super::path_eval::apart;
+use super::path_eval::{Refusal, refusals};
 use super::value::Eval;
 use crate::api::{Database, Parameters, Session, Transaction};
 use crate::test_support::OWNER;
@@ -523,21 +523,26 @@ pub(crate) fn extra(s: &Statement) -> Codes {
     }
 }
 
-/// What the refusal of a selection that shares an inner variable says.
-const SHARES: &str = "only the variables of its end nodes";
-
-/// Judges a statement that GQL refuses for a selection that shares a variable
-/// between its end nodes ([`apart`]; rmp #614); `None` for any other.
+/// Judges a statement whose pattern GQL refuses ([`refusals`]; rmp #614,
+/// #627); `None` for any other. A right refusal does not count as judged.
 pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Verdict> {
-    if apart(&s.query) {
+    let why = refusals(&s.query);
+    if why.is_empty() {
         return None;
     }
+    let says = |text: &str, r: &Refusal| {
+        text.contains(match r {
+            Refusal::Shares => "only the variables of its end nodes",
+            Refusal::Circle => {
+                "path patterns with a path search prefix read each other's variables"
+            }
+        })
+    };
     Some(match run() {
-        Err(e) if e.code == "42000" && e.text.contains(SHARES) => Verdict::Failed,
-        got => Verdict::Wrong(
-            "a shared inner variable is not refused".to_owned(),
-            format!("{got:?}"),
-        ),
+        Err(e) if e.code == "42000" && why.iter().any(|r| says(&e.text, r)) => {
+            Verdict::Skipped("a pattern that GQL refuses")
+        }
+        got => Verdict::Wrong(format!("not refused: {:?}", why[0]), format!("{got:?}")),
     })
 }
 

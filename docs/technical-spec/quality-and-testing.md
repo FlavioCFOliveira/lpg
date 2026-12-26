@@ -714,6 +714,7 @@ related:
         | Neo4j multiplies or divides a duration by NaN and takes a component that is NaN for 0; lpg fails with 22015 | User decision of 2026-12-22, [TS-21](values-and-types.md) |
         | Neo4j computes `-x` as `0 - x`, so it has no `-(0.0)` | IEEE 754 negation changes the sign |
         | Neo4j orders nodes, edges and paths by identifier with `<`; lpg gives NULL | Decision on rmp #201 |
+        | A float divided by the integer 0: Neo4j fails with `/ by zero`, but gives infinity when both operands are literals; lpg gives infinity | IEEE 754 (GA01), [TS-21](values-and-types.md): only the division of exact numbers by zero fails. Not compared |
         | Two assignments to one property in one row: Neo4j keeps the last, lpg fails with 22G0M | ISO/IEC 39075 (IA017) |
         | A `SET` item that reads what an earlier item wrote: Neo4j gives the old value between consecutive items `v.k = …` of one variable and the new one otherwise, also after `v = {…}` or `v:L`; lpg always gives the value from before the `SET` | Values of a `SET`, [TS-20](query-engine.md) (user decision 2026-12-23, rmp #497) |
         | `NOT (d < d)` of two equal durations or points: TRUE in Neo4j, NULL in lpg | `d < d` is NULL in both, and the negation of NULL is NULL (three-valued logic). Neo4j gives NULL too when `d < d` has a name first |

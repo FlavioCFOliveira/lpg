@@ -17,6 +17,7 @@ use super::ast::{
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
+use super::path_eval::{Refusal, refusals};
 use super::relations::{RELATIONS, holds, pick, subject};
 use super::run::{Failure, Lpg, Outcome, Verdict, check, describe, expected, judge};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
@@ -1019,7 +1020,7 @@ lpg_test! {
         let mut shared = 0;
         for _ in 0..1_000_000 / share {
             let s = any(ctx.rng());
-            shared += usize::from(!super::path_eval::apart(&s.query));
+            shared += usize::from(refusals(&s.query).contains(&Refusal::Shares));
             let seen = s.query.features();
             for pair in tally::pairs(|n| seen.contains(n)) {
                 *pairs.entry(pair).or_default() += 1;

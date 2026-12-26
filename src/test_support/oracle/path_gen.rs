@@ -419,10 +419,18 @@ impl Draw<'_> {
         let decls = |p: &Path| p.rich.as_ref().and_then(|r| r.1.decls(rules.repeats()));
         let mut all = Decls::new();
         let mut definite = BTreeSet::new();
+        // A condition may also read a path pattern that is written later.
+        if paths.len() > 1 && self.chance(30) {
+            for path in &paths {
+                all.extend(decls(path)?);
+                all.extend((path.var.iter()).map(|v| (v.clone(), (Kind::Path, Degree::One))));
+                definite.extend(path.rich.as_ref()?.1.definite());
+                definite.extend(path.var.clone());
+            }
+        }
         for path in &mut paths {
             let prefix = rules.prefix(path);
             let own = decls(path)?;
-            // The path patterns before this one are matched first.
             let mut place = Place {
                 visible: all.clone(),
                 definite: &definite | &path.rich.as_ref()?.1.definite(),
