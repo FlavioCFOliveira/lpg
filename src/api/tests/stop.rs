@@ -22,6 +22,7 @@ use crate::{
 
 mod background;
 mod ends;
+mod paths;
 mod rollback;
 
 const UPDATE: &str = "MATCH (n:A) WHERE n.id = 1 SET n.v = n.v + 1";
