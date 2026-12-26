@@ -186,6 +186,47 @@ fn reads_of_several_graphs() {
                 "SELECT SUM(b.i) AS s FROM h MATCH (a:A {i: 3}), CURRENT_GRAPH MATCH (b:A)",
                 "3",
             ),
+            // `WHERE` after `FROM` is a `FILTER` after the same parts.
+            (
+                "SELECT x.i FROM h MATCH (x:A) WHERE EXISTS { MATCH (x)-[]->(y) WHERE y.i = 3 }",
+                "1",
+            ),
+            (
+                "SELECT x.i FROM h MATCH (x:A) WHERE VALUE { MATCH (a) RETURN SUM(a.i) } = 4",
+                "1; 3",
+            ),
+            (
+                "SELECT x.i AS i, VALUE { MATCH (a) RETURN SUM(a.i) } AS s FROM h MATCH (x:A) ORDER BY i",
+                ">1, 4; 3, 4",
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM h MATCH (x:A), lpg MATCH (y:A) WHERE VALUE { MATCH (a) RETURN SUM(a.i) } = 3",
+                "4",
+            ),
+            (
+                "USE h MATCH (x:A) USE lpg MATCH (y:A) FILTER VALUE { MATCH (a) RETURN SUM(a.i) } = 3 RETURN COUNT(*) AS c",
+                "4",
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM lpg MATCH (x:A), h MATCH (y:A) WHERE VALUE { MATCH (a) RETURN SUM(a.i) } = 3",
+                "0",
+            ),
+            (
+                "USE lpg MATCH (x:A) USE h MATCH (y:A) FILTER VALUE { MATCH (a) RETURN SUM(a.i) } = 3 RETURN COUNT(*) AS c",
+                "0",
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM h MATCH (x:A), lpg MATCH (y:A) WHERE EXISTS { MATCH (x)-[]->() }",
+                "0",
+            ),
+            (
+                "USE h MATCH (x:A) USE lpg MATCH (y:A) FILTER EXISTS { MATCH (x)-[]->() } RETURN COUNT(*) AS c",
+                "0",
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM h MATCH (x:A), lpg MATCH (y:A) WHERE EXISTS { USE h MATCH (x)-[]->() }",
+                "2",
+            ),
             ("AT /s USE h MATCH (a:A) RETURN a.i", "9"),
             ("AT /s MATCH (a:A) RETURN a.i", "1; 2"),
             (
@@ -293,6 +334,133 @@ fn writes_to_elements_of_another_graph() {
     }
     let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
     check(&e, &cases);
+}
+
+/// rmp #621, #615: `SET` and `REMOVE` write an element that a variable of
+/// `FOR`, `LET` or a definition holds, and `INSERT` joins a node to it.
+#[test]
+fn writes_to_elements_held_as_values() {
+    let (_d, e) = db();
+    two_graphs(&e);
+    check(
+        &e,
+        &[
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns SET n.i = n.i + 10 ;; MATCH (a) RETURN a.i ORDER BY a.i",
+                ">11; 12",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns SET n = {i: 5} ;; MATCH (a) RETURN a.i ORDER BY a.i",
+                ">5; 5",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns SET n:L ;; MATCH (a:L) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns REMOVE n.i ;; MATCH (a) RETURN COUNT(a.i)",
+                "0",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns REMOVE n:A ;; MATCH (a:A) RETURN COUNT(*)",
+                "0",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns || ns SET n.c = COALESCE(n.c, 0) + 1 ;; MATCH (a) RETURN SUM(a.c)",
+                "2",
+            ),
+            (
+                "MATCH (n) LET m = n SET m.i = 0 ;; MATCH (a) RETURN a.i ORDER BY a.i",
+                ">0; 0",
+            ),
+            (
+                "MATCH (a) LET m = a SET a.i = a.i * 2, m.j = a.i ;; MATCH (a) RETURN a.i, a.j ORDER BY a.i",
+                ">2, 1; 4, 2",
+            ),
+            ("MATCH (a) LET m = a SET a.i = 1, m.i = 2", "22G0M"),
+            (
+                "VALUE n = VALUE { MATCH (a:A {i: 1}) RETURN a } SET n.i = 50, n.j = 1 ;; MATCH (a) RETURN a.i ORDER BY a.i",
+                ">2; 50",
+            ),
+            (
+                "VALUE n = VALUE { MATCH (a:A {i: 1}) RETURN a } REMOVE n.i ;; MATCH (a) RETURN SUM(a.i)",
+                "2",
+            ),
+            (
+                "MATCH ()-[e]->() RETURN COLLECT_LIST(e) AS es NEXT FOR e IN es SET e.w = 7 ;; MATCH ()-[e]->() RETURN SUM(e.w)",
+                "7",
+            ),
+            (
+                "MATCH ()-[e]->() RETURN COLLECT_LIST(e) AS es NEXT FOR e IN es REMOVE e.w ;; MATCH ()-[e]->() RETURN COUNT(e.w)",
+                "0",
+            ),
+            (
+                "MATCH ()-[e]->() RETURN COLLECT_LIST(e) AS es NEXT FOR e IN es SET e:L",
+                "22G03",
+            ),
+            ("FOR n IN [NULL] MATCH (n) RETURN n", ""),
+            (
+                "FOR n IN [NULL] OPTIONAL MATCH (n)-[e]->() RETURN n, e",
+                "NULL, NULL",
+            ),
+            ("LET n = NULL SET n.i = 1 RETURN n", "NULL"),
+            ("FOR n IN [NULL] REMOVE n:A RETURN n", "NULL"),
+            ("LET n = 1 SET n.i = 1", "42000"),
+            ("FOR n IN [1, 2] REMOVE n.i", "42000"),
+            ("MATCH (a) LET n = a.i SET n.x = 1", "22G03"),
+            ("MATCH p = ()-[]->() SET p.x = 1", "42000"),
+            ("MATCH (a:A) LET m = a DETACH DELETE a SET m.i = 1", "22G11"),
+            (
+                "USE h MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns SET n.i = 0",
+                "22G03",
+            ),
+            // `INSERT` (rmp #615).
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns INSERT (n)-[:K]->(:Q) ;; MATCH (:A)-[:K]->(:Q) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns MATCH (n) INSERT (n)-[:K]->(:Q) ;; MATCH (:A)-[:K]->(:Q) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns INSERT (n)~[:K]~(:Q) ;; MATCH (:A)~[:K]~(:Q) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "MATCH (a) LET m = a INSERT (m)-[:K]->(m) ;; MATCH (a)-[:K]->(a) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "MATCH (a:A) LET m = a CALL (m) { INSERT (m)-[:K]->(:Q) } ;; MATCH (:A)-[:K]->(:Q) RETURN COUNT(*)",
+                "2",
+            ),
+            (
+                "VALUE n = VALUE { MATCH (a:A {i: 1}) RETURN a } INSERT (n)-[:K]->(:Q)",
+                "42000",
+            ),
+            ("LET n = NULL INSERT (n)-[:K]->(:Q)", "22004"),
+            ("OPTIONAL MATCH (n:None) INSERT (n)-[:K]->(:Q)", "22004"),
+            ("LET n = 1 INSERT (n)-[:K]->(:Q)", "42000"),
+            ("MATCH (a) LET n = a.i INSERT (n)-[:K]->(:Q)", "22G03"),
+            (
+                "MATCH ()-[e]->() RETURN COLLECT_LIST(e) AS es NEXT FOR e IN es INSERT (e)-[:K]->(:Q)",
+                "22G03",
+            ),
+            (
+                "MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns INSERT (n:L)-[:K]->(:Q)",
+                "42000",
+            ),
+            (
+                "MATCH (a:A) LET m = a DETACH DELETE a INSERT (m)-[:K]->(:Q)",
+                "G1002",
+            ),
+            (
+                "USE h MATCH (n) RETURN COLLECT_LIST(n) AS ns NEXT FOR n IN ns INSERT (n)-[:K]->(:Q)",
+                "G1003",
+            ),
+        ],
+    );
 }
 
 #[test]

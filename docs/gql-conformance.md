@@ -266,6 +266,15 @@ The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corr
 
 - **Three forms of the ISO BNF insert that `GQL.g4` lacks**: `TEMP` before the variable of an element pattern, `NO BINDINGS` after `RETURN` or `YIELD`, and `GROUP LIST` and `GROUP ARRAY`. The rules for their meaning are not available, so that meaning is unverified.
 - **One form that is not of the standard**: the type `DURATION` without a qualifier, in a graph type, for a property that takes every duration ([BR-GQL-001](functional-spec/functional-requirements.md#gql)).
+- **One form for a feature that `GQL.g4` has no rule for**: the external object reference of GH01 is a URI in single quotes after `COPY OF`.
+
+It refuses these texts, which `GQL.g4` accepts:
+
+- a decimal integer literal of more than one digit that starts with `0`, such as `012`, with 42001;
+- a delimited name that is empty or holds U+0000, with 42000;
+- an expression, a pattern or a type of more than 256 levels, where each operator of a chain such as `a + b + c` is a level, with 42001. A construct whose levels take much stack may reach its limit earlier.
+
+A text of the grammar that breaks a rule of types or of names, such as an undefined variable, is refused too; the grammar does not state these rules.
 
 Extensions add no syntax. Points, the distance between them, the listings of the catalog, the graph algorithms and the procedures of the application are procedures and functions that `CALL` invokes. Points are values of a type that the standard does not have ([FR-TYPE-002](functional-spec/functional-requirements.md#types)).
 
@@ -425,9 +434,17 @@ The standard leaves 20 more items to the implementation without asking it to doc
 - **The text of the standard is not available to the project** ([OQ-005](functional-spec/open-questions.md#oq-005)). The statement rests on the electronic inserts that ISO publishes with the standard (the features, the conditions, the items above and the BNF), on `GQL.g4`, and on the scenarios of gql-compat and opengql/tck. The Syntax Rules, General Rules and Conformance Rules were not read, so the statement cannot say that `lpg` follows each of them.
 - **Which constructs are mandatory is an assumption**: the rule used under "Minimum conformance" is that of gql-compat, not a text of ISO.
 - **Some rules are the project's own choice**, because no source that it could read states them, or its sources disagree. They may differ from the text of the standard:
-  - One composite query has one set operator: `a UNION b EXCEPT c` fails with 42000, although `GQL.g4` accepts it. Braces around a part make it a query of its own.
+  - One composite query has one set operator: `a UNION b EXCEPT c` fails with 42000, although `GQL.g4` accepts it. `ALL` and `DISTINCT` make two operators of one, and `OTHERWISE` counts as one. Braces around a part make it a query of its own.
+  - A statement of a program sees the catalog as the statements before it left it.
+  - `DROP … IF EXISTS` of a name that an object of another kind holds drops nothing and succeeds with a warning.
+  - `CREATE GRAPH TYPE t AS COPY OF u` creates a graph type. By the lowest alternative of `GQL.g4` it would create a graph named `TYPE`.
   - `USE` ends with its statement, so a statement after `NEXT` does not keep it. In a later part of one statement, `CURRENT_GRAPH` means the graph in use where the statement starts.
+  - The clauses of a `SELECT` after a `FROM` with several graphs read the last of them, as `FILTER` and `RETURN` do after the same parts written with `USE`.
   - `SET`, `REMOVE` and `DELETE` of an element of another graph than the one in use fail with 22G03.
-  - A variable that holds an element of another graph matches nothing in a pattern.
+  - A pattern that names a variable to which `FOR`, `LET` or an earlier statement gave an element joins with that element. One of another graph matches nothing.
+  - A path pattern with `ANY` or `SHORTEST` shares only the variables of its end nodes with other patterns and earlier statements. Any other shared variable fails with 42000.
+  - Two operands of `|` that give the same path with the same variables give one row; those of `|+|` give a row each. The source is the paper of the designers of the pattern language, not the standard.
+  - Two record constructors with different fields fail with 22G0U when they are compared directly. Records that variables or parameters hold are compared by field: the answer is FALSE.
+  - The test `api::tests::values::items::rules_that_the_project_chose` has a case for each of these rules. [TS-19 and TS-20](technical-spec/query-engine.md) give their sources.
 - **No organisation certifies GQL implementations** as far as the project knows, and nobody outside the project has checked this statement.
 - **A test proves what it runs.** The scenarios and tests named here are the evidence; they do not cover every combination of features.

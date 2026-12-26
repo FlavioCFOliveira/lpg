@@ -7,7 +7,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use crate::bolt::value::Data;
 use crate::bolt::{Version, tag};
 use crate::obs::names::bolt as names;
 use crate::obs::recording::RecordingSink;
+use crate::proc::{ReadContext, ReadProcedure, Rows, Signature};
 use crate::storage::error::Error as StorageError;
 use crate::storage::fault::{Crash, Kind};
 use crate::storage::memory::Reservation;
@@ -33,7 +34,7 @@ use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::bolt as generate;
 use crate::test_support::{OWNER, TestContext, WAIT_BOUND, lpg_test, wait_until};
 use crate::types::Value;
-use crate::{ConstraintKind, Database, Entity, Options, Session};
+use crate::{ConstraintKind, Database, Entity, Error, Options, Session};
 
 const V50: Version = Version::new(5, 0);
 const V54: Version = Version::new(5, 4);
@@ -1054,6 +1055,8 @@ lpg_test! {
             .suppress(Suppress::Cranky)
             .suppress(Suppress::ExtremeCap);
         ctx.env().cap = ctx.env().cap.max(64 << 20);
+        // The next sync is the commit's, not that of a checkpoint.
+        no_checkpoint_by_itself(ctx);
         for version in Version::SUPPORTED {
             for explicit in [true, false] {
                 let s = serve_another(ctx, Accounts::default()).await;
@@ -1091,6 +1094,175 @@ lpg_test! {
                 storage.clear_faults();
                 storage.crash(Crash::KeepAll).unwrap();
             }
+        }
+    }
+}
+
+/// What reaches the server while it makes a commit durable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum During {
+    Reset,
+    Goodbye,
+    /// The connection is lost.
+    Lost,
+    /// The time limit of the client.
+    Timeout,
+    Terminate,
+}
+
+lpg_test! {
+    /// The commit's record is written and its sync is held, and then fails.
+    /// Nothing that comes meanwhile stops the commit, or makes its answer one
+    /// that a driver retries, which would store the data twice.
+    async fn nothing_that_stops_a_statement_hides_an_unknown_outcome(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap);
+        ctx.env().cap = ctx.env().cap.max(64 << 20);
+        no_checkpoint_by_itself(ctx);
+        let params = Parameters::new();
+        for (version, during, explicit) in every_case(&[V50, V61]) {
+            let what = format!("{version:?}, {during:?}, explicit: {explicit}");
+            let s = serve_another(ctx, Accounts::default()).await;
+            // The tokens have commits of their own.
+            s.direct("INSERT (:W {v: 0})").await;
+            crate::tx::tests::pause_gc(&s.db.engine_handle());
+            let location = s.db.inner.location.clone();
+            let storage = ctx.life.storages[&location].clone();
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            let limit = Duration::from_secs(1);
+            let extra = if during == During::Timeout {
+                map(&[("tx_timeout", Value::Int(1_000))])
+            } else {
+                none()
+            };
+            let gql = "INSERT (n:W {v: 1}) RETURN 1 AS x";
+            let all = [map(&[("n", Value::Int(-1))])];
+            let held = if explicit {
+                p.ask(tag::BEGIN, &[extra]).await.success();
+                p.run(gql, &params, none()).await.success();
+                p.pull(tag::PULL, -1).await.1.success();
+                let held = storage.hold_sync_data();
+                p.send(tag::COMMIT, &[]).await;
+                held
+            } else {
+                p.run(gql, &params, extra).await.success();
+                let held = storage.hold_sync_data();
+                p.send(tag::PULL, &all).await;
+                held
+            };
+            held.reached().await;
+            let mut peer = Some(p);
+            match during {
+                During::Reset => peer.as_mut().unwrap().send(tag::RESET, &[]).await,
+                During::Goodbye => peer.as_mut().unwrap().send(tag::GOODBYE, &[]).await,
+                During::Lost => peer = None,
+                During::Timeout => tokio::time::sleep(limit + limit / 4).await,
+                During::Terminate => {
+                    let session = s.session().await;
+                    let open = session.list_transactions().await.unwrap();
+                    assert_eq!(open.len(), 1, "{what}");
+                    assert!(!session.terminate_transaction(open[0].id).await.unwrap(), "{what}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(held);
+            if let Some(mut p) = peer {
+                let mut last = p.receive().await;
+                // The row of the statement comes before its end.
+                while matches!(last, Some(Reply::Record(_))) {
+                    last = p.receive().await;
+                }
+                match last {
+                    // Nothing is said to a client that has left.
+                    None => assert_eq!(during, During::Goodbye, "{what}"),
+                    Some(r) => {
+                        let code = "Neo.DatabaseError.Transaction.TransactionCommitFailed";
+                        let status = if version >= V57 { " 08007>50N00" } else { "" };
+                        assert_eq!(r.codes(), format!("{code}{status}"), "{what}");
+                    }
+                }
+            }
+            s.settled().await;
+            let _ = s.db.close().await;
+            storage.clear_faults();
+            storage.crash(Crash::KeepAll).unwrap();
+            let db = ctx.open_database(&location).await;
+            let session = db.session(OWNER, None, None).await.unwrap();
+            let mut rows = session
+                .execute("MATCH (n:W {v: 1}) RETURN count(*) AS n", Parameters::new())
+                .await
+                .unwrap();
+            assert_eq!(rows.next().await.unwrap(), Some(vec![Value::Int(1)]), "{what}");
+            drop(rows);
+            db.close().await.unwrap();
+        }
+    }
+}
+
+/// Each version with each [`During`], in a transaction and without.
+fn every_case(versions: &[Version]) -> Vec<(Version, During, bool)> {
+    use During::*;
+    let mut all = Vec::new();
+    for v in versions {
+        for during in [Reset, Goodbye, Lost, Timeout, Terminate] {
+            all.extend([true, false].map(|explicit| (*v, during, explicit)));
+        }
+    }
+    all
+}
+
+/// Draws no checkpoint trigger that a small test reaches.
+fn no_checkpoint_by_itself(ctx: &mut TestContext) {
+    let t = &mut ctx.env().tuning;
+    t.checkpoint_commits = 100_000;
+    t.checkpoint_wal_bytes = 1 << 29;
+    t.checkpoint_interval = Duration::from_secs(900);
+}
+
+lpg_test! {
+    /// rmp #520, the other side: a checkpoint fails between the statement and
+    /// the `COMMIT`. The commit writes nothing, so its code is one that a
+    /// driver retries, and a reopen finds nothing of it.
+    async fn a_commit_after_a_failed_checkpoint_stores_nothing(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap);
+        ctx.env().cap = ctx.env().cap.max(64 << 20);
+        no_checkpoint_by_itself(ctx);
+        for version in [V50, V61] {
+            let s = serve_another(ctx, Accounts::default()).await;
+            s.direct("INSERT (:W)").await;
+            let location = s.db.inner.location.clone();
+            let storage = ctx.life.storages[&location].clone();
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            p.ask(tag::BEGIN, &[none()]).await.success();
+            p.run("INSERT (:W)", &Parameters::new(), none()).await.success();
+            p.pull(tag::PULL, -1).await.1.success();
+            let engine = s.db.engine_handle();
+            crate::tx::tests::pause_gc(&engine);
+            storage.fail_sync_data(storage.count(Kind::SyncData) + 1);
+            engine.checkpoint().unwrap_err();
+            drop(engine);
+            let status = if version >= V57 { " 08N09" } else { "" };
+            assert_eq!(
+                p.ask(tag::COMMIT, &[]).await.codes(),
+                format!("Neo.TransientError.General.DatabaseUnavailable{status}"),
+                "{version:?}"
+            );
+            p.leave().await;
+            let _ = s.db.close().await;
+            storage.clear_faults();
+            storage.crash(Crash::KeepAll).unwrap();
+            let db = ctx.open_database(&location).await;
+            let session = db.session(OWNER, None, None).await.unwrap();
+            let mut rows = session
+                .execute("MATCH (n:W) RETURN count(*) AS n", Parameters::new())
+                .await
+                .unwrap();
+            assert_eq!(rows.next().await.unwrap(), Some(vec![Value::Int(1)]), "{version:?}");
+            drop(rows);
+            db.close().await.unwrap();
         }
     }
 }
@@ -2099,25 +2271,43 @@ lpg_test! {
 lpg_test! {
     async fn bolt_sees_the_end_behind_a_refused_message(ctx) {
         let s = serve(ctx, Accounts::default()).await;
-        s.fill(200).await;
+        // A statement that asks for no memory while it runs: one that does
+        // fails when it asks in the moment in which none is free.
+        let calls = Arc::new(AtomicU64::new(0));
+        let spin = Signature::new("t.spin", vec![], &["x"]);
+        s.db.register_procedure(spin, Arc::new(Spin(calls.clone()))).unwrap();
         let settings = Settings { keep_alive: None, ..Settings::default() };
         let server = s.server.clone().with_settings(settings);
         let mut p = Peer::connect(&server, V61, OWNER, ctx.rng()).await;
-        p.ask(tag::RUN, &[text(LONG), none(), none()]).await.success();
+        let q = "CALL t.spin() YIELD x RETURN x";
+        p.ask(tag::RUN, &[text(q), none(), none()]).await.success();
         p.send(tag::PULL, &[map(&[("n", Value::Int(-1))])]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let mut held = s.fill_cap();
-        // Enough for the statement, and not for the message.
-        let mut free = 0;
-        while free < 100 << 10 {
-            free += held.pop().unwrap().bytes();
-        }
+        let running = async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(WAIT_BOUND, running).await.expect("the statement runs");
+        let held = s.fill_cap();
         p.send(tag::RUN, &[text(&"v".repeat(3 << 20)), none(), none()]).await;
         drop(held);
         assert_eq!(s.db.inner.txs.transactions().len(), 1);
         p.leave().await;
         s.settled().await;
         s.close().await;
+    }
+}
+
+/// A procedure that runs until its statement is stopped, and counts its calls.
+struct Spin(Arc<AtomicU64>);
+
+impl ReadProcedure for Spin {
+    fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            cx.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 

@@ -19,6 +19,7 @@
 //! (TS-30, "Statement oracles").
 
 mod ast;
+mod closed_tests;
 mod differential;
 mod eval;
 mod r#gen;

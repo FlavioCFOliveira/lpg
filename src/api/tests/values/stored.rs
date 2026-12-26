@@ -10,7 +10,7 @@ lpg_test! {
     /// rmp #506, #557 and #566: a write assigns its values to the declared
     /// types, on nodes and on edges, whose type depends on their ends.
     async fn writes_fit_the_declared_types(ctx) {
-        ctx.env().suppress(Suppress::ExtremeCap);
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE ty AS { \

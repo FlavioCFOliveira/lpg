@@ -7,7 +7,7 @@ use crate::obs::names::transactions;
 use crate::storage::FsStorage;
 use crate::storage::fault::{Crash, FaultStorage, Kind};
 use crate::test_support::graph_dir;
-use crate::{ExportScope, Format, ImportMode, ImportRequest, ImportTarget, InputFile};
+use crate::{ExportScope, Format, ImportMode, ImportRequest, ImportTarget, InputFile, Limits};
 
 /// What commits.
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +121,106 @@ fn every_way_to_commit_tells_that_the_outcome_is_unknown() {
         }
     });
 }
+
+/// What reaches a commit while its record is made durable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum During {
+    Cancel,
+    Terminate,
+    /// The time limit of the transaction.
+    Timeout,
+    SessionReset,
+    /// Nobody waits for the outcome any more.
+    Dropped,
+}
+
+/// A request to stop that comes while the commit's record is synced neither
+/// stops the commit nor hides that its outcome is unknown: the status is 08007,
+/// not one that tells to try again. The record is stored, once.
+#[test]
+fn nothing_that_stops_a_statement_hides_an_unknown_outcome() {
+    use During::*;
+    both(|| async {
+        for during in [Cancel, Terminate, Timeout, SessionReset, Dropped] {
+            for explicit in [true, false] {
+                let what = format!("{during:?}, explicit: {explicit}");
+                let d = graph_dir();
+                let storage = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+                storage.skip_device_sync();
+                let sink = Arc::new(RecordingSink::default());
+                let options = options(&TestAuth::new(), &sink);
+                let db = Database::create(d.path(), storage.clone(), CAP, OWNER, options)
+                    .await
+                    .unwrap();
+                crate::tx::tests::pause_gc(&db.engine_handle());
+                let (s, other) = (session(&db, OWNER).await, session(&db, OWNER).await);
+                rows(&s, "INSERT (:W {v: 0})").await;
+                if during == Timeout {
+                    s.set_limits(Limits {
+                        time: Some(TIME),
+                        ..Limits::default()
+                    });
+                }
+                let tx = if explicit {
+                    let tx = s.begin(TransactionOptions::default()).await.unwrap();
+                    tx.execute(WRITE, Parameters::new()).await.unwrap();
+                    Some(tx)
+                } else {
+                    None
+                };
+                let held = storage.hold_sync_data();
+                let by = s.clone();
+                let commit = tokio::spawn(async move {
+                    match tx {
+                        Some(tx) => tx.commit().await,
+                        None => by.execute(WRITE, Parameters::new()).await.map(drop),
+                    }
+                });
+                held.reached().await;
+                match during {
+                    Cancel => assert!(!s.cancel(), "{what}"),
+                    Terminate => {
+                        let all = other.list_transactions().await.unwrap();
+                        assert_eq!(all.len(), 1, "{what}");
+                        let stopped = other.terminate_transaction(all[0].id).await.unwrap();
+                        assert!(!stopped, "{what}");
+                    }
+                    Timeout => tokio::time::sleep(TIME + TIME / 4).await,
+                    SessionReset => s.reset(),
+                    Dropped => commit.abort(),
+                }
+                // Were the commit given up, it would end before its sync does.
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                assert_eq!(commit.is_finished(), during == Dropped, "{what}");
+                drop(held);
+                match commit.await {
+                    Ok(r) => {
+                        let e = r.expect_err(&what);
+                        assert_eq!(e.code(), "08007", "{what}: {e}");
+                        assert_eq!(e.cause().map(Error::code), Some("50N00"), "{what}: {e:?}");
+                    }
+                    Err(e) => assert!(e.is_cancelled() && during == Dropped, "{what}: {e}"),
+                }
+                while !db.inner.txs.transactions().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                drop((s, other));
+                let _ = db.close().await;
+                storage.crash(Crash::KeepAll).unwrap();
+                let options = super::options(&TestAuth::new(), &sink);
+                let db = Database::open(d.path(), storage, CAP, options)
+                    .await
+                    .unwrap();
+                let stored = "MATCH (n:W {v: 1}) RETURN count(*) AS c";
+                assert_eq!(int(&session(&db, OWNER).await, stored).await, 1, "{what}");
+                db.close().await.unwrap();
+            }
+        }
+    });
+}
+
+/// The time limit of [`During::Timeout`]: long enough to reach the sync.
+const TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What commits, and then panics.
 #[derive(Debug, Clone, Copy)]

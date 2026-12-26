@@ -2024,8 +2024,11 @@ impl Binder<'_> {
                 return Ok(*i);
             }
             self.undefined_here(name)?;
-            if let Some(s) = self.lookup(name) {
-                if self.slots[s].kind != VarKind::Node {
+            if self.lookup(name).is_some() {
+                // A variable that holds a node as a value is one of its rows'
+                // nodes too (rmp #615).
+                let s = self.element(name)?;
+                if self.slots[s].kind == VarKind::Edge {
                     return Err(rule(&format!("'{name}' is not a node variable")));
                 }
                 if specified {

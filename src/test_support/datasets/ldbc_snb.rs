@@ -897,8 +897,7 @@ pub(crate) fn gql(stem: &str) -> &'static str {
 
 /// The coverage status of an operation type, from the ` * STATUS:` line of
 /// the leading `/* … */` comment of its GQL file (rmp #110 DECISION,
-/// coverage). The files use bracketed comments: lpg does not support
-/// double solidus comments (GB03), measured by binding them.
+/// coverage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     /// The whole operation is GQL that lpg supports, its final `LIMIT n`

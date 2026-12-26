@@ -56,7 +56,7 @@ use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
 use crate::gqlstatus::{GqlStatus, codes};
 use recursion::{DepthGuard, RecursionCounter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The deepest nesting the parser accepts, in levels: one per recursive
 /// rule entered and one per operator of a left-deep chain. It bounds the
@@ -175,12 +175,14 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
         return Err(error);
     }
     // A decision taken on local evidence may have closed the only path
-    // to a parse. Retry with one logged decision changed to another of
-    // its alternatives, latest decision first; keep the change that lets
-    // the parse reach furthest and repeat, within a budget of parses. The
-    // error is that of the parse that reached furthest.
+    // to a parse, and no construct could correct it on its own
+    // ([`Parser::settle`]). Retry with one logged decision changed to
+    // another of its alternatives, latest decision first; keep the change
+    // that lets the parse reach furthest and repeat, within a budget of
+    // parses. The error is that of the parse that reached furthest.
     let mut forced: Vec<Forced> = Vec::new();
     let mut last = (p.furthest, std::mem::take(&mut p.decisions));
+    let mut settled = p.settled;
     let mut budget = MAX_RETRY_PARSES;
     loop {
         let (furthest, mut decisions) = last;
@@ -197,9 +199,12 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
                 }
                 budget -= 1;
                 let mut q = Parser::new(text, &tokens, stack_base);
+                q.settled = std::mem::take(&mut settled);
                 q.forced.clone_from(&forced);
                 q.forced.push((d.pos, d.site, alternative));
-                match rule(&mut q) {
+                let result = rule(&mut q);
+                settled = std::mem::take(&mut q.settled);
+                match result {
                     Ok(program) => return Ok(program),
                     Err(Fail) if q.furthest > best.as_ref().map_or(furthest, |b| b.1) => {
                         if q.too_deep.is_none() {
@@ -224,8 +229,84 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
 /// A forced decision: the token, the [`Site`] and the alternative.
 type Forced = (usize, u8, usize);
 
-/// How many parses a failed parse may retry, in all.
+/// How many times a failed parse reads the whole text again. Each time
+/// costs a parse of the text, so without a bound the time of a text made
+/// of decisions grows with the square of its length.
 const MAX_RETRY_PARSES: usize = 256;
+
+/// How many tokens the constructs of a text may read again on their own
+/// ([`Parser::settle`]), for each token of the text: the time grows with
+/// the length of the text, and not with its square. A construct is read
+/// again once for each decision to change, and a chain holds fewer than
+/// [`MAX_DEPTH`] of them.
+const MAX_REREAD: usize = MAX_DEPTH;
+
+/// The decisions that the constructs of a text have changed on their own.
+#[derive(Debug, Default)]
+struct Settled {
+    /// The alternative taken instead of the first, by token and [`Site`].
+    chosen: BTreeMap<(usize, u8), usize>,
+    /// The constructs that no change makes parse: the first token and the
+    /// [`Construct`].
+    hopeless: BTreeSet<(usize, Construct)>,
+    /// How many tokens can still be read again.
+    budget: usize,
+}
+
+/// A construct that corrects its own decisions ([`Parser::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Construct {
+    /// A `valueExpression`.
+    Expression,
+    /// An `elementTypeSpecification` in a list.
+    ElementType,
+}
+
+impl Construct {
+    /// Whether the construct can end before the token `next`. It may say
+    /// so of a token that cannot follow it, and never the contrary.
+    fn ends_before(self, next: TokenKind) -> bool {
+        use TokenKind as T;
+        match self {
+            Construct::ElementType => matches!(next, T::Comma | T::RightBrace),
+            // No rule has an operand, or the rest of a predicate, directly
+            // after an expression.
+            Construct::Expression => !matches!(
+                next,
+                T::BooleanLiteral
+                    | T::Keyword(Keyword::Null)
+                    | T::SingleQuoted
+                    | T::ByteString
+                    | T::ScientificExact
+                    | T::Scientific
+                    | T::ScientificApproximate
+                    | T::CommonExact
+                    | T::Common
+                    | T::CommonApproximate
+                    | T::IntegerExact
+                    | T::IntegerApproximate
+                    | T::Integer
+                    | T::Hexadecimal
+                    | T::Octal
+                    | T::Binary
+                    | T::GeneralParameter
+                    | T::LeftParen
+                    | T::Keyword(Keyword::Is)
+                    | T::Colon
+            ),
+        }
+    }
+}
+
+/// What one reading of a construct left in the parser.
+struct Reading<V> {
+    result: PResult<V>,
+    end: usize,
+    furthest: usize,
+    expected: BTreeSet<Expected>,
+    decisions: Vec<Decision>,
+    invalid: Invalids,
+}
 
 /// A decision taken on local evidence, which a failed parse retries.
 #[derive(Debug, Clone, Copy)]
@@ -304,6 +385,7 @@ pub(super) struct Parser<'a> {
     decisions: Vec<Decision>,
     /// Decisions to force: token, site, alternative.
     forced: Vec<Forced>,
+    settled: Settled,
     /// The `TEMP` variables of the graph pattern being parsed.
     temporary: Vec<Ident>,
 }
@@ -322,19 +404,26 @@ impl<'a> Parser<'a> {
             invalid: Vec::new(),
             decisions: Vec::new(),
             forced: Vec::new(),
+            settled: Settled {
+                budget: tokens.len().saturating_mul(MAX_REREAD),
+                ..Settled::default()
+            },
             temporary: Vec::new(),
         }
     }
 
     /// Takes a decision among `count` alternatives at the current token:
-    /// the first, or the one a retry forces. Logged when there is a
-    /// choice.
+    /// the one a retry forces, the one its construct has settled on, or
+    /// the first. Logged when there is a choice.
     pub(super) fn decide(&mut self, site: u8, count: usize) -> usize {
         let chosen = self
             .forced
             .iter()
-            .find(|&&(pos, s, a)| pos == self.pos && s == site && a < count)
-            .map_or(0, |f| f.2);
+            .find(|&&(pos, s, _)| pos == self.pos && s == site)
+            .map(|f| f.2)
+            .or_else(|| self.settled.chosen.get(&(self.pos, site)).copied())
+            .filter(|&a| a < count)
+            .unwrap_or(0);
         if count > 1 {
             self.decisions.push(Decision {
                 pos: self.pos,
@@ -511,6 +600,141 @@ impl<'a> Parser<'a> {
                 self.invalid.truncate(invalid);
                 Ok(None)
             }
+        }
+    }
+
+    /// Runs `rule` for a `construct`. If it fails, or ends where the
+    /// construct cannot, a decision taken in it may be wrong: the
+    /// construct alone is read again with another alternative, and the
+    /// change that makes it parse stays. The grammar is context-free: what
+    /// is found does not depend on the rest of the text.
+    pub(super) fn settle<V>(
+        &mut self,
+        construct: Construct,
+        rule: impl Fn(&mut Self) -> PResult<V>,
+    ) -> PResult<V> {
+        let (start, logged, invalid) = (self.pos, self.decisions.len(), self.invalid.len());
+        let first = rule(self);
+        if self.decisions.len() == logged
+            || (first.is_ok() && construct.ends_before(self.peek()))
+            || self.too_deep.is_some()
+            || self.settled.budget == 0
+            || self.settled.hopeless.contains(&(start, construct))
+        {
+            return first;
+        }
+        drop(first);
+        self.decisions.truncate(logged);
+        self.invalid.truncate(invalid);
+        self.reread(start, construct, &rule)
+    }
+
+    /// Reads a `construct` that starts at `start` again until it parses, as
+    /// [`parse_text`] does a text: the latest decision first, and the
+    /// change that reaches furthest is kept. Without success, the result is
+    /// that of the first reading.
+    #[inline(never)]
+    fn reread<V>(
+        &mut self,
+        start: usize,
+        construct: Construct,
+        rule: &impl Fn(&mut Self) -> PResult<V>,
+    ) -> PResult<V> {
+        let outer = self.forced.len();
+        // The first reading again, alone: how far it reached is unknown.
+        let first = self.read(start, rule);
+        if self.too_deep.is_some() {
+            return self.adopt(first);
+        }
+        let mut furthest = first.furthest;
+        let mut decisions = first.decisions.clone();
+        loop {
+            decisions.sort_by_key(|d| (std::cmp::Reverse(d.pos), d.site));
+            decisions.dedup_by_key(|d| (d.pos, d.site));
+            let mut best: Option<(Forced, Vec<Decision>)> = None;
+            for d in &decisions {
+                if self.forced.iter().any(|f| (f.0, f.1) == (d.pos, d.site)) {
+                    continue;
+                }
+                for alternative in (0..d.count).filter(|&a| a != d.chosen) {
+                    if self.settled.budget == 0 {
+                        self.forced.truncate(outer);
+                        return self.adopt(first);
+                    }
+                    self.forced.push((d.pos, d.site, alternative));
+                    let next = self.read(start, rule);
+                    // The change nests too deeply, and not the text.
+                    self.too_deep = None;
+                    if next.result.is_ok() && construct.ends_before(self.token_at(next.end).kind) {
+                        for (pos, site, a) in self.forced.drain(outer..) {
+                            self.settled.chosen.insert((pos, site), a);
+                        }
+                        return self.adopt(next);
+                    }
+                    self.forced.pop();
+                    if next.furthest > furthest {
+                        furthest = next.furthest;
+                        best = Some(((d.pos, d.site, alternative), next.decisions));
+                        self.merge(next.furthest, next.expected);
+                    }
+                }
+            }
+            match best {
+                Some((flip, next)) => {
+                    self.forced.push(flip);
+                    decisions = next;
+                }
+                None => break,
+            }
+        }
+        self.forced.truncate(outer);
+        // A decision forced from outside may be what is wrong.
+        if self.forced.iter().all(|f| f.0 < start) {
+            self.settled.hopeless.insert((start, construct));
+        }
+        self.adopt(first)
+    }
+
+    /// One reading of `rule` at `start`, taken out of the parser's records
+    /// and off the budget.
+    fn read<V>(&mut self, start: usize, rule: &impl Fn(&mut Self) -> PResult<V>) -> Reading<V> {
+        self.pos = start;
+        let furthest = std::mem::replace(&mut self.furthest, start);
+        let expected = std::mem::take(&mut self.expected);
+        let decisions = std::mem::take(&mut self.decisions);
+        let invalid = std::mem::take(&mut self.invalid);
+        let result = rule(self);
+        let reading = Reading {
+            result,
+            end: self.pos,
+            furthest: std::mem::replace(&mut self.furthest, furthest),
+            expected: std::mem::replace(&mut self.expected, expected),
+            decisions: std::mem::replace(&mut self.decisions, decisions),
+            invalid: std::mem::replace(&mut self.invalid, invalid),
+        };
+        let tokens = reading.furthest.max(reading.end) - start + 1;
+        self.settled.budget = self.settled.budget.saturating_sub(tokens);
+        reading
+    }
+
+    /// Puts `reading` into the parser's records, as if it were the only one.
+    fn adopt<V>(&mut self, reading: Reading<V>) -> PResult<V> {
+        self.pos = reading.end;
+        self.merge(reading.furthest, reading.expected);
+        self.decisions.extend(reading.decisions);
+        self.invalid.extend(reading.invalid);
+        reading.result
+    }
+
+    /// Adds what a reading expected at the furthest token it reached.
+    fn merge(&mut self, furthest: usize, expected: BTreeSet<Expected>) {
+        match furthest.cmp(&self.furthest) {
+            std::cmp::Ordering::Greater => {
+                self.furthest = furthest;
+                self.expected = expected;
+            }
+            std::cmp::Ordering::Equal => self.expected.extend(expected),
+            std::cmp::Ordering::Less => {}
         }
     }
 

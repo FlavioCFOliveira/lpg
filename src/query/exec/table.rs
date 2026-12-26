@@ -3,8 +3,10 @@
 //!
 //! A table's rows go to memory that the statement reserves, up to the quota
 //! of an operator, and past it to a spill file, as those of a
-//! [`RowSpool`](crate::storage::spill::RowSpool) do. The reservation and the
-//! file belong to the table: they last as long as its last holder.
+//! [`RowSpool`](crate::storage::spill::RowSpool) do. Rows within one block
+//! never go to a file. The reservation and the file belong to the table: they
+//! last as long as its last holder, and the file is open only while it is
+//! written or read.
 
 use super::charge::row_size;
 use super::ops::{end_row, too_large};
@@ -46,7 +48,8 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// 51N72 or 51N73 when not even the buffers of a file fit; I/O errors;
+    /// 51N72 or 51N73 when neither one block nor the buffers of a file fit;
+    /// I/O errors;
     /// 22N11 for tables nested too deep.
     pub(crate) fn push(&mut self, row: &[Value], cx: &mut Cx<'_>) -> Result<(), Error> {
         cx.st.tick()?;
@@ -63,6 +66,13 @@ impl Builder {
                 let more =
                     ((target + buf.capacity() + WRITE_BUFFER) as u64).saturating_sub(self.ws.used);
                 fits = more == 0 || self.ws.try_grow(cx, more)?;
+                if !fits && target == BLOCK {
+                    // The rows fit in one block, and a file would ask for a
+                    // larger buffer to write it: they stay in memory.
+                    let more = (target + buf.capacity()) as u64;
+                    self.ws.must_grow(cx, more.saturating_sub(self.ws.used))?;
+                    fits = true;
+                }
                 if fits {
                     buf.reserve_exact(target - buf.len());
                 }
@@ -119,7 +129,13 @@ impl Builder {
                 self.ws.trim();
                 (Rows::Memory(buf), Some(self.ws))
             }
-            Out::File(w, _) => (Rows::File(w.finish()?.0), None),
+            Out::File(w, _) => {
+                let mut file = w.finish()?.0;
+                // Its readers open it for each read: no number of tables
+                // reaches the limit of open files.
+                file.rest();
+                (Rows::File(file), None)
+            }
         };
         Ok(self.shape.finish(rows, held, pins))
     }
