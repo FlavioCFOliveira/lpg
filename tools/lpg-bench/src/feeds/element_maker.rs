@@ -21,7 +21,7 @@ use std::sync::Arc;
 use lpg::Value;
 
 use super::graph_source::{GraphSource, TableKind};
-use super::synthetic::Sampler;
+use super::synthetic::{EDGE_PROP, Sampler, edge_weight, node_props};
 use super::{prop, required};
 use crate::run::PerfRunData;
 use crate::task::TaskError;
@@ -370,6 +370,8 @@ struct SyntheticGen {
     types: u32,
     skew: f64,
     seed: u64,
+    /// `synthetic.props`: typed properties on nodes and edges.
+    props: bool,
     next_node: u64,
     next_edge: u64,
     sampler: Sampler,
@@ -391,22 +393,34 @@ impl SyntheticGen {
         if self.next_node < self.nodes {
             let id = self.next_node;
             self.next_node += 1;
+            let mut props = vec![(
+                "id".to_owned(),
+                Value::Int(i64::try_from(id).unwrap_or(i64::MAX)),
+            )];
+            if self.props {
+                props.extend(node_props(self.seed, id));
+            }
             return Some(Element::Node(NodeRec {
                 labels: vec!["N".to_owned()],
-                props: vec![(
-                    "id".to_owned(),
-                    Value::Int(i64::try_from(id).unwrap_or(i64::MAX)),
-                )],
+                props,
             }));
         }
         if self.next_edge < self.edges {
+            let index = self.next_edge;
             self.next_edge += 1;
             let (s, e, t) = self.sampler.edge(self.types);
             return Some(Element::Edge(EdgeRec {
                 ty: format!("T{t}"),
                 start: end(s),
                 end: end(e),
-                props: Vec::new(),
+                props: if self.props {
+                    vec![(
+                        EDGE_PROP.0.to_owned(),
+                        Value::Float(edge_weight(self.seed, index)),
+                    )]
+                } else {
+                    Vec::new()
+                },
             }));
         }
         None
@@ -493,6 +507,7 @@ impl ElementMaker {
                 types,
                 skew,
                 seed,
+                props: prop(run, "synthetic.props", false)?,
                 next_node: 0,
                 next_edge: 0,
                 sampler: Sampler::new(nodes, skew, seed),

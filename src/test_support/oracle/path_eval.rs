@@ -1,0 +1,642 @@
+//! Every match of a graph pattern, by brute force (rmp #594): walks are
+//! taken edge by edge, and what a path pattern asks of them is tested when
+//! they are complete. It shares no code with `src/query`.
+//!
+//! The rules are those of Deutsch et al., "Graph Pattern Matching in GQL and
+//! SQL/PGQ" (SIGMOD 2022), sections 4 to 6, and the decisions of rmp #570 to
+//! #574:
+//!
+//! * A path mode holds in its scope: the path, or a part in parentheses.
+//!   `DIFFERENT EDGES` lets no edge be matched twice in the graph pattern.
+//! * A condition is one of the match, or of the iteration that it is in. It
+//!   reads every variable of the graph pattern, NULL for one that the match
+//!   does not bind.
+//! * Two matches of a path pattern with `|`, `|+|`, `?` or a quantifier
+//!   inside another are one when their paths, their variables and their
+//!   operands of `|+|` are equal.
+//! * A path search prefix then chooses among the matches with the same end
+//!   nodes. The edges of the other path patterns, and the `WHERE` of the
+//!   graph pattern, are looked at after the choice.
+//! * A group variable is the list of the values that the iterations bind.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::ast::{Element, Expr, Label, Path, Select, Step};
+use super::eval::{Codes, Env, Reference, Row, has, taint, tainted};
+use super::path::{Decls, Degree, Mode, Pat, Prefix, Rules, Way};
+use super::value::{Eval, Fault, equal, same};
+use crate::types::Value;
+
+/// A condition that waits for the end of the walk.
+#[derive(Debug, Clone)]
+struct Ask<'a> {
+    what: What<'a>,
+    /// The variables of the iterations that it is in.
+    env: Env,
+}
+
+#[derive(Debug, Clone)]
+enum What<'a> {
+    Holds(&'a Expr),
+    /// The property of the element is equal to the expression.
+    Property(Value, &'a str, &'a Expr),
+}
+
+impl<'a> What<'a> {
+    fn expr(&self) -> &'a Expr {
+        match self {
+            What::Holds(e) | What::Property(_, _, e) => e,
+        }
+    }
+}
+
+/// A walk and what it binds.
+#[derive(Debug, Clone)]
+struct Walk<'a> {
+    elements: Vec<u64>,
+    /// The variables of the innermost iteration, or of the path.
+    env: Env,
+    asks: Vec<Ask<'a>>,
+    /// The operands of the multiset alternations.
+    operands: Vec<(usize, usize)>,
+}
+
+impl Walk<'_> {
+    fn end(&self) -> u64 {
+        self.elements[self.elements.len() - 1]
+    }
+
+    fn edges(&self) -> usize {
+        self.elements.len() / 2
+    }
+}
+
+/// Whether the walk `w` is one of the path mode `m`.
+fn keeps(m: Mode, w: &[u64]) -> bool {
+    let all_differ = |xs: &[u64]| xs.iter().collect::<BTreeSet<_>>().len() == xs.len();
+    let edges: Vec<u64> = w.iter().skip(1).step_by(2).copied().collect();
+    let nodes: Vec<u64> = w.iter().step_by(2).copied().collect();
+    match m {
+        Mode::Walk => true,
+        Mode::Trail => all_differ(&edges),
+        Mode::Acyclic => all_differ(&nodes),
+        // Only the first and the last node may be one.
+        Mode::Simple => {
+            all_differ(&nodes) || all_differ(&nodes[1..]) && all_differ(&nodes[..nodes.len() - 1])
+        }
+    }
+}
+
+/// `p` as a path pattern expression.
+fn expression(p: &Path) -> Pat {
+    if let Some(rich) = &p.rich {
+        return rich.1.full();
+    }
+    let mut parts = vec![Pat::Node(p.start.clone())];
+    for s in &p.steps {
+        let way = |d: super::ast::Dir| match d {
+            super::ast::Dir::Right => Way::RIGHT,
+            super::ast::Dir::Left => Way::LEFT,
+            super::ast::Dir::Either => Way::EITHER,
+            super::ast::Dir::Any => Way::ANY,
+        };
+        match s {
+            Step::Edge(e, d, q, n) => {
+                let edge = Pat::Edge(e.clone(), way(*d), false);
+                parts.push(match q {
+                    None => edge,
+                    Some(q) => Pat::Quant(Box::new(edge), *q),
+                });
+                parts.push(Pat::Node(n.clone()));
+            }
+            Step::Group(first, hops, q, n) => {
+                let mut inside = vec![Pat::Node(first.clone())];
+                for (e, d, m) in hops {
+                    inside.push(Pat::Edge(e.clone(), way(*d), false));
+                    inside.push(Pat::Node(m.clone()));
+                }
+                parts.push(Pat::Quant(Box::new(Pat::Concat(inside)), *q));
+                parts.push(Pat::Node(n.clone()));
+            }
+        }
+    }
+    Pat::Concat(parts)
+}
+
+/// Whether `v` may be read by `e`, subqueries included.
+pub(super) fn reads(e: &Expr, vars: impl Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    let mut look = |e: &Expr| match e {
+        Expr::Var(v) => found |= vars(v),
+        Expr::PathOf(vs) => found |= vs.iter().any(|v| vars(v)),
+        // What its patterns join.
+        Expr::Exists(q) | Expr::Scalar(q) => {
+            found |= super::eval::query_variables(q).iter().any(|v| vars(v));
+        }
+        _ => {}
+    };
+    e.walk(&mut look);
+    found
+}
+
+/// The group variables of the path patterns.
+pub(super) fn group_variables(paths: &[Path]) -> Vec<String> {
+    let decls = paths.iter().filter_map(|p| expression(p).decls(true));
+    (decls.flatten())
+        .filter(|(_, (_, d))| matches!(d, Degree::Many(_)))
+        .map(|(v, _)| v)
+        .collect()
+}
+
+/// The scopes of path modes that a walk is in, each with its first place.
+type Scopes = Vec<(Mode, usize)>;
+
+/// A path pattern of a graph pattern, in the form that is matched.
+struct Part<'p> {
+    path: &'p Path,
+    pat: Pat,
+    prefix: Prefix,
+    decls: Decls,
+}
+
+/// A match of the path patterns so far.
+struct Found<'a> {
+    env: Env,
+    used: BTreeSet<u64>,
+    /// The conditions that read what is not bound yet.
+    asks: Vec<Ask<'a>>,
+}
+
+/// The lengths up to which a walk without a bound is looked for.
+const LENGTHS: [usize; 4] = [5, 8, 12, 16];
+
+impl Reference {
+    /// The matches of the graph pattern `paths` for the row `env`.
+    pub(super) fn graph_pattern(
+        &mut self,
+        rules: &Rules,
+        paths: &[Path],
+        cond: Option<&Expr>,
+        env: &Env,
+    ) -> Eval<Vec<Row<Env>>> {
+        let mut parts = Vec::new();
+        for path in paths {
+            let pat = expression(path);
+            let Some(decls) = pat.decls(rules.repeats()) else {
+                return Err(Fault::Skip("a pattern with a wrong declaration"));
+            };
+            parts.push(Part {
+                path,
+                pat,
+                prefix: rules.prefix(path),
+                decls,
+            });
+        }
+        let declares =
+            |p: &Part<'_>, v: &str| p.decls.contains_key(v) || p.path.var.as_deref() == Some(v);
+        // The selective ones after the others, each after those that its
+        // conditions read.
+        let mut order: Vec<&Part<'_>> = Vec::new();
+        let mut left: Vec<&Part<'_>> = parts.iter().collect();
+        left.sort_by_key(|p| p.prefix.selective());
+        while !left.is_empty() {
+            let ready = left.iter().position(|p| {
+                !p.prefix.selective()
+                    || (p.pat.clone().exprs_mut().iter()).all(|e| {
+                        !reads(e, |v| {
+                            !declares(p, v) && left.iter().any(|other| declares(other, v))
+                        })
+                    })
+            });
+            let Some(at) = ready else {
+                return Err(Fault::Skip("selections that read each other"));
+            };
+            order.push(left.remove(at));
+        }
+        let mut found = vec![Found {
+            env: env.clone(),
+            used: BTreeSet::new(),
+            asks: Vec::new(),
+        }];
+        for (i, p) in order.iter().enumerate() {
+            let later = |v: &str| order[i + 1..].iter().any(|p| declares(p, v));
+            let mut out = Vec::new();
+            for f in found {
+                for (mut one, walk) in self.path_pattern(p, rules, &f.env, &later)? {
+                    let edges: Vec<u64> = walk.iter().skip(1).step_by(2).copied().collect();
+                    if !rules.repeats() && edges.iter().any(|e| f.used.contains(e)) {
+                        continue;
+                    }
+                    one.used = &f.used | &edges.into_iter().collect();
+                    let (now, wait): (Vec<Ask<'_>>, Vec<Ask<'_>>) =
+                        (f.asks.iter().cloned()).partition(|a| !reads(a.what.expr(), later));
+                    one.asks.extend(wait);
+                    if self.asked(&mut one.env, &now)? {
+                        out.push(one);
+                    }
+                }
+            }
+            found = out;
+        }
+        let mut out = Vec::new();
+        for Found { env, .. } in found {
+            let mut codes = tainted(&env);
+            if let Some(c) = cond {
+                match self.row(&[c], &env, |me| me.holds(c, &env))? {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(more) => codes.extend(more),
+                }
+            }
+            out.push(if codes.is_empty() {
+                Ok(env)
+            } else {
+                Err(codes)
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether the conditions hold for `env`, which is marked with the codes
+    /// of those that fail.
+    fn asked(&mut self, env: &mut Env, asks: &[Ask<'_>]) -> Eval<bool> {
+        let mut codes = Codes::new();
+        for a in asks {
+            let mut all = env.clone();
+            all.extend(a.env.clone());
+            let e = a.what.expr();
+            let is = self.row(&[e], &all, |me| match &a.what {
+                What::Holds(e) => me.holds(e, &all),
+                What::Property(v, k, e) => {
+                    let want = me.expr(e, &all)?;
+                    Ok(equal(&me.property(v, k)?, &want) == Some(true))
+                }
+            })?;
+            match is {
+                Ok(false) => return Ok(false),
+                Ok(true) => {}
+                Err(more) => codes.extend(more),
+            }
+        }
+        if !codes.is_empty() {
+            taint(env, &codes);
+        }
+        Ok(true)
+    }
+
+    /// The matches of the path pattern `p` that its prefix keeps, each with
+    /// its path; `later`: the variables that later path patterns bind.
+    fn path_pattern<'a>(
+        &mut self,
+        p: &'a Part<'_>,
+        rules: &Rules,
+        env: &Env,
+        later: &dyn Fn(&str) -> bool,
+    ) -> Eval<Vec<(Found<'a>, Vec<u64>)>> {
+        let mut scopes = Scopes::new();
+        scopes.extend(p.prefix.mode.map(|m| (m, 0)));
+        if !rules.repeats() {
+            scopes.push((Mode::Trail, 0));
+        }
+        let endless = rules.repeats() && p.prefix.walk() && p.pat.endless();
+        if !endless {
+            let all = self.walks(p, env, &scopes, usize::MAX, later)?;
+            return Ok(self.selected(all, &p.prefix));
+        }
+        if !p.prefix.selective() {
+            return Err(Fault::Skip("walks without a bound"));
+        }
+        for most in LENGTHS {
+            let all = self.walks(p, env, &scopes, most, later)?;
+            if decided(&all, &p.prefix, most) {
+                self.most = self.most.min(most);
+                return Ok(self.selected(all, &p.prefix));
+            }
+        }
+        Err(Fault::Skip("a selection over long walks"))
+    }
+
+    /// Every match of `p` of at most `most` edges whose conditions hold.
+    fn walks<'a>(
+        &mut self,
+        p: &'a Part<'_>,
+        env: &Env,
+        scopes: &Scopes,
+        most: usize,
+        later: &dyn Fn(&str) -> bool,
+    ) -> Eval<Vec<(Found<'a>, Vec<u64>)>> {
+        let mut all = Vec::new();
+        for id in self.graph.nodes.keys().copied().collect::<Vec<_>>() {
+            let walk = Walk {
+                elements: vec![id],
+                env: Env::new(),
+                asks: Vec::new(),
+                operands: Vec::new(),
+            };
+            all.extend(self.take(&p.pat, walk, scopes, most, env)?);
+        }
+        let mut out: Vec<(Found<'a>, Vec<u64>)> = Vec::new();
+        let merges = p.pat.merges();
+        // One of each set of equal matches.
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for mut w in all {
+            self.burn()?;
+            for v in p.decls.keys() {
+                w.env.entry(v.clone()).or_insert(Value::Null);
+            }
+            if merges && !seen.insert(format!("{:?}", (&w.elements, &w.env, &w.operands))) {
+                continue;
+            }
+            let mut all = env.clone();
+            all.extend(w.env);
+            if let Some(v) = &p.path.var {
+                all.insert(v.clone(), Value::Path(w.elements.clone().into()));
+            }
+            let (wait, now): (Vec<Ask<'a>>, Vec<Ask<'a>>) =
+                (w.asks.into_iter()).partition(|a| reads(a.what.expr(), later));
+            if self.asked(&mut all, &now)? {
+                let found = Found {
+                    env: all,
+                    used: BTreeSet::new(),
+                    asks: wait,
+                };
+                out.push((found, w.elements));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The walks that `prefix` keeps of each pair of end nodes.
+    fn selected<'a>(
+        &mut self,
+        walks: Vec<(Found<'a>, Vec<u64>)>,
+        prefix: &Prefix,
+    ) -> Vec<(Found<'a>, Vec<u64>)> {
+        let Some(s) = prefix.select.filter(|_| prefix.selective()) else {
+            return walks;
+        };
+        let mut out = Vec::new();
+        for mut group in by_ends(walks).into_values() {
+            group.sort_by_key(|(_, w)| w.len());
+            let lengths: Vec<usize> = group.iter().map(|(_, w)| w.len()).collect();
+            let distinct: BTreeSet<usize> = lengths.iter().copied().collect();
+            let up_to = |k: u32| {
+                let last = distinct.iter().nth(k as usize - 1).or(distinct.last());
+                lengths.iter().filter(|n| Some(*n) <= last).count()
+            };
+            let keep = match s {
+                Select::All => group.len(),
+                Select::Any(k) | Select::Shortest(k) => k as usize,
+                Select::AnyShortest => 1,
+                Select::AllShortest => up_to(1),
+                Select::Groups(k) => up_to(k),
+            };
+            if keep < group.len() {
+                let tie = matches!(s, Select::Any(_)) || lengths[keep - 1] == lengths[keep];
+                self.open |= tie;
+                if !(tie && self.unselected) {
+                    group.truncate(keep);
+                }
+            }
+            out.extend(group);
+        }
+        out
+    }
+
+    /// Every way in which `p` goes on from the end of `walk`.
+    fn take<'a>(
+        &mut self,
+        p: &'a Pat,
+        mut walk: Walk<'a>,
+        scopes: &Scopes,
+        most: usize,
+        outer: &Env,
+    ) -> Eval<Vec<Walk<'a>>> {
+        self.burn()?;
+        Ok(match p {
+            Pat::Node(e) => {
+                let labels = self.graph.nodes[&walk.end()].labels.clone();
+                let is = e.label.as_ref().is_none_or(|l| has(l, &labels));
+                let v = Value::Node(walk.end());
+                (is && meet(e, v, &mut walk, outer))
+                    .then_some(walk)
+                    .into_iter()
+                    .collect()
+            }
+            Pat::Edge(e, way, _) => {
+                let mut out = Vec::new();
+                if walk.edges() >= most {
+                    return Ok(out);
+                }
+                let at = walk.end();
+                for (id, edge) in self.graph.edges.clone() {
+                    let (from, to) = (edge.from == at, edge.to == at);
+                    let other = if edge.directed {
+                        // A self-loop is one match in every direction.
+                        match (way.right && from, way.left && to) {
+                            (true, _) => edge.to,
+                            (false, true) => edge.from,
+                            _ => continue,
+                        }
+                    } else if way.none && from {
+                        edge.to
+                    } else if way.none && to {
+                        edge.from
+                    } else {
+                        continue;
+                    };
+                    if !type_is(e.label.as_ref(), &edge.label) {
+                        continue;
+                    }
+                    self.burn()?;
+                    let mut walk = walk.clone();
+                    walk.elements.extend([id, other]);
+                    if scopes
+                        .iter()
+                        .all(|(m, at)| keeps(*m, &walk.elements[*at..]))
+                        && meet(e, Value::Edge(id), &mut walk, outer)
+                    {
+                        out.push(walk);
+                    }
+                }
+                out
+            }
+            Pat::Concat(xs) => {
+                let mut found = vec![walk];
+                for x in xs {
+                    let mut out = Vec::new();
+                    for w in found {
+                        out.extend(self.take(x, w, scopes, most, outer)?);
+                    }
+                    found = out;
+                }
+                found
+            }
+            Pat::Union(multiset, xs) => {
+                let mut out = Vec::new();
+                for (i, x) in xs.iter().enumerate() {
+                    let mut walk = walk.clone();
+                    if *multiset {
+                        walk.operands.push((xs.as_ptr() as usize, i));
+                    }
+                    out.extend(self.take(x, walk, scopes, most, outer)?);
+                }
+                out
+            }
+            Pat::Opt(x) => {
+                let mut out = vec![walk.clone()];
+                out.extend(self.take(x, walk, scopes, most, outer)?);
+                out
+            }
+            Pat::Group {
+                mode,
+                body,
+                var,
+                cond,
+            } => {
+                let start = walk.elements.len() - 1;
+                let mut scopes = scopes.clone();
+                scopes.extend(mode.map(|m| (m, start)));
+                let mut out = self.take(body, walk, &scopes, most, outer)?;
+                for w in &mut out {
+                    if let Some(v) = var {
+                        let part = w.elements[start..].to_vec();
+                        w.env.insert(v.clone(), Value::Path(part.into()));
+                    }
+                    w.asks.extend(cond.iter().map(|c| Ask {
+                        what: What::Holds(c),
+                        env: Env::new(),
+                    }));
+                }
+                out
+            }
+            Pat::Quant(x, q) => {
+                if x.shortest() == 0 {
+                    return Err(Fault::Skip("an iteration without an edge"));
+                }
+                let vars: Vec<(String, Degree)> = match x.decls(true) {
+                    Some(d) => d.into_iter().map(|(v, (_, d))| (v, d)).collect(),
+                    None => return Err(Fault::Skip("a pattern with a wrong declaration")),
+                };
+                let mut out = Vec::new();
+                let empty: BTreeMap<String, Vec<Value>> =
+                    vars.iter().map(|(v, _)| (v.clone(), vec![])).collect();
+                let mut level = vec![(walk, empty)];
+                let mut count = 0;
+                while !level.is_empty() {
+                    if count >= q.min {
+                        for (walk, lists) in &level {
+                            let mut walk = walk.clone();
+                            for (v, l) in lists {
+                                walk.env.insert(v.clone(), Value::List(l.clone().into()));
+                            }
+                            out.push(walk);
+                        }
+                    }
+                    if q.max == Some(count) {
+                        break;
+                    }
+                    let mut next = Vec::new();
+                    for (walk, lists) in level {
+                        let inside = Walk {
+                            env: Env::new(),
+                            asks: Vec::new(),
+                            ..walk.clone()
+                        };
+                        // No variable of an iteration is bound outside.
+                        for w in self.take(x, inside, scopes, most, &Env::new())? {
+                            let mut own = w.env;
+                            let mut lists = lists.clone();
+                            for (v, _) in &vars {
+                                let value = own.entry(v.clone()).or_insert(Value::Null);
+                                if *value != Value::Null
+                                    && let Some(l) = lists.get_mut(v)
+                                {
+                                    l.push(value.clone());
+                                }
+                            }
+                            let mut asks = walk.asks.clone();
+                            asks.extend(w.asks.into_iter().map(|mut a| {
+                                for (v, x) in &own {
+                                    a.env.entry(v.clone()).or_insert_with(|| x.clone());
+                                }
+                                a
+                            }));
+                            let walk = Walk {
+                                elements: w.elements,
+                                env: walk.env.clone(),
+                                asks,
+                                operands: w.operands,
+                            };
+                            next.push((walk, lists));
+                        }
+                    }
+                    level = next;
+                    count += 1;
+                }
+                out
+            }
+            Pat::Simplified(..) => return Err(Fault::Skip("a pattern that is not full")),
+        })
+    }
+}
+
+type Selected<'a> = Vec<(Found<'a>, Vec<u64>)>;
+
+fn by_ends(walks: Selected<'_>) -> BTreeMap<(u64, u64), Selected<'_>> {
+    let mut out: BTreeMap<(u64, u64), Selected<'_>> = BTreeMap::new();
+    for w in walks {
+        let ends = (w.1[0], w.1[w.1.len() - 1]);
+        out.entry(ends).or_default().push(w);
+    }
+    out
+}
+
+/// Whether the walks of at most `most` edges say what `prefix` keeps of all
+/// walks: each pair of end nodes has as many as it keeps, or none in the
+/// upper half of the lengths, where a longer walk without its loops would
+/// be.
+fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, most: usize) -> bool {
+    let mut ends: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
+    for (_, w) in walks {
+        let of = (w[0], w[w.len() - 1]);
+        ends.entry(of).or_default().push(w.len() / 2);
+    }
+    ends.values().all(|lengths| {
+        let distinct: BTreeSet<usize> = lengths.iter().copied().collect();
+        let enough = match prefix.select {
+            None | Some(Select::All) => false,
+            Some(Select::Any(k) | Select::Shortest(k)) => lengths.len() >= k as usize,
+            Some(Select::AnyShortest | Select::AllShortest) => true,
+            Some(Select::Groups(k)) => distinct.len() >= k as usize,
+        };
+        enough || distinct.last().is_none_or(|n| *n <= most / 2)
+    })
+}
+
+fn type_is(l: Option<&Label>, ty: &str) -> bool {
+    l.is_none_or(|l| has(l, &BTreeSet::from([ty.to_owned()])))
+}
+
+/// Binds the variable of `e` to `v` and notes the conditions of `e`, unless
+/// the variable is another element.
+fn meet<'a>(e: &'a Element, v: Value, walk: &mut Walk<'a>, outer: &Env) -> bool {
+    if let Some(name) = &e.var {
+        let bound = walk.env.get(name).or_else(|| outer.get(name));
+        if bound.is_some_and(|b| !same(b, &v)) {
+            return false;
+        }
+        walk.env.insert(name.clone(), v.clone());
+    }
+    let ask = |what| Ask {
+        what,
+        env: Env::new(),
+    };
+    walk.asks
+        .extend((e.props.iter()).map(|(k, x)| ask(What::Property(v.clone(), k, x))));
+    // The grammar has one or the other.
+    if e.props.is_empty() {
+        walk.asks.extend(e.cond.iter().map(|c| ask(What::Holds(c))));
+    }
+    true
+}

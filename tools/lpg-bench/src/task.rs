@@ -62,6 +62,11 @@ pub(crate) fn set_planted_wrong(on: bool) {
     PLANTED_WRONG.set(on);
 }
 
+/// Whether this run carries the planted wrong result.
+pub(crate) fn planted_wrong() -> bool {
+    PLANTED_WRONG.get()
+}
+
 /// What a task sees while it runs.
 pub struct TaskCtx<'a> {
     /// The run context.

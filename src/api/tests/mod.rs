@@ -19,6 +19,7 @@ mod graph_copy;
 mod limits;
 mod nan_unique;
 mod obs;
+mod predicates;
 mod procs;
 mod row_errors;
 mod session_state;

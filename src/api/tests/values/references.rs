@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::auth::{Action, Object};
+use crate::obs::names::store_size::SPILL_BYTES;
 use crate::test_support::lpg_test;
 use crate::types::Table;
 
@@ -200,6 +201,14 @@ fn a_parameter_does_not_hide_the_graph_from_the_authoriser() {
                 "GRAPH v = $g USE v MATCH (n) RETURN n.x AS x",
                 param("g", g),
             ),
+            (
+                "VALUE m = VALUE { USE g2 MATCH (n) RETURN MAX(n.x) AS m } FOR i IN [1, 2] RETURN m",
+                Parameters::new(),
+            ),
+            (
+                "TABLE t = { USE g2 MATCH (n) RETURN n.x AS x } FOR r IN t RETURN r.x AS x",
+                Parameters::new(),
+            ),
             ("DROP GRAPH $$g/g3", param("g", string("/public"))),
         ] {
             // Its plan is cached by the owner first.
@@ -221,6 +230,64 @@ fn a_parameter_does_not_hide_the_graph_from_the_authoriser() {
         .await;
         assert_eq!(r.unwrap().len(), 3);
         drop((owner, bob));
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #581: tables in files pass through the operators that keep rows, and
+/// no file is left.
+#[test]
+fn spilled_tables_pass_through_every_operator() {
+    both(|| async {
+        let dir = crate::test_support::graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let db = create_with(dir.path(), &TestAuth::new(), &sink, 6 << 20).await;
+        let s = session(&db, OWNER).await;
+        let n = 20_000i64;
+        let l = Value::List((0..n).map(Value::Int).collect());
+        let sum = n * (n - 1) / 2;
+        let before = sink.snapshot();
+        let tables = "FOR k IN [3, 1, 2, 1] LET t = TABLE { \
+                      FOR x IN $l RETURN x * k AS z, 'a text that makes each row longer' AS y }";
+        for (rest, want) in [
+            ("RETURN DISTINCT t NEXT RETURN COUNT(*) AS c", vec![vec![3]]),
+            (
+                "RETURN t, COUNT(*) AS c GROUP BY t NEXT FOR r IN t RETURN c, SUM(r.z) AS s \
+                 NEXT RETURN c, s ORDER BY s",
+                // The tables of 2 and of 3 times `x` are one group each.
+                vec![vec![1, 5 * sum], vec![2, sum]],
+            ),
+            (
+                "RETURN k, t ORDER BY k DESC LIMIT 2 NEXT FOR r IN t RETURN k, SUM(r.z) AS s \
+                 NEXT RETURN k, s ORDER BY k",
+                vec![vec![2, 2 * sum], vec![3, 3 * sum]],
+            ),
+        ] {
+            let q = format!("{tables} {rest}");
+            let got = rows_with(&s, &q, param("l", l.clone())).await.unwrap();
+            let mut got: Vec<Vec<i64>> = got
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|v| {
+                            if let Value::Int(i) = v {
+                                *i
+                            } else {
+                                panic!("{v:?}")
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, want, "{rest}");
+        }
+        let written = sink.snapshot().since(&before).counter(SPILL_BYTES);
+        assert!(written > 0, "no table was written to a file");
+        drop(s);
+        let tmp = dir.path().join(crate::storage::spill::TMP);
+        let left = std::fs::read_dir(tmp).map_or(0, Iterator::count);
+        assert_eq!(left, 0, "files left");
         db.close().await.unwrap();
     });
 }
