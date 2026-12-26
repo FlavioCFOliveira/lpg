@@ -279,6 +279,82 @@ fn a_selection_waits_for_the_others() {
     assert!(err.contains("one of them reads 'c'"), "{err}");
 }
 
+/// The names of one node count apart: `x` is known when a path pattern that
+/// declares it is matched, not when its node is, as `a`.
+#[test]
+fn a_second_name_of_a_node_is_known_with_its_path_pattern() {
+    let refused = "RETURN COUNT(*)";
+    let all = "RETURN a.k, x.k, b.k, d.k";
+    let walks = "MATCH REPEATABLE ELEMENTS";
+    let x = "ANY (a) ((x WHERE d.k > 0)-[]->(b))";
+    let a = "ANY (a WHERE x.k > 0)-[]->(d)";
+    let c = "ANY (c WHERE c.k >= x.k)-[]->(d)";
+    in_every_order(
+        PATH,
+        &[
+            (walks, &[x, a], refused, "!42000"),
+            ("MATCH", &[x, a], refused, "!42000"),
+            ("MATCH (a) MATCH", &[x, a], refused, "!42000"),
+            (walks, &[x, a, "(a)-[]->()"], refused, "!42000"),
+            // Matched by the path matcher.
+            (
+                walks,
+                &["ANY (a) ((x WHERE d.k > 0)-[]->(b) | (x)-[:S]->(b))", a],
+                refused,
+                "!42000",
+            ),
+            (
+                "MATCH",
+                &[
+                    "ANY SHORTEST SIMPLE (n2:B) ((n3 WHERE (n8 <> n4)) ~[:R]~ ()) (n4)",
+                    "p9 = SHORTEST 2 GROUPS (n2 {i: 0}) <- (n6 {i: (-1)}) <-[e7 {i: 1}]- \
+                     (n8 WHERE (n3.i < n3.i))",
+                ],
+                refused,
+                "!42000",
+            ),
+            // The first reads nothing.
+            (
+                walks,
+                &["ANY (a) ((x)-[]->(b))", "ANY (a WHERE x.k = 1)-[]->(d)"],
+                all,
+                "1, 1, 2, 2",
+            ),
+            // `x` is known without the first.
+            (walks, &[x, a, "(x)-[]->()"], all, "1, 1, 2, 2; 2, 2, 3, 3"),
+            (
+                "MATCH (x) MATCH REPEATABLE ELEMENTS",
+                &[x, a],
+                all,
+                "1, 1, 2, 2; 2, 2, 3, 3",
+            ),
+            // The third gives `x` to the second, which the first waits for.
+            (
+                walks,
+                &[
+                    "ANY (x WHERE c.k > 0)-[]->(b)",
+                    c,
+                    "ANY (a) ((x)-[]->())",
+                    "(a {k: 1})-[]->()",
+                ],
+                "RETURN x.k, b.k, c.k, d.k",
+                "1, 2, 1, 2; 1, 2, 2, 3",
+            ),
+            (
+                walks,
+                &[
+                    "ANY (x WHERE c.k > 0)-[]->(b)",
+                    c,
+                    "(a) ((x)-[]->())",
+                    "ANY (a {k: 1})-[]->()",
+                ],
+                "RETURN x.k, b.k, c.k, d.k",
+                "1, 2, 1, 2; 1, 2, 2, 3",
+            ),
+        ],
+    );
+}
+
 /// Only what has no order is matched without its conditions.
 #[test]
 fn an_order_is_used_where_there_is_one() {

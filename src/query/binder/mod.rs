@@ -54,7 +54,7 @@ mod types;
 
 pub(crate) use catalog::invalid_reference;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::ast;
 use super::bound::{
@@ -312,10 +312,17 @@ pub(crate) struct Binder<'a> {
     /// (`Expr::slots`), so [`Binder::lookup`] watches for them (rmp
     /// #472).
     watched: Vec<Watched>,
+    /// Per path pattern with a path search prefix whose conditions are being
+    /// bound ([`pattern`]), the variables that these name, with their slots:
+    /// two names of one node have one slot.
+    named: Vec<std::cell::RefCell<NamedSlots>>,
     /// The pairs of edges the patterns bound so far compare, at most
     /// [`crate::query::plan::MAX_EDGE_PAIRS`].
     edge_pairs: usize,
 }
+
+/// Variables with their slots.
+type NamedSlots = BTreeSet<(Box<str>, Slot)>;
 
 /// An element predicate being bound.
 struct Watched {
@@ -424,6 +431,7 @@ impl<'a> Binder<'a> {
             writes: false,
             reads_only: false,
             watched: Vec::new(),
+            named: Vec::new(),
             groups: HashMap::new(),
             each: None,
             edge_pairs: 0,
@@ -510,6 +518,9 @@ impl<'a> Binder<'a> {
             if slot != w.own && (w.first..w.end).contains(&slot) {
                 w.foreign.borrow_mut().push(slot);
             }
+        }
+        for n in &self.named {
+            n.borrow_mut().insert((name.into(), slot));
         }
         Some(slot)
     }

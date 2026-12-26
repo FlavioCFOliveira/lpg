@@ -489,14 +489,13 @@ impl Build<'_> {
 /// made with all its conditions, so it cannot. `start`: the first slot of the
 /// graph pattern.
 ///
-/// # Errors
-///
-/// A slot read when only selections that read each other's variables are left.
+/// `None` when only selections that read each other's variables are left, which
+/// [`circle`] refuses before.
 fn in_order(
     searches: &[Search<'_>],
     main: &BTreeSet<Slot>,
     start: Slot,
-) -> Result<Vec<(usize, Vec<Slot>)>, Slot> {
+) -> Option<Vec<(usize, Vec<Slot>)>> {
     let mut order: Vec<(usize, Vec<Slot>)> = Vec::with_capacity(searches.len());
     let slots: Vec<BTreeSet<Slot>> = searches
         .iter()
@@ -527,14 +526,39 @@ fn in_order(
                 .filter(|at| searches[rest[*at].0].mark.is_some())
                 .min_by_key(|at| !bounded(&searches[rest[*at].0]))
         });
-        let Some(at) = at else {
-            return Err(rest[0].1[0]);
-        };
-        let next = rest.swap_remove(at);
+        let next = rest.swap_remove(at?);
         unbound.retain(|s| !slots[next.0].contains(s));
         order.push(next);
     }
-    Ok(order)
+    Some(order)
+}
+
+/// A variable that a selection of `searches` reads although only a selection
+/// that waits for it declares it, if there is one: each path pattern is solved
+/// on its own ([GPML] §6.5), so these have no order. `known`: the variables of
+/// the path patterns without a selection.
+///
+/// The names count, not the slots, as in [`Binder::isolated`]: that `b` is the
+/// node of `a` under `(a) (b)` is known once that path pattern is matched.
+fn circle<'a>(searches: &'a [Search<'_>], mut known: BTreeSet<&'a str>) -> Option<&'a str> {
+    let mut left: Vec<&'a Search<'_>> = searches
+        .iter()
+        .filter(|s| s.selector != Selector::All)
+        .collect();
+    while !left.is_empty() {
+        let unknown: Vec<Option<&'a str>> = left
+            .iter()
+            .map(|s| {
+                let mut names = s.names.difference(&s.declares).map(|n| &**n);
+                names.find(|n| !known.contains(n))
+            })
+            .collect();
+        let Some(at) = unknown.iter().position(Option::is_none) else {
+            return unknown[0];
+        };
+        known.extend(left.remove(at).declares.iter().map(|n| &**n));
+    }
+    None
 }
 
 /// The edge uniqueness check (ID086) of two edge slots, each an edge or
@@ -611,6 +635,10 @@ struct Search<'a> {
     mode: Option<ast::PathMode>,
     /// The slots of the graph pattern its conditions read.
     reads: BTreeSet<Slot>,
+    /// The variables it declares, and those that its conditions name and that
+    /// the graph pattern declares, both only where [`circle`] needs them.
+    declares: BTreeSet<Box<str>>,
+    names: BTreeSet<Box<str>>,
     /// Conditions of its expression that also find its end nodes.
     found: Vec<Expr>,
     /// The slot of [`Later::mark`], where its conditions may wait: without a
@@ -773,10 +801,37 @@ impl Binder<'_> {
             .map(|n| &**n)
             .collect();
         let start_slot = self.next;
+        // Only two selections can wait for each other ([`circle`]).
+        let chooses = |p: &ast::PathPattern| {
+            let prefix = p.prefix.as_ref().or(gp.keep.as_ref()).map(|p| &p.0);
+            matches!(prefix, Some(ast::PathPatternPrefix::PathSearch(_)))
+        };
+        let ordered = gp.patterns.iter().filter(|p| chooses(&p.0)).count() > 1;
+        // The variables that a node pattern of another path pattern or an
+        // earlier statement also binds.
+        let shared: BTreeSet<&str> = if ordered && gp.patterns.len() > 2 {
+            let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+            for name in per_path.iter().flat_map(|d| d.keys()) {
+                *uses.entry(name).or_default() += 1;
+            }
+            uses.into_iter()
+                .filter(|(n, k)| *k > 1 || self.taken(n))
+                .map(|(n, _)| n)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut plans = Vec::with_capacity(gp.patterns.len());
         for (p, expr) in gp.patterns.iter().zip(&exprs) {
             plans.push(self.at(p.1, |b| {
-                b.planned(p, expr, gp.keep.as_ref(), different, tested, &names)
+                b.planned(
+                    p,
+                    expr,
+                    gp.keep.as_ref(),
+                    different,
+                    tested,
+                    (&names, &shared),
+                )
             })?);
         }
         self.isolated(&plans, &per_path)?;
@@ -789,7 +844,7 @@ impl Binder<'_> {
         };
         let mut main = Build::default();
         let mut searches: Vec<Search<'_>> = Vec::new();
-        for p in &plans {
+        for (p, decls) in plans.iter().zip(&per_path) {
             let (span, var) = (p.span, &p.pattern.variable);
             let mut own = Build::default();
             let separate = p.selector.is_some() || matches!(p.form, Form::Product);
@@ -867,6 +922,13 @@ impl Binder<'_> {
                 merges: p.merges,
                 mode: p.mode,
                 reads: BTreeSet::new(),
+                declares: if ordered {
+                    let var = var.as_ref().map(|v| v.0.clone());
+                    decls.keys().cloned().chain(var).collect()
+                } else {
+                    BTreeSet::new()
+                },
+                names: BTreeSet::new(),
                 found: Vec::new(),
                 mark,
             });
@@ -929,23 +991,39 @@ impl Binder<'_> {
                 .partition(|e| e.slots().iter().all(here));
             s.build.predicates = now;
             post.extend(later);
-            let plain = self.finish_search(&mut s, start_slot, different, &after, &mut post)?;
+            let named = ordered && s.selector != Selector::All;
+            if named {
+                self.named.push(std::cell::RefCell::default());
+            }
+            let plain = self.finish_search(&mut s, start_slot, different, &after, &mut post);
+            if named && let Some(all) = self.named.pop() {
+                let all = all.into_inner().into_iter().filter(|x| n.local.contains(x));
+                s.names = all.map(|(name, _)| name).collect();
+            }
+            let plain = plain?;
             bound.push(s);
             done.push(plain);
         }
-        // Each after those whose elements its conditions read, or before them
-        // without these conditions.
-        let order = in_order(&bound, &main_slots, start_slot).map_err(|s| {
+        let known = plans.iter().zip(&per_path);
+        let known = known.filter(|(p, _)| p.selector.as_ref().is_none_or(|s| *s == Selector::All));
+        let known = known.flat_map(|(p, decls)| {
+            let var = p.pattern.variable.as_ref().map(|v| &*v.0);
+            decls.keys().map(|n| &**n).chain(var)
+        });
+        if let Some(name) = circle(&bound, known.collect()) {
             let span = gp.patterns.first().map_or_else(Span::default, |p| p.1);
-            self.locate(
+            return Err(self.locate(
                 rule(&format!(
                     "path patterns with a path search prefix read each other's variables: each \
-                     selection must be made before the other, and one of them reads '{}'",
-                    self.slots[s].name
+                     selection must be made before the other, and one of them reads '{name}'"
                 )),
                 span,
-            )
-        })?;
+            ));
+        }
+        // Each after those whose elements its conditions read, or before them
+        // without these conditions.
+        let order = in_order(&bound, &main_slots, start_slot)
+            .ok_or_else(|| crate::query::expr::internal("path patterns without an order"))?;
         let mut slotted: Vec<Option<(Search<'_>, SearchPattern)>> =
             bound.into_iter().zip(done).map(Some).collect();
         let mut searches: Vec<(Search<'_>, SearchPattern)> = Vec::with_capacity(order.len());
@@ -1178,7 +1256,8 @@ impl Binder<'_> {
     /// The prefix and the form of path pattern `p`, whose expression without
     /// simplified patterns is `expr`; `all` holds the variables of the graph
     /// pattern. `tested`: only whether there is a match counts, so equal ones
-    /// are merged only where a selector counts them.
+    /// are merged only where a selector counts them. `shared`: the variables
+    /// whose value another path pattern can need from this one ([`circle`]).
     ///
     /// # Errors
     ///
@@ -1191,7 +1270,7 @@ impl Binder<'_> {
         keep: Option<&Spanned<ast::PathPatternPrefix>>,
         different: bool,
         tested: bool,
-        all: &[&str],
+        (all, shared): (&[&str], &BTreeSet<&str>),
     ) -> Result<Planned<'a>, Error> {
         use ast::PathMode::{Acyclic, Simple, Trail, Walk};
         if p.variable.is_some() {
@@ -1215,7 +1294,10 @@ impl Binder<'_> {
             ));
         }
         let merges = (selector.is_some() || !tested) && super::automaton::ambiguous(expr);
-        let form = if !merges && super::automaton::listed(self, expr, all) {
+        // The join plan binds one name of a node and compares the others that
+        // have a slot; the path matcher binds each.
+        let twins = !shared.is_empty() && super::automaton::twins(expr, shared);
+        let form = if !merges && !twins && super::automaton::listed(self, expr, all) {
             let (mut items, mut wheres) = (Vec::new(), Vec::new());
             flatten(expr, false, &mut items, &mut wheres)?;
             let steps = items.iter().any(|i| matches!(i, Item::Rep { .. }));
