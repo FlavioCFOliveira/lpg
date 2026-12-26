@@ -18,7 +18,7 @@ use super::run::{
 };
 use super::shrink::shrink;
 use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
-use super::value::as_neo4j;
+use super::value::{COLUMNS, as_neo4j};
 use crate::api::Parameters;
 use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::gql::{self, Effect, GqlSchema};
@@ -82,14 +82,20 @@ fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
             return Finding::Known("Neo4j needs too much time or memory");
         }
         // A defect of Neo4j, not an answer.
-        Err(e) if e.code.starts_with("Neo.DatabaseError") => {
+        Err(e)
+            if e.code.starts_with("Neo.DatabaseError")
+                || e.text.contains("in the slot configuration of") =>
+        {
             return Finding::Known("an internal error of Neo4j");
         }
         // Neo4j bounds a duration by its length in seconds, lpg each of its
         // components (TS-21).
         Err(e)
             if e.text
-                .starts_with("Invalid value for duration, will cause overflow") =>
+                .starts_with("Invalid value for duration, will cause overflow")
+                // Its product is computed in nanoseconds of an INT64.
+                || e.text.starts_with("Can not multiply duration")
+                    && e.text.ends_with("without causing overflow.") =>
         {
             return Finding::Known("a duration beyond Neo4j's range");
         }
@@ -191,10 +197,10 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Plans;
     }
-    // Above an `OPTIONAL MATCH` of several path patterns, a plan made for a
-    // larger graph gives NULL for the constant `1`.
-    if s.query.features().contains("OPTIONAL MATCH")
-        && let Ok(got) = ask("replan=force")
+    // Its plan may have been made for another graph. Above an `OPTIONAL
+    // MATCH` of several path patterns, such a plan gives NULL for the constant
+    // `1`; another computes the sort key `1 / 0` where there is no row.
+    if let Ok(got) = ask("replan=force")
         && let Finding::Agree = verdict(want.clone(), &got)
     {
         return Finding::Plans;
@@ -236,7 +242,13 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         query: with_filters_turned(&s.query),
         risky: s.risky,
     };
-    if matches!(verdict(expected(g, &turned), &got), Finding::Agree) {
+    if matches!(verdict(expected(g, &turned), &got), Finding::Agree)
+        || got.0.is_ok()
+            && matches!(
+                verdict(as_neo4j(|| expected(g, &turned)), &got),
+                Finding::Known(COLUMNS)
+            )
+    {
         return Finding::Known("Neo4j evaluates adjacent filters in another order");
     }
     // Its operator `Top` reads all rows also for a limit of 0, and `Skip`

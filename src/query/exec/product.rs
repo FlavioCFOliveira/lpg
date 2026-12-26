@@ -130,7 +130,7 @@ enum Undo {
     Leave(Iterations),
     Open,
     Close(Scope),
-    Tag,
+    Place,
     Hold,
     Release(Vec<(u32, Vec<Value>)>),
 }
@@ -640,7 +640,7 @@ impl Match {
                     run.scopes.pop();
                 }
                 Undo::Close(s) => run.scopes.push(s),
-                Undo::Tag => {
+                Undo::Place => {
                     run.tags.pop();
                 }
                 Undo::Hold => {
@@ -902,16 +902,11 @@ impl Match {
                     run.pc = *to;
                     true
                 }
-                Inst::Tag(t) => {
-                    run.tags.push(*t);
-                    self.log(cx, run, Undo::Tag, 8)?;
-                    true
-                }
                 Inst::Place(name) => {
                     let at = u32::try_from(run.edges.len()).map_err(|_| corrupt())?;
                     for t in [*name, at] {
                         run.tags.push(t);
-                        self.log(cx, run, Undo::Tag, 8)?;
+                        self.log(cx, run, Undo::Place, 8)?;
                     }
                     true
                 }

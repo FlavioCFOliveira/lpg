@@ -10,9 +10,13 @@ use super::ast::{Dialect, print};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::path_gen::{small_graph, statement};
-use super::run::{Lpg, Verdict, expected, judge, writes};
+use super::run::{Lpg, Verdict, expected_within, judge, writes};
 use super::shrink::shrink;
 use super::tests::{COMBINED, finish};
+
+/// The steps of the reference for one candidate. The shrinker tries thousands
+/// of them, so a statement that needs more is not drawn, nor shrunk to.
+const STEPS: u32 = 10_000;
 
 lpg_test! {
     /// A row lost by each construct of [`COMBINED`], and by some others, is
@@ -32,7 +36,7 @@ lpg_test! {
                 if writes(s) || !s.query.features().contains(name) {
                     return Verdict::Skipped("another statement");
                 }
-                let want = match expected(g, s) {
+                let want = match expected_within(g, s, STEPS) {
                     Ok((want, _)) => want,
                     Err(_) => return Verdict::Skipped("not judged"),
                 };
