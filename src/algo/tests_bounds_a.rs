@@ -94,6 +94,7 @@ impl Lab {
             edges: edges
                 .iter()
                 .map(|(src, dst, weight)| GenEdge {
+                    directed: true,
                     src: *src,
                     dst: *dst,
                     ty: "E".to_owned(),

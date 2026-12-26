@@ -122,6 +122,8 @@ mod tests_exit;
 #[cfg(test)]
 mod tests_flow;
 #[cfg(test)]
+mod tests_functions;
+#[cfg(test)]
 mod tests_graphalytics;
 #[cfg(test)]
 mod tests_limits;

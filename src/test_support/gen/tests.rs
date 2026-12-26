@@ -37,7 +37,7 @@ fn graph_bytes(g: &graph::Graph) -> Vec<u8> {
         }
     }
     for e in &g.1 {
-        out.extend(format!("{}>{}:{}|", e.src, e.dst, e.ty).bytes());
+        out.extend(format!("{}>{}:{}:{}|", e.src, e.dst, e.ty, e.directed).bytes());
         for (k, v) in &e.props {
             out.extend(k.bytes());
             out.extend(bytes_of(std::slice::from_ref(v)));

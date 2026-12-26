@@ -178,12 +178,13 @@ lpg_test! {
             ("RETURN $p * 2 AS x", &max, "22003"),
             ("RETURN $p / -1 AS x", &min, "22003"),
             ("RETURN -$p AS x", &min, "22003"),
-            ("RETURN $p * 2 AS x", &huge, "22003"),
-            ("RETURN $p + 1 AS x", &nan, "22003"),
-            ("RETURN 9223372036854775808 AS x", &[], "22003"),
+            (
+                "RETURN 115792089237316195423570985008687907853269984665640564039457584007913129639936 AS x",
+                &[],
+                "22003",
+            ),
             ("RETURN 1e309 AS x", &[], "22003"),
             ("RETURN 1 / 0 AS x", &[], "22012"),
-            ("RETURN 1e0 / 0e0 AS x", &[], "22012"),
             ("RETURN DURATION 'P1D' / 0 AS x", &[], "22012"),
             ("RETURN LEFT('abc', $p) AS x", &neg, "22011"),
             ("RETURN RIGHT('abc', $p) AS x", &neg, "22011"),
@@ -215,6 +216,25 @@ lpg_test! {
         ] {
             assert_eq!(int(&s, gql).await, x);
         }
+        // GA01 (rmp #565): a float operation gives what IEEE 754 says.
+        for (gql, params, want) in [
+            ("RETURN $p * 2 AS x", huge.as_slice(), f64::INFINITY),
+            ("RETURN $p * -2 AS x", huge.as_slice(), f64::NEG_INFINITY),
+            ("RETURN $p + 1 AS x", nan.as_slice(), f64::NAN),
+            ("RETURN 1e0 / 0e0 AS x", &[], f64::INFINITY),
+            ("RETURN 0e0 / 0e0 AS x", &[], f64::NAN),
+        ] {
+            let params = params.iter().map(|(k, v)| (k.to_string(), v.clone()));
+            let got = rows_with(&s, gql, params.collect()).await.unwrap();
+            let [row] = &got[..] else { panic!("{gql}: {got:?}") };
+            let same = matches!(row[..], [Value::Float(f)] if f == want || f.is_nan() && want.is_nan());
+            assert!(same, "{gql}: {got:?}");
+        }
+        // An integer literal beyond INT64 is an integer (rmp #560).
+        assert_eq!(
+            rows(&s, "RETURN 9223372036854775808 AS x").await,
+            [[Value::from(1u128 << 63)]]
+        );
         drop(s);
         db.close().await.unwrap();
     }

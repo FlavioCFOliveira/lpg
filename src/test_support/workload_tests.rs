@@ -65,6 +65,7 @@ fn workload_seeds(name: &str) {
         let r = RandomGraphWorkload {
             steps: STEPS,
             plant: None,
+            bolt_values: false,
         }
         .run(ctx);
         stacks.borrow_mut().insert(ctx.env().stack());
@@ -138,6 +139,7 @@ fn the_same_seed_gives_the_same_step_log_and_draw_digest() {
             RandomGraphWorkload {
                 steps: STEPS,
                 plant: None,
+                bolt_values: false,
             }
             .run(ctx);
             seen.borrow_mut()
@@ -170,6 +172,7 @@ fn a_dropped_property_write_is_caught_by_the_model_oracle() {
                 RandomGraphWorkload {
                     steps: 1000,
                     plant: Some(Plant::DropPropertyWrite),
+                    bolt_values: false,
                 }
                 .run(ctx)
             }));

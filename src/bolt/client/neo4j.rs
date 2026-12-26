@@ -197,8 +197,8 @@ lpg_test! {
         let n = ctx.at_least(150);
         for version in Version::SUPPORTED {
             let mut c = connect(version, 1000).await;
-            for kind in 0..values::PROPERTY_KINDS {
-                for _ in 0..n / values::PROPERTY_KINDS {
+            for kind in 0..values::BOLT_KINDS {
+                for _ in 0..n / values::BOLT_KINDS {
                     let v = values::property_value(ctx.rng(), kind);
                     let v = match ctx.next_in(0..4) {
                         0 => Value::List([v.clone(), Value::Null, v].into()),

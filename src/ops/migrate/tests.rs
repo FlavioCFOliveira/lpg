@@ -434,20 +434,8 @@ fn a_format_3_database_keeps_the_durations_of_format_2() {
     e.close().unwrap();
 
     super::format0::downgrade_to_3(d.path(), &FsStorage).unwrap();
-    let r = Engine::open(d.path(), no_flush(), CAP, sink());
-    let e = r.err().expect("version 3 is not opened");
-    assert!(
-        matches!(
-            e,
-            Error::MigrationRequired {
-                found: 3,
-                required: 4
-            }
-        ),
-        "{e:?}"
-    );
-    let done = migrate(d.path(), &FsStorage).unwrap().unwrap();
-    assert_eq!((done.from, done.generation), (3, 2));
+    refused_as_format_3(d.path());
+    migrate_from_3(d.path());
     assert!(migrate(d.path(), &FsStorage).unwrap().is_none());
 
     let e = Engine::open(d.path(), no_flush(), CAP, sink()).unwrap();
@@ -471,6 +459,61 @@ fn a_format_3_database_keeps_the_durations_of_format_2() {
     let r = e.store().check().unwrap();
     assert!(r.is_ok(), "{:?}", r.problems);
     e.close().unwrap();
+}
+
+/// The formats of crate version 0.1.0: version 4, with its step from version
+/// 3, which copies the database and writes its UUID into page 0. No released
+/// version wrote version 3; a version-3 database comes here through 0.1.0.
+const FORMATS_0_1_0: Formats = Formats {
+    current: 4,
+    steps: &[Step {
+        from: 3,
+        stamp_only: false,
+        verify: page::verify,
+        convert: |_, _| {},
+    }],
+    crate_versions: &[(4, "0.1.0")],
+};
+
+/// FR-OPS-012: the version-3 database at `d` is not opened, and not migrated
+/// by this crate, which names the version that does; no file changes.
+fn refused_as_format_3(d: &Path) {
+    let files = snapshot(d);
+    let r = Engine::open(d, no_flush(), CAP, sink());
+    assert!(
+        matches!(
+            r,
+            Err(Error::MigrationRequired {
+                found: 3,
+                required: FORMAT_VERSION
+            })
+        ),
+        "{:?}",
+        r.err()
+    );
+    let r = migrate(d, &FsStorage);
+    assert!(
+        matches!(
+            r,
+            Err(Error::MigrationPath {
+                found: 3,
+                crate_version: Some("0.1.0")
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(snapshot(d) == files, "a refusal changed a file");
+}
+
+/// Migrates the version-3 database at `d` to version 4, as 0.1.0 does, and
+/// from there to the current version, which copies nothing.
+fn migrate_from_3(d: &Path) {
+    let done = migrate_with(d, &FsStorage, &FORMATS_0_1_0)
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.from, done.generation), (3, 2));
+    let done = migrate(d, &FsStorage).unwrap().unwrap();
+    assert_eq!((done.from, done.generation, done.pages), (4, 2, 0));
 }
 
 /// What the fixture `format3.bin` holds, written through `e`: an index and
@@ -576,9 +619,9 @@ fn write_format_3(dir: &Path) {
 }
 
 /// rmp #489, FR-OPS-011: a database that the last crate of format version 3
-/// wrote is refused by open with nothing changed; migrated, its data file
-/// names its database, and it answers as the same database written in the
-/// current format.
+/// wrote is refused by open and by migration with nothing changed; migrated
+/// through 0.1.0, its data file names its database, and it answers as the same
+/// database written in the current format.
 #[test]
 fn a_database_written_in_format_3_migrates_to_the_current_format() {
     let dir = test_dirs().remove(0);
@@ -586,16 +629,8 @@ fn a_database_written_in_format_3_migrates_to_the_current_format() {
     write_format_3(d);
     let before = read_control(d);
     assert_eq!((before.format_version, before.generation), (3, 1));
-    let files = snapshot(d);
-    let r = Engine::open(d, no_flush(), CAP, sink());
-    assert!(
-        matches!(r, Err(Error::MigrationRequired { found: 3, .. })),
-        "{:?}",
-        r.err()
-    );
-    assert!(snapshot(d) == files, "the refused open changed a file");
-    let done = migrate(d, &FsStorage).unwrap().unwrap();
-    assert_eq!((done.from, done.generation), (3, 2));
+    refused_as_format_3(d);
+    migrate_from_3(d);
     let after = read_control(d);
     assert_eq!(
         after,
@@ -623,11 +658,11 @@ fn a_database_written_in_format_3_migrates_to_the_current_format() {
     }
 }
 
-/// rmp #489, TS-28 Crash safety: a crash at any point of the migration from
-/// format version 3 leaves the old database, which migrates again, or the
-/// new one.
+/// rmp #489, rmp #556, TS-28 Crash safety: a crash at any point of either
+/// migration, from format version 3 as 0.1.0 does it and from version 4, leaves
+/// the old database, which migrates again, or the new one.
 #[test]
-fn a_crash_at_any_point_of_the_migration_from_format_3_loses_nothing() {
+fn a_crash_at_any_point_of_a_migration_loses_nothing() {
     use crate::storage::fault::Crash;
     let (_fresh_dir, fresh) = crate::tx::tests::db();
     fill_format_3(&fresh);
@@ -638,36 +673,51 @@ fn a_crash_at_any_point_of_the_migration_from_format_3_loses_nothing() {
         Crash::KeepRandom { seed: 489 },
         Crash::Tear { seed: 489 },
     ];
-    for mode in modes {
-        let (mut old, mut new) = (0, 0);
-        for k in 0.. {
-            let dir = test_dirs().remove(0);
-            let d = dir.path();
-            write_format_3(d);
-            let fault = FaultStorage::new(Box::new(FsStorage));
-            fault.crash_after(k);
-            let done = migrate(d, &fault).is_ok();
-            fault.crash(mode).unwrap();
-            let e = match Engine::open(d, no_flush(), CAP, sink()) {
-                Err(Error::MigrationRequired { found: 3, .. }) => {
-                    assert!(!done, "{mode:?} {k}: the migration had returned");
+    for (from, formats) in [(3, &FORMATS_0_1_0), (4, &FORMATS)] {
+        for mode in modes {
+            let (mut old, mut new) = (0, 0);
+            for k in 0.. {
+                let dir = test_dirs().remove(0);
+                let d = dir.path();
+                write_format_3(d);
+                if from == 4 {
+                    migrate_with(d, &FsStorage, &FORMATS_0_1_0).unwrap();
+                }
+                let fault = FaultStorage::new(Box::new(FsStorage));
+                fault.crash_after(k);
+                let done = migrate_with(d, &fault, formats).is_ok();
+                fault.crash(mode).unwrap();
+                let what = format!("from {from}, {mode:?}, {k}");
+                let found = read_control(d).format_version;
+                if found == from {
+                    assert!(!done, "{what}: the migration had returned");
                     old += 1;
-                    migrate(d, &FsStorage).unwrap().expect("migrated");
-                    Engine::open(d, no_flush(), CAP, sink()).unwrap()
-                }
-                r => {
+                    migrate_with(d, &FsStorage, formats)
+                        .unwrap()
+                        .expect("migrated");
+                } else {
+                    assert_eq!(found, from + 1, "{what}");
                     new += 1;
-                    r.unwrap_or_else(|e| panic!("{mode:?} {k}: {e}"))
                 }
-            };
-            assert!(ask_format_3(&e) == want, "{mode:?} {k}");
-            let r = e.store().check().unwrap();
-            assert!(r.is_ok(), "{mode:?} {k}: {:?}", r.problems);
-            e.close().unwrap();
-            if done {
-                break;
+                if from == 3 {
+                    migrate(d, &FsStorage).unwrap().expect("migrated");
+                }
+                let e = Engine::open(d, no_flush(), CAP, sink())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(ask_format_3(&e) == want, "{what}");
+                let r = e.store().check().unwrap();
+                assert!(r.is_ok(), "{what}: {:?}", r.problems);
+                e.close().unwrap();
+                if done {
+                    break;
+                }
             }
+            // The step from version 4 is one write and its sync.
+            let least = if from == 3 { 4 } else { 1 };
+            assert!(
+                old >= least && new > 0,
+                "{from} {mode:?}: {old} old, {new} new"
+            );
         }
-        assert!(old > 3 && new > 0, "{mode:?}: {old} old, {new} new");
     }
 }

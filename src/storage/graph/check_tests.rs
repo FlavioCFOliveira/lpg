@@ -117,12 +117,96 @@ fn a_wrong_entry_a_wrong_delete_stamp_and_a_dead_endpoint_are_each_reported() {
     reported(&[&format!("edge {bc} (deleted at 0) has endpoint {c}")]);
 }
 
-/// The fingerprint pass agrees with the exact pass on random graphs, with
+/// rmp #577: the check reports each way an undirected edge and its entries can
+/// disagree: an entry missing at either end, a directed entry beside them, a
+/// second entry of a self-loop, a record whose mark or whose order of ends
+/// changed. The statistics do not see any of them.
+#[test]
+fn each_damage_of_an_undirected_edge_is_reported() {
+    let (_d, e) = db();
+    let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let [a, b] = [(); 2].map(|()| tx.create_node(&g, &[], &[]).unwrap());
+    let ab = tx.create_undirected_edge(&g, a, b, ty, &[]).unwrap();
+    let aa = tx.create_undirected_edge(&g, a, a, ty, &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(passes(&e), (true, vec![]));
+    let key = |node, dir, nbr, edge| {
+        adj_key(Adj {
+            node,
+            dir,
+            ty,
+            nbr,
+            edge,
+        })
+    };
+    let reported = |what: &str, needle: &str| {
+        let (clean, exact) = passes(&e);
+        assert!(!clean, "{what}: the fingerprint pass passed");
+        let all = e.check_graphs().unwrap();
+        for found in [&exact, &all] {
+            assert!(
+                found.iter().any(|x| x.contains(needle)),
+                "{what}: {found:?}"
+            );
+        }
+    };
+    let missing = format!("edge {ab} has no adjacency entry");
+    // Garbage collection first: a deleted entry would be reported by its stamp.
+    let collect = || crate::tx::gc::pass(e.core()).unwrap();
+    for k in [key(a, UND, b, ab), key(b, UND, a, ab)] {
+        raw(&e, &|tx, g| assert!(tx.delete(g.adj, &k).unwrap()));
+        collect();
+        reported("one end's entry missing", &missing);
+        raw(&e, &|tx, g| tx.put(g.adj, &k, &[]).unwrap());
+        collect();
+        assert_eq!(passes(&e), (true, vec![]));
+    }
+    for k in [
+        key(a, OUT, b, ab),
+        key(b, IN, a, ab),
+        key(a, OUT, a, aa),
+        key(a, IN, a, aa),
+    ] {
+        raw(&e, &|tx, g| tx.put(g.adj, &k, &[]).unwrap());
+        reported("a directed entry", "belongs to no edge");
+        raw(&e, &|tx, g| assert!(tx.delete(g.adj, &k).unwrap()));
+        collect();
+        assert_eq!(passes(&e), (true, vec![]));
+    }
+    let record = |ends: [u8; EDGE_ENDS]| [&ends[..], &[0, 0]].concat();
+    let good = record(EdgeEnds::undirected(a, b, ty).encode());
+    let mut swapped = good.clone();
+    swapped[..8].copy_from_slice(&b.to_be_bytes());
+    swapped[8..16].copy_from_slice(&a.to_be_bytes());
+    for (what, v, needle) in [
+        (
+            "the mark lost",
+            record(EdgeEnds::directed(a, b, ty).encode()),
+            missing.as_str(),
+        ),
+        ("the ends out of order", swapped, "malformed edge entry"),
+    ] {
+        raw(&e, &|tx, g| tx.put(g.edges, &element_key(ab), &v).unwrap());
+        collect();
+        let all = e.check_graphs().map_or_else(|x| vec![x.to_string()], |p| p);
+        assert!(all.iter().any(|x| x.contains(needle)), "{what}: {all:?}");
+        raw(&e, &|tx, g| {
+            tx.put(g.edges, &element_key(ab), &good).unwrap()
+        });
+        collect();
+        assert_eq!(passes(&e), (true, vec![]));
+    }
+}
+
+/// The fingerprint pass agrees with the exact pass on random graphs, directed
+/// and undirected edges mixed, with
 /// edges and nodes deleted through the graph API (garbage collection
 /// paused or run), intact and after one random corruption below the API.
 #[test]
 fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
-    for seed in 0..12u64 {
+    for seed in 0..30u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let (_d, e) = db();
         pause_gc(&e);
@@ -141,7 +225,13 @@ fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
                 nodes[rng.random_range(0..nodes.len())],
             );
             let ty = types[rng.random_range(0..types.len())];
-            edges.push((tx.create_edge(&g, s, d, ty, &[]).unwrap(), s, d, ty));
+            let ends = EdgeEnds::new(s, d, ty, rng.random());
+            let id = if ends.directed {
+                tx.create_edge(&g, s, d, ty, &[]).unwrap()
+            } else {
+                tx.create_undirected_edge(&g, s, d, ty, &[]).unwrap()
+            };
+            edges.push((id, ends));
         }
         tx.commit().unwrap();
         raw(&e, &|tx, g| {
@@ -157,15 +247,17 @@ fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
         }
         assert_eq!(passes(&e), (true, vec![]), "seed {seed}: intact");
         // One corruption below the API.
-        let (id, s, d, ty) = edges[rng.random_range(0..edges.len())];
-        let out = adj_key(Adj {
-            node: s,
-            dir: OUT,
-            ty,
-            nbr: d,
-            edge: id,
-        });
-        let kind = rng.random_range(0..4);
+        let (id, ends) = edges[rng.random_range(0..edges.len())];
+        let EdgeEnds {
+            src: s, dst: d, ty, ..
+        } = ends;
+        // The entry at one end: UND at the second end of an undirected edge.
+        let out = adj_key(
+            ends.entries(id)
+                .nth(usize::from(!ends.directed && s != d))
+                .unwrap(),
+        );
+        let kind = rng.random_range(0..5);
         raw(&e, &|tx, g| match kind {
             // A stray entry.
             0 => tx
@@ -193,6 +285,12 @@ fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
                 v.extend_from_slice(&s.to_be_bytes());
                 v.extend_from_slice(&d.to_be_bytes());
                 v.extend_from_slice(&(ty + 1_000).to_be_bytes());
+                v.extend_from_slice(&[0, 0]);
+                tx.put(g.edges, &element_key(id), &v).unwrap();
+            }
+            // An edge record made undirected, or directed.
+            3 => {
+                let mut v = EdgeEnds::new(s, d, ty, !ends.directed).encode().to_vec();
                 v.extend_from_slice(&[0, 0]);
                 tx.put(g.edges, &element_key(id), &v).unwrap();
             }

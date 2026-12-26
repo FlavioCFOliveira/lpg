@@ -222,7 +222,10 @@ impl Binder<'_> {
         catalog: bool,
     ) -> Result<(), Error> {
         self.unit_result = false;
-        self.at(*span, |b| match st {
+        // `USE` ends with its statement: the one after `NEXT` reads the
+        // current graph of the body again.
+        let graph = self.current_graph;
+        let r = self.at(*span, |b| match st {
             ast::Statement::Query(q) => b.bind_composite(q),
             ast::Statement::Data(d) => b.bind_data(d),
             ast::Statement::Catalog(list) if (lone_call || list.len() > 1) && only_calls(list) => {
@@ -232,7 +235,9 @@ impl Binder<'_> {
             ast::Statement::Catalog(_) => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
-        })
+        });
+        self.current_graph = graph;
+        r
     }
 
     /// Catalog-modifying statements as parts of a pipeline: they and the
