@@ -77,7 +77,11 @@ impl Binder<'_> {
         match lq {
             ast::LinearQueryStatement::Focused(f) => match f {
                 ast::FocusedLinearQueryStatement::Parts { parts, result } => {
+                    let graph = self.current_graph;
                     for Spanned(part, _) in parts {
+                        // The parts are siblings: `CURRENT_GRAPH` is not
+                        // the graph of the part before.
+                        self.current_graph = graph;
                         self.use_graph(&part.use_graph)?;
                         for Spanned(s, span) in &part.statements {
                             self.at(*span, |b| b.bind_simple_query(s))?;
@@ -958,8 +962,11 @@ impl Binder<'_> {
         if let Some(body) = &sel.body {
             match &body.from.0 {
                 ast::SelectFrom::GraphMatches(list) => {
+                    let graph = self.current_graph;
                     for Spanned(gm, span) in list {
                         self.at(*span, |b| {
+                            // As the parts of a query with `USE`.
+                            b.current_graph = graph;
                             b.current_graph = b.resolve_graph_expr(&gm.graph.0)?;
                             b.bind_match(&gm.statement.0, false)
                         })?;

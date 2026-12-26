@@ -170,6 +170,22 @@ fn reads_of_several_graphs() {
                 "MATCH (a:A {i: 1}) RETURN a NEXT USE h MATCH (b)-[e]->(c) RETURN a IS SOURCE OF e, b IS SOURCE OF e, c IS DESTINATION OF e",
                 "FALSE, TRUE, TRUE",
             ),
+            (
+                "USE CURRENT_GRAPH MATCH (a:A) USE h MATCH (b:A) USE CURRENT_GRAPH MATCH (a)-[e]->(c) RETURN COUNT(*), SUM(e.w)",
+                "2, 20",
+            ),
+            (
+                "USE h { USE CURRENT_GRAPH MATCH (a:A) USE lpg MATCH (b:A) USE CURRENT_GRAPH MATCH (a)-[e]->(c) RETURN COUNT(*), SUM(e.w) }",
+                "2, 40",
+            ),
+            (
+                "SELECT COUNT(*) AS c, SUM(e.w) AS s FROM CURRENT_GRAPH MATCH (x:A), h MATCH (y), CURRENT_GRAPH MATCH (x)-[e]->(z)",
+                "2, 20",
+            ),
+            (
+                "SELECT SUM(b.i) AS s FROM h MATCH (a:A {i: 3}), CURRENT_GRAPH MATCH (b:A)",
+                "3",
+            ),
             ("AT /s USE h MATCH (a:A) RETURN a.i", "9"),
             ("AT /s MATCH (a:A) RETURN a.i", "1; 2"),
             (
@@ -204,6 +220,77 @@ fn writes_of_several_graphs() {
         ("USE h MATCH (a:A) DETACH DELETE a NEXT MATCH (b:A {i: 1}) INSERT (b)-[:E]->(:A {i: 5})", ">3, 8; 0, NULL"),
         ("FOR x IN [1, 2] CALL (x) { USE h INSERT (:C {i: x}) } INSERT (:C {i: x * 100})", ">4, 303; 4, 7"),
     ].into_iter().map(|(t, w)| (format!("{t} ;; {sums}"), w)).collect();
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+    check(&e, &cases);
+}
+
+/// rmp #616: such a write fails, in memory and with a spill, wherever the row
+/// with the element stands and however its graph is named.
+#[test]
+fn writes_to_elements_of_another_graph() {
+    let (_d, e) = db();
+    two_graphs(&e);
+    let node = "USE h MATCH (a:A) RETURN a NEXT ";
+    let own_first = "MATCH (a:A) RETURN a, 1 AS o UNION ALL USE h MATCH (a:A) RETURN a, 2 AS o NEXT RETURN a ORDER BY o NEXT ";
+    let late = "CREATE GRAPH k ANY NEXT USE k INSERT (:A {i: 7})-[:E]->(:A {i: 8}) NEXT ";
+    let mut cases: Vec<(String, &str)> = Vec::new();
+    for write in [
+        "SET a.i = 0",
+        "SET a = {i: 0}",
+        "SET a:B",
+        "REMOVE a.i",
+        "REMOVE a:A",
+        "DELETE a",
+        "DETACH DELETE a",
+    ] {
+        cases.push((format!("{node}{write}"), "22G03"));
+        // The first node of the graph in use still has its edge.
+        let first = if write == "DELETE a" {
+            "G1001"
+        } else {
+            "22G03"
+        };
+        cases.push((format!("{own_first}{write}"), first));
+        cases.push((
+            format!("{late}USE k MATCH (a) RETURN a NEXT {write}"),
+            "22G03",
+        ));
+        cases.push((
+            format!("{late}MATCH (a:A) RETURN a NEXT USE k {write}"),
+            "22G03",
+        ));
+        cases.push((
+            format!("MATCH (a:A) RETURN a NEXT USE h MATCH (b:A) {write}"),
+            "22G03",
+        ));
+    }
+    for (text, want) in [
+        ("USE h MATCH p = ()-[]->() RETURN p NEXT DELETE p", "22G03"),
+        (
+            "USE h MATCH p = ()-[]->() RETURN p NEXT DETACH DELETE p",
+            "22G03",
+        ),
+        ("USE h MATCH ()-[e]->() RETURN e NEXT SET e.w = 0", "22G03"),
+        ("USE h MATCH ()-[e]->() RETURN e NEXT REMOVE e.w", "22G03"),
+        ("USE h MATCH ()-[e]->() RETURN e NEXT DELETE e", "22G03"),
+        // NULL is left alone, and a second DELETE changes nothing.
+        ("OPTIONAL MATCH (a:None) SET a.i = 0 RETURN a", "NULL"),
+        ("OPTIONAL MATCH (a:None) DELETE a RETURN 1 AS x", "1"),
+        (
+            "MATCH (a:A) DETACH DELETE a, a ;; MATCH (a) RETURN COUNT(*)",
+            "0",
+        ),
+        (
+            "MATCH (a:A), (b:A) DETACH DELETE a, b ;; USE h MATCH (a) RETURN COUNT(*)",
+            "2",
+        ),
+        (
+            "USE h MATCH (a:A) RETURN a NEXT USE h SET a.i = 5 ;; USE h MATCH (a) RETURN SUM(a.i)",
+            "10",
+        ),
+    ] {
+        cases.push((text.to_owned(), want));
+    }
     let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
     check(&e, &cases);
 }
