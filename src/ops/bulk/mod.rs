@@ -127,8 +127,26 @@ pub struct InputFile {
     /// CSV node files: labels every node of the file gets, besides those
     /// of its `:LABEL` field (Neo4j's `--nodes=Label=file`).
     pub labels: Vec<String>,
-    /// CSV edge files: the edge type of every edge of the file without a
-    /// `:TYPE` value (Neo4j's `--relationships=TYPE=file`).
+    /// The type of every edge of the file that names none; an edge that
+    /// names its type keeps it. For CSV edge files, an edge without a
+    /// `:TYPE` value (Neo4j's `--relationships=TYPE=file`); for GraphML, one
+    /// without `label` data and without a default of that key, such as every
+    /// edge that NetworkX writes without this key; for JSON Lines, one
+    /// without the key `label`. Without this setting, such an edge is an
+    /// invalid record (22N05). A native dump names every type and ignores it.
+    ///
+    /// ```
+    /// use lpg::{Format, ImportRequest, ImportTarget};
+    ///
+    /// let mut request = ImportRequest::new(
+    ///     Format::GraphMl,
+    ///     ImportTarget::Graph("/public/social".into()),
+    ///     "/srv/import",
+    ///     "networkx.graphml",
+    ///     "report.jsonl",
+    /// );
+    /// request.nodes[0].edge_type = Some("KNOWS".into());
+    /// ```
     pub edge_type: Option<String>,
 }
 
@@ -360,6 +378,9 @@ fn describe(types: &[TypeSpec]) -> Option<String> {
 pub(crate) fn invalid_argument(what: &str) -> Error {
     Error::new(codes::C22N11, format!("invalid argument: {what}"))
 }
+
+/// Why an edge without a type is an invalid record, and what gives it one.
+const NO_TYPE: &str = "an edge without a type; `edge_type` of its `InputFile` gives one";
 
 /// 22N05, input failed validation (TS-26 GQLSTATUS table).
 pub(crate) fn invalid_input(what: &str) -> Error {

@@ -259,7 +259,7 @@ fn run_with(
             go(&mut d.graph(0))
         }
         Format::JsonLines => {
-            let file = &req.nodes[0].name;
+            let file = &req.nodes[0];
             go(&mut super::jsonl::Input::new(
                 &*storage,
                 &req.location,
@@ -268,7 +268,7 @@ fn run_with(
             ))
         }
         Format::GraphMl => {
-            let file = &req.nodes[0].name;
+            let file = &req.nodes[0];
             go(&mut super::graphml::Input::new(
                 &*storage,
                 &req.location,

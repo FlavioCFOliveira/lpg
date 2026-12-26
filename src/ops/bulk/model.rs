@@ -174,9 +174,10 @@ pub(crate) trait Source {
     /// As [`Source::nodes`].
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error>;
 
-    /// Whether the values are those a graph stored, as in a native dump. They
-    /// are checked against a closed graph type and stored unchanged; those of
-    /// any other input are adjusted to it, as `INSERT` adjusts them.
+    /// Whether the graph and its type are those of the input, as in the dump
+    /// of a database. The values are then checked against a closed type and
+    /// stored unchanged; those of any other input are adjusted to it, as
+    /// `INSERT` adjusts them.
     fn stored(&self) -> bool {
         false
     }
