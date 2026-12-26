@@ -86,7 +86,7 @@ The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corr
 | GA06 | Value type predicate | `gql-compat:optional/ga06/value-type-predicate`; `gql-compat:optional/ga06/node-reference-value-type` | `GA06_IsTyped` |
 | GA07 | Ordering by discarded binding variables | `gql-compat:optional/ga07/order-by-discarded-variable` | `GA07_DiscardedSortKey` |
 | GA08 | GQL-status objects with diagnostic records | `gql-compat:condition/42002/diagnostic-record-names-the-subject`; `gql-compat:condition/42001/diagnostic-record-points-at-the-place` | None: built once for a statement, beside its execution |
-| GA09 | Comparison of paths | `gql-compat:optional/ga09/comparing-two-paths`; `gql-compat:optional/ge06/path-value-construction` | None: the comparison of the element lists that GE06 makes |
+| GA09 | Comparison of paths | `gql-compat:optional/ga09/comparing-two-paths`; `gql-compat:optional/ge06/path-value-construction` | `GA09_PathOrder` |
 | GB01 | Long identifiers | `gql-compat:optional/gb01/long-identifier` | `GB01_LongIdentifiers` |
 | GB02 | Double minus sign comments | `gql-compat:optional/gb02/double-minus-comment` | None: the comments of GB03, with another start |
 | GB03 | Double solidus comments | `gql-compat:optional/gb03/double-solidus-comment` | `GB03_Comments` |
@@ -100,7 +100,7 @@ The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corr
 | GD03 | DELETE statement: subquery support | `gql-compat:optional/gd03/delete-item-is-a-subquery` | None: a write of elements: `algs/engine` and `algs/ldbc-snb` measure the writes |
 | GD04 | DELETE statement: simple expression support | `gql-compat:optional/gd04/delete-node`; `gql-compat:optional/gd04/detach-delete-node` | None: a write of elements: `algs/engine` and `algs/ldbc-snb` measure the writes |
 | GE01 | Graph reference value expressions | `gql-compat:optional/ge01/graph-value-written-with-graph` | None: resolved once for a statement: GQ01 and GP12 measure the use of a graph |
-| GE02 | Binding table reference value expressions | `gql-compat:optional/ge02/binding-table-value-from-a-subquery` | `GE02_BindingTableValue` |
+| GE02 | Binding table reference value expressions | `gql-compat:optional/ge02/binding-table-value-from-a-subquery` | `GE02_BindingTableValue`; `GE02_SpilledTable` |
 | GE03 | Let-binding of variables in expressions | `gql-compat:optional/ge03/let-value-expression` | `GE03_LetInExpression` |
 | GE04 | Graph parameters | `gql-compat:optional/ge04/graph-parameter` | None: resolved once for a statement: GQ01 and GP12 measure the use of a graph |
 | GE05 | Binding table parameters | `test:api::tests::values::references::graph_and_table_parameters` | None: the table of GE02, given by the caller |
@@ -424,5 +424,10 @@ The standard leaves 20 more items to the implementation without asking it to doc
 
 - **The text of the standard is not available to the project** ([OQ-005](functional-spec/open-questions.md#oq-005)). The statement rests on the electronic inserts that ISO publishes with the standard (the features, the conditions, the items above and the BNF), on `GQL.g4`, and on the scenarios of gql-compat and opengql/tck. The Syntax Rules, General Rules and Conformance Rules were not read, so the statement cannot say that `lpg` follows each of them.
 - **Which constructs are mandatory is an assumption**: the rule used under "Minimum conformance" is that of gql-compat, not a text of ISO.
+- **Some rules are the project's own choice**, because no source that it could read states them, or its sources disagree. They may differ from the text of the standard:
+  - One composite query has one set operator: `a UNION b EXCEPT c` fails with 42000, although `GQL.g4` accepts it. Braces around a part make it a query of its own.
+  - `USE` ends with its statement, so a statement after `NEXT` does not keep it. In a later part of one statement, `CURRENT_GRAPH` means the graph in use where the statement starts.
+  - `SET`, `REMOVE` and `DELETE` of an element of another graph than the one in use fail with 22G03.
+  - A variable that holds an element of another graph matches nothing in a pattern.
 - **No organisation certifies GQL implementations** as far as the project knows, and nobody outside the project has checked this statement.
 - **A test proves what it runs.** The scenarios and tests named here are the evidence; they do not cover every combination of features.

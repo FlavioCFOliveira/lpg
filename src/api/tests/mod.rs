@@ -15,6 +15,7 @@ mod comparisons;
 mod contents;
 mod durations;
 mod external;
+mod foreign_writes;
 mod graph_copy;
 mod graph_types;
 mod limits;
