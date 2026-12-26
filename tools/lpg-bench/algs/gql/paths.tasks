@@ -58,3 +58,7 @@ GF04_PathElements: MATCH p = (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN sum(SIZ
 GE06_PathConstruction: MATCH p = (a:N)-[e:T0]->(b:N) WHERE PATH [a, e, b] = p RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
 GE09_HorizontalAggregation: MATCH (a:N {id: $id})((x:N)-[e:T0|T1]->(y:N)){1,3}(b:N) RETURN b.id AS id, SUM(e.weight) AS w # expected: computed
 GQ17_GroupVariable: MATCH (a:N {id: $id})((x:N)-[e:T0|T1]->(y:N)){2}(b:N) RETURN e.weight AS w # same as: MATCH (a:N {id: $id})-[e:T0|T1]->(m:N)-[f:T0|T1]->(b:N) RETURN [e.weight, f.weight] AS w
+# Every path of two edges in the order of paths: the first node, then the
+# edges in turn, by identifier. The check compares the rows in this order,
+# computed from the rule by which BulkImport gives identifiers.
+GA09_PathOrder: MATCH p = (a:N)-[e:T0]->(b:N)-[f:T1]->(c:N) RETURN a.id AS a, b.id AS b, c.id AS c, e.weight AS e, f.weight AS f ORDER BY p # expected: computed

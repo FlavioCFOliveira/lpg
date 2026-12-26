@@ -55,7 +55,7 @@ GA05	gql-compat:optional/ga05/cast-string-to-integer; gql-compat:optional/ga05/c
 GA06	gql-compat:optional/ga06/value-type-predicate; gql-compat:optional/ga06/node-reference-value-type	query::binder::type_tests::the_types_agree_with_their_values	GA06_IsTyped
 GA07	gql-compat:optional/ga07/order-by-discarded-variable	test_support::oracle::gen::page	GA07_DiscardedSortKey
 GA08	gql-compat:condition/42002/diagnostic-record-names-the-subject; gql-compat:condition/42001/diagnostic-record-points-at-the-place	- the content of a status object follows from the statement and its outcome, not from the data	- built once for a statement, beside its execution
-GA09	gql-compat:optional/ga09/comparing-two-paths; gql-compat:optional/ge06/path-value-construction	query::exec::feature_tests::element_predicates_and_paths	- the comparison of the element lists that GE06 makes
+GA09	gql-compat:optional/ga09/comparing-two-paths; gql-compat:optional/ge06/path-value-construction	query::exec::feature_tests::element_predicates_and_paths	GA09_PathOrder
 GB01	gql-compat:optional/gb01/long-identifier	test_support::gen::names::name	GB01_LongIdentifiers
 GB02	gql-compat:optional/gb02/double-minus-comment	- the lexer removes a comment before the statement is parsed	- the comments of GB03, with another start
 GB03	gql-compat:optional/gb03/double-solidus-comment	- the lexer removes a comment before the statement is parsed	GB03_Comments
@@ -69,7 +69,7 @@ GD02	gql-compat:optional/gd02/set-label; gql-compat:optional/gd02/remove-label; 
 GD03	gql-compat:optional/gd03/delete-item-is-a-subquery	test_support::oracle::gen::writing	- a write of elements: `algs/engine` and `algs/ldbc-snb` measure the writes
 GD04	gql-compat:optional/gd04/delete-node; gql-compat:optional/gd04/detach-delete-node	test_support::oracle::gen::writing	- a write of elements: `algs/engine` and `algs/ldbc-snb` measure the writes
 GE01	gql-compat:optional/ge01/graph-value-written-with-graph	- a reference to one object has no random domain: the scenarios hold each form of it	- resolved once for a statement: GQ01 and GP12 measure the use of a graph
-GE02	gql-compat:optional/ge02/binding-table-value-from-a-subquery	- a table holds the rows of a query, which the oracle generates; the scenarios hold each place of a table	GE02_BindingTableValue
+GE02	gql-compat:optional/ge02/binding-table-value-from-a-subquery	- a table holds the rows of a query, which the oracle generates; the scenarios hold each place of a table	GE02_BindingTableValue, GE02_SpilledTable
 GE03	gql-compat:optional/ge03/let-value-expression	test_support::oracle::gen::sub	GE03_LetInExpression
 GE04	gql-compat:optional/ge04/graph-parameter	- a reference to one object has no random domain: the scenarios hold each form of it	- resolved once for a statement: GQ01 and GP12 measure the use of a graph
 GE05	test:api::tests::values::references::graph_and_table_parameters	- a table holds the rows of a query, which the oracle generates; the scenarios hold each place of a table	- the table of GE02, given by the caller

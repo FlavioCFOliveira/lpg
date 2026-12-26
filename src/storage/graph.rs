@@ -818,23 +818,24 @@ impl Transaction {
     }
 
     /// Whether a graph other than `g` that the snapshot sees holds node
-    /// `id`, with this transaction's writes. Element identifiers are
-    /// engine-wide (one allocator, `ids.element`), so such a node belongs
-    /// to that graph only. Called only when an edge insertion has already
-    /// failed, so the insert path pays nothing for it; it takes no lock,
-    /// because the statement fails either way.
+    /// (`node` true) or edge `id`, with this transaction's writes. Element
+    /// identifiers are engine-wide (one allocator, `ids.element`), so such an
+    /// element belongs to that graph only. Called only when `g` does not hold
+    /// the element, so other writes pay nothing for it; it takes no lock,
+    /// because an element never moves to another graph.
     ///
     /// # Errors
     ///
     /// Errors of [`Transaction::graph_ids`], [`Transaction::graph`] and
     /// [`Transaction::get_locked`].
-    fn node_elsewhere(&mut self, g: &Graph, id: u64) -> Result<bool> {
+    pub(crate) fn elsewhere(&mut self, g: &Graph, node: bool, id: u64) -> Result<bool> {
         for other in self.graph_ids()? {
             if other == g.id {
                 continue;
             }
             let h = self.graph(other)?;
-            if self.get_locked(h.nodes, &element_key(id))?.is_some() {
+            let tree = if node { h.nodes } else { h.edges };
+            if self.get_locked(tree, &element_key(id))?.is_some() {
                 return Ok(true);
             }
         }
@@ -1002,7 +1003,7 @@ impl Transaction {
             if self.get_locked(g.nodes, &element_key(n))?.is_none() {
                 return Err(if self.deleted_here(g, true, n)? {
                     Error::EndpointDeleted
-                } else if self.node_elsewhere(g, n)? {
+                } else if self.elsewhere(g, true, n)? {
                     Error::EndpointElsewhere
                 } else {
                     Error::NotFound(Missing::EndpointNode)

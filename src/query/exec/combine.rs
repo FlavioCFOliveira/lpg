@@ -164,20 +164,15 @@ impl Operator for ReadTable {
     fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
 }
 
-/// What a [`Combine`] does next. Operator `i` is the one before operand `i`;
-/// there is none before operand 0.
+/// What a [`Combine`] does next.
 enum Phase {
     Start,
-    /// Counts the rows of operand `.0` if its operator does, then goes to the
-    /// one before.
+    /// Counts the rows of operand `.0`, then goes to the one before.
     Count(usize),
-    /// Operand `.0` is next; past the last one, the end.
-    Enter(usize),
     /// Passes the rows of operand `.0`.
     Read(usize),
-    /// Returns the rows of the sorted mode, in the order they were read, then
-    /// enters operand `.1`.
-    Emit(Box<(Sorted, Workspace)>, usize),
+    /// Returns the rows of the sorted mode, in the order they were read.
+    Emit(Box<(Sorted, Workspace)>),
     Done,
 }
 
@@ -193,73 +188,59 @@ struct Spill {
 const COUNT: u8 = 0;
 /// Tag of a row in sorter A.
 const ROW: u8 = 1;
-/// The bytes after the key in a record of sorter A: a tag and two numbers.
-const TAIL: usize = 13;
+/// The bytes after the key in a record of sorter A: a tag and a number.
+const TAIL: usize = 9;
 
-/// Appends the tail of the count that operator `at` has for the key `k`;
-/// `seq` tells its parts from each other.
-fn count_tail(k: &mut Vec<u8>, at: usize, seq: u64) {
-    k.push(COUNT);
-    k.extend_from_slice(&(at as u32).to_be_bytes());
+/// Appends the tail `tag ‖ BE64(seq)` of a record of sorter A.
+fn tail(k: &mut Vec<u8>, tag: u8, seq: u64) {
+    k.push(tag);
     k.extend_from_slice(&seq.to_be_bytes());
 }
 
-/// Appends the tail of row `seq` of the key `k`, which operator `at` meets
-/// next.
-fn row_tail(k: &mut Vec<u8>, at: usize, seq: u64) {
-    k.push(ROW);
-    k.extend_from_slice(&seq.to_be_bytes());
-    k.extend_from_slice(&(at as u32).to_be_bytes());
+/// The value of a count of sorter A: `n` rows for counter `at`.
+fn count_value(at: usize, n: u64) -> [u8; 12] {
+    let mut v = [0; 12];
+    v[..4].copy_from_slice(&(at as u32).to_be_bytes());
+    v[4..].copy_from_slice(&n.to_be_bytes());
+    v
 }
 
-/// Reads a big-endian `u32` at `at`.
-fn be32(b: &[u8], at: usize) -> Result<usize, Error> {
-    let n = b.get(at..at + 4).and_then(|n| n.try_into().ok());
-    Ok(u32::from_be_bytes(n.ok_or_else(corrupt)?) as usize)
-}
-
-/// Whether `op` keeps a row when it has the count `count` for its key, and the
-/// count after it: of equal rows of the right operand left to match, or for a
-/// `UNION DISTINCT`, whether it kept such a row.
+/// Whether `op` keeps a row when a counter has `count` for its key, and the
+/// count after it: of equal rows of the right operands left to match, or for
+/// `EXCEPT DISTINCT`, whether there is one or it kept such a row.
 fn keeps(op: Combination, count: u64) -> (bool, u64) {
     match op {
         // A row kept once must not be kept again.
-        Combination::Except(false) | Combination::Union => (count == 0, 1),
+        Combination::Except(false) => (count == 0, 1),
         Combination::Except(true) => (count == 0, count.saturating_sub(1)),
         Combination::Intersect(false) => (count > 0, 0),
         Combination::Intersect(true) => (count > 0, count.saturating_sub(1)),
-        Combination::Otherwise => (true, count),
+        Combination::Union(_) | Combination::Otherwise => (true, count),
     }
 }
 
-/// [`crate::query::plan::Op::Combine`]: a chain of operators that associate to
-/// the left, run by one operator without recursion, whatever its length.
+/// [`crate::query::plan::Op::Combine`]: a chain of operands with one operator,
+/// which associates to the left, run without recursion, whatever its length.
 ///
-/// The rows of the operands pass in order through the operators after them.
-/// `EXCEPT` and `INTERSECT` first count the rows of their right operand by the
-/// key encoding of the columns, as `DISTINCT` compares them, then let pass
-/// each row that [`keeps`] keeps; `UNION DISTINCT` counts what it let pass.
-/// `UNION ALL` and `OTHERWISE` let every row pass, and the operand of an
-/// `OTHERWISE` is read if none did.
+/// `UNION` returns the rows of its operands in order, and `OTHERWISE` those of
+/// the first operand that has one. `EXCEPT` and `INTERSECT` first count the
+/// rows of the operands after the first by the key encoding of the columns, as
+/// `DISTINCT` compares them, then return each row of the first operand that
+/// [`keeps`] keeps. `EXCEPT` has one counter for all those operands, since a
+/// row that any of them has goes against the first one; `INTERSECT` has one for
+/// each.
 ///
-/// What the operators do with a row depends on the rows of its key alone, so
-/// one map, keyed `K ‖ BE32(operator)`, holds all the counts. When the
-/// workspace refuses to grow, the operator goes over to a sorted mode, as
-/// [`super::ops`]' `Distinct`: every count goes to sorter A, keyed `K ‖ COUNT
-/// ‖ BE32(operator) ‖ BE64(n)`, as does every later row to count, with count
-/// 1; a later row (number `n`) goes there keyed `K ‖ ROW ‖ BE64(n) ‖
-/// BE32(operator it meets next)`. Once no operator that counts is left, the
-/// rows of each key pass in order, and those kept go to sorter B keyed
-/// `BE64(n)`, which returns them in input order. An `OTHERWISE` before that
-/// needs to know whether a row arrives, so the rows pass up to it, into a new
-/// sorter A.
+/// One map, keyed `K ‖ BE32(counter)`, holds all the counts. When the workspace
+/// refuses to grow, the operator goes over to a sorted mode, as [`super::ops`]'
+/// `Distinct`: every count goes to sorter A, keyed `K ‖ COUNT ‖ BE64(n)` with a
+/// number `n` that tells them apart, as does every later row to count, with
+/// count 1; a row of the first operand (number `n`) goes there keyed
+/// `K ‖ ROW ‖ BE64(n)`. At the end the rows of each key pass in order, and those
+/// kept go to sorter B keyed `BE64(n)`, which returns them in input order.
 struct Combine {
-    /// Per operand, the operator before it; that of the first is not used.
-    ops: Vec<(Combination, bool)>,
-    /// Per operand, whether a row has passed the `OTHERWISE` before it.
-    any: Vec<bool>,
-    /// The first operator after the last one that counts.
-    free: usize,
+    op: Combination,
+    /// Whether a row was returned, which ends an `OTHERWISE` with its operand.
+    any: bool,
     operands: Vec<(Box<dyn Operator>, Vec<Slot>)>,
     columns: Vec<Slot>,
     /// The operands' input, and the table it fills.
@@ -268,7 +249,7 @@ struct Combine {
     counts: HashMap<Vec<u8>, u64>,
     ws: Workspace,
     spill: Option<Box<Spill>>,
-    /// Rows read.
+    /// Rows read by an operator that counts.
     seq: u64,
     /// The error of an operand, after the rows that wait in a sorter.
     after: Deferred,
@@ -276,18 +257,14 @@ struct Combine {
 }
 
 pub(super) fn combine(
-    ops: &[(Combination, bool)],
+    op: Combination,
     operands: Vec<(Box<dyn Operator>, Vec<Slot>)>,
     columns: Vec<Slot>,
     input: Option<(usize, Box<dyn Operator>)>,
 ) -> Box<dyn Operator> {
-    let ops: Vec<_> = std::iter::once((Combination::Union, false))
-        .chain(ops.iter().copied())
-        .collect();
-    let mut c = Combine {
-        any: vec![false; ops.len()],
-        free: 0,
-        ops,
+    Box::new(Combine {
+        op,
+        any: false,
         operands,
         columns,
         input,
@@ -298,27 +275,18 @@ pub(super) fn combine(
         seq: 0,
         after: Deferred::default(),
         peak: 0,
-    };
-    c.free = (0..c.ops.len())
-        .rev()
-        .find(|i| c.filter(*i).is_some())
-        .map_or(0, |i| i + 1);
-    Box::new(c)
+    })
 }
 
 impl Combine {
-    /// Operator `i`, if it can stop a row.
-    fn filter(&self, i: usize) -> Option<Combination> {
-        let (op, distinct) = self.ops[i];
-        (distinct || self.counted(i)).then_some(op)
-    }
-
-    /// Whether the rows of operand `i` are counted, before any row passes.
-    fn counted(&self, i: usize) -> bool {
-        matches!(
-            self.ops[i].0,
-            Combination::Except(_) | Combination::Intersect(_)
-        )
+    /// The number of counters; 0 for an operator that does not count. Operand
+    /// `i` after the first uses the `i`-th of them, or the last there is.
+    fn counters(&self) -> usize {
+        match self.op {
+            Combination::Union(_) | Combination::Otherwise => 0,
+            Combination::Except(_) => 1,
+            Combination::Intersect(_) => self.operands.len() - 1,
+        }
     }
 
     /// Copies the columns of the rows of operand `i` into those of the result.
@@ -372,22 +340,24 @@ impl Combine {
         let (b, mut wb) = half_sorter(cx);
         wa.must_grow(cx, 0)?;
         wb.must_grow(cx, 0)?;
-        for (mut k, n) in std::mem::take(&mut self.counts) {
+        // A count came with a row, so these numbers are below that of the row
+        // read now.
+        for (seq, (mut k, n)) in (0..).zip(std::mem::take(&mut self.counts)) {
             cx.st.tick()?;
-            let at = be32(&k, k.len().checked_sub(4).ok_or_else(corrupt)?)?;
+            let at = be32(&k[k.len().checked_sub(4).ok_or_else(corrupt)?..])?;
             k.truncate(k.len() - 4);
-            count_tail(&mut k, at, 0);
-            a.push_in(&k, &n.to_le_bytes(), &mut wa.budget(cx))?;
+            tail(&mut k, COUNT, seq);
+            a.push_in(&k, &count_value(at, n), &mut wa.budget(cx))?;
         }
         self.spill = Some(Box::new(Spill { a, wa, b, wb }));
         entered_sorted_mode();
         Ok(())
     }
 
-    /// Sets the count of operator `at` for the key `k`, whose operator it
-    /// writes after the key's `len` bytes, to what `f` makes of it. Returns
-    /// what `f` says, or `None`, with nothing changed, after a change to the
-    /// sorted mode for want of memory.
+    /// Sets counter `at` for the key `k`, which is written after the key's
+    /// `len` bytes, to what `f` makes of it. Returns what `f` says, or `None`,
+    /// with nothing changed, after a change to the sorted mode for want of
+    /// memory.
     fn update(
         &mut self,
         cx: &mut Cx<'_>,
@@ -400,6 +370,7 @@ impl Combine {
         if let Some(c) = self.counts.get_mut(&k[..]) {
             let (kept, now) = f(*c);
             *c = now;
+            k.truncate(len);
             return Ok(Some(kept));
         }
         let (kept, now) = f(0);
@@ -418,6 +389,7 @@ impl Combine {
     /// Counts the rows of `b`, a batch of operand `i`.
     #[inline(never)]
     fn count(&mut self, cx: &mut Cx<'_>, b: &Batch, i: usize) -> Result<(), Error> {
+        let at = i.min(self.counters()) - 1;
         let mark = cx.mark();
         for row in b.rows() {
             cx.forget(mark);
@@ -430,14 +402,14 @@ impl Combine {
             }
             if self.spill.is_none()
                 && self
-                    .update(cx, (&mut k, len), i, |n| (true, n + 1))?
+                    .update(cx, (&mut k, len), at, |n| (true, n + 1))?
                     .is_some()
             {
                 continue;
             }
             if let Some(s) = &mut self.spill {
-                count_tail(&mut k, i, self.seq);
-                s.a.push_in(&k, &1u64.to_le_bytes(), &mut s.wa.budget(cx))?;
+                tail(&mut k, COUNT, self.seq);
+                s.a.push_in(&k, &count_value(at, 1), &mut s.wa.budget(cx))?;
             }
         }
         cx.forget(mark);
@@ -445,16 +417,9 @@ impl Combine {
         Ok(())
     }
 
-    /// Passes the rows of `b` through the operators from `from` on, and leaves
-    /// in it those to return now.
+    /// Leaves in `b`, a batch of the first operand, the rows to return now.
     #[inline(never)]
-    fn pass(&mut self, cx: &mut Cx<'_>, b: &mut Batch, from: usize) -> Result<(), Error> {
-        if self.spill.is_none() && from >= self.free {
-            if !b.is_empty() {
-                self.any[from..].fill(true);
-            }
-            return Ok(());
-        }
+    fn pass(&mut self, cx: &mut Cx<'_>, b: &mut Batch) -> Result<(), Error> {
         let mut keep = Vec::with_capacity(b.len());
         let mut rec = Vec::new();
         let mark = cx.mark();
@@ -467,22 +432,17 @@ impl Combine {
             if self.spill.is_none() && forced(self.seq) {
                 self.switch(cx)?;
             }
-            let mut at = from;
-            let mut kept = true;
-            while kept && at < self.ops.len() && self.spill.is_none() {
-                if let Some(op) = self.filter(at) {
-                    match self.update(cx, (&mut k, len), at, |n| keeps(op, n))? {
-                        Some(pass) => kept = pass,
-                        // The row meets this operator in the sorted mode.
-                        None => break,
-                    }
-                }
-                // Only that of an `OTHERWISE` is read.
-                self.any[at] |= kept;
+            let (op, mut kept, mut at) = (self.op, true, 0);
+            // Only the one counter of an `EXCEPT` can grow the map, so a row
+            // that goes over to the sorted mode has changed no count.
+            while kept && at < self.counters() && self.spill.is_none() {
+                kept = self
+                    .update(cx, (&mut k, len), at, |n| keeps(op, n))?
+                    .unwrap_or(true);
                 at += 1;
             }
             if kept && let Some(s) = &mut self.spill {
-                row_tail(&mut k, at, self.seq);
+                tail(&mut k, ROW, self.seq);
                 cx.encode(row, &mut rec)?;
                 s.a.push_in(&k, &rec, &mut s.wa.budget(cx))?;
                 kept = false;
@@ -501,24 +461,23 @@ impl Combine {
         }
     }
 
-    /// Passes the rows that wait in sorter A through the operators before
-    /// `end`, and marks the `OTHERWISE` they reach. With `end` past the last
-    /// operator, those kept go to sorter B keyed by their number. Otherwise
-    /// they go there as rows of a sorter A that meet operator `end` next, with
-    /// the counts of the operators after it.
+    /// After the last row of the operands: ends the operator, or passes the
+    /// rows that wait in sorter A, of which those kept go to sorter B.
     #[inline(never)]
-    fn sweep(&mut self, cx: &mut Cx<'_>, s: Spill, end: usize) -> Result<Spill, Error> {
+    fn finish(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let Some(s) = self.spill.take() else {
+            self.end(cx);
+            return Ok(());
+        };
         let Spill {
             a,
             mut wa,
             mut b,
             mut wb,
-        } = s;
-        let last = end == self.ops.len();
-        let mut counts = vec![0u64; end];
+        } = *s;
+        let mut counts = vec![0u64; self.counters()];
         let mut sa = finish_sort(a, &mut wa, cx)?;
         let mut prev: Option<Vec<u8>> = None;
-        let mut buf = Vec::new();
         let mark = cx.mark();
         while let Some((key, val)) = sa.next_record()? {
             cx.st.tick()?;
@@ -528,33 +487,19 @@ impl Combine {
                 counts.fill(0);
             }
             if tail[0] == COUNT {
-                let n = val.try_into().map_err(|_| corrupt())?;
-                match counts.get_mut(be32(tail, 1)?) {
-                    Some(c) => *c = c.saturating_add(u64::from_le_bytes(n)),
-                    None => b.push_in(key, val, &mut wb.budget(cx))?,
-                }
+                let n = val.get(4..).and_then(|n| n.try_into().ok());
+                let n = u64::from_be_bytes(n.ok_or_else(corrupt)?);
+                let c = counts.get_mut(be32(val)?).ok_or_else(corrupt)?;
+                *c = c.saturating_add(n);
                 continue;
             }
-            let mut at = be32(tail, 9)?;
-            let mut kept = true;
-            while kept && at < end {
-                if let Some(op) = self.filter(at) {
-                    (kept, counts[at]) = keeps(op, counts[at]);
-                }
-                self.any[at] |= kept;
-                at += 1;
-            }
-            if !kept {
-                continue;
-            }
-            if last {
-                b.push_in(&tail[1..9], val, &mut wb.budget(cx))?;
-            } else {
-                self.any[end] = true;
-                buf.clear();
-                buf.extend_from_slice(&key[..key.len() - 4]);
-                buf.extend_from_slice(&(at as u32).to_be_bytes());
-                b.push_in(&buf, val, &mut wb.budget(cx))?;
+            let kept = counts.iter_mut().all(|c| {
+                let (kept, now) = keeps(self.op, *c);
+                *c = now;
+                kept
+            });
+            if kept {
+                b.push_in(&tail[1..], val, &mut wb.budget(cx))?;
             }
         }
         drop(prev);
@@ -562,52 +507,17 @@ impl Combine {
         self.peak = self.peak.max(wa.reserved() + wb.reserved());
         drop(sa);
         wa.release();
-        Ok(Spill {
-            a: b,
-            wa: wb,
-            b: cx.tx.engine().op_sorter(),
-            wb: wa,
-        })
-    }
-
-    /// Ends the sorted mode, then enters operand `next`.
-    fn finish(&mut self, cx: &mut Cx<'_>, s: Spill, next: usize) -> Result<(), Error> {
-        let s = self.sweep(cx, s, self.ops.len())?;
-        let mut ws = s.wa;
-        let sorted = finish_sort(s.a, &mut ws, cx)?;
-        self.peak = self.peak.max(ws.reserved());
-        self.phase = Phase::Emit(Box::new((sorted, ws)), next);
+        let sorted = finish_sort(b, &mut wb, cx)?;
+        self.peak = self.peak.max(wb.reserved());
+        self.phase = Phase::Emit(Box::new((sorted, wb)));
         Ok(())
     }
+}
 
-    /// Enters operand `i`: returns the rows that wait once no operator that
-    /// counts is left, and skips an operand that is not to be read.
-    fn enter(&mut self, cx: &mut Cx<'_>, i: usize) -> Result<(), Error> {
-        if i >= self.free
-            && let Some(s) = self.spill.take()
-        {
-            return self.finish(cx, *s, i);
-        }
-        if i >= self.ops.len() {
-            self.end(cx);
-            return Ok(());
-        }
-        let otherwise = i > 0 && self.ops[i].0 == Combination::Otherwise;
-        if otherwise
-            && !self.any[i]
-            && let Some(s) = self.spill.take()
-        {
-            let mut s = self.sweep(cx, *s, i)?;
-            s.wb.must_grow(cx, 0)?;
-            self.spill = Some(Box::new(s));
-        }
-        self.phase = if self.counted(i) || (otherwise && self.any[i]) {
-            Phase::Enter(i + 1)
-        } else {
-            Phase::Read(i)
-        };
-        Ok(())
-    }
+/// Reads the big-endian `u32` at the front of `b`.
+fn be32(b: &[u8]) -> Result<usize, Error> {
+    let n = b.get(..4).and_then(|n| n.try_into().ok());
+    Ok(u32::from_be_bytes(n.ok_or_else(corrupt)?) as usize)
 }
 
 impl Operator for Combine {
@@ -616,51 +526,60 @@ impl Operator for Combine {
             match &mut self.phase {
                 Phase::Start => {
                     self.start(cx)?;
-                    self.phase = Phase::Count(self.ops.len() - 1);
+                    self.phase = match self.counters() {
+                        0 => Phase::Read(0),
+                        _ => Phase::Count(self.operands.len() - 1),
+                    };
                 }
-                Phase::Count(0) => self.phase = Phase::Enter(0),
+                Phase::Count(0) => self.phase = Phase::Read(0),
                 Phase::Count(i) => {
                     let i = *i;
-                    if self.counted(i) {
-                        while let Some(mut b) = cx.pull(&mut *self.operands[i].0)? {
-                            self.rename(&mut b, i);
-                            self.count(cx, &b, i)?;
-                        }
+                    while let Some(mut b) = cx.pull(&mut *self.operands[i].0)? {
+                        self.rename(&mut b, i);
+                        self.count(cx, &b, i)?;
                     }
                     self.phase = Phase::Count(i - 1);
                 }
-                Phase::Enter(i) => {
-                    let i = *i;
-                    cx.st.tick()?;
-                    self.enter(cx, i)?;
-                }
                 Phase::Read(i) => {
                     let i = *i;
+                    cx.st.tick()?;
                     match cx.pull(&mut *self.operands[i].0) {
                         Ok(Some(mut b)) => {
                             self.rename(&mut b, i);
-                            // Its own operator stops a row if it is a `UNION
-                            // DISTINCT`.
-                            let from = if self.ops[i].1 { i } else { i + 1 };
-                            self.pass(cx, &mut b, from)?;
+                            if self.counters() > 0 {
+                                self.pass(cx, &mut b)?;
+                            }
                             if !b.is_empty() {
+                                self.any = true;
                                 return Ok(Some(b));
                             }
                         }
-                        Ok(None) => self.phase = Phase::Enter(i + 1),
+                        Ok(None) => {
+                            let last = i + 1 == self.operands.len()
+                                || match self.op {
+                                    Combination::Union(_) => false,
+                                    Combination::Otherwise => self.any,
+                                    Combination::Except(_) | Combination::Intersect(_) => true,
+                                };
+                            if last {
+                                self.finish(cx)?;
+                            } else {
+                                self.phase = Phase::Read(i + 1);
+                            }
+                        }
                         Err(e) => {
-                            self.after.meet(cx, self.spill.is_some(), Err(e))?;
                             // The rows that wait, then the error.
-                            self.phase = Phase::Enter(self.ops.len());
+                            self.after.meet(cx, self.spill.is_some(), Err(e))?;
+                            self.finish(cx)?;
                         }
                     }
                 }
-                Phase::Emit(e, next) => {
+                Phase::Emit(e) => {
                     let r = emit_sorted(&mut e.0, None, cx)?;
                     if r.is_some() {
                         return Ok(r);
                     }
-                    self.phase = Phase::Enter(*next);
+                    self.end(cx);
                 }
                 Phase::Done => {
                     self.after.due()?;
@@ -678,7 +597,7 @@ impl Operator for Combine {
             input.reset();
         }
         self.phase = Phase::Start;
-        self.any.fill(false);
+        self.any = false;
         self.counts.clear();
         self.ws.release();
         self.spill = None;
