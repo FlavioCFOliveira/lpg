@@ -213,6 +213,8 @@ lpg_test! {
             // once for each operand.
             ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> | -[:R]->) (b) RETURN COUNT(*)".into(), "1"),
             ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> |+| -[:R]->) (b) RETURN COUNT(*)".into(), "2"),
+            // The place of the operand counts too.
+            ("INSERT (:P)-[:R]->(:P)-[:R]->(:P) ;; MATCH ((-[:R]-> |+| -[:S]->) | -[:R]->){2} RETURN COUNT(*)".into(), "4"),
             // A statement sees the catalog that those before it left.
             ("CREATE GRAPH n ANY NEXT USE n INSERT (:P) ;; USE n MATCH (p) RETURN COUNT(*)".into(), "1"),
             // IF EXISTS: an object of another kind is not the one named.
