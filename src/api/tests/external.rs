@@ -306,6 +306,9 @@ lpg_test! {
                 Err(e) => assert!(how == "drop" && e.is_cancelled()),
             }
             wait_until("the future is dropped", || r.dropped.load(Ordering::SeqCst) == before + 1);
+            if how != "close" {
+                assert_eq!(types(&db), 0, "{how}: nothing is created");
+            }
         }
     }
 }
