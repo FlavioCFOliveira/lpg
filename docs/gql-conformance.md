@@ -427,6 +427,7 @@ The standard leaves 20 more items to the implementation without asking it to doc
 - **Some rules are the project's own choice**, because no source that it could read states them, or its sources disagree. They may differ from the text of the standard:
   - One composite query has one set operator: `a UNION b EXCEPT c` fails with 42000, although `GQL.g4` accepts it. Braces around a part make it a query of its own.
   - `USE` ends with its statement, so a statement after `NEXT` does not keep it. In a later part of one statement, `CURRENT_GRAPH` means the graph in use where the statement starts.
+  - The clauses of a `SELECT` after a `FROM` with several graphs read the last of them, as `FILTER` and `RETURN` do after the same parts written with `USE`.
   - `SET`, `REMOVE` and `DELETE` of an element of another graph than the one in use fail with 22G03.
   - A variable that holds an element of another graph matches nothing in a pattern.
 - **No organisation certifies GQL implementations** as far as the project knows, and nobody outside the project has checked this statement.

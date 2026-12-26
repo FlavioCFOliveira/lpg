@@ -1228,10 +1228,13 @@ pub(crate) fn row_built(b: &[u8]) -> Option<Built> {
         max_depth: ROW_DEPTH,
     };
     let n = usize::try_from(r.varint()?).ok()?;
+    // Each slot takes a byte at least, so a greater count is damaged.
+    if n > b.len() - r.at {
+        return None;
+    }
     let mut s = Built::default();
     if n > ROW_SLOTS {
-        // A damaged count: the row ends before its slots do.
-        s.copied = (size_of::<Value>() as u64).saturating_mul(n as u64);
+        s.copied = size_of::<Value>() as u64 * n as u64;
     }
     for _ in 0..n {
         let h = r.byte()?;

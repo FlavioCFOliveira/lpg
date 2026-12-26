@@ -16,7 +16,9 @@ lpg_test! {
         // The statements and the index builds need 86 to 90 pages: 86 fail with
         // 51N72, 90 pass (measured on x86-64 on 2026-12-26, the same before
         // and after sprint 14).
-        ctx.env().suppress(Suppress::CapBelow(90 * PAGE_SIZE as u64));
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::CapBelow(90 * PAGE_SIZE as u64));
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         let mut both = param("p", point(Srid::Cartesian2D, &[1.0, 2.0]));

@@ -13,6 +13,7 @@ mod definitions;
 mod elements;
 mod imports;
 mod items;
+mod limits;
 mod literals;
 mod names;
 mod procedures;
