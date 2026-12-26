@@ -76,6 +76,14 @@ slow-timeout = { period = "60s", terminate-after = 25 }
 filter = 'test(=suites::fault::commits)'
 priority = 80
 
+# The nightly profile runs 40 times the rounds of the default one: 360 rounds
+# took 466 s alone on ext4 with seed FB5D5C6A1456C683, and more than 600 s
+# beside the suite (2026-12-26). So it starts early, and has 25 minutes.
+[[profile.default.overrides]]
+filter = 'test(=suites::agree::indexes_and_counts_agree_with_a_scan_after_random_work)'
+priority = 80
+slow-timeout = { period = "60s", terminate-after = 25 }
+
 # It measures how long a message holds the caller's runtime, at most 15 ms:
 # 7 ms at worst in 16 runs alone, and 18.5 ms beside the other test runs of
 # the gates, at a load of more than 60 on 16 processors (2026-12-26). So it
