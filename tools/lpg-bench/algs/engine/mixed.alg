@@ -30,7 +30,10 @@
 # threads and repetitions while no write commits, and in "MixedReads" a read
 # during which a write committed is not checked and is counted (rmp #120);
 # the writers check the elements they write (records); CheckIntegrity at
-# the end.
+# the end. `lpg-bench compare` compares across processes only the reads made
+# before the writers start: several threads write at once, so two processes
+# hold different data at the same data version (rmp #601).
+# engine/mixed-serial.alg gives the proof of equal results for the same tasks.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/engine/mixed.alg
 #

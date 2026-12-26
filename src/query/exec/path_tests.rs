@@ -940,6 +940,33 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     assert!(p.is_empty(), "{p:?}");
 }
 
+/// The places where a path takes an operand of `|+|` are part of what goes to
+/// disk (rmp #572, DECISION 5072): each edge is taken by the operand or not, so
+/// a trail of one edge has two matches and one of two edges four.
+#[test]
+fn spilled_matches_keep_the_places_of_their_operands() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let mut want: Vec<u64> = Vec::new();
+    for t in dump(&e, "R").trails_from(0, false, 1, Some(2)) {
+        want.extend(std::iter::repeat_n(*t.last().unwrap(), t.len() - 1));
+    }
+    want.sort_unstable();
+    let text = "MATCH (a:S {k: 0})((-[:R]-> |+| -[:Q]->) | -[:R]->){1,2}(b:S) RETURN b";
+    let (base, _) = run_mode(&e, &sink, text, Some(48 << 20), None);
+    let mut got: Vec<u64> = (base.iter())
+        .map(|r| match r[0] {
+            Value::Node(id) => id,
+            _ => panic!("{r:?}"),
+        })
+        .collect();
+    got.sort_unstable();
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+    let (got, spilled) = run_mode(&e, &sink, text, Some(256 << 10), None);
+    assert!(spilled > 0);
+    assert!(got == base, "{} rows", got.len());
+}
+
 /// rmp #570: the path matcher, which runs the patterns that no other path
 /// operator can, completes by writing spill files under the quota in use, under
 /// a tiny one and with less of the cap free than the quota, with the rows of

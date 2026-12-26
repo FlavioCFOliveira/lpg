@@ -725,6 +725,11 @@ pub fn write(
     write_collecting(dir, run, header, end).map(|(p, _)| p)
 }
 
+/// The data version `n` at the end of a read's check key, `… | data v<n>`.
+fn data_version_of(key: &str) -> Option<u64> {
+    key.rsplit_once(" | data v")?.1.parse().ok()
+}
+
 /// Writes the results file of `run` into `dir` (created if needed);
 /// `header` is the run line, `end` the end line. Returns its path and,
 /// built in the same pass from the lines as written, the
@@ -806,8 +811,13 @@ pub fn write_collecting(
             }
         }
     }
+    let unordered = run.ext().unordered_from();
     for (key, value) in run.checks() {
-        let c = json!({ "type": "check", "key": key, "value": value });
+        let mut c = json!({ "type": "check", "key": key, "value": value });
+        // rmp #601: data that another process need not have at this version.
+        if unordered.is_some_and(|from| data_version_of(&key).is_some_and(|v| v >= from)) {
+            c["unordered_writes"] = json!(true);
+        }
         line(&mut w, &c)?;
         take(&mut out, &c)?;
     }
