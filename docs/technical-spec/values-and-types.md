@@ -158,7 +158,20 @@ related:
     | Temporal | IL024 (386), IA026 (130), ID048 (186) | Fractional seconds to nanoseconds (9 digits); no leap seconds; default time zone displacement UTC. |
     | Sizes | IL001 (342), IL002 (346), IL013 (366), IL015 (370) | Label-set and property-set cardinality, string length (in UTF-8 bytes) and the cardinality of lists and records are each bounded by a `u32` count or length field of the record encoding (2<sup>32</sup> − 1) and by the memory cap ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)). An edge has exactly one edge type ([TS-06](storage.md#ts-06-graph-layout)), so its label set has one label. No other minimum is set: the minimum the standard requires is in its rules, which are not available (OQ-005). |
     | Transactions | ID006 (154), IE002 (306), IE004 (314) | Serializable by default; snapshot isolation is the one relaxation, selected per transaction through the Rust API only ([FR-TX-003, FR-TX-004](../functional-spec/functional-requirements.md#transactions); [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks)). Confirmed by the user on 2026-10-07. |
-    | Directory nesting | IL020 (378) | No fixed maximum depth. The 1 000-byte limit of a stamped key ([TS-05](storage.md#ts-05-files-and-pages) Key size) bounds each name, not the depth, because a catalog key holds the parent's identifier and the name ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)). |
+    | Directory nesting | IL020 (378) | No fixed maximum depth. A catalog key holds the parent's identifier and one name, so the limit of a key bounds neither the depth nor, since long names have cut keys, the length of a name ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics) Long names). |
+
+  - **Results of `=` and `<`** (rmp #589). The two rows on comparison above, for each pair of type groups. The groups are those of the total order. The test `every_pair_of_types` (`src/api/tests/values/compare.rs`) compares two values of each group with each other and with those of every other group, and also checks `<>`, `<=`, `>` and `>=`.
+
+    | The two values | `=` | `<` |
+    |---|---|---|
+    | NULL and any value, NULL included | NULL | NULL |
+    | Of two different groups | FALSE | NULL |
+    | Two character strings, byte strings, booleans, dates, local times, zoned times, local date-times or zoned date-times | TRUE when equal, otherwise FALSE | TRUE when the first sorts first, otherwise FALSE |
+    | Two numbers, of any numeric types | by exact numeric value; FALSE with a NaN | by exact numeric value; FALSE with a NaN |
+    | Two paths | TRUE when they have the same nodes and edges in the same order, otherwise FALSE | TRUE when the first sorts first, otherwise FALSE; a path is less than its own extensions |
+    | Two lists or two records | TRUE when equal, otherwise FALSE; NULL when only a null decides | by the first pair of elements that is not equal; NULL when that pair is null, unordered or holds a NaN |
+    | Two durations or two points | TRUE when equal, otherwise FALSE | NULL; `<=` and `>=` are TRUE for equal ones |
+    | Two nodes, two edges, two graphs or two binding tables | TRUE when they are the same element or graph, or tables with equal columns and rows; otherwise FALSE | NULL |
 
   - **Implementation-defined choices of 2026-10-08** (BR-GQL-002; the user approved the rule "Neo4j first, then Memgraph, else the reference the blocking task cites", rmp task #38). "zu" and the place of Memgraph are as in [TS-19](query-engine.md#ts-19-parser); tasks #42 and #43 cite zu. Neo4j paths are under R-NEO `community/`.
 
