@@ -14,11 +14,13 @@ mod durations;
 mod limits;
 mod nan_unique;
 mod obs;
+mod predicates;
 mod procs;
 mod references;
 mod row_errors;
 mod stop;
 mod unknown;
+mod values;
 mod wrong_data;
 mod zones;
 

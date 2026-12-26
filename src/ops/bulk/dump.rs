@@ -34,7 +34,7 @@ use super::files::{ITEM, RecordMemory};
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
 use super::{SkippedDefinition, invalid_input, type_specs};
 use crate::api::{ConstraintKind, IndexKind};
-use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
+use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
@@ -102,9 +102,10 @@ const TOKEN_USE: u64 = 512;
 
 /// The longest record whose memory stays below
 /// [`super::files::RECORD_FREE`] whatever it holds: each byte can name a
-/// label with a name of 1 014 bytes, or be an item. A longer one is walked
-/// first ([`Dump::record_memory`]).
+/// label with a name of [`SMALL_NAME`] bytes, or be an item. A longer one, or one
+/// of a dump with a longer name, is walked first ([`Dump::record_memory`]).
 const SMALL_RECORD: usize = 512;
+const SMALL_NAME: usize = 1014;
 
 /// What a dump covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +463,8 @@ pub(crate) struct Dump<'f> {
     definitions_at: u64,
     /// The places of the tokens in the catalog, by the dump's identifiers.
     tokens: HashMap<u64, usize>,
+    /// Whether a token has a name longer than [`SMALL_NAME`].
+    long_names: bool,
     /// Where the node and edge blocks are, sorted by kind, graph and offset:
     /// a graph is read without the blocks of the others (rmp #391).
     runs: Vec<Run>,
@@ -696,6 +699,7 @@ pub(crate) fn verify<'f>(
         .enumerate()
         .map(|(i, t)| (t.0, i))
         .collect();
+    let long_names = catalog.tokens.iter().any(|t| t.2.len() > SMALL_NAME);
     Ok(Dump {
         file,
         len,
@@ -704,6 +708,7 @@ pub(crate) fn verify<'f>(
         definitions: definitions.expect("checked by the order"),
         definitions_at,
         tokens,
+        long_names,
         runs,
         check,
         name: Arc::from(name),
@@ -871,7 +876,7 @@ impl Dump<'_> {
         let kind = |id: u64| objects.get(&id).map(|o| o.kind);
         let mut names: HashSet<(u64, &str)> = HashSet::with_capacity(objects.len());
         for o in &c.objects {
-            if o.name.is_empty() || name_len(&o.name) > MAX_NAME {
+            if o.name.is_empty() || o.name.len() > MAX_NAME {
                 return Err(damaged("an object name empty or too long"));
             }
             // As the catalog refuses them (TS-17; rmp #445).
@@ -1052,10 +1057,10 @@ impl Dump<'_> {
 
     /// The memory that record `rec` takes besides its bytes in its block,
     /// at most: an item of a list takes one byte or two there and a value
-    /// here. 0 for a record too short to pass the allowance; `None` for a
+    /// here. 0 for a record that cannot pass the allowance; `None` for a
     /// malformed one.
     fn record_memory(&self, rec: &[u8]) -> Option<u64> {
-        if rec.len() <= SMALL_RECORD {
+        if rec.len() <= SMALL_RECORD && !self.long_names {
             return Some(0);
         }
         let mut tokens = 0;

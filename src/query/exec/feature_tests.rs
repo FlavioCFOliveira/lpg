@@ -277,7 +277,7 @@ fn chains_of_a_thousand_operands() {
         let many = "FOR x IN $many RETURN 1 AS x";
         let none = "FOR x IN [] RETURN x";
         let mut params = Params::new();
-        params.insert("many".into(), ints(0..2_000));
+        params.insert("many".into(), ints(0..40));
         let count = |text: &str, mode| {
             let got = outcome(&e, text, &params, mode, false);
             let rows: Vec<&str> = got.split("; ").filter(|r| !r.is_empty()).collect();
@@ -285,25 +285,22 @@ fn chains_of_a_thousand_operands() {
             rows.len()
         };
         for mode in [MEMORY, quota(0), at(1)] {
-            for (ops, first, next, want) in [
-                (&["UNION ALL"][..], one, one, 1_000),
-                (&["UNION"], one, one, 1),
-                (&["EXCEPT ALL"], many, one, 1_001),
-                (&["EXCEPT"], many, none, 1),
-                (&["INTERSECT ALL"], many, many, 2_000),
-                (&["INTERSECT"], many, one, 1),
-                (&["OTHERWISE"], none, none, 0),
-                // Each pair adds a row and takes it away.
-                (&["EXCEPT ALL", "UNION ALL"], many, one, 2_000),
-                (&["OTHERWISE", "UNION ALL"], one, one, 501),
+            for (ops, first, next, operands, want) in [
+                (&["UNION ALL"][..], one, one, 1_000, 1_000),
+                (&["UNION"], one, one, 1_000, 1),
+                (&["EXCEPT ALL"], many, one, 40, 1),
+                (&["EXCEPT ALL"], many, one, 1_000, 0),
+                (&["EXCEPT ALL"], many, none, 1_000, 40),
+                (&["EXCEPT"], many, none, 1_000, 1),
+                (&["INTERSECT ALL"], many, many, 1_000, 40),
+                (&["INTERSECT"], many, one, 1_000, 1),
+                (&["OTHERWISE"], none, none, 1_000, 0),
+                // 500 of EXCEPT ALL take turns with 499 of UNION ALL.
+                (&["UNION ALL", "EXCEPT ALL"], many, one, 1_000, 39),
+                (&["OTHERWISE", "UNION ALL"], one, one, 1_000, 501),
             ] {
-                let mut want = want;
-                if ops.len() == 2 && ops[0] == "EXCEPT ALL" {
-                    // Operands 1 to 999: 500 of UNION ALL, 499 of EXCEPT ALL.
-                    want = 2_000 + 500 - 499;
-                }
                 assert_eq!(
-                    count(&chain(ops, first, next, 1_000), mode),
+                    count(&chain(ops, first, next, operands), mode),
                     want,
                     "{ops:?} {mode:?}"
                 );
@@ -316,6 +313,88 @@ fn chains_of_a_thousand_operands() {
         let over = chain(&["UNION ALL"], one, one, 4_097);
         assert_eq!(outcome(&e, &over, &params, MEMORY, false), "42001");
     });
+}
+
+/// The columns of a row of the plan of `text`.
+fn width(e: &Engine, text: &str) -> usize {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
+    p.plan.width
+}
+
+/// A chain of set operators needs work in proportion to its operands: the
+/// columns of a row, which every operator copies, do not grow with them.
+#[test]
+fn a_row_of_a_long_chain_has_the_columns_of_a_short_one() {
+    let (_d, e) = db();
+    for operand in [
+        "RETURN 1 AS x",
+        "MATCH (a:P)-[e]->(b) WHERE a.x > 1 RETURN b.x + e.w AS x ORDER BY a.x LIMIT 2",
+        "MATCH (a)-[e]->{1,2}(b) LET k = COUNT(e) RETURN k AS x",
+        "MATCH (a) RETURN VALUE { MATCH (a)-[f]->(c) RETURN MAX(c.x) AS m } AS x",
+        "FOR i IN [1, 2] CALL (i) { MATCH (a:P {x: i}) RETURN a.x AS v LIMIT 1 } RETURN SUM(v) AS x",
+        "{ RETURN 1 AS x UNION RETURN 2 AS x }",
+        "{ MATCH (p:P) RETURN p.x AS y, p.city AS c NEXT RETURN c, SUM(y) AS x GROUP BY c NEXT RETURN x }",
+    ] {
+        let chain = |n: usize| vec![operand; n].join(" UNION ALL ");
+        let short = width(&e, &chain(30));
+        assert_eq!(width(&e, &chain(300)), short, "{operand}");
+    }
+    // Two kinds of operand in turn.
+    let two = |n: usize| {
+        vec!["MATCH (a:P) RETURN a.x AS x EXCEPT ALL FOR i IN [1] RETURN i AS x"; n].join(" UNION ")
+    };
+    assert_eq!(width(&e, &two(150)), width(&e, &two(20)));
+}
+
+lpg_test! {
+    /// The operands of a long chain, which share columns, give the rows that
+    /// each of them gives alone.
+    fn operands_that_share_columns_do_not_mix(ctx) {
+        const OPERANDS: [&str; 18] = [
+            "RETURN # AS x",
+            "RETURN NULL AS x",
+            "FOR i IN [#, 2, NULL] RETURN i AS x",
+            "FOR i IN [#, 2] LET j = i * 2 RETURN j AS x",
+            "FOR i IN [[1, #], [], [3]] FOR j IN i WITH OFFSET k RETURN j + k AS x",
+            "MATCH (a:P) WHERE a.x > # RETURN a.name AS x",
+            "MATCH (a:P)-[e:KNOWS]->(b) WHERE e.w <> # RETURN b.name AS x",
+            "MATCH (a:P)<-[e:KNOWS]-(b) RETURN COUNT(b) + # AS x",
+            "MATCH (a) OPTIONAL MATCH (a)-[e]->(b {x: #}) RETURN b.name AS x",
+            "MATCH (a:P {x: 1})-[e]->{1,2}(b) RETURN SUM(e.w) + # AS x",
+            "MATCH p = ANY SHORTEST (a {x: 1})-[e]->*(b) RETURN PATH_LENGTH(p) AS x",
+            "MATCH (a:P) RETURN VALUE { MATCH (a)-[e]->(b) RETURN COUNT(b) + # AS n } AS x",
+            "MATCH (a:P) WHERE EXISTS { MATCH (a)-[e]->(b {x: #}) } RETURN a.x AS x",
+            "MATCH (a) CALL (a) { MATCH (a)-[e]->(b) RETURN MAX(b.x) AS m } RETURN m AS x",
+            "{ MATCH (a:P) RETURN a.city AS c, SUM(a.x) AS s GROUP BY c NEXT RETURN s + # AS x }",
+            "{ FOR i IN [1, #] RETURN i AS x EXCEPT ALL RETURN 1 AS x }",
+            "{ VALUE i = # RETURN i + 1 AS x }",
+            "FOR r IN TABLE { MATCH (a:P) RETURN a.x AS b } RETURN r.b AS x",
+        ];
+        let (_d, e) = db();
+        rows(&e, PEOPLE);
+        let mut rng = ctx.stream("chains");
+        let none = Params::new();
+        for _ in 0..12 {
+            let n = rng.random_range(18..60);
+            let operands: Vec<String> = (0..n)
+                .map(|_| {
+                    let o = OPERANDS[rng.random_range(0..OPERANDS.len())];
+                    o.replace('#', &rng.random_range(0..4).to_string())
+                })
+                .collect();
+            let mut want: Vec<String> = Vec::new();
+            for o in &operands {
+                let got = outcome(&e, o, &none, MEMORY, false);
+                want.extend(got.split("; ").filter(|r| !r.is_empty()).map(str::to_string));
+            }
+            want.sort();
+            let text = operands.join(" UNION ALL ");
+            for mode in [MEMORY, quota(0), at(1)] {
+                assert_eq!(outcome(&e, &text, &none, mode, false), want.join("; "), "{text}\n{mode:?}");
+            }
+        }
+    }
 }
 
 /// The operators of the plan of `text`.
@@ -1189,6 +1268,130 @@ fn element_predicates_and_paths() {
             (
                 "RETURN CARDINALITY({a: 1, b: 2}) AS r, CARDINALITY([1, 2, 3]) AS l",
                 "2, 3",
+            ),
+        ],
+    );
+}
+
+/// rmp #548: the position of a list's elements restarts for each row, goes
+/// on over batches, and counts elements that are null.
+#[test]
+fn positions_of_list_elements() {
+    let (_d, e) = db();
+    let mut params = Params::new();
+    params.insert("n".into(), ints(0..3_000));
+    check_with(
+        &e,
+        &params,
+        &[
+            (
+                "FOR x IN ['a', 'b'] WITH ORDINALITY i RETURN x, i",
+                "'a', 1; 'b', 2",
+            ),
+            (
+                "FOR x IN ['a', NULL] WITH OFFSET i RETURN x, i",
+                "'a', 0; NULL, 1",
+            ),
+            ("FOR x IN [] WITH OFFSET i RETURN x, i", ""),
+            ("FOR x IN NULL WITH OFFSET i RETURN x, i", ""),
+            (
+                "FOR l IN [[7, 8], [], [9]] FOR x IN l WITH ORDINALITY i RETURN x, i",
+                "7, 1; 8, 2; 9, 1",
+            ),
+            (
+                "FOR k IN [0, 1] FOR x IN $n WITH OFFSET i RETURN k, COUNT(*) AS c, \
+                 SUM(CASE WHEN x = i THEN 0 ELSE 1 END) AS wrong GROUP BY k",
+                "0, 3000, 0; 1, 3000, 0",
+            ),
+            (
+                "FOR x IN $n WITH ORDINALITY i FILTER i > 2999 RETURN x, i",
+                "2999, 3000",
+            ),
+            ("FOR x IN [1] WITH OFFSET x RETURN x", "42000"),
+        ],
+    );
+}
+
+/// rmp #546 and #555: the forms of `CASE` that test an element or a type,
+/// labels of a value of any type, and type tests, which are never null.
+#[test]
+fn tests_of_elements_and_types() {
+    let (_d, e) = db();
+    rows(&e, PEOPLE);
+    check(
+        &e,
+        &[
+            (
+                "MATCH (n) LET c = CASE n WHEN IS LABELED P THEN 1 WHEN IS NOT LABELED P THEN 2 END \
+                 RETURN c, COUNT(*) AS k GROUP BY c",
+                "1, 4; 2, 1",
+            ),
+            (
+                "MATCH (a:P {x: 1})-[e:KNOWS]->(b) RETURN CASE a WHEN IS DESTINATION OF e THEN 'd' \
+                 WHEN IS SOURCE OF e THEN 's' END AS a, CASE b WHEN IS SOURCE OF e THEN 's' \
+                 WHEN IS DESTINATION OF e THEN 'd' END AS b",
+                "'s', 'd'; 's', 'd'",
+            ),
+            (
+                "MATCH (a:P {x: 1})-[e:KNOWS {w: 1}]->(b) FOR v IN [a, e, NULL] \
+                 RETURN v IS LABELED P AS p, v IS LABELED KNOWS AS k",
+                "FALSE, TRUE; NULL, NULL; TRUE, FALSE",
+            ),
+            ("FOR v IN [1] RETURN v IS LABELED P AS p", "22G03"),
+            ("RETURN 1 IS LABELED P AS p", "42001"),
+            (
+                "RETURN 1 IS TYPED INT AS a, NULL IS TYPED INT AS b, 'a' IS NOT TYPED INT AS c, \
+                 NULL IS TYPED NULL AS d, NULL IS TYPED INT NOT NULL AS e, 1 IS TYPED NOTHING AS f, \
+                 NULL IS TYPED NOTHING AS g, NULL IS TYPED ANY AS h",
+                "TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, FALSE, TRUE",
+            ),
+            (
+                "FOR v IN [1, 'a', 2.5, NULL] RETURN CASE v WHEN IS TYPED INT NOT NULL THEN 'i' \
+                 WHEN IS TYPED STRING NOT NULL THEN 's' WHEN IS NOT TYPED NULL THEN 'o' ELSE 'n' END AS t",
+                "'i'; 'n'; 'o'; 's'",
+            ),
+            (
+                "MATCH (n) RETURN n IS TYPED (:P) AS p, n IS TYPED (:P {city STRING NOT NULL}) AS c, \
+                 n IS TYPED NODE AS n, n IS TYPED EDGE AS e",
+                "FALSE, FALSE, TRUE, FALSE; TRUE, FALSE, TRUE, FALSE; TRUE, TRUE, TRUE, FALSE; \
+                 TRUE, TRUE, TRUE, FALSE; TRUE, TRUE, TRUE, FALSE",
+            ),
+            (
+                "MATCH (:P {x: 1})-[e:KNOWS {w: 1}]->() RETURN e IS TYPED (:P)-[:KNOWS]->(:P) AS a, \
+                 e IS TYPED (:P)-[:KNOWS]->(:T) AS b, e IS TYPED (:P)-[:LIVES]->(:P) AS c, \
+                 e IS TYPED (:P)-[:KNOWS {w STRING}]->(:P) AS d, e IS TYPED EDGE AS e",
+                "TRUE, FALSE, FALSE, FALSE, TRUE",
+            ),
+        ],
+    );
+}
+
+/// rmp #555: `NOT NULL` in a closed graph makes a property mandatory.
+#[test]
+fn a_closed_graph_requires_its_properties() {
+    let (_d, e) = db();
+    rows(&e, "CREATE GRAPH g { (:P {x INT NOT NULL, y INT}) }");
+    check(
+        &e,
+        &[
+            ("USE g INSERT (:P)", "G2000"),
+            ("USE g INSERT (:P {y: 1})", "G2000"),
+            ("USE g INSERT (:P {x: 'a'})", "G2000"),
+            (
+                "USE g INSERT (:P {x: 1}) ;; USE g MATCH (p:P) RETURN p.x AS x",
+                "1",
+            ),
+            (
+                "USE g INSERT (:P {x: 1}) ;; USE g MATCH (p:P) SET p.x = NULL",
+                "G2000",
+            ),
+            (
+                "USE g INSERT (:P {x: 1}) ;; USE g MATCH (p:P) REMOVE p.x",
+                "G2000",
+            ),
+            (
+                "USE g INSERT (:P {x: 1}) ;; USE g MATCH (p:P) REMOVE p.x SET p.x = 2 RETURN p.x AS x",
+                "G2000",
             ),
         ],
     );

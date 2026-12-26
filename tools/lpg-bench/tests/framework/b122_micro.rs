@@ -382,3 +382,104 @@ fn a_micro_task_releases_its_state_when_its_sequence_ends() {
         "one directory while `a` runs, none once each sequence ended"
     );
 }
+
+/// rmp #599: the components of full GQL support, each against a result
+/// computed without lpg.
+#[test]
+fn numeric_types() {
+    let types = [
+        "int64", "int256", "decimal", "float64", "float128", "float256",
+    ];
+    let mut specs: Vec<String> = Vec::new();
+    for t in types {
+        for op in ["add", "sub", "mul", "div"] {
+            specs.push(format!("numeric.arith op:{op} type:{t} batch:2000"));
+        }
+        specs.push(format!("numeric.less type:{t} batch:2000"));
+        for to in ["string", "number"] {
+            specs.push(format!("numeric.cast to:{to} type:{t} batch:2000"));
+        }
+        specs.push(format!("numeric.typed type:{t} batch:2000"));
+    }
+    for op in ["encode", "decode", "key"] {
+        for kind in &types[1..3] {
+            specs.push(format!("value.{op} kind:{kind} batch:1000"));
+        }
+        for kind in &types[4..] {
+            specs.push(format!("value.{op} kind:{kind} batch:1000"));
+        }
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-numeric", &refs);
+}
+
+#[test]
+fn path_modes_and_adjacency() {
+    let mut specs: Vec<String> = Vec::new();
+    for mode in ["walk", "trail", "simple", "acyclic"] {
+        specs.push(format!(
+            "path.match shape:chain nodes:300 mode:{mode} batch:2"
+        ));
+        specs.push(format!(
+            "path.match shape:dense nodes:5 depth:5 mode:{mode} batch:2"
+        ));
+    }
+    for mix in ["directed", "undirected", "mixed"] {
+        specs.push(format!(
+            "btree.adjacency mix:{mix} nodes:2000 edges:8000 build_cap_mib:64 batch:100"
+        ));
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-path", &refs);
+}
+
+#[test]
+fn front_end_of_every_gql_area() {
+    let mut specs: Vec<String> = Vec::new();
+    for area in [
+        "paths",
+        "aggregation",
+        "composition",
+        "expressions",
+        "types",
+        "frontend",
+        "catalog",
+    ] {
+        for step in ["parse", "bind", "plan"] {
+            if (step, area) != ("plan", "catalog") {
+                specs.push(format!("gql.{step} query:{area} batch:20"));
+            }
+        }
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-areas", &refs);
+}
+
+/// rmp #599: `planted.wrong=true` on a micro-benchmark fails the run at the
+/// check of its result.
+#[test]
+fn a_planted_wrong_result_fails_the_run() {
+    let work = Scratch::ram("m-planted");
+    for spec in [
+        "numeric.arith op:mul type:int256 batch:100",
+        "path.match shape:chain nodes:10 mode:trail batch:2",
+        "btree.adjacency mix:mixed nodes:200 edges:800 build_cap_mib:64 batch:100",
+        "gql.bind query:catalog batch:2",
+        "bolt.encode kind:int256 batch:100",
+        "value.key kind:decimal batch:100",
+    ] {
+        let text = format!(
+            "print.props=false\nlog.step=0\nwarmup.sec=0\nwarm.skip=0\n\
+             planted.task=Micro({spec})\nplanted.wrong=true\nMicro({spec})\n"
+        );
+        let mut b = Benchmark::from_text(
+            &text,
+            &[],
+            &Registry::builtin(),
+            support::opts_in(1, work.path()),
+        )
+        .unwrap();
+        let e = b.execute().expect_err(spec).to_string();
+        assert!(e.contains("expected"), "{spec}: {e}");
+    }
+}

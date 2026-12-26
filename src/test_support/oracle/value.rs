@@ -11,8 +11,10 @@ use std::cmp::Ordering;
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use num_bigint::BigInt;
 
 use super::ast::{Cmp, Form, Fun, Op};
+use crate::types::numeric::Num;
 use crate::types::{IsoDuration, Value, ZonedDateTime, ZonedTime};
 
 /// Why the reference has no rows to compare.
@@ -94,6 +96,47 @@ fn int_float(i: i64, f: f64) -> Option<Ordering> {
     )
 }
 
+/// The exact value of a finite number, as a numerator and a denominator above
+/// zero.
+fn ratio(v: &Value) -> Option<(BigInt, BigInt)> {
+    let scaled = |sig: BigInt, exp: i64| {
+        let power = BigInt::from(1) << exp.unsigned_abs();
+        if exp < 0 {
+            (sig, power)
+        } else {
+            (sig * power, BigInt::from(1))
+        }
+    };
+    Some(match v {
+        Value::Int(i) => ((*i).into(), 1.into()),
+        Value::Float(f) if f.is_finite() => {
+            // IEEE 754 binary64: 52 bits of fraction, 11 of exponent.
+            let bits = f.to_bits();
+            let fraction = (bits & ((1 << 52) - 1)) as i64;
+            let field = (bits >> 52 & 0x7ff) as i64;
+            let sig = if field == 0 {
+                fraction
+            } else {
+                fraction | 1 << 52
+            };
+            let sig = if f.is_sign_negative() { -sig } else { sig };
+            scaled(sig.into(), field.max(1) - 1075)
+        }
+        Value::Numeric(n) => match &n.0 {
+            Num::Int(i) => (i.clone(), 1.into()),
+            Num::Decimal(d) => {
+                let ten = BigInt::from(10);
+                (d.unscaled().into(), ten.pow(u32::from(d.scale())))
+            }
+            Num::Float(w) => {
+                let sig = BigInt::from(w.sig().clone());
+                scaled(if w.is_negative() { -sig } else { sig }, w.exp())
+            }
+        },
+        _ => return None,
+    })
+}
+
 /// The exact order of two numbers; `None` with a NaN.
 pub(crate) fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     Some(match (a, b) {
@@ -106,11 +149,15 @@ pub(crate) fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
         {
             None
         }
-        // By exact value. The comparison is the engine's own: the oracle has
-        // no second one for numbers beyond INT64 and FLOAT64.
+        // An infinity is beyond every other number.
+        (Value::Numeric(_), Value::Float(x)) if x.is_infinite() => 0.0f64.partial_cmp(x),
+        (Value::Float(x), Value::Numeric(_)) if x.is_infinite() => x.partial_cmp(&0.0),
         (Value::Numeric(_), Value::Int(_) | Value::Float(_) | Value::Numeric(_))
         | (Value::Int(_) | Value::Float(_), Value::Numeric(_)) => {
-            Some(crate::types::numeric::cmp(a, b))
+            let (Some((n, d)), Some((m, e))) = (ratio(a), ratio(b)) else {
+                unreachable!("a number without an exact value");
+            };
+            Some((n * e).cmp(&(m * d)))
         }
         _ => return None,
     })
@@ -423,15 +470,6 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-pub(crate) fn finite(f: f64) -> Eval<Value> {
-    // IA010: an infinite or NaN result is an error in lpg.
-    if f.is_finite() || neo4j() {
-        Ok(Value::Float(f))
-    } else {
-        Err(OVERFLOW)
-    }
-}
-
 pub(crate) fn as_float(v: &Value) -> Option<f64> {
     match v {
         Value::Int(i) => Some(*i as f64),
@@ -677,13 +715,13 @@ pub(crate) fn arithmetic(op: Op, a: &Value, b: &Value) -> Eval<Value> {
         .ok_or(OVERFLOW);
     }
     if let (Some(x), Some(y)) = (as_float(a), as_float(b)) {
-        return finite(match op {
+        // IEEE 754 (GA01): only an exact division by zero fails.
+        return Ok(Value::Float(match op {
             Op::Add => x + y,
             Op::Sub => x - y,
             Op::Mul => x * y,
-            Op::Div if y == 0.0 && !neo4j() => return Err(DIVISION),
             Op::Div => x / y,
-        });
+        }));
     }
     match (op, a, b) {
         (Op::Add | Op::Sub, Value::Duration(x), Value::Duration(y)) => {

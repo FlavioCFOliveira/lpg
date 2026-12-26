@@ -23,6 +23,8 @@ use tokio::runtime::Runtime;
 use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, Truth};
 use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
+use super::path::Rules;
+use super::path_eval::group_variables;
 use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict};
 use super::value::{group, total};
 use crate::types::Value;
@@ -63,13 +65,13 @@ pub(crate) const RELATIONS: [Relation; 8] = [
 pub(crate) fn subject(rng: &mut ChaCha8Rng) -> Statement {
     loop {
         let (pattern, p, scope) = Gen::pattern_and_predicate(rng);
-        let Clause::Match { paths, .. } = &pattern else {
+        let Clause::Match { rules, paths, .. } = &pattern else {
             unreachable!()
         };
         // Which paths these return is open, so two runs may differ.
         let open = paths.iter().any(|p| {
             matches!(
-                p.select,
+                rules.prefix(p).select,
                 Some(Select::Any(_) | Select::AnyShortest | Select::Shortest(_))
             )
         });
@@ -94,6 +96,7 @@ fn result(items: Vec<(Expr, String)>) -> Clause {
     Clause::Return(Return {
         distinct: false,
         items,
+        group: None,
         having: None,
         select: false,
         page: Page::default(),
@@ -215,7 +218,10 @@ impl Case<'_> {
     /// `MATCH … WHERE p RETURN items`.
     fn filtered(&self, p: &Expr, items: Vec<(Expr, String)>, distinct: bool) -> Got {
         let Clause::Match {
-            optional, paths, ..
+            optional,
+            rules,
+            paths,
+            ..
         } = self.pattern
         else {
             unreachable!()
@@ -227,6 +233,7 @@ impl Case<'_> {
         self.run(vec![
             Clause::Match {
                 optional: *optional,
+                rules: rules.clone(),
                 paths: paths.clone(),
                 cond: Some(p.clone()),
             },
@@ -457,7 +464,13 @@ impl Case<'_> {
     fn scalar(&self, pick: usize) -> Expr {
         let props = ["uid", "s", "d", "i", "f", "t"];
         let e = &self.items[pick % self.items.len()].0;
-        let element = |v: &str| v.starts_with('n') || v.starts_with('e');
+        let Clause::Match { paths, .. } = self.pattern else {
+            unreachable!()
+        };
+        // An aggregate of a group variable is horizontal.
+        let groups = group_variables(paths);
+        let element =
+            |v: &String| (v.starts_with('n') || v.starts_with('e')) && !groups.contains(v);
         match e {
             Expr::Var(v) if element(v) => {
                 Expr::Prop(Box::new(e.clone()), props[pick % props.len()].to_owned())
@@ -479,6 +492,7 @@ impl Case<'_> {
         let want = bag(&read);
         let every = || Clause::Match {
             optional: false,
+            rules: Rules::default(),
             paths: vec![super::ast::Path {
                 var: None,
                 select: None,
@@ -487,6 +501,7 @@ impl Case<'_> {
                     ..Default::default()
                 },
                 steps: vec![],
+                rich: None,
             }],
             cond: None,
         };

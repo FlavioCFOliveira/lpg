@@ -24,6 +24,13 @@ pub(super) fn rule(what: &str) -> Error {
     )
 }
 
+/// The operands after the first of a chain of set operators that have slots of
+/// their own. Sharing has a price, which a chain this short need not pay: the
+/// authorisation of elements (TS-23) takes the variables of one slot for one,
+/// so a value of one operand can be asked `READ` on the graphs of its like
+/// variables in the others.
+const OWN_SLOTS: usize = 16;
+
 impl Binder<'_> {
     pub(super) fn bind_composite(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
         // A query allows only reads (a read-write procedure fails, rmp #50).
@@ -33,6 +40,10 @@ impl Binder<'_> {
         r
     }
 
+    /// Binds a chain of set operators. A row has a column for each slot of
+    /// the statement, so the operands after the first [`OWN_SLOTS`] use the
+    /// slots of those before them for their like variables: a row of a chain
+    /// of 1 000 operands has not 1 000 columns.
     fn bind_composite_inner(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
         let (first, rest) = match q {
             ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
@@ -40,11 +51,19 @@ impl Binder<'_> {
         };
         let scope = self.scope.clone();
         let mut chain = Chain::new(self.operand(|b| b.bind_linear_query(first))?);
-        for (conjunction, right) in rest {
+        let (mut start, mut end) = (self.next, self.next);
+        for (i, (conjunction, right)) in rest.iter().enumerate() {
             self.scope.clone_from(&scope);
+            if i < OWN_SLOTS {
+                start = self.next;
+            } else {
+                self.next = start;
+            }
             let right = self.operand(|b| b.at(right.1, |b| b.bind_linear_query(&right.0)))?;
+            end = end.max(self.next);
             self.bind_conjunction(conjunction, &mut chain, right)?;
         }
+        self.next = end;
         self.composed(chain);
         Ok(())
     }
@@ -203,7 +222,10 @@ impl Binder<'_> {
         catalog: bool,
     ) -> Result<(), Error> {
         self.unit_result = false;
-        self.at(*span, |b| match st {
+        // `USE` ends with its statement: the one after `NEXT` reads the
+        // current graph of the body again.
+        let graph = self.current_graph;
+        let r = self.at(*span, |b| match st {
             ast::Statement::Query(q) => b.bind_composite(q),
             ast::Statement::Data(d) => b.bind_data(d),
             ast::Statement::Catalog(list) if (lone_call || list.len() > 1) && only_calls(list) => {
@@ -213,7 +235,9 @@ impl Binder<'_> {
             ast::Statement::Catalog(_) => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
-        })
+        });
+        self.current_graph = graph;
+        r
     }
 
     /// Catalog-modifying statements as parts of a pipeline: they and the

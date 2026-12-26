@@ -1,0 +1,26 @@
+# gql/types.tasks - value types: arithmetic, comparison, casts, type tests
+# and stored values, the statements of gql/types.alg (rmp #598). Form,
+# category names and result checks: gql/paths.tasks. The nodes of label W
+# hold the wide values that types.alg writes from `num`.
+GA05_CastToString: MATCH (n:N) WHERE CAST(CAST(n.num AS STRING) AS INT) = n.num RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GA05_CastDate: MATCH (n:N) WHERE CAST(CAST(n.since AS STRING) AS DATE) = n.since RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GA06_IsTyped: MATCH (n:N) WHERE n.num IS TYPED INT64 AND n.name IS TYPED STRING AND n.name IS NOT TYPED INT RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV02_Int8: MATCH (n:N) RETURN sum(CAST(MOD(n.num, 100) AS INT8)) AS s # same as: MATCH (n:N) RETURN sum(MOD(n.num, 100)) AS s
+GV12_Int64: MATCH (n:N) RETURN sum(CAST(n.num AS INT64) * 3 + 1) AS s # same as: MATCH (n:N) RETURN 3 * sum(n.num) + count(*) AS s
+GV14_Int128: MATCH (n:N) RETURN CAST(sum(CAST(n.num AS INT128) * 3 + 1) AS INT64) AS s # same as: MATCH (n:N) RETURN CAST(3 * sum(n.num) + count(*) AS INT64) AS s
+GV16_Int256: MATCH (n:N) RETURN CAST(sum(CAST(n.num AS INT256) * 3 + 1) AS INT64) AS s # same as: MATCH (n:N) RETURN CAST(3 * sum(n.num) + count(*) AS INT64) AS s
+GV17_Decimal: MATCH (n:N) RETURN CAST(sum(CAST(n.num AS DECIMAL(20, 2)) * 3) AS INT64) AS s # same as: MATCH (n:N) RETURN CAST(3 * sum(n.num) AS INT64) AS s
+GV21_Float32: MATCH (n:N) WHERE CAST(CAST(n.amount AS FLOAT32) AS FLOAT64) = n.amount RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV25_Float128: MATCH (n:N) RETURN CAST(sum(CAST(n.amount AS FLOAT128) * 2) AS FLOAT64) AS s # same as: MATCH (n:N) RETURN 2 * sum(n.amount) AS s
+GV26_Float256: MATCH (n:N) RETURN CAST(sum(CAST(n.amount AS FLOAT256) * 2) AS FLOAT64) AS s # same as: MATCH (n:N) RETURN 2 * sum(n.amount) AS s
+GV17_StoredDecimal: MATCH (w:W) WHERE w.amt >= CAST(500 AS DECIMAL(20, 2)) RETURN count(*) AS n # same as: MATCH (n:N) WHERE n.num >= 500 RETURN count(*) AS n
+GV16_StoredInt256: MATCH (w:W) WHERE w.wide >= CAST(500 AS INT256) RETURN count(*) AS n # same as: MATCH (n:N) WHERE n.num >= 500 RETURN count(*) AS n
+GV35_StoredBytes: MATCH (w:W) RETURN count(DISTINCT w.raw) AS n # same as: RETURN 1 AS n
+GV39_DateComparison: MATCH (n:N) WHERE n.since >= DATE '2000-01-01' AND n.since < DATE '2009-12-29' RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV40_ZonedDatetime: MATCH (n:N) WHERE CAST(CAST(n.since AS LOCAL DATETIME) AS ZONED DATETIME) > ZONED_DATETIME('1999-12-30T00:00:00Z') RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV41_Durations: MATCH (n:N) WHERE n.since + DURATION 'P1D' - DURATION 'P1D' = n.since AND DURATION_BETWEEN(n.since, n.since + DURATION 'P2D') = DURATION 'P2D' RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV45_Records: MATCH (n:N) LET r = {a: n.num, b: {c: n.id}} RETURN sum(r.a) AS a, sum(r.b.c) AS c # same as: MATCH (n:N) RETURN sum(n.num) AS a, sum(n.id) AS c
+GV50_ListTyped: MATCH (n:N) WHERE [n.num, n.id] IS TYPED LIST<INT64> RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV55_PathTyped: MATCH p = (a:N)-[:T0]->(b:N) WHERE p IS TYPED PATH RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
+GV67_ClosedUnion: MATCH (n:N) WHERE n.opt IS TYPED INT64 | STRING RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GV90_NotNull: MATCH (n:N) WHERE n.opt IS TYPED INT64 NOT NULL RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(n.opt) AS n
