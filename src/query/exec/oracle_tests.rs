@@ -70,3 +70,19 @@ fn an_aggregate_of_a_subquery_reads_a_let_variable_outside_it() {
         assert_eq!(error(&e, q).code(), "42000", "{q}");
     }
 }
+
+/// `||` beside a list by its form joins the values of a group variable to it.
+#[test]
+fn the_values_of_a_group_join_any_list_by_its_form() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A)-[:R {w: 7}]->(:B)-[:R {w: 8}]->(:C)");
+    let of = |l: &[i64]| Value::List(l.iter().map(|i| Value::Int(*i)).collect::<Vec<_>>().into());
+    for (list, want) in [
+        ("[1, 2]", &[1, 2, 7, 8][..]),
+        ("TRIM([1, 2], 1)", &[1, 7, 8]),
+        ("([1] || TRIM([2, 3], 1))", &[1, 2, 7, 8]),
+    ] {
+        let q = format!("MATCH (:A)-[g]->{{2}}(:C) RETURN {list} || g.w AS l");
+        assert_eq!(rows(&e, &q), [[of(want)]], "{q}");
+    }
+}

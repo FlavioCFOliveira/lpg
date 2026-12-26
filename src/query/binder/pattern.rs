@@ -860,13 +860,17 @@ impl Binder<'_> {
         }
         // Element predicates. A condition of the joined path patterns that
         // reads an element of one matched after them waits for it.
-        let mut post = Vec::new();
+        let mut post: Vec<Expr>;
         let main_slots: BTreeSet<Slot> = main.slots().into_iter().collect();
         let after: BTreeSet<Slot> = searches
             .iter()
             .flat_map(|s| s.build.slots())
             .filter(|s| !main_slots.contains(s))
             .collect();
+        // The equality of a node with one of them waits too.
+        let equal = std::mem::take(&mut main.predicates);
+        (post, main.predicates) =
+            (equal.into_iter()).partition(|e| e.slots().iter().any(|s| after.contains(s)));
         for c in self.finish_build(&mut main, start_slot)? {
             if c.reads.iter().any(|s| after.contains(s)) {
                 post.push(c.expr);
@@ -877,6 +881,9 @@ impl Binder<'_> {
         let mut done: Vec<SearchPattern> = Vec::with_capacity(searches.len());
         let mut bound: Vec<Search<'_>> = Vec::with_capacity(searches.len());
         for mut s in searches {
+            for e in &s.build.predicates {
+                s.reads.extend(e.slots());
+            }
             let plain = self.finish_search(&mut s, start_slot, different)?;
             bound.push(s);
             done.push(plain);

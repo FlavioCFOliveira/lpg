@@ -121,7 +121,7 @@ lpg_test! {
         let s = fixture(&db).await;
         let name = loop {
             let n = names::name(ctx.rng());
-            if !n.contains('/') && n != "g" {
+            if !n.contains('/') && n != "g" && n != "u" {
                 break names::quote(&n);
             }
         };

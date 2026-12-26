@@ -345,3 +345,72 @@ fn a_trail_of_three_edges_needs_three_edges() {
     check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{1} -[]-".into(), 2);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Two names of one node, one of them bound by a path pattern that is matched
+/// later: the match was lost.
+#[test]
+fn a_node_with_two_names_joins_a_path_pattern_matched_later() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:N {k: 1})-[:R]->(:N {k: 2})");
+    // [1], [2] and [1, 2].
+    let union = "(() |+| -[]->()) (n)";
+    for (m, n) in [
+        (format!("MATCH {union}, (m) (n)"), 3),
+        (format!("MATCH {union}, (n) (m)"), 3),
+        (format!("MATCH (m) (n), {union}"), 3),
+        (format!("MATCH (n) (m), {union}"), 3),
+        // Both names are bound by patterns matched later: 2 by [2] and
+        // [1, 2] twice, but not by the edge twice.
+        (format!("MATCH {union}, (() |+| -[]->()) (m), (m) (n)"), 4),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, (() |+| -[]->()) (m), (n) (m)"),
+            5,
+        ),
+        // The first pattern waits for the last one, and the second for it.
+        (
+            "MATCH REPEATABLE ELEMENTS (() |+| -[]->()) (n WHERE n.k = d.k), \
+             ANY SHORTEST (a)-[]->{1,2}(b) (n), ANY SHORTEST (c)-[]->{1,2}(d)"
+                .to_owned(),
+            2,
+        ),
+        (format!("MATCH {union}, (m WHERE m.k = 2) (n)"), 2),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, (m) (n)-[]->()"),
+            1,
+        ),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, ANY SHORTEST (a)-[]->{{1,2}}(b) (n)"),
+            2,
+        ),
+        (
+            format!("MATCH {union}, ANY SHORTEST (a)-[]->{{1,2}}(b) (n)"),
+            1,
+        ),
+    ] {
+        assert_eq!(count(&e, &m), n, "{m}");
+    }
+    let q = "OPTIONAL MATCH (() |+| -[]->()) (n), (m) (n) RETURN m.k AS m, n.k AS n";
+    assert_eq!(ints(&e, q), [[1, 1], [2, 2], [2, 2]]);
+}
+
+/// The same with the forms of version 0.1.0: two parentheses that meet in a
+/// node, and a path search prefix.
+#[test]
+fn two_parentheses_meet_in_a_node_that_a_path_search_binds() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:N {k: 4})-[:S]->(b:N {k: 2}), (:N {k: 1})-[:R]->(b)-[:R]->(:N {k: 3})",
+    );
+    let search = "ANY SHORTEST (a)-[:S]->{1,2}(n)";
+    let meet = "((c)-[:R]->(m)) ((n)-[:R]->(d))";
+    for m in [
+        format!("MATCH {search}, {meet}"),
+        format!("MATCH {meet}, {search}"),
+        format!("OPTIONAL MATCH {search}, {meet}"),
+        format!("OPTIONAL MATCH {meet}, {search}"),
+    ] {
+        let q = format!("{m} RETURN a.k AS a, c.k AS c, m.k AS m, n.k AS n, d.k AS d");
+        assert_eq!(ints(&e, &q), [[4, 1, 2, 2, 3]], "{m}");
+    }
+}
