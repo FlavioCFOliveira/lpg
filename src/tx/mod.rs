@@ -1196,6 +1196,20 @@ impl Transaction {
         self.read_committed(tree, key)
     }
 
+    /// Records the read of the entries of `tree` whose keys start with
+    /// `prefix`, for a caller that knows without reading them that none is
+    /// what it looks for: a name without a token is in no element that the
+    /// snapshot sees (rmp #625).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_nothing(&mut self, tree: Tree, prefix: &[u8]) -> Result<()> {
+        self.active()?;
+        self.use_tree(tree, false)?;
+        self.record_with(tree, || Interval::prefix(prefix))
+    }
+
     /// Calls `f(key, value)` for every entry of `tree` whose key starts with
     /// `prefix`, in key order, as the snapshot sees it with this
     /// transaction's writes applied, until `f` returns `false`.

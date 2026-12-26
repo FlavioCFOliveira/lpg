@@ -447,7 +447,11 @@ fn streams(
 ) -> Result<Vec<Stream>, Error> {
     let ty = match ty {
         // A type no edge has: no edge.
-        Some(None) => return Ok(Vec::new()),
+        Some(None) => {
+            let g = cx.st.graph(cx.graph)?;
+            cx.tx.read_nothing(g.adj, &node.to_be_bytes())?;
+            return Ok(Vec::new());
+        }
         Some(Some(t)) => Some(t),
         None => None,
     };
