@@ -343,7 +343,13 @@ impl Reference {
             ids: Vec::new(),
         }];
         for (i, p) in order.iter().enumerate() {
-            let later = |v: &str| order[i + 1..].iter().any(|p| declares(p, v));
+            // What only a later path pattern binds. A condition that waited for
+            // a name of its own pattern would be asked after the selection.
+            let later = |v: &str| {
+                !env.contains_key(v)
+                    && !order[..=i].iter().any(|p| declares(p, v))
+                    && order[i + 1..].iter().any(|p| declares(p, v))
+            };
             let mut out = Vec::new();
             for f in found {
                 for (mut one, walk) in self.path_pattern(p, rules, &f.env, &later)? {

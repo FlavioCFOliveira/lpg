@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::SeedableRng;
 use rand::rngs::ChaCha8Rng;
 
-use super::ast::{Clause, Dialect, print};
-use super::eval::{Graph, Reference};
+use super::ast::{
+    Clause, Cmp, Dialect, Element, Expr, Page, Path, Quant, Query, Return, Select, print,
+};
+use super::eval::{Edge, Graph, Node, Reference};
 use super::r#gen::{Gen, Statement, graph};
-use super::path::Prefix;
+use super::path::{Mode, Pat, Prefix, Rules, Way};
 use super::path_eval::{Refusal, refusals};
 use super::path_gen::{small_graph, statement};
 use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, execute, judge, refused, resident};
@@ -318,5 +320,149 @@ lpg_test! {
             let got = execute(&s, &text, Parameters::new()).await.unwrap();
             assert_eq!(got, [[Value::Int(1)]], "{text}");
         }
+    }
+}
+
+/// `(name)`.
+fn node(name: &str) -> Pat {
+    Pat::Node(Element {
+        var: Some(name.to_owned()),
+        ..Element::default()
+    })
+}
+
+/// `(<mode> <body> WHERE <a> <cmp> <b>)+`.
+fn repeated(mode: Option<Mode>, body: Pat, (a, cmp, b): (Expr, Cmp, Expr)) -> Pat {
+    let group = Pat::Group {
+        var: None,
+        mode,
+        body: Box::new(body),
+        cond: Some(Expr::Cmp(cmp, Box::new(a), Box::new(b))),
+    };
+    Pat::Quant(Box::new(group), Quant { min: 1, max: None })
+}
+
+/// `MATCH <select> (from) <middle> (to), ANY (from) RETURN <result> AS c`.
+fn shared_start(select: Select, [from, to]: [&str; 2], middle: Pat, result: &str) -> Statement {
+    let path = |select, pat| Path {
+        rich: Some(Box::new((
+            Prefix {
+                select: Some(select),
+                ..Prefix::default()
+            },
+            pat,
+        ))),
+        ..Path::default()
+    };
+    let paths = vec![
+        path(select, Pat::Concat(vec![node(from), middle, node(to)])),
+        path(Select::Any(1), node(from)),
+    ];
+    let rules = Rules::default();
+    let result = Return {
+        items: vec![(Expr::Var(result.to_owned()), "c".to_owned())],
+        distinct: false,
+        group: None,
+        having: None,
+        select: false,
+        page: Page::default(),
+    };
+    Statement {
+        query: Query {
+            clauses: vec![
+                Clause::Match {
+                    optional: false,
+                    rules,
+                    paths,
+                    cond: None,
+                },
+                Clause::Return(result),
+            ],
+        },
+        risky: false,
+    }
+}
+
+lpg_test! {
+    /// A condition inside a selective path pattern is asked before the
+    /// selection, also when it reads a name that a later path pattern
+    /// declares again (rmp #627; seed 9D1E7296CF2A09FE). The rows are worked
+    /// out by hand.
+    fn a_name_declared_again_does_not_delay_a_condition(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let var = |v: &str| Expr::Var(v.to_owned());
+        let i = |v: &str| Expr::Prop(Box::new(var(v)), "i".to_owned());
+        // lpg's elements are told apart by `uid`.
+        let props = |uid: u64, i: i64| {
+            let of = |k: &str, v| (k.to_owned(), Value::Int(v));
+            BTreeMap::from([of("uid", uid as i64), of("i", i)])
+        };
+        let graph = |edges: &[(u64, u64, i64)]| Graph {
+            nodes: (1..=3)
+                .map(|n| (n, Node { labels: BTreeSet::new(), props: props(n, 0) }))
+                .collect(),
+            edges: (10..)
+                .zip(edges)
+                .map(|(id, &(from, to, i))| {
+                    let label = "S".to_owned();
+                    (id, Edge { label, from, to, directed: true, props: props(id, i) })
+                })
+                .collect(),
+        };
+        let edge = |name: Option<&str>, way| {
+            let var = name.map(str::to_owned);
+            Pat::Edge(Element { var, ..Element::default() }, way, false)
+        };
+        let back = Pat::Quant(Box::new(edge(None, Way::LEFT)), Quant { min: 1, max: None });
+        let cases = [
+            // Two paths for each pair of ends. From 2: to 1, 2-1 and 2-2-1.
+            // From 3: to 2, 3-2 and 3-2-2; to 1, 3-2-1, in one iteration or
+            // in two, and 3-2-2-1, in three.
+            (
+                graph(&[(2, 3, 0), (2, 2, 0), (1, 2, 0)]),
+                shared_start(
+                    Select::Shortest(2),
+                    ["n4", "n2"],
+                    repeated(Some(Mode::Simple), back, (var("n4"), Cmp::Ne, var("n2"))),
+                    "n4",
+                ),
+                vec![2, 2, 3, 3, 3, 3],
+            ),
+            // The edge from 1 to 2 does not meet the condition, so the
+            // shortest path there goes through 3.
+            (
+                graph(&[(1, 2, -1), (1, 3, 1), (3, 2, 1)]),
+                shared_start(
+                    Select::AnyShortest,
+                    ["a", "b"],
+                    repeated(None, edge(Some("e"), Way::RIGHT), (i("e"), Cmp::Gt, i("a"))),
+                    "b",
+                ),
+                vec![2, 2, 3],
+            ),
+        ];
+        let rt = ctx.runtime();
+        let db = rt.block_on(ctx.new_database());
+        let mut lpg = Lpg::new(&rt, db, &Graph::default());
+        for (g, s, rows) in cases {
+            let what = describe(&g, &s);
+            let want: Vec<String> = rows.iter().map(|n| format!("{:?}", Value::Node(*n))).collect();
+            let answer = Reference::new(g.clone()).run(&s.query).unwrap();
+            let mut found: Vec<String> = (answer.rows.iter())
+                .map(|r| match &r[0] {
+                    super::eval::Cell::Exact(v) => format!("{v:?}"),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            found.sort();
+            assert_eq!(found, want, "the evaluator: {what}");
+            lpg.load(&rt, &g);
+            let mut found: Vec<String> = (lpg.run(&rt, &s.query).unwrap().iter())
+                .map(|r| format!("{:?}", r[0]))
+                .collect();
+            found.sort();
+            assert_eq!(found, want, "lpg: {what}");
+        }
+        super::tests::finish(ctx, &rt, lpg);
     }
 }
