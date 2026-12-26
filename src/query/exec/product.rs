@@ -18,7 +18,10 @@
 //!   selector is satisfied. Over walks, a state that `k` states equal in all
 //!   that the program reads later came before (for a selector of `k` paths;
 //!   of `k` lengths for one of groups) is dropped: each match through it has
-//!   `k` matches of at most its length through them.
+//!   `k` matches of at most its length through them. So is one that `k`
+//!   states came before which hold only some of its conditions and are no
+//!   further in their bounded quantifiers ([`Reach`]): they go on in every way
+//!   that it can.
 //! * **Path modes** are checked at each edge for every open scope: TRAIL
 //!   refuses an edge of the scope, ACYCLIC a node of it, SIMPLE a node of it
 //!   but the first, after which it allows no edge.
@@ -229,11 +232,113 @@ struct Table {
 }
 
 /// The kinds of the keys of a [`Table`]: a match returned, the matches of an
-/// end node, a state met, the arrivals at a state.
+/// end node, a state met, the arrivals at a state, the states that others need
+/// not follow ([`Reach`]).
 const MATCH: u8 = 0;
 const END: u8 = 1;
 const STATE: u8 = 2;
 const ARRIVALS: u8 = 3;
+const REACHED: u8 = 4;
+
+/// The most states a [`REACHED`] entry lists, and the most bytes.
+const MAX_REACHES: usize = 64;
+const MAX_REACH_BYTES: usize = 16 << 10;
+
+/// The part of a state that can be no worse than that of another state equal
+/// in the rest, which then goes on in no way that the first cannot; with the
+/// arrivals at the state.
+struct Reach {
+    /// Per open bounded quantifier, its iterations: once the minimum is
+    /// reached, fewer leave more to come.
+    counts: Vec<u64>,
+    /// The conditions held, each encoded with its values, in order: fewer are
+    /// easier to meet.
+    held: Vec<Vec<u8>>,
+    /// The lengths counted: of each arrival for a quota of paths, else each
+    /// one once.
+    lengths: Vec<u64>,
+}
+
+impl Reach {
+    /// Whether every match through `other` has one of its length through
+    /// `self` for each arrival here that is no longer.
+    fn covers(&self, other: &Reach) -> bool {
+        let mut rest = other.held.iter();
+        self.counts.iter().zip(&other.counts).all(|(a, b)| a <= b)
+            && self.held.iter().all(|h| rest.any(|x| x == h))
+    }
+
+    /// Whether the states `before` make an arrival of `len` edges at `self`
+    /// needless.
+    fn needless(&self, before: &[Reach], quota: Quota, len: u64) -> bool {
+        let mut before = before.iter().filter(|r| r.covers(self));
+        match quota {
+            // Of one state: two can hold one match, under different conditions.
+            Quota::Paths(k) => before.any(|r| r.lengths.len() as u64 >= k),
+            Quota::Lengths(k) => {
+                let mut all: Vec<u64> = before.flat_map(|r| r.lengths.iter().copied()).collect();
+                all.retain(|l| *l < len);
+                all.sort_unstable();
+                all.dedup();
+                all.len() as u64 >= k
+            }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let held: usize = (self.held.iter()).map(|h| size_of_val(h) + h.len()).sum();
+        size_of::<Reach>() + 8 * (self.counts.len() + self.lengths.len()) + held
+    }
+
+    /// What tells the state from others.
+    fn write_state(&self, out: &mut Vec<u8>) {
+        write_words(&self.counts, out);
+        out.extend_from_slice(&(self.held.len() as u64).to_le_bytes());
+        for h in &self.held {
+            out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+            out.extend_from_slice(h);
+        }
+    }
+
+    /// The states that `b` holds, each as [`Reach::write_state`] writes it and
+    /// its lengths.
+    fn read_all(mut b: &[u8]) -> Result<Vec<Reach>, Error> {
+        fn word(b: &mut &[u8]) -> Result<u64, Error> {
+            let (w, rest) = b.split_first_chunk().ok_or_else(corrupt)?;
+            *b = rest;
+            Ok(u64::from_le_bytes(*w))
+        }
+        fn words(b: &mut &[u8]) -> Result<Vec<u64>, Error> {
+            (0..word(b)?).map(|_| word(b)).collect()
+        }
+        let mut out = Vec::new();
+        while !b.is_empty() {
+            let counts = words(&mut b)?;
+            let mut held = Vec::new();
+            for _ in 0..word(&mut b)? {
+                let size = usize::try_from(word(&mut b)?).map_err(|_| corrupt())?;
+                let (h, rest) = b.split_at_checked(size).ok_or_else(corrupt)?;
+                held.push(h.to_vec());
+                b = rest;
+            }
+            let lengths = words(&mut b)?;
+            out.push(Reach {
+                counts,
+                held,
+                lengths,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// `words` with their number.
+fn write_words(words: &[u64], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(words.len() as u64).to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+}
 
 impl Table {
     fn new(cx: &Cx<'_>) -> Table {
@@ -344,6 +449,49 @@ impl Table {
             self.put(&at, key, &v, ws, cx)?;
         }
         Ok((keep, more))
+    }
+
+    /// The states listed under `key`.
+    fn reaches(&self, key: &[u8]) -> Result<Vec<Reach>, Error> {
+        let (_, found) = self.find(REACHED, key)?;
+        found.map_or(Ok(Vec::new()), |b| Reach::read_all(&b))
+    }
+
+    /// Adds an arrival of `len` edges at `new` to `all`, the states listed
+    /// under `key`, if it fits.
+    fn reach(
+        &mut self,
+        key: &[u8],
+        mut all: Vec<Reach>,
+        mut new: Reach,
+        (quota, len): (Quota, u64),
+        ws: &mut Workspace,
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Error> {
+        let same = |r: &Reach| r.counts == new.counts && r.held == new.held;
+        if let Some(at) = all.iter().position(same) {
+            new = all.swap_remove(at);
+        }
+        let (Quota::Paths(k) | Quota::Lengths(k)) = quota;
+        if matches!(quota, Quota::Lengths(_)) && new.lengths.contains(&len) {
+            return Ok(());
+        }
+        new.lengths.push(len);
+        if new.lengths.len() as u64 >= k {
+            // Every arrival to come is at least as long.
+            all.retain(|r| !new.covers(r));
+        }
+        all.push(new);
+        let mut value = Vec::new();
+        for r in &all {
+            r.write_state(&mut value);
+            write_words(&r.lengths, &mut value);
+        }
+        if all.len() <= MAX_REACHES && value.len() <= MAX_REACH_BYTES {
+            let (at, _) = self.find(REACHED, key)?;
+            self.put(&at, key, &value, ws, cx)?;
+        }
+        Ok(())
     }
 
     /// Writes the entries in memory out and gives their grant back; how many
@@ -488,6 +636,26 @@ impl Store {
         self.retry(cx, |s, cx| {
             let t = s.table.as_mut().ok_or_else(|| internal(NO_TABLE))?;
             t.admit(kind, key, quota, len, &mut s.ws, cx)
+        })
+    }
+
+    /// As [`Table::reach`]. Without room the arrival is not listed, and only
+    /// states equal to its own are dropped for it.
+    fn reach(
+        &mut self,
+        cx: &mut Cx<'_>,
+        key: &[u8],
+        all: Vec<Reach>,
+        new: Reach,
+        at: (Quota, u64),
+    ) -> Result<(), Error> {
+        let (mut all, mut new) = (Some(all), Some(new));
+        self.retry(cx, |s, cx| {
+            let t = s.table.as_mut().ok_or_else(|| internal(NO_TABLE))?;
+            match (all.take(), new.take()) {
+                (Some(all), Some(new)) => t.reach(key, all, new, at, &mut s.ws, cx),
+                _ => Ok(()),
+            }
         })
     }
 
@@ -1188,19 +1356,24 @@ impl Match {
         Ok(run)
     }
 
-    /// What the program reads later of a state that waits for an edge
-    /// (module documentation): two states with equal keys match the same
-    /// continuations.
-    fn state_key(&self, run: &Run, live: &[Slot]) -> Vec<Value> {
+    /// The state of `run` without the choice (module documentation), in two
+    /// parts: two states with equal keys match the same continuations, but for
+    /// their [`Reach`], and with an equal one the same.
+    fn state_key(
+        &mut self,
+        cx: &mut Cx<'_>,
+        run: &Run,
+        live: &[Slot],
+    ) -> Result<(Vec<Value>, Reach), Error> {
         let mut r = vec![int(run.pc), Value::Node(run.node())];
         r.extend(live.iter().map(|s| run.row[*s].clone()));
+        let mut counts = Vec::new();
         for l in &run.loops {
             if let Some(Inst::Next { min, max, read, .. }) = self.spec.code.get(l.head) {
-                r.push(int(if max.is_none() {
-                    l.count.min(*min)
-                } else {
-                    l.count
-                }));
+                r.push(int(l.count.min(*min)));
+                if max.is_some() {
+                    counts.push(l.count);
+                }
                 if *read {
                     r.extend(l.lists.iter().map(|x| Value::List(x.clone().into())));
                 }
@@ -1212,26 +1385,23 @@ impl Match {
             }
         }
         // The held conditions are a set.
-        let mut held: Vec<&(u32, Vec<Value>)> = Vec::new();
-        for h in &run.held {
-            if !held.contains(&h) {
-                held.push(h);
-            }
+        let mut held = Vec::with_capacity(run.held.len());
+        for (id, vals) in &run.held {
+            let mut one = vec![int(*id)];
+            one.extend(vals.iter().cloned());
+            held.push(self.store.encoded(cx, &one)?);
         }
-        held.sort_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| {
-                a.1.iter()
-                    .zip(&b.1)
-                    .map(|(x, y)| crate::types::total_cmp(x, y))
-                    .find(|o| o.is_ne())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        });
-        for (id, vals) in held {
-            r.push(int(*id));
-            r.extend(vals.iter().cloned());
-        }
-        r
+        held.sort_unstable();
+        held.dedup();
+        let lengths = Vec::new();
+        Ok((
+            r,
+            Reach {
+                counts,
+                held,
+                lengths,
+            },
+        ))
     }
 
     /// Keeps the state of `a`, which waits for an edge, for the next length,
@@ -1242,8 +1412,23 @@ impl Match {
         self.store.build(cx, 16 * a.run.nodes.len() as u64)?;
         if let (Some(live), Some(quota)) = (&spec.live, a.quota) {
             let live = live.get(a.run.pc).map_or(&[][..], Vec::as_slice);
-            let mut key = self.state_key(&a.run, live);
-            let short = self.store.encoded(cx, &key)?;
+            let (mut key, reach) = self.state_key(cx, &a.run, live)?;
+            let base = self.store.encoded(cx, &key)?;
+            let len = a.run.edges.len() as u64;
+            let apart = !(reach.counts.is_empty() && reach.held.is_empty());
+            let mut before = Vec::new();
+            if apart {
+                let table = self.store.table.as_ref();
+                before = table.ok_or_else(|| internal(NO_TABLE))?.reaches(&base)?;
+                let bytes: usize = before.iter().map(Reach::bytes).sum();
+                self.store.build(cx, bytes as u64)?;
+                if reach.needless(&before, quota, len) {
+                    cx.forget(mark);
+                    return Ok(());
+                }
+            }
+            let mut short = base.clone();
+            reach.write_state(&mut short);
             if let Some(named) = &spec.distinct {
                 // The same match again is no other arrival.
                 key.push(Value::Path(a.run.ids(0, true).into()));
@@ -1255,17 +1440,20 @@ impl Match {
                     key.extend(l.lists.iter().map(|x| Value::List(x.clone().into())));
                 }
                 key.extend(a.run.scopes.iter().map(|s| int(s.start)));
-                let long = self.store.encoded(cx, &key)?;
+                let mut long = self.store.encoded(cx, &key)?;
+                reach.write_state(&mut long);
                 if !self.store.add(cx, STATE, &long)? {
                     cx.forget(mark);
                     return Ok(());
                 }
             }
-            let len = a.run.edges.len() as u64;
             let (keep, _) = self.store.admit(cx, ARRIVALS, &short, quota, len)?;
             if !keep {
                 cx.forget(mark);
                 return Ok(());
+            }
+            if apart {
+                self.store.reach(cx, &base, before, reach, (quota, len))?;
             }
         }
         let rec = self.record(&a.run);

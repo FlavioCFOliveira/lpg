@@ -1111,14 +1111,15 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
 
 /// rmp #570: the states of a search under `REPEATABLE ELEMENTS` that hold the
 /// values of a condition until a later node is bound can double with each
-/// edge. They go to disk under a cap of 4 MiB. The reference evaluator drew
-/// the graph and the statement with `FILTER NULL` (rmp #594); without the
+/// edge. A state that holds more than an earlier one is dropped since rmp #635,
+/// so only the least quota still sends them to disk. The reference evaluator
+/// drew the graph and the statement with `FILTER NULL` (rmp #594); without the
 /// filter, the rows are those of the search alone under a larger cap.
 #[test]
 fn a_drawn_search_whose_states_hold_conditions_fits_in_four_mebibytes() {
     let search = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
                   (<-[e10 WHERE (e10 = n12)]->+ (n12)){0,1}";
-    let run = |cap: u64, text: &str| {
+    let run = |cap: u64, text: &str, quota: Option<u64>| {
         let (_d, e, sink) = sunk(cap);
         rows(
             &e,
@@ -1126,14 +1127,16 @@ fn a_drawn_search_whose_states_hold_conditions_fits_in_four_mebibytes() {
              (n3)-[:S {uid: 102}]->(n5), (n3)-[:R {uid: 103}]->(n5), (n5)-[:R {uid: 104}]->(n6), \
              (n1)-[:S {uid: 105}]->(n5), (n6)-[:S {uid: 106}]->(n5), (n5)-[:S {uid: 108}]->(n1)",
         );
-        run_mode(&e, &sink, text, None, None)
+        run_mode(&e, &sink, text, quota, None)
     };
-    let (want, _) = run(64 << 20, &format!("{search} RETURN q3 AS c9"));
+    let (want, _) = run(64 << 20, &format!("{search} RETURN q3 AS c9"), None);
     assert_eq!(want.len(), 12);
     for (filter, want) in [("", &want[..]), ("FILTER NULL", &[])] {
         let text =
             format!("{search} RETURN q3 AS c9 INTERSECT ALL {search} {filter} RETURN q3 AS c9");
-        let (got, spilled) = run(4 << 20, &text);
+        let least = crate::storage::sort::MIN_MEMORY;
+        assert!(run(4 << 20, &text, None).0 == want, "{filter}");
+        let (got, spilled) = run(4 << 20, &text, Some(least));
         assert!(got == want, "{filter}: {} rows", got.len());
         assert!(spilled > 0, "{filter}");
     }
