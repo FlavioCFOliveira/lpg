@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ast::{Clause, Element, Expr, Label, Path, Query, Select, Step};
+use super::ast::{Clause, Element, Expr, Label, Path, Quant, Query, Select, Step};
 use super::eval::{Codes, Env, Reference, Row, has, taint, tainted};
 use super::path::{Decls, Degree, Mode, Pat, Prefix, Rules, Way};
 use super::value::{Eval, Fault, equal, neo4j, same};
@@ -303,7 +303,7 @@ struct Found<'a> {
 }
 
 /// The lengths up to which a walk without a bound is looked for.
-const LENGTHS: [usize; 4] = [5, 8, 12, 16];
+const LENGTHS: [usize; 6] = [5, 8, 12, 16, 24, 32];
 
 impl Reference {
     /// The matches of the graph pattern `paths` for the row `env`.
@@ -435,15 +435,37 @@ impl Reference {
         if !p.prefix.selective() {
             return Err(Fault::Skip("walks without a bound"));
         }
-        for most in LENGTHS {
+        // Of more than `min + nodes` iterations of a quantifier, two within
+        // `nodes` of each other start at one node: without those between them
+        // there is a match too. So a match longer than `long` has a shorter
+        // one, by at most `cut` edges (no condition of a selective pattern
+        // reads the whole list of the iterations: `Place::bounded`).
+        let nodes = self.connected();
+        let open = |q: &Quant| q.min + nodes;
+        let long = p.pat.length(&open) as usize;
+        let cut = (nodes * p.pat.iteration(&open)) as usize;
+        for most in LENGTHS.into_iter().filter(|most| *most >= long) {
             let all = self.walks(p, env, &scopes, most, later)?;
-            // A pair of ends without a walk may have a longer one.
-            if p.pat.through() as usize <= most / 2 && decided(&all, &p.prefix, most) {
+            if decided(&all, &p.prefix, most.saturating_sub(cut)) {
                 self.most = self.most.min(most);
                 return Ok(self.selected(all, &p.prefix));
             }
         }
         Err(Fault::Skip("a selection over long walks"))
+    }
+
+    /// The most nodes that edges connect, in any direction.
+    fn connected(&self) -> u32 {
+        let mut part: BTreeMap<u64, u64> = self.graph.nodes.keys().map(|n| (*n, *n)).collect();
+        for e in self.graph.edges.values() {
+            let (a, b) = (part[&e.from], part[&e.to]);
+            part.values_mut().filter(|p| **p == b).for_each(|p| *p = a);
+        }
+        let mut sizes: BTreeMap<u64, u32> = BTreeMap::new();
+        for p in part.into_values() {
+            *sizes.entry(p).or_default() += 1;
+        }
+        sizes.into_values().max().unwrap_or(0)
     }
 
     /// Every match of `p` of at most `most` edges whose conditions hold.
@@ -738,12 +760,10 @@ fn by_ends(walks: Selected<'_>) -> BTreeMap<(u64, u64), Selected<'_>> {
     out
 }
 
-/// Whether the walks of at most `most` edges say what `prefix` keeps of all
-/// walks: each pair of end nodes has as many as it keeps, or none in the
-/// upper half of the lengths, where a longer walk without its loops would
-/// be. A pair whose shortest walk is in the upper half says that another pair
-/// may have only longer ones, as the ends of a chain.
-fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, most: usize) -> bool {
+/// Whether the walks found say what `prefix` keeps of all walks: each pair of
+/// end nodes has as many as it keeps, or none longer than `short`, and then
+/// none that is longer than those looked for.
+fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, short: usize) -> bool {
     let mut ends: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
     for (_, w) in walks {
         let of = (w[0], w[w.len() - 1]);
@@ -757,8 +777,7 @@ fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, most: usize) -> boo
             Some(Select::AnyShortest | Select::AllShortest) => true,
             Some(Select::Groups(k)) => distinct.len() >= k as usize,
         };
-        let near = |n: Option<&usize>| n.is_none_or(|n| *n <= most / 2);
-        near(distinct.first()) && (enough || near(distinct.last()))
+        enough || distinct.last().is_none_or(|n| *n <= short)
     })
 }
 
