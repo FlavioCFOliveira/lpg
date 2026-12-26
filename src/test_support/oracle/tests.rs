@@ -1030,7 +1030,11 @@ const LEFT_OUT: &[(&[&str], &str)] = &[
         "a lexical form, which changes no plan",
     ),
     (
-        &[],
+        &[
+            "GV05", "GV08", "GV10", "GV18", "GV19", "GV22", "GV23", "GV25", "GV26", "GV31", "GV32",
+            "GV35", "GV36", "GV37", "GV38", "GV39", "GV40", "GV41", "GV46", "GV47", "GV48", "GV60",
+            "GV61", "GV67", "GV68", "GV70", "GV71", "GV72",
+        ],
         "a type of values, which the property tests of the types cover",
     ),
     (

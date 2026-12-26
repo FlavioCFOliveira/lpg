@@ -287,7 +287,14 @@ impl Draw<'_> {
         };
         let sub = |me: &mut Self| me.short(depth - 1);
         match form {
-            0..=3 => Short::Label(self.label(&TYPES)),
+            0..=3 => loop {
+                // The simplified syntax has no wildcard.
+                match self.label(&TYPES) {
+                    Label::Any => {}
+                    Label::Not(x) if *x == Label::Any => {}
+                    l => break Short::Label(l),
+                }
+            },
             4 => Short::Concat(vec![sub(self), sub(self)]),
             5 | 6 => {
                 let xs = vec![sub(self), sub(self)];

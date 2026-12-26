@@ -76,6 +76,8 @@ pub(super) type Row<T> = Result<T, Codes>;
 /// The entry of an [`Env`] that says that a predicate of the pattern failed
 /// for this match: positions in [`CODES`]. No variable has this name.
 const TAINT: &str = "\u{0}";
+/// The entry of an [`Env`] with a place in [`Reference::late`].
+const LATE: &str = "\u{1}";
 
 /// Every code the reference gives.
 const CODES: [&str; 23] = [
@@ -714,6 +716,9 @@ pub(crate) struct Reference {
     /// `EXISTS` whose rows have no order; an aggregate of a group that
     /// `HAVING` drops (an engine computes the aggregates of a group first); a
     /// row that the page of an operand of a set operator leaves out.
+    /// The rows with a value that fails after the page: see
+    /// [`Reference::unmade`].
+    late: Vec<(Codes, BTreeSet<String>)>,
     pub(crate) hidden: Codes,
     /// More codes of the error that is being returned.
     met: Codes,
@@ -742,6 +747,7 @@ impl Reference {
             dead: BTreeSet::new(),
             group: None,
             groups: BTreeSet::new(),
+            late: Vec::new(),
             hidden: Codes::new(),
             met: Codes::new(),
         }
@@ -911,16 +917,22 @@ impl Reference {
                 }
                 Clause::Let(defs) => {
                     let parts: Vec<&Expr> = defs.iter().map(|(_, e)| e).collect();
+                    let paged = matches!(q.clauses.get(i + 1), Some(Clause::Order(_)));
                     for row in rows {
-                        out.push(match row {
-                            Ok(env) => self.row(&parts, &env, |me| {
-                                let mut new = env.clone();
-                                for (v, e) in defs {
-                                    new.insert(v.clone(), me.expr(e, &env)?);
-                                }
-                                Ok(new)
-                            })?,
-                            failing => failing,
+                        let Ok(env) = row else {
+                            out.push(row);
+                            continue;
+                        };
+                        let made = self.row(&parts, &env, |me| {
+                            let mut new = env.clone();
+                            for (v, e) in defs {
+                                new.insert(v.clone(), me.expr(e, &env)?);
+                            }
+                            Ok(new)
+                        })?;
+                        out.push(match made {
+                            Err(codes) if paged => Ok(self.unmade(defs, env, codes)?),
+                            made => made,
                         });
                     }
                 }
@@ -2356,6 +2368,31 @@ impl Reference {
     }
 
     /// The rows after an `ORDER BY` and page statement.
+    /// `env` with the values of `defs`, some of which fail with `codes`: the
+    /// page directly after them is taken first, so that a row outside it
+    /// cannot fail the statement (TS-20, "Errors of a row"; rmp #523).
+    fn unmade(&mut self, defs: &[(String, Expr)], mut env: Env, codes: Codes) -> Eval<Env> {
+        let (before, mut failing) = (env.clone(), BTreeSet::new());
+        for (v, e) in defs {
+            let value = self.row(&[e], &before, |me| me.expr(e, &before))?;
+            if value.is_err() {
+                failing.insert(v.clone());
+            }
+            env.insert(v.clone(), value.unwrap_or(Value::Null));
+        }
+        env.insert(LATE.to_owned(), Value::Int(self.late.len() as i64));
+        self.late.push((codes, failing));
+        Ok(env)
+    }
+
+    /// The codes and the variables of the values of `env` that fail.
+    fn late(&self, env: &Env) -> Option<&(Codes, BTreeSet<String>)> {
+        match env.get(LATE) {
+            Some(Value::Int(at)) => Some(&self.late[*at as usize]),
+            _ => None,
+        }
+    }
+
     fn sorted(
         &mut self,
         rows: Vec<Row<Env>>,
@@ -2365,6 +2402,14 @@ impl Reference {
         let mut out = Vec::new();
         let parts: Vec<&Expr> = p.keys.iter().map(|k| &k.by).collect();
         for row in rows {
+            let read = |names: &BTreeSet<String>| {
+                (parts.iter()).any(|e| super::path_eval::reads(e, |v| names.contains(v)))
+            };
+            let late = row.as_ref().ok().and_then(|env| self.late(env));
+            if let Some((codes, _)) = late.filter(|(_, names)| read(names)) {
+                out.push(Err(codes.clone()));
+                continue;
+            }
             out.push(match row {
                 Ok(env) => self.row(&parts, &env, |me| {
                     let mut with = env.clone();
@@ -2380,6 +2425,12 @@ impl Reference {
         for env in rows.iter_mut().flatten() {
             for i in 0..p.keys.len() {
                 env.remove(&format!("#{i}"));
+            }
+        }
+        for row in &mut rows {
+            let late = row.as_ref().ok().and_then(|env| self.late(env));
+            if let Some((codes, _)) = late {
+                *row = Err(codes.clone());
             }
         }
         Ok((rows, ordered))
