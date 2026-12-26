@@ -807,11 +807,13 @@ pub(crate) fn open_request(
             let close = ast.session_close;
             match &ast.activity {
                 Some(Spanned(ProgramActivity::Transaction(t), _)) => {
-                    // The binder refuses a list with both modes.
-                    let start = t
-                        .start
-                        .as_ref()
-                        .map(|s| access_mode(&s.0).unwrap_or_default());
+                    // A list with both modes starts no transaction.
+                    let start = match &t.start {
+                        Some(Spanned(start, span)) => Some(access_mode(start).map_err(|e| {
+                            fail(e.at(Position::of(text, span.start.offset as usize)))
+                        })?),
+                        None => None,
+                    };
                     (start, t.end.as_ref().map(|e| e.0), close)
                 }
                 Some(Spanned(ProgramActivity::Session(_), _)) => (None, None, true),

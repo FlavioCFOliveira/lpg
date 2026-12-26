@@ -2783,8 +2783,9 @@ impl Operator for Sort {
 }
 
 /// The value of an `OFFSET` or `LIMIT` (`what`), a literal or a parameter
-/// (rmp #164): a non-negative INT64, else 22G03 (ID062: the declared type
-/// of a non-negative integer specification is INT64). PostgreSQL
+/// (rmp #164): a non-negative INT64; 22G02 for a negative one (rmp #593),
+/// 22G03 for any other value (ID062: the declared type of a non-negative
+/// integer specification is INT64). PostgreSQL
 /// (`nodeLimit.c` `recompute_limits`) and Memgraph (`LimitCursor::Pull`)
 /// evaluate it at the operator's first call, as here.
 ///
@@ -2792,6 +2793,12 @@ impl Operator for Sort {
 fn page_count(e: &Expr, what: &str, cx: &mut Cx<'_>) -> Result<u64, Error> {
     match eval(e, &[], cx)? {
         Value::Int(n) if n >= 0 => Ok(n.unsigned_abs()),
+        Value::Int(_) => Err(Error::new(
+            codes::C22G02,
+            format!(
+                "data exception: negative limit value: the value of {what} must not be negative"
+            ),
+        )),
         _ => Err(Error::new(
             codes::C22G03,
             format!("invalid value type: the value of {what} must be a non-negative integer"),

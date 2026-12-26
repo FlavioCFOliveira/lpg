@@ -19,6 +19,7 @@ use std::path::PathBuf;
 mod agree;
 #[cfg(feature = "bolt")]
 mod bolt;
+mod copy;
 mod damage;
 mod fault;
 mod kill;
