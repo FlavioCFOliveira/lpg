@@ -210,7 +210,7 @@ struct Probe {
 
 impl ReadProcedure for Probe {
     fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let frames = |mem: &Mem<'_>| {
             mem.tx.engine().core().pool.buffer_frames() * crate::storage::page::PAGE_SIZE as u64
         };

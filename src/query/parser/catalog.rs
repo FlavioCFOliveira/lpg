@@ -285,6 +285,20 @@ impl Parser<'_> {
         out
     }
 
+    /// The longest plan whose end is followed by a token `follow` accepts,
+    /// as [`Parser::choose`]. A `/` after a name can also start something
+    /// else. `RETURN GRAPH /public/g` names graph `g`: it does not divide a
+    /// graph `public` of the root, which holds no graph, by `g`. `CREATE GRAPH
+    /// /public/g ANY` creates `g`, and not `/public` of the type `/g`.
+    fn choose_longest<P: Copy>(
+        &mut self,
+        plans: &mut [(usize, P)],
+        follow: &Follow,
+    ) -> Option<(usize, P)> {
+        plans.sort_by_key(|&(end, _)| std::cmp::Reverse(end));
+        self.choose(plans, follow)
+    }
+
     /// The first plan whose end is followed by a token `follow` accepts.
     /// The plans whose end is followed by a token `follow` accepts take
     /// part in a decision ([`super::Site::PATH`]); the first is taken
@@ -443,8 +457,8 @@ impl Parser<'_> {
         follow: &Follow,
         what: &'static str,
     ) -> PResult<Spanned<CatalogObjectRef>> {
-        let plans = self.object_plans(self.pos, true);
-        let Some((end, plan)) = self.choose(&plans, follow) else {
+        let mut plans = self.object_plans(self.pos, true);
+        let Some((end, plan)) = self.choose_longest(&mut plans, follow) else {
             if !self.at_identifier() {
                 self.at(T::Solidus);
                 self.at(T::Period);
@@ -526,7 +540,7 @@ impl Parser<'_> {
         if self.peek() == T::SubstitutedParameter {
             plans.push((self.pos + 1, RefPlan::Parameter(self.pos)));
         }
-        let Some((end, plan)) = self.choose(&plans, follow) else {
+        let Some((end, plan)) = self.choose_longest(&mut plans, follow) else {
             self.at(T::SubstitutedParameter);
             return self.fail_path("a graph type reference");
         };
@@ -576,8 +590,8 @@ impl Parser<'_> {
         if self.eat_kw(K::CurrentGraph) || self.eat_kw(K::CurrentPropertyGraph) {
             return Ok(self.spanned(start, GraphExpr::Current));
         }
-        let plans = self.graph_reference_plans(self.pos);
-        if let Some((end, plan)) = self.choose(&plans, follow) {
+        let mut plans = self.graph_reference_plans(self.pos);
+        if let Some((end, plan)) = self.choose_longest(&mut plans, follow) {
             let r = self.build_graph_ref(plan);
             let span = self.commit_to(end);
             return Ok(Spanned(GraphExpr::Reference(r), span));
@@ -636,7 +650,7 @@ impl Parser<'_> {
             T::SubstitutedParameter => plans.push((self.pos + 1, RefPlan::Parameter(self.pos))),
             _ => {}
         }
-        if let Some((end, plan)) = self.choose(&plans, follow) {
+        if let Some((end, plan)) = self.choose_longest(&mut plans, follow) {
             let r = match plan {
                 RefPlan::Object(o) => BindingTableRef::Object(self.build_object(o)),
                 RefPlan::Delimited(i) => BindingTableRef::Delimited(self.name_from(i).0),

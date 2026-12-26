@@ -416,7 +416,7 @@ type NodeParts = (Vec<u64>, Vec<(u64, Value)>);
 /// 22N11 when the graph does not hold it: a deleted node, or one of
 /// another graph (rmp #480).
 fn node_of(cx: &mut ReadContext<'_>, id: u64) -> Result<NodeParts, Error> {
-    let g = cx.st.graphs[cx.graph];
+    let g = cx.st.graph(cx.graph)?;
     cx.tx
         .node(&g, id)?
         .ok_or_else(|| invalid("a node is not in the working graph"))
@@ -466,7 +466,7 @@ impl Stream {
             cx.st.tick()?;
             self.buf.clear();
             self.at = 0;
-            let g = cx.st.graphs[cx.graph];
+            let g = cx.st.graph(cx.graph)?;
             let next = cx.tx.expand_chunk(
                 &g,
                 self.node,

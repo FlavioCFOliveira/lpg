@@ -48,11 +48,13 @@ mod statements;
 mod tests;
 mod types;
 
-use std::collections::HashMap;
+pub(crate) use catalog::invalid_reference;
+
+use std::collections::{BTreeMap, HashMap};
 
 use super::ast;
 use super::bound::{
-    Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
+    Body, Degree, Part, Path, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
 use super::exec::Params;
 use super::expr::{Expr, Slot};
@@ -243,6 +245,11 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The paths that the catalog-modifying statements bound so far change,
+    /// and whether each leaves an object there.
+    touched: BTreeMap<Path, bool>,
+    /// The late graphs ([`Query::late`]).
+    late: Vec<Path>,
     /// The visible binding variable definitions, by name: the slot stands for
     /// the definition, and no row holds it.
     constants: Vec<(Box<str>, Slot)>,
@@ -377,6 +384,8 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            touched: BTreeMap::new(),
+            late: Vec::new(),
             constants: Vec::new(),
             many: false,
             top_constants: Vec::new(),
@@ -706,6 +715,7 @@ impl<'a> Binder<'a> {
             fixed: std::mem::take(&mut self.fixed),
             constants: std::mem::take(&mut self.top_constants),
             graphs: std::mem::take(&mut self.graphs),
+            late: std::mem::take(&mut self.late),
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

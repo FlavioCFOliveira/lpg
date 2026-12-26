@@ -43,7 +43,7 @@ impl ReadProcedure for ScanProbe {
         let Value::Int(c) = args[0] else {
             panic!("an integer concurrency");
         };
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let (entries, read, runs) = (
             counters::current().entries,
             cx.tx.entries_read,
@@ -346,7 +346,7 @@ struct StopProbe {
 impl ReadProcedure for StopProbe {
     fn call(&self, cx: &mut ReadContext<'_>, _args: &[Value]) -> Result<Rows, Error> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let ps = cx.tx.par_scan(g.adj, true)?.expect("a parallel scan");
         let pool = crate::workers::pool().expect("the pool");
         // Every pool thread busy until `free` is set, 300 ms from now.

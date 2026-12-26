@@ -69,7 +69,7 @@ use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
-    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, RemoveItem, Selector, SetItem,
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, RemoveItem, Selector, SetItem, late_index,
 };
 use crate::query::exec::write::inline_type_name;
 use crate::query::expr::{Expr, Slot, When};
@@ -401,6 +401,14 @@ pub(crate) fn requests(
     let mut acts: BTreeSet<(Action, usize)> = BTreeSet::new();
     let mut out: Vec<Request> = Vec::new();
     let nodes = nodes(plan);
+    let mut created: BTreeMap<&[Box<str>], usize> = BTreeMap::new();
+    for n in &nodes {
+        if let Op::Catalog(ops) = &n.op {
+            for (path, _) in ops.iter().map(CatalogOp::changes).filter(|c| c.1) {
+                *created.entry(path).or_default() += 1;
+            }
+        }
+    }
     for n in &nodes {
         // No wildcard arm: a new operator, or a new item of one, must state
         // what it asks (rmp #380).
@@ -444,7 +452,7 @@ pub(crate) fn requests(
             Op::Delete { graph, .. } => {
                 acts.insert((Action::Delete, *graph));
             }
-            Op::Catalog(ops) => out.extend(catalog_requests(tx, ops, principal)?),
+            Op::Catalog(ops) => out.extend(catalog_requests(tx, ops, principal, &created)?),
             Op::ProcedureCall { routine, graph, .. } => {
                 if let Some(action) = routine.execute() {
                     let name = routine.get().sig.name.clone();
@@ -487,8 +495,21 @@ pub(crate) fn requests(
         acts.extend(read.into_iter().map(|g| (Action::Read, g)));
     }
     for (action, g) in acts {
-        if let Some(&id) = graphs.get(g) {
+        let Some(&id) = graphs.get(g) else {
+            continue;
+        };
+        let Some(path) = late_index(id).map(|i| &plan.late[i]) else {
             out.push(on_graph(tx, action, id)?);
+            continue;
+        };
+        // The graph that is there now, which the statement may leave there,
+        // and the one that the statement creates.
+        let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+        let now = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph);
+        let mine = created.contains_key(path.as_slice()).then_some(principal);
+        for owner in owners(now.as_ref().map(|o| &*o.owner), mine) {
+            let object = Object::Catalog(format!("/{}", names.join("/")));
+            out.push((action, object, owner.to_string()));
         }
     }
     Ok(out)
@@ -834,6 +855,25 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
+/// The owners an object may have when the statement uses it: that of the
+/// object that is there now, and `mine`, the principal, if the statement
+/// creates one; each once.
+fn owners<'a>(now: Option<&'a str>, mine: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+    now.into_iter().chain(mine.filter(|m| now != Some(m)))
+}
+
+/// Who creates an object that a catalog statement reads.
+#[derive(Clone, Copy)]
+enum Creator<'a> {
+    /// No statement before it: only the object that is there now is read.
+    Nobody,
+    /// The principal, always: the object read is its own.
+    Always(&'a str),
+    /// The principal, perhaps: `IF NOT EXISTS` keeps the object that is
+    /// there now, and a statement in the body of a `CALL` may not run.
+    Perhaps(&'a str),
+}
+
 /// The requests of a list of catalog statements. Each asks its action on
 /// the created or dropped object's path: with the object's owner for a
 /// drop, and for a create the owner of its parent, or `principal` when the
@@ -843,14 +883,31 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
 /// statement of the list creates is `principal`'s. The graph type a
 /// statement reads is asked about too ([`type_requests`]). `IF EXISTS` and
 /// `IF NOT EXISTS` change no request: a principal that may not create or
-/// drop the object does not learn whether it exists.
+/// drop the object does not learn whether it exists. `anywhere` counts the
+/// statements of every list that create an object at a path.
 fn catalog_requests(
     tx: &mut Transaction,
     ops: &[CatalogOp],
     principal: &str,
+    anywhere: &BTreeMap<&[Box<str>], usize>,
 ) -> Result<Vec<Request>, Error> {
     let mut out = Vec::new();
+    // What the list has created so far, unless it keeps what was there.
     let mut created: BTreeMap<&[Box<str>], Kind> = BTreeMap::new();
+    // Whether a statement other than `op` creates an object at `path`.
+    let others = |op: &CatalogOp, path: &[Box<str>]| {
+        let own = op.changes() == (path, true);
+        anywhere.get(path).is_some_and(|&n| n > usize::from(own))
+    };
+    let creator = |created: &BTreeMap<_, _>, op: &CatalogOp, path: &[Box<str>], kind: Kind| {
+        if created.get(path) == Some(&kind) {
+            Creator::Always(principal)
+        } else if others(op, path) {
+            Creator::Perhaps(principal)
+        } else {
+            Creator::Nobody
+        }
+    };
     for op in ops {
         let (path, kind, create, drop) = match op {
             CatalogOp::CreateSchema { path, .. } => (path, Kind::Schema, true, false),
@@ -877,18 +934,18 @@ fn catalog_requests(
         let object = Object::Catalog(format!("/{}", names.join("/")));
         // Before `op` is recorded below: a type may replace itself by a copy.
         if let Some(read) = type_read(op) {
-            let mine = created.get(read) == Some(&Kind::GraphType);
-            out.extend(type_requests(tx, read, mine.then_some(principal))?);
+            let by = creator(&created, op, read, Kind::GraphType);
+            out.extend(type_requests(tx, read, by)?);
         }
         let (like, copy) = graph_read(op);
         for (read, typed) in [(like, true), (copy, false)] {
             if let Some(read) = read {
-                let mine = created.get(read) == Some(&Kind::Graph);
-                out.extend(graph_requests(tx, read, typed, mine.then_some(principal))?);
+                let by = creator(&created, op, read, Kind::Graph);
+                out.extend(graph_requests(tx, read, typed, by)?);
             }
         }
         if drop {
-            let mine = created.get(path.as_slice()) == Some(&kind);
+            let mine = others(op, path);
             let owner = match tx.resolve(&names)? {
                 // A plain drop names what is there, whatever its kind.
                 Some(o) if o.kind == kind || !create => Some(o.owner),
@@ -904,7 +961,9 @@ fn catalog_requests(
             let parent = tx.resolve(&names[..names.len().saturating_sub(1)])?;
             let owner = parent.map_or_else(|| principal.to_string(), |o| o.owner);
             out.push((creates, object, owner));
-            created.insert(path, kind);
+            if !op.keeps() {
+                created.insert(path, kind);
+            }
         }
     }
     Ok(out)
@@ -965,15 +1024,15 @@ fn graph_read(op: &CatalogOp) -> (PathOf<'_>, PathOf<'_>) {
 }
 
 /// The requests of a statement that reads the graph at `path`: `TRAVERSE` and
-/// `READ`, with the graph's owner, or `creator` if an earlier statement of the
-/// list creates it. `typed`: it takes the graph's type, so a graph type of the
-/// catalog that the graph has is asked about too. Nothing is asked for a graph
-/// that does not exist: the statement fails with 42002.
+/// `READ`, with the owners it may have (`creator`). `typed`: it takes the
+/// graph's type, so a graph type of the catalog that the graph has is asked
+/// about too. Nothing is asked for a graph that does not exist: the statement
+/// fails with 42002.
 fn graph_requests(
     tx: &mut Transaction,
     path: &[Box<str>],
     typed: bool,
-    creator: Option<&str>,
+    creator: Creator<'_>,
 ) -> Result<Vec<Request>, Error> {
     let names: Vec<&str> = path.iter().map(|s| &**s).collect();
     let on = |path: &str, owner: &str| {
@@ -981,13 +1040,17 @@ fn graph_requests(
             .map(|a| (a, Object::Catalog(path.to_string()), owner.to_string()))
     };
     let at = format!("/{}", names.join("/"));
-    if let Some(owner) = creator {
-        return Ok(on(&at, owner).into());
-    }
-    let Some(g) = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph) else {
-        return Ok(Vec::new());
+    let mine = match creator {
+        Creator::Always(owner) => return Ok(on(&at, owner).into()),
+        Creator::Perhaps(owner) => Some(owner),
+        Creator::Nobody => None,
     };
-    let mut out = Vec::from(on(&at, &g.owner));
+    let now = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph);
+    let owners = owners(now.as_ref().map(|g| &*g.owner), mine);
+    let mut out: Vec<Request> = owners.flat_map(|o| on(&at, o)).collect();
+    let Some(g) = &now else {
+        return Ok(out);
+    };
     if let (true, Definition::Graph(d)) = (typed, &g.definition)
         && d.graph_type != 0
         && let Some(t) = tx.object(d.graph_type)?
@@ -1000,15 +1063,15 @@ fn graph_requests(
 
 /// The requests of a statement that takes the content of the graph type at
 /// `path`: `TRAVERSE` and `READ`, as for a graph that is read, with the
-/// type's own owner, or `creator` if an earlier statement of the list
-/// creates it. The inline type of a graph is a part of the graph, so the
-/// graph is asked about too: an application knows it by the graph's path,
-/// not by the name the crate gives the type. Nothing is asked for a type
-/// that does not exist: the statement fails with 42002 (FR-AUTH-005).
+/// owners it may have (`creator`). The inline type of a graph is a part of
+/// the graph, so the graph is asked about too: an application knows it by the
+/// graph's path, not by the name the crate gives the type. Nothing is asked
+/// for a type that does not exist: the statement fails with 42002
+/// (FR-AUTH-005).
 fn type_requests(
     tx: &mut Transaction,
     path: &[Box<str>],
-    creator: Option<&str>,
+    creator: Creator<'_>,
 ) -> Result<Vec<Request>, Error> {
     let names: Vec<&str> = path.iter().map(|s| &**s).collect();
     let on = |path: String, owner: &str| {
@@ -1016,13 +1079,17 @@ fn type_requests(
             .map(|a| (a, Object::Catalog(path.clone()), owner.to_string()))
     };
     let at = format!("/{}", names.join("/"));
-    if let Some(owner) = creator {
-        return Ok(on(at, owner).into());
-    }
-    let Some(t) = tx.resolve(&names)?.filter(|o| o.kind == Kind::GraphType) else {
-        return Ok(Vec::new());
+    let mine = match creator {
+        Creator::Always(owner) => return Ok(on(at, owner).into()),
+        Creator::Perhaps(owner) => Some(owner),
+        Creator::Nobody => None,
     };
-    let mut out = Vec::from(on(at, &t.owner));
+    let now = tx.resolve(&names)?.filter(|o| o.kind == Kind::GraphType);
+    let owners = owners(now.as_ref().map(|t| &*t.owner), mine);
+    let mut out: Vec<Request> = owners.flat_map(|o| on(at.clone(), o)).collect();
+    let Some(t) = &now else {
+        return Ok(out);
+    };
     if let Some(name) = t.name.strip_prefix(&inline_type_name(""))
         && let Some(g) = tx.lookup(t.parent, name)?
         && matches!(&g.definition, Definition::Graph(d) if d.graph_type == t.id)

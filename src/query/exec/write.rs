@@ -1300,7 +1300,7 @@ impl Write {
     #[inline(never)]
     fn apply_all(&mut self, cx: &mut Cx<'_>, mut input: RowSpool) -> Result<(), Error> {
         let mark = cx.mark();
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         let mut written = Written::new(cx, self.graph, SPOOLS);
         let out = self
             .out
@@ -1712,7 +1712,8 @@ impl Operator for Catalog {
         let run = |cx: &mut Cx<'_>| {
             self.ops
                 .iter()
-                .try_for_each(|op| run_catalog(cx, op).map_err(catalog_failure))
+                .try_for_each(|op| run_catalog(cx, op).map_err(catalog_failure))?;
+            cx.reopen_graphs()
         };
         let Some(child) = &mut self.child else {
             if !std::mem::replace(&mut self.done, true) {

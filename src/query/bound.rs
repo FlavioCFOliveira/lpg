@@ -142,8 +142,11 @@ pub(crate) struct Query {
     pub(crate) params: Vec<Box<str>>,
     /// The parameters, by index, whose values the bound form depends on.
     pub(crate) fixed: Vec<usize>,
-    /// The graphs used, as catalog object identifiers.
+    /// The graphs used, as catalog object identifiers, or as [`late_id`]s.
     pub(crate) graphs: Vec<u64>,
+    /// The paths of the late graphs: those the program names after a
+    /// catalog-modifying statement of its own that changes the name.
+    pub(crate) late: Vec<Path>,
     /// The slots of its own binding variable definitions, which have one
     /// value for the whole statement.
     pub(crate) constants: Vec<Slot>,
@@ -157,6 +160,24 @@ pub(crate) struct Query {
     pub(crate) subqueries: Vec<Vec<Part>>,
     /// Read, write or both.
     pub(crate) kind: StatementKind,
+}
+
+/// The path of a catalog object: its names, from the root.
+pub(crate) type Path = Vec<Box<str>>;
+
+/// The bit of an identifier that stands for the path of a late graph, whose
+/// object is known only when the program runs. No catalog object has it:
+/// their identifiers count up from 1.
+const LATE: u64 = 1 << 63;
+
+/// The identifier that stands for path `i` of the late graphs.
+pub(crate) fn late_id(i: usize) -> u64 {
+    LATE | i as u64
+}
+
+/// The late graph that `id` stands for; `None` for a catalog object.
+pub(crate) fn late_index(id: u64) -> Option<usize> {
+    (id & LATE != 0).then_some((id & !LATE) as usize)
 }
 
 /// One stage of the pipeline.
@@ -233,7 +254,8 @@ pub(crate) enum Part {
         items: Vec<Expr>,
     },
     /// Catalog-modifying statements in a procedure body or in a block with
-    /// `NEXT` (GP18), run in order once per row, which they keep.
+    /// `NEXT` (GP18), run in order once per row, which they keep. A body has
+    /// one row before them, so they run once each time it runs.
     Catalog(Vec<CatalogOp>),
     /// A named procedure call (GP04; rmp #50): the routine, one argument
     /// per parameter (defaults filled in), the result columns it yields
@@ -728,6 +750,34 @@ pub(crate) enum CatalogOp {
         path: Vec<Box<str>>,
         if_exists: bool,
     },
+}
+
+impl CatalogOp {
+    /// The path of the object the statement creates or drops, and whether an
+    /// object is there afterwards.
+    pub(crate) fn changes(&self) -> (&[Box<str>], bool) {
+        match self {
+            CatalogOp::CreateSchema { path, .. }
+            | CatalogOp::CreateGraph { path, .. }
+            | CatalogOp::CreateGraphType { path, .. } => (path, true),
+            CatalogOp::DropSchema { path, .. }
+            | CatalogOp::DropGraph { path, .. }
+            | CatalogOp::DropGraphType { path, .. } => (path, false),
+        }
+    }
+
+    /// Whether the statement keeps an object that is there already
+    /// (`IF NOT EXISTS`).
+    pub(crate) fn keeps(&self) -> bool {
+        match self {
+            CatalogOp::CreateSchema { existing, .. }
+            | CatalogOp::CreateGraph { existing, .. }
+            | CatalogOp::CreateGraphType { existing, .. } => *existing == OnExisting::Keep,
+            CatalogOp::DropSchema { .. }
+            | CatalogOp::DropGraph { .. }
+            | CatalogOp::DropGraphType { .. } => false,
+        }
+    }
 }
 
 /// What a `CREATE` does when an object of its kind has the name. One of

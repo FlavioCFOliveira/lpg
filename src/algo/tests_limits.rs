@@ -780,7 +780,7 @@ impl crate::proc::ReadProcedure for CutProbe {
         _: &[Value],
     ) -> Result<crate::proc::Rows, crate::Error> {
         use super::projection::{self, Any, Orientation, Spec};
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let mut mem = super::mem::Mem::new(cx.tx, cx.st);
         let spec = Spec {
             edge_props: vec!["weight".into()],

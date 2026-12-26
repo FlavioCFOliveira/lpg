@@ -708,7 +708,7 @@ impl Operator for Scan {
                 a
             }
         };
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         let chunk = cx.batch_rows();
         let mut ids: Vec<u64> = Vec::new();
         // A chunk can hold no id and still not end the scan: its entries
@@ -858,7 +858,7 @@ impl Expand {
     /// neighbour)`; without a type, that lookup for each type the node
     /// has in the direction, by a skip scan).
     fn chunk(&mut self, cx: &mut Cx<'_>, from: Option<&[u8]>) -> Result<(), Error> {
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         self.adj.clear();
         self.pos = 0;
         let dir = self.phase;
@@ -1298,10 +1298,16 @@ impl Call {
                     }
                 }
             }
+            let graphs = cx.tx.dropped_graphs.len();
             let rows = self
                 .routine
                 .get()
                 .invoke(cx, &mut self.held, self.graph, &args);
+            // A statement of the routine may have dropped a graph that this
+            // one has open.
+            if cx.tx.dropped_graphs.len() != graphs {
+                cx.reopen_graphs()?;
+            }
             if args.iter().any(|v| matches!(v, Value::Table(_))) {
                 self.tables = cx.claim(before);
             } else {

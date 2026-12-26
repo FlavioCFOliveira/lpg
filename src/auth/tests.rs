@@ -236,3 +236,76 @@ fn requests_that_differ_in_the_owner_are_both_asked() {
     assert_eq!(run(&[on(P), on(P)]), (Ok(()), 1));
     assert_eq!(run(&[on(P), on("victim")]), (Err("42NFF".into()), 2));
 }
+
+/// Allows the owner's requests, those on what the principal owns, and
+/// creating and dropping any graph; records the refused ones.
+#[derive(Default)]
+struct OwnedData(Mutex<Vec<(Action, String)>>);
+
+impl Authoriser for OwnedData {
+    fn authorise<'a>(
+        &'a self,
+        principal: &'a str,
+        action: Action,
+        object: &'a Object,
+        owner: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        let allowed = principal == OWNER
+            || principal == owner
+            || matches!(action, Action::CreateGraph | Action::DropGraph);
+        if !allowed {
+            let mut refused = self.0.lock().expect("refused");
+            refused.push((action, object.to_string()));
+        }
+        Box::pin(async move { allowed })
+    }
+}
+
+lpg_test! {
+    /// A program that creates a graph may use it as its owner, and never
+    /// reads another principal's graph for having a statement that would
+    /// create one of its name (GP18; rmp #543).
+    async fn a_program_owns_only_the_graphs_it_creates(ctx) {
+        let auth = Arc::new(OwnedData::default());
+        let db: Database = ctx.new_database_with(Options::new(auth.clone())).await;
+        let owner = db.session(OWNER, None, None).await.expect("owner session");
+        run(&owner, "CREATE GRAPH /public/theirs ANY").await.expect("create");
+        run(&owner, "USE /public/theirs INSERT (:S)").await.expect("insert");
+        let p = db.session(P, None, None).await.expect("p session");
+        let mine = "CREATE GRAPH /public/mine ANY \
+             NEXT USE /public/mine INSERT (:A) \
+             NEXT USE /public/mine MATCH (a) RETURN COUNT(*) AS n";
+        assert_eq!(int(&p, mine).await, 1);
+        assert!(auth.0.lock().expect("refused").is_empty());
+        let count = "USE /public/theirs MATCH (s) RETURN COUNT(*) AS n";
+        for text in [
+            count.to_owned(),
+            format!("CREATE GRAPH IF NOT EXISTS /public/theirs ANY NEXT {count}"),
+            format!(
+                "FOR i IN [1] FILTER FALSE \
+                 CALL {{ CREATE OR REPLACE GRAPH /public/theirs ANY }} RETURN i NEXT {count}"
+            ),
+            // In one list: the graph is kept, so the copy would hold its data.
+            "CREATE GRAPH IF NOT EXISTS /public/theirs ANY \
+             CREATE GRAPH /public/twin ANY AS COPY OF /public/theirs"
+                .to_owned(),
+            "CREATE GRAPH IF NOT EXISTS /public/theirs ANY \
+             NEXT RETURN 1 AS one \
+             NEXT CREATE GRAPH /public/twin ANY AS COPY OF /public/theirs"
+                .to_owned(),
+        ] {
+            auth.0.lock().expect("refused").clear();
+            let e = run(&p, &text).await.expect_err(&text);
+            assert_eq!(e.code(), "42NFF", "{text}: {e}");
+            let refused = auth.0.lock().expect("refused").clone();
+            assert!(
+                refused.iter().all(|(a, o)| {
+                    matches!(a, Action::Traverse | Action::Read) && o.contains("theirs")
+                }) && !refused.is_empty(),
+                "{text}: {refused:?}"
+            );
+        }
+        drop((owner, p));
+        db.close().await.expect("close");
+    }
+}

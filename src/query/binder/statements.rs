@@ -176,6 +176,11 @@ impl Binder<'_> {
                     return Err(rule("two catalog-modifying statements joined by NEXT"));
                 }
                 b.next_scope(n.yield_clause.as_ref())?;
+                if modifies_catalog(&n.statement) {
+                    // It runs once, whatever the rows of the statement
+                    // before it.
+                    b.unit_table();
+                }
                 b.bind_block_statement(&n.statement, true, procedure)
             })?;
             last = &n.statement;
@@ -217,19 +222,30 @@ impl Binder<'_> {
     }
 
     /// Catalog-modifying statements as parts of a pipeline: they and the
-    /// procedures called among them run in order and give no result.
+    /// procedures called among them run in order, each once, and give no
+    /// result.
     pub(super) fn bind_catalog_list(
         &mut self,
         list: &[Spanned<ast::CatalogModifyingStatement>],
     ) -> Result<(), Error> {
+        // A statement of the list sees no result of a call before it.
+        let scope = self.scope.clone();
+        let mut called = false;
         for Spanned(c, span) in list {
+            if std::mem::take(&mut called) {
+                self.unit_table();
+                self.scope.clone_from(&scope);
+            }
             if let ast::CatalogModifyingStatement::Call(c) = c {
                 self.at(*span, |b| b.bind_call(c, true))?;
+                called = true;
                 continue;
             }
             let op = self
                 .at(*span, |b| b.bind_catalog(c))
                 .map_err(crate::query::bound::catalog_failure)?;
+            let (path, there) = op.changes();
+            self.touched.insert(path.to_vec(), there);
             match self.parts.last_mut() {
                 Some(Part::Catalog(ops)) => ops.push(op),
                 _ => self.parts.push(Part::Catalog(vec![op])),
@@ -237,6 +253,19 @@ impl Binder<'_> {
         }
         self.columns.clear();
         Ok(())
+    }
+
+    /// One row with no column after the last row so far: a grouping without
+    /// keys.
+    fn unit_table(&mut self) {
+        self.parts.push(Part::Project(Project {
+            items: Vec::new(),
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: Some(Expr::Lit(crate::types::Value::Bool(true))),
+            output: Vec::new(),
+        }));
     }
 
     /// The scope after `NEXT [YIELD …]` (GQ20, rmp #203): the previous
@@ -252,14 +281,7 @@ impl Binder<'_> {
         // `RETURN NO BINDINGS` hands on its rows, without a column.
         let unit = std::mem::take(&mut self.unit_result);
         if incoming.is_empty() && !unit {
-            self.parts.push(Part::Project(Project {
-                items: Vec::new(),
-                aggregates: Vec::new(),
-                post: Vec::new(),
-                distinct: false,
-                having: Some(Expr::Lit(crate::types::Value::Bool(true))),
-                output: Vec::new(),
-            }));
+            self.unit_table();
         }
         let scope = match yields {
             None => incoming,

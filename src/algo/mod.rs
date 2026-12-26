@@ -1147,7 +1147,7 @@ pub(crate) fn invoke(
     cx: &mut ReadContext<'_>,
     args: &[Value],
 ) -> Result<Rows, Error> {
-    let g = cx.st.graphs[cx.graph];
+    let g = cx.st.graph(cx.graph)?;
     let mut mem = Mem::new(cx.tx, cx.st);
     let (p, (out, computed)) = mem.or_on_disk(|mem| {
         let p = project(e, mode, mem, &g, args)?;
@@ -1281,7 +1281,7 @@ pub(crate) fn bench_rows(
     out: Output,
     computed: Phase,
 ) -> Result<(Rows, Held), Error> {
-    let g = cx.st.graphs[cx.graph];
+    let g = cx.st.graph(cx.graph)?;
     let times = (millis_of(p.phase.elapsed), millis_of(computed.elapsed));
     let mut mem = Mem::resume(cx.tx, cx.st, held, mem::Share::default());
     match out {
