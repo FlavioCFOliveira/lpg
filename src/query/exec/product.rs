@@ -149,6 +149,8 @@ struct Run {
     edge_at: HashMap<u64, usize>,
     loops: Vec<Iterations>,
     scopes: Vec<Scope>,
+    /// The operands of alternations taken and the places of the variables, in
+    /// the order of the walk.
     tags: Vec<u32>,
     held: Vec<(u32, Vec<Value>)>,
     /// The changes, each with the bytes charged for it.
@@ -903,6 +905,14 @@ impl Match {
                 Inst::Tag(t) => {
                     run.tags.push(*t);
                     self.log(cx, run, Undo::Tag, 8)?;
+                    true
+                }
+                Inst::Place(name) => {
+                    let at = u32::try_from(run.edges.len()).map_err(|_| corrupt())?;
+                    for t in [*name, at] {
+                        run.tags.push(t);
+                        self.log(cx, run, Undo::Tag, 8)?;
+                    }
                     true
                 }
                 Inst::Loop { lists } => {

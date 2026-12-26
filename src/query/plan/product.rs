@@ -30,7 +30,7 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Node, OTHER_SELECTIVITY, Op, Planner, filter};
 use crate::error::Error;
@@ -78,6 +78,9 @@ pub(crate) enum Inst {
     /// Records the operand of a multiset alternation, by a number that no
     /// other operand of the pattern has.
     Tag(u32),
+    /// Records that a variable is bound at this place of the path: a number
+    /// for it, which no operand has, then the count of the edges so far.
+    Place(u32),
     /// Starts a quantified path with `lists` group variables.
     Loop { lists: usize },
     /// The head of iterations: goes on with an iteration, whose slots `clear`
@@ -123,9 +126,11 @@ pub(crate) struct ProductOp {
     pub(crate) code: Vec<Inst>,
     /// The slots of the pattern that no earlier part bound.
     pub(crate) slots: Vec<Slot>,
-    /// The slots two matches differ by, besides the path and the operands of
-    /// alternations, when the pattern can match one path twice; `None` when
-    /// every match is returned.
+    /// The slots two matches differ by, besides the path, the places of the
+    /// variables ([`Inst::Place`]) and the operands of alternations, when the
+    /// pattern can match one path twice; `None` when every match is returned.
+    /// With the path and the places, only the lists of nested quantifiers
+    /// still tell two matches apart.
     pub(crate) distinct: Option<Vec<Slot>>,
     /// Per instruction, the slots that the program reads from it on, when
     /// states are merged (module documentation).
@@ -170,6 +175,10 @@ struct Compiler<'a> {
     read: BTreeSet<Slot>,
     waiting: Vec<Waiting>,
     held: u32,
+    /// The variable of each named slot, when matches are merged: the slot of
+    /// that name outside every quantifier, so that the iterations of all
+    /// quantifiers share it. Empty when every match is returned.
+    names: BTreeMap<Slot, Slot>,
 }
 
 impl Compiler<'_> {
@@ -191,6 +200,15 @@ impl Compiler<'_> {
                     held: None,
                 });
             }
+        }
+    }
+
+    /// Records the place of `slot`, when matches are merged and it is named.
+    fn place(&mut self, slot: Option<Slot>, edge: bool) {
+        if let Some(name) = slot.and_then(|s| self.names.get(&s)) {
+            // Apart from the operands, which are places of this program.
+            let name = u32::try_from(2 * *name + usize::from(edge)).unwrap_or(u32::MAX);
+            self.code.push(Inst::Place(name | 1 << 31));
         }
     }
 
@@ -264,6 +282,7 @@ impl Compiler<'_> {
                     let joined = self.outer.contains(&s);
                     self.code.push(Inst::Node { slot: s, joined });
                     self.bound.insert(s);
+                    self.place(Some(s), false);
                 }
                 self.checks(checks);
             }
@@ -280,6 +299,7 @@ impl Compiler<'_> {
                     ty: ty.flatten(),
                 });
                 self.bound.extend(*slot);
+                self.place(*slot, true);
                 if *ty == Some(None) {
                     // An edge type no edge has.
                     let never = Expr::Lit(crate::types::Value::Bool(false));
@@ -374,6 +394,8 @@ impl Compiler<'_> {
                 self.expr(body);
                 if scope {
                     self.code.push(Inst::Close(*path));
+                    // Its value says where it starts.
+                    self.place(*path, false);
                 }
                 self.bound.extend(*path);
                 self.checks(checks);
@@ -381,6 +403,22 @@ impl Compiler<'_> {
         }
         self.settle();
     }
+}
+
+/// The variable of each slot of `named` in `e` ([`Compiler::names`]).
+fn names(e: &PathExpr, named: &[Slot]) -> BTreeMap<Slot, Slot> {
+    let mut outside: BTreeMap<Slot, Slot> = BTreeMap::new();
+    e.walk(&mut |x| {
+        if let PathExpr::Quant { groups, .. } = x {
+            // Parents come first, so the slot outside is known already.
+            for (s, g) in groups {
+                let top = outside.get(g).copied().unwrap_or(*g);
+                outside.insert(*s, top);
+            }
+        }
+    });
+    let of = |s: &Slot| (*s, outside.get(s).copied().unwrap_or(*s));
+    named.iter().map(of).collect()
 }
 
 /// The slots `e` reads through conditions, and those of iterations whose
@@ -481,20 +519,6 @@ fn liveness(code: &[Inst], own: &BTreeSet<Slot>, read: &BTreeSet<Slot>) -> Vec<V
     live.into_iter().map(|s| s.into_iter().collect()).collect()
 }
 
-/// Whether `e` can match one path twice with the same variables: a union, a
-/// questioned path or a quantifier inside another.
-fn repeats(e: &PathExpr) -> bool {
-    let mut found = false;
-    e.walk(&mut |x| match x {
-        PathExpr::Union { .. } | PathExpr::Optional(_) => found = true,
-        PathExpr::Quant { body, .. } => {
-            body.walk(&mut |y| found |= matches!(y, PathExpr::Quant { .. }));
-        }
-        _ => {}
-    });
-    found
-}
-
 impl Planner<'_> {
     /// Plans the path pattern `p` of `sp` over `cur` (module documentation).
     pub(super) fn product(
@@ -553,6 +577,11 @@ impl Planner<'_> {
             read: reads(&p.expr),
             waiting: Vec::new(),
             held: 0,
+            names: if p.merges {
+                names(&p.expr, &p.named)
+            } else {
+                BTreeMap::new()
+            },
         };
         c.expr(&p.expr);
         debug_assert!(c.waiting.is_empty(), "every slot of the pattern is bound");
@@ -583,7 +612,7 @@ impl Planner<'_> {
             modes: p.modes.clone(),
             code,
             slots: own.into_iter().collect(),
-            distinct: repeats(&p.expr).then(|| p.named.clone()),
+            distinct: p.merges.then(|| p.named.clone()),
             live,
         }));
         let mut cur = Node::new(op, vec![cur], est).bounded()?;
