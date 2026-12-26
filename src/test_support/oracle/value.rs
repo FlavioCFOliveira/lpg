@@ -183,6 +183,17 @@ pub(super) fn from_ratio(n: &BigInt, d: &BigInt) -> f64 {
     format!("{n}e-{zeros}").parse().expect("a decimal text")
 }
 
+/// Whether `v` is an exact number beyond INT64 or a decimal.
+fn is_wide(v: &Value) -> bool {
+    matches!(v, Value::Numeric(_)) && (is_integer(v) || is_decimal(v))
+}
+
+/// The FLOAT64 nearest to the exact number `v`.
+fn nearest_float(v: &Value) -> Value {
+    let (n, d) = ratio(v).expect("an exact number");
+    Value::Float(from_ratio(&n, &d))
+}
+
 /// `a op b` where one is an exact number beyond INT64 or a decimal.
 fn exact(op: Op, a: &Value, b: &Value) -> Option<Eval<Value>> {
     let wide = |v: &Value| matches!(v, Value::Numeric(_));
@@ -196,10 +207,7 @@ fn exact(op: Op, a: &Value, b: &Value) -> Option<Eval<Value>> {
         }
         let near = |v: &Value| match v {
             Value::Float(f) => Value::Float(*f),
-            v => {
-                let (n, d) = ratio(v).expect("an exact number");
-                Value::Float(from_ratio(&n, &d))
-            }
+            v => nearest_float(v),
         };
         return Some(arithmetic(op, &near(a), &near(b)));
     }
@@ -884,6 +892,12 @@ pub(crate) fn arithmetic(op: Op, a: &Value, b: &Value) -> Eval<Value> {
             let p = parts(d);
             duration(p[0] * k, p[1] * k, p[2] * k, p[3] * k)
         }
+        // A factor or divisor beyond INT64, or a decimal, counts as the
+        // FLOAT64 nearest to it.
+        (Op::Mul | Op::Div, Value::Duration(_), k) if is_wide(k) => {
+            arithmetic(op, a, &nearest_float(k))
+        }
+        (Op::Mul, k, Value::Duration(_)) if is_wide(k) => arithmetic(op, &nearest_float(k), b),
         (Op::Mul, Value::Duration(d), Value::Float(k))
         | (Op::Mul, Value::Float(k), Value::Duration(d)) => {
             from_fractions(parts(d).map(|p| p as f64 * k))
@@ -1113,6 +1127,14 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
                 let n = n.ok_or(Fault::Code("22G0C"))?;
                 list(l[..l.len() - n].to_vec())
             }
+            _ => return Err(TYPE),
+        },
+        Fun::PathCardinality => match &xs[0] {
+            Value::Path(p) => count(p.len()),
+            _ => return Err(TYPE),
+        },
+        Fun::Fields => match &xs[0] {
+            Value::Record(r) => count(r.len()),
             _ => return Err(TYPE),
         },
         Fun::PathLength => match &xs[0] {

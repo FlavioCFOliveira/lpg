@@ -1,6 +1,6 @@
 //! Value types and graph type specifications (`GQL.g4` 18).
 
-use super::{Expected, Fail, PResult, Parser};
+use super::{Construct, Expected, Fail, PResult, Parser};
 use crate::query::ast::{
     EdgeDirection, EdgeTypeSpec, ElementTypeSpec, FieldType, IntegerWidth, LabelSetSpec,
     ListTypeName, NestedGraphType, NodeTypeRef, NodeTypeSpec, NumericKind, StringTypeKind,
@@ -725,7 +725,7 @@ impl Parser<'_> {
         let mut list = Vec::new();
         loop {
             let s = self.start();
-            let e = self.element_type_specification()?;
+            let e = self.settle(Construct::ElementType, Self::element_type_specification)?;
             list.push(self.spanned(s, e));
             if !self.eat(T::Comma) {
                 break;

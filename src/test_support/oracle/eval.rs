@@ -1271,6 +1271,13 @@ impl Reference {
             codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env)?);
         }
         match c {
+            // An edge with a NULL end.
+            Clause::Insert(a, Some((_, _, b))) => {
+                let null = |e: &NewEnd, env: &Env| matches!(e, NewEnd::Bound(v) if env.get(v).is_some_and(Value::is_null));
+                if envs.iter().any(|env| null(&a, env) || null(&b, env)) {
+                    codes.insert("22004");
+                }
+            }
             Clause::Set(_) => codes.extend(["22G0M"]),
             Clause::Delete(detach, _) => {
                 codes.extend(["22G11"]);
@@ -1320,7 +1327,25 @@ impl Reference {
         cond: Option<&Expr>,
         env: &Env,
     ) -> Eval<Vec<Row<Env>>> {
-        if self.brute || *rules != Rules::default() || paths.iter().any(|p| p.rich.is_some()) {
+        // Several quantified parts may match one path in several ways, which
+        // are one match except in Neo4j.
+        let ways = |p: &Path| {
+            let parts = (p.steps.iter())
+                .filter(|s| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..)));
+            parts.count() > 1 && !neo4j()
+        };
+        // A condition of a quantified part that reads another path pattern may
+        // be refused (TS-20, `in_order`): `graph_pattern` finds out.
+        let reads = |p: &Path| {
+            let part = |s: &Step| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..));
+            paths.len() > 1 && p.steps.iter().any(part) && !p.clone().exprs_mut().is_empty()
+        };
+        if self.brute
+            || *rules != Rules::default()
+            || paths
+                .iter()
+                .any(|p| p.rich.is_some() || ways(p) || reads(p))
+        {
             return self.graph_pattern(rules, paths, cond, env);
         }
         let mut found: Vec<(Env, Used)> = vec![(env.clone(), Used::new())];
@@ -1659,10 +1684,15 @@ impl Reference {
             }
             Expr::Neg(x) => negate(&self.expr(x, env)?)?,
             Expr::Concat(a, b) => {
-                let each = |e: &Expr| matches!(e, Expr::Each(..));
-                if (each(a) && !list_by_form(b)) || (each(b) && !list_by_form(a)) {
-                    // `||` of each element (TS-20).
-                    return Err(Fault::Skip("|| of the elements of a group"));
+                if let Some((v, x)) = per_element(e) {
+                    let mut whole = false;
+                    x.walk(&mut |e| {
+                        whole |= matches!(e, Expr::Fold(_, _, vars, _) if vars.contains(&v));
+                    });
+                    if whole {
+                        return Err(Fault::Skip("an aggregate over the elements of its group"));
+                    }
+                    return self.expr(&Expr::Each(v, Box::new(x)), env);
                 }
                 let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
                 concat(&a, &b)?
@@ -1759,6 +1789,19 @@ impl Reference {
                 rows.pop()
                     .and_then(Result::ok)
                     .map_or(Value::Null, |mut r| r.remove(0))
+            }
+            Expr::Rows(q) => {
+                let group = self.group.take();
+                let mut env = env.clone();
+                env.remove(TAINT);
+                let answer = self.query(q, env);
+                self.group = group;
+                let rows = settled(&answer?)?.0;
+                let codes = all_codes(&rows);
+                if !codes.is_empty() {
+                    return Err(self.fault(codes));
+                }
+                Value::Int(rows.len() as i64)
             }
             Expr::PathOf(vars) => {
                 let mut walk = Vec::new();
@@ -2353,7 +2396,7 @@ impl Reference {
                     if let Some((ty, props, to)) = edge {
                         let to = self.insert(to);
                         let (Some(from), Some(to)) = (from, to) else {
-                            return Err(Fault::Skip("an edge with a null end"));
+                            return Err(Fault::Code("22004"));
                         };
                         self.next += 1;
                         self.graph.edges.insert(
@@ -2387,13 +2430,17 @@ impl Reference {
                 if let Some(seed) = self.shuffled {
                     rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
                 }
-                // Neo4j carries out consecutive items of one variable for
+                // Neo4j carries out consecutive items `v.k = …` of one variable for
                 // every row before the items after them (an `Eager` between
                 // them, when one reads what the other writes), and reads
-                // the values of all of them before it writes the first.
+                // the values of all of them before it writes the first. Any
+                // other item stands alone.
                 let groups: Vec<&[SetItem]> = if neo4j() {
                     items
-                        .chunk_by(|a, b| a.variable() == b.variable())
+                        .chunk_by(|a, b| {
+                            let one = |i: &SetItem| matches!(i, SetItem::Prop(..));
+                            a.variable() == b.variable() && one(a) && one(b)
+                        })
                         .collect()
                 } else {
                     vec![items.as_slice()]
@@ -2626,6 +2673,24 @@ pub(super) fn list_by_form(e: &Expr) -> bool {
         Expr::Concat(a, b) => list_by_form(a) || list_by_form(b),
         _ => false,
     }
+}
+
+/// The group variable of `e` and what `e` is for one of its elements, when
+/// it has a value for each: `||` too, unless an operand is a list by its form
+/// (TS-20).
+pub(super) fn per_element(e: &Expr) -> Option<(String, Expr)> {
+    let (a, b) = match e {
+        Expr::Each(v, x) => return Some((v.clone(), (**x).clone())),
+        Expr::Concat(a, b) if !list_by_form(a) && !list_by_form(b) => (a, b),
+        _ => return None,
+    };
+    let (v, a, b) = match (per_element(a), per_element(b)) {
+        (Some((v, x)), Some((w, y))) if v == w => (v, x, y),
+        (Some((v, x)), None) => (v, x, (**b).clone()),
+        (None, Some((v, y))) => (v, (**a).clone(), y),
+        _ => return None,
+    };
+    Some((v, Expr::Concat(Box::new(a), Box::new(b))))
 }
 
 fn truth(t: Option<bool>) -> Value {
@@ -3231,7 +3296,7 @@ pub(crate) fn pushed(q: &Query) -> Codes {
     }
     // The predicates of the subqueries.
     q.walk(&mut |e| {
-        if let Expr::Exists(q) | Expr::Scalar(q) = e {
+        if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
             out.extend(pushed(q));
         }
     });

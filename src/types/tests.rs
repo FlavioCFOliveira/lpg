@@ -1829,11 +1829,17 @@ pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
         Some("ZONED DATETIME:2020-03-29T03:30:00+02:00[Europe/Berlin]"),
     ),
     ("DATETIME", "2020-03-29T02:30+01:00[Europe/Berlin]", None),
-    // An offset with seconds is written rounded to the minute.
+    // An offset with seconds is read rounded to the minute too, and is
+    // written whole, as Neo4j writes it (rmp #623).
     (
         "DATETIME",
         "1800-01-01T00:00-00:37[Europe/Lisbon]",
-        Some("ZONED DATETIME:1800-01-01T00:00:00-00:37[Europe/Lisbon]"),
+        Some("ZONED DATETIME:1800-01-01T00:00:00-00:36:45[Europe/Lisbon]"),
+    ),
+    (
+        "DATETIME",
+        "1800-01-01T00:00-00:36:45[Europe/Lisbon]",
+        Some("ZONED DATETIME:1800-01-01T00:00:00-00:36:45[Europe/Lisbon]"),
     ),
     ("DATETIME", "1800-01-01T00:00-00:36[Europe/Lisbon]", None),
     ("TIME", "12:30+01", Some("ZONED TIME:12:30:00+01:00")),

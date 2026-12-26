@@ -41,9 +41,14 @@ fn outcome(e: &Engine, texts: &str) -> String {
 /// Fails with every case whose outcome is not the expected one. `ONE` stands
 /// for [`ONE`].
 fn check(cases: &[(&str, &str)]) {
+    check_on(GRAPH, cases);
+}
+
+/// [`check`] on what the statement `graph` inserts.
+pub(super) fn check_on(graph: &str, cases: &[(&str, &str)]) {
     let (_d, e) = db();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
-    rows_in(&mut tx, GRAPH, &Params::new()).unwrap();
+    rows_in(&mut tx, graph, &Params::new()).unwrap();
     tx.commit().unwrap();
     let mut wrong = Vec::new();
     for (text, want) in cases {
@@ -290,7 +295,8 @@ fn a_name_joins_two_path_patterns() {
         // Two names of one node.
         (M, "ONE", "(y)(z)", "RETURN z.k", "3"),
         (M, "ONE", "(z)(y)", "RETURN z.k", "3"),
-        (M, "((x)(y) | (y)(x))", "(x:A)", "RETURN y.k", "1"),
+        // Two matches: the pairs of name and node are in another order.
+        (M, "((x)(y) | (y)(x))", "(x:A)", "RETURN y.k", "1; 1"),
     ]);
     let three = |last: &str| {
         [
@@ -557,6 +563,107 @@ fn a_match_is_returned_once_per_way_that_counts() {
     ]);
 }
 
+/// Two matches are one when they bind the same variables at the same places
+/// of the path, in the same order ("Graph Pattern Matching in GQL and
+/// SQL/PGQ", SIGMOD 2022, section 6.5; rmp #572). `LOOP` is edge 5, from node
+/// 1 to itself, so a variable at its start and one at its end have one value.
+#[test]
+fn matches_differ_by_the_places_of_their_variables() {
+    let cases = [
+        // First or last.
+        ("MATCH (x)LOOP() | ()LOOP(x) RETURN x.k", "1; 1"),
+        ("MATCH (x)LOOP() | (x)LOOP() RETURN x.k", "1"),
+        ("MATCH (x)LOOP(x) | (x)LOOP() RETURN x.k", "1; 1"),
+        (
+            "MATCH (x)LOOP(x) | (x)LOOP() | ()LOOP(x) RETURN x.k",
+            "1; 1; 1",
+        ),
+        (
+            "MATCH (x)~[:U {w: 6}]~() | ()~[:U {w: 6}]~(x) RETURN x.k",
+            "3; 3",
+        ),
+        ("MATCH (x)-[:Y]->() | ()-[:Y]->(x) RETURN x.k", "1; 3"),
+        // The names of one node, in either order.
+        (
+            "MATCH (x)(y)LOOP() | (y)(x)LOOP() RETURN x.k, y.k",
+            "1, 1; 1, 1",
+        ),
+        ("MATCH (x)(y)LOOP() | (x)(y)LOOP() RETURN x.k, y.k", "1, 1"),
+        // With an edge variable.
+        (
+            "MATCH (x)-[e:X {w: 5}]->() | ()-[e:X {w: 5}]->(x) RETURN x.k, e.w",
+            "1, 5; 1, 5",
+        ),
+        (
+            "MATCH (x)-[e:X {w: 5}]->() | (x)-[e:X {w: 5}]->() RETURN x.k, e.w",
+            "1, 5",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             (-[e:X {w: 5}]->()LOOP | LOOP()-[e:X {w: 5}]->) RETURN e.w",
+            "5; 5",
+        ),
+        // Operands that bind different variables.
+        (
+            "MATCH (x)LOOP() | ()LOOP(y) | (y)LOOP() RETURN x.k, y.k",
+            "1, NULL; NULL, 1; NULL, 1",
+        ),
+        (
+            "MATCH (x)-[:Y]->(y) | (x)-[:Y]->() | (x)-[:Y]->(y) RETURN x.k, y.k",
+            "1, 3; 1, NULL",
+        ),
+        // Inside a quantifier.
+        ("MATCH ((x)LOOP() | ()LOOP(x)){1} RETURN SIZE(x)", "1; 1"),
+        (
+            "MATCH REPEATABLE ELEMENTS ((x)LOOP() | ()LOOP(x)){2} RETURN SIZE(x)",
+            "2; 2; 2; 2",
+        ),
+        // The iterations of two quantifiers bind one name.
+        (
+            "MATCH ((x)-[:Y]->()){1} | ((x)-[:Y]->()){1,2} RETURN SIZE(x)",
+            "1",
+        ),
+        (
+            "MATCH ((x)LOOP()){1} | (()LOOP(x)){1} RETURN SIZE(x)",
+            "1; 1",
+        ),
+        // A subpath.
+        (
+            "MATCH REPEATABLE ELEMENTS ((p = LOOP)LOOP | LOOP(p = LOOP)) RETURN PATH_LENGTH(p)",
+            "1; 1",
+        ),
+        // The matches are merged before the selection.
+        ("MATCH ANY SHORTEST ((x)LOOP() | ()LOOP(x)) RETURN x.k", "1"),
+        (
+            "MATCH ALL SHORTEST ((x)LOOP() | ()LOOP(x)) RETURN x.k",
+            "1; 1",
+        ),
+        (
+            "MATCH SHORTEST 3 PATHS ((x)LOOP() | ()LOOP(x) | (x)LOOP()) RETURN x.k",
+            "1; 1",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             ANY SHORTEST (a {k: 1}) (((x)LOOP() | ()LOOP(x)) -[:Y]->()){1,} (b {k: 3}) \
+             FOR v IN x RETURN v.k",
+            "1",
+        ),
+        (
+            "MATCH REPEATABLE ELEMENTS \
+             ALL SHORTEST (a {k: 1}) (((x)LOOP() | ()LOOP(x)) -[:Y]->()){1,} (b {k: 3}) \
+             FOR v IN x RETURN v.k",
+            "1; 1",
+        ),
+        // From the last node, which is bound.
+        (
+            "MATCH (b {k: 1}) MATCH ((x)LOOP() | ()LOOP(x)) (b) RETURN x.k",
+            "1; 1",
+        ),
+    ];
+    let texts = cases.map(|(t, want)| (t.replace("LOOP", "-[:X {w: 5}]->"), want));
+    check(&texts.each_ref().map(|(t, want)| (t.as_str(), *want)));
+}
+
 /// A selection, over the matches and not over the paths.
 #[test]
 fn a_selection_counts_matches_or_lengths() {
@@ -690,6 +797,98 @@ fn path_patterns_that_read_each_other_have_an_order() {
     ]);
 }
 
+/// Rmp #614: a name between the ends of a selection may be shared when the
+/// path pattern itself makes it an end node in every match, whatever the other
+/// path patterns say of it. The statements are those that generated runs
+/// found, in both orders of the two names.
+#[test]
+fn an_end_node_of_a_selection_is_one_by_its_own_pattern() {
+    // Nodes 1 and 2 in a directed and in an undirected cycle; node 3 has a
+    // loop.
+    const CYCLES: &str = "INSERT (a {k: 1})-[:S]->(b {k: 2})-[:S]->(a), (a)-[:S]->(c {k: 3}), \
+         (a)~[:U]~(b), (a)~[:U]~(b), (c)-[:T]->(c)";
+    check_on(
+        CYCLES,
+        &[
+            // The edge to node 3, then the directed cycle from node 1.
+            (
+                "MATCH ANY <-/S/- (n5) ((n12) -[]->{2,}) (n5), (n12) RETURN n5.k, n12.k",
+                "1, 1",
+            ),
+            (
+                "MATCH ANY <-/S/- (n12) ((n5) -[]->{2,}) (n5), (n12) RETURN n5.k, n12.k",
+                "1, 1",
+            ),
+            // A simple path does not come back to a node inside it.
+            (
+                "MATCH ANY SIMPLE <-/S/- (n5) ((n12) -[]->{2,}) (n5), (n12) RETURN n5.k",
+                "",
+            ),
+            // The undirected cycle in both directions, after each of the two
+            // edges from node 1 and the one from node 2.
+            (
+                "MATCH (n1) MATCH ALL SHORTEST <-[]- (n7) (n1) ~{2,} (n7) RETURN n1.k",
+                "1; 1; 1; 1; 2; 2",
+            ),
+            (
+                "MATCH (n1) MATCH ALL SHORTEST <-[]- (n1) (n7) ~{2,} (n7) RETURN n1.k",
+                "1; 1; 1; 1; 2; 2",
+            ),
+            (
+                "MATCH (n1) MATCH ALL SHORTEST SIMPLE <-[]- (n7) (n1) ~{2,} (n7) RETURN n1.k",
+                "",
+            ),
+            // The loop, then the edge from node 1.
+            (
+                "MATCH (n11), ANY SHORTEST (n12) (~[]~> (n11)) (n12) - RETURN n11.k",
+                "3",
+            ),
+            (
+                "MATCH (n11), ANY SHORTEST (n12) (~[]~> (n12)) (n11) - RETURN n11.k",
+                "3",
+            ),
+            // Only the other path pattern makes the two names one node.
+            (
+                "MATCH (n213) (n209), ANY SHORTEST (n209) ~[]~ (n213) -> RETURN n209",
+                "!42000",
+            ),
+            (
+                "MATCH (n209) (n213), ANY SHORTEST (n209) ~[]~ (n213) -> RETURN n209",
+                "!42000",
+            ),
+            (
+                "MATCH (n183) (n180), ANY -> ((n183) <-) (n180) RETURN n180",
+                "!42000",
+            ),
+            (
+                "MATCH (n180) (n183), ANY -> ((n183) <-) (n180) RETURN n180",
+                "!42000",
+            ),
+            (
+                "MATCH (n2760) (n2761), -[]-> (n2761) <-[]-> (n2760) \
+                 KEEP SHORTEST 2 SIMPLE GROUPS RETURN n2760",
+                "!42000",
+            ),
+            (
+                "MATCH (n2761) (n2760), -[]-> (n2761) <-[]-> (n2760) \
+                 KEEP SHORTEST 2 SIMPLE GROUPS RETURN n2760",
+                "!42000",
+            ),
+            // The same search with a name of its own, joined afterwards.
+            (
+                "MATCH (n213) (n209), ANY SHORTEST (n209) ~[]~ (x) -> WHERE x = n213 \
+                 RETURN n209.k",
+                "",
+            ),
+            // `?` and a quantifier say nothing outside themselves.
+            (
+                "MATCH (m) MATCH ANY (a) ((a) (m) -[]->)? (b) RETURN m.k",
+                "!42000",
+            ),
+        ],
+    );
+}
+
 /// Rmp #614. The shortest path from node 1 to node 3 is edge 3, which does
 /// not pass node 2.
 #[test]
@@ -708,6 +907,11 @@ fn a_selection_shares_only_its_end_nodes() {
         "MATCH ANY SHORTEST ((x)-[]->() | ()-[]->(x)), (x:B) RETURN x.k",
         // Another name of the shared node.
         "MATCH (m:B) MATCH ANY SHORTEST (a)-[]->(q) (m)-[]->(b) RETURN m.k",
+        // The other path pattern says that it is the first node, not this one.
+        "OPTIONAL MATCH (a) (m), ANY SHORTEST (a) ~[]~> (m) <-[]- RETURN m.k",
+        "MATCH (a) (m) MATCH ANY SHORTEST (a) ~[]~> (m) <-[]- RETURN m.k",
+        // The operands differ in their first node.
+        "MATCH (m:B) MATCH ANY ((m)-[]->(b) | (a)-[]->(m)) RETURN m.k",
         // A statement before.
         "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(m)-[]->(b {k: 3}) RETURN m.k",
         "MATCH (m:B) OPTIONAL MATCH ANY (a)-[]->(m)-[]->(b) RETURN m.k",
@@ -756,6 +960,24 @@ fn a_selection_shares_only_its_end_nodes() {
             "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
              RETURN m.k",
             "",
+        ),
+        // The name stands beside an inner node that is also an end node.
+        (
+            "MATCH ANY <-[:X]- (b) ((m)-[:X]->) (b), (m) RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:A) MATCH ALL SHORTEST <-[:X]- (b) (m)-[:X]->{1,} (b) RETURN b.k",
+            "1",
+        ),
+        (
+            "MATCH (m:A) MATCH REPEATABLE ELEMENTS ANY (a)-[:X]->(b)-[:X]->(c) (a) (m) \
+             RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:B) MATCH ANY ((m)-[:X]->(b) | (m)-[:U]->(b)) RETURN b.k",
+            "3",
         ),
         // The end nodes, in both orders, under every name and from before.
         (

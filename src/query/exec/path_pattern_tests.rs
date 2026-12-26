@@ -178,6 +178,54 @@ fn a_union_of_path_patterns_merges_equal_matches() {
     refused(&e, &format!("{either}, (c)-[e]->(d) RETURN a"), "42000");
 }
 
+/// `MATCH (a) (-[:X]->{1,3} | -[:Y]->) (b)` has the matches that the walks of
+/// the graph give: one for each trail of one to three edges `X` and one for
+/// each edge `Y`. No walk is in both operands, so `|+|` gives the same.
+#[test]
+fn a_union_takes_an_operand_of_variable_length() {
+    let (_d, e) = db();
+    // X: 1→2→3→1, 1→3, 2→2. Y: 1→2, 3→3.
+    let x = [(1, 2), (2, 3), (3, 1), (1, 3), (2, 2)];
+    let y = [(1, 2), (3, 3)];
+    rows(&e, "INSERT (:N {k: 1}), (:N {k: 2}), (:N {k: 3})");
+    for (label, edges) in [("X", &x[..]), ("Y", &y[..])] {
+        for (a, b) in edges {
+            rows(
+                &e,
+                &format!("MATCH (a {{k: {a}}}), (b {{k: {b}}}) INSERT (a)-[:{label}]->(b)"),
+            );
+        }
+    }
+    let mut want: Vec<Vec<i64>> = y.iter().map(|(a, b)| vec![*a, *b, 1]).collect();
+    let mut trails: Vec<Vec<usize>> = (0..x.len()).map(|i| vec![i]).collect();
+    for n in 1..=3 {
+        want.extend(
+            trails
+                .iter()
+                .map(|t| vec![x[t[0]].0, x[t[n - 1]].1, n as i64]),
+        );
+        trails = (trails.iter())
+            .flat_map(|t| {
+                (0..x.len())
+                    .filter(|i| x[*i].0 == x[t[n - 1]].1 && !t.contains(i))
+                    .map(|i| [&t[..], &[i]].concat())
+            })
+            .collect();
+    }
+    want.sort_unstable();
+    let got = |op: &str| {
+        let text = format!(
+            "MATCH p = (a) (-[:X]->{{1,3}} {op} -[:Y]->) (b) \
+             RETURN a.k AS a, b.k AS b, PATH_LENGTH(p) AS n"
+        );
+        let mut rows = ints(&e, &text);
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(got("|"), want);
+    assert_eq!(got("|+|"), want);
+}
+
 #[test]
 fn a_condition_inside_a_path_pattern_chooses_its_matches() {
     let (_d, e) = db();
@@ -197,6 +245,14 @@ fn a_condition_inside_a_path_pattern_chooses_its_matches() {
     };
     assert_eq!(q.len(), 2);
     assert!(q.iter().all(|p| matches!(p, Value::Path(_))), "{q:?}");
+    // Two matches, 1-2-3 and 2-3-2, of two paths each.
+    assert_eq!(
+        ints(
+            &e,
+            "MATCH (s) (q = (x)-[e]->(y)){2} (t) FOR p IN q RETURN PATH_LENGTH(p) AS n"
+        ),
+        [[1], [1], [1], [1]]
+    );
     assert_eq!(
         bag(
             &e,
@@ -377,6 +433,77 @@ fn a_trail_of_three_edges_needs_three_edges() {
     check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{2}".into(), 1);
     check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{1} -[]-".into(), 2);
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Counts the rows of each path under TRAIL, as a prefix and as `KEEP`, and
+/// under DIFFERENT EDGES, which means the same for one path pattern.
+fn check_trails(e: &Engine, cases: &[(&str, i64)]) {
+    let mut wrong = Vec::new();
+    for (path, n) in cases {
+        for m in [
+            format!("MATCH REPEATABLE ELEMENTS TRAIL {path}"),
+            format!("MATCH REPEATABLE ELEMENTS {path} KEEP TRAIL"),
+            format!("MATCH DIFFERENT EDGES {path}"),
+        ] {
+            let got = count(e, &m);
+            if got != *n {
+                wrong.push(format!("{m}: {got} instead of {n}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// No edge is undirected and none is a self-loop.
+#[test]
+fn a_trail_repeats_no_directed_edge_after_a_quantified_step() {
+    let (_d, e) = db();
+    // A cycle of two edges: one walk of each length from each node.
+    rows(&e, "INSERT (a:N {k: 1})-[:R]->(:N {k: 2})-[:R]->(a)");
+    check_trails(
+        &e,
+        &[
+            ("-[]->{2} -[]->", 0),
+            ("<-[]-{2} <-[]-", 0),
+            ("-[]->{1,2} -[]->", 2),
+            ("-[]->{1,2} -[]->{1,2}", 2),
+            ("(a) -[x]->{2} (b) -[y]-> (c)", 0),
+            ("((x)-[f]->(y)){2} (z)-[g]->()", 0),
+        ],
+    );
+}
+
+/// The edge pairs behind the first quantified step.
+#[test]
+fn a_trail_compares_all_the_edges_after_a_quantified_step() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (a:N {k: 1})-[:R]->(:N {k: 2})-[:R]->(a)");
+    check_trails(
+        &e,
+        &[
+            ("-[]->{1} -[]-> -[]->", 0),
+            ("-[]-> -[]->{1} -[]->", 0),
+            ("-[]->{1} -[]->{1} -[]->{1}", 0),
+            ("-[]->{1} -[]-> -[]->{1}", 0),
+            ("-[]->{0,1} -[]-> -[]->", 2),
+        ],
+    );
+}
+
+#[test]
+fn keep_trail_applies_to_each_path_pattern() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (a:N {k: 1})-[:R]->(:N {k: 2})-[:R]->(a)");
+    // Each path is a trail of two edges; the two may share edges.
+    let m = "MATCH REPEATABLE ELEMENTS (a)-[x]->{1,2} -[]->(b), (c)-[y]->{1,2} -[]->(d) \
+             KEEP TRAIL";
+    assert_eq!(
+        ints(
+            &e,
+            &format!("{m} RETURN a.k AS a, b.k AS b, c.k AS c, d.k AS d")
+        ),
+        [[1, 1, 1, 1], [1, 1, 2, 2], [2, 2, 1, 1], [2, 2, 2, 2]]
+    );
 }
 
 /// Two names of one node, one of them bound by a path pattern that is matched

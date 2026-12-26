@@ -625,20 +625,6 @@ impl Pat {
         }
     }
 
-    /// Whether a match is one with every other of its path, its variables
-    /// and its operands of `|+|`: with a union, a question mark or a
-    /// quantifier inside another (decision of rmp #572). `self` is full.
-    pub(crate) fn merges(&self) -> bool {
-        fn quantified(p: &Pat) -> bool {
-            matches!(p, Pat::Quant(..)) || p.parts().into_iter().any(quantified)
-        }
-        match self {
-            Pat::Union(..) | Pat::Opt(_) => true,
-            Pat::Quant(x, _) => quantified(x) || x.merges(),
-            p => p.parts().into_iter().any(Pat::merges),
-        }
-    }
-
     /// Whether every quantified part takes an edge in each iteration.
     pub(crate) fn proceeds(&self) -> bool {
         match self {

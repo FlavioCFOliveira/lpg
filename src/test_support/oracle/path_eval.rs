@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::ast::{Clause, Element, Expr, Label, Path, Query, Select, Step};
 use super::eval::{Codes, Env, Reference, Row, has, taint, tainted};
 use super::path::{Decls, Degree, Mode, Pat, Prefix, Rules, Way};
-use super::value::{Eval, Fault, equal, same};
+use super::value::{Eval, Fault, equal, neo4j, same};
 use crate::types::Value;
 
 /// A condition that waits for the end of the walk.
@@ -59,6 +59,13 @@ struct Walk<'a> {
     asks: Vec<Ask<'a>>,
     /// The operands of the multiset alternations.
     operands: Vec<(usize, usize)>,
+    /// The names met, in order, each with the places in `elements` of what
+    /// has it. With the walk they are the reduced path binding ("Graph
+    /// Pattern Matching in GQL and SQL/PGQ", arXiv 2112.06217): a sequence
+    /// of pairs of a variable and an element (6), in which adjacent node
+    /// patterns give one element (6.3) and which does not say the iteration
+    /// or the operand of a variable (6.5).
+    names: Vec<(usize, usize, String)>,
 }
 
 impl Walk<'_> {
@@ -74,7 +81,7 @@ impl Walk<'_> {
     /// too, and what a walk holds is mostly its variables and conditions.
     fn cost(&self) -> usize {
         let asks = self.asks.iter().map(|a| 1 + a.env.len() / 4);
-        1 + self.env.len() / 4 + self.operands.len() / 8 + asks.sum::<usize>()
+        1 + self.env.len() / 4 + (self.operands.len() + self.names.len()) / 8 + asks.sum::<usize>()
     }
 }
 
@@ -137,7 +144,7 @@ pub(super) fn reads(e: &Expr, vars: impl Fn(&str) -> bool) -> bool {
         Expr::Var(v) => found |= vars(v),
         Expr::PathOf(vs) => found |= vs.iter().any(|v| vars(v)),
         // What its patterns join.
-        Expr::Exists(q) | Expr::Scalar(q) => {
+        Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => {
             found |= super::eval::query_variables(q).iter().any(|v| vars(v));
         }
         _ => {}
@@ -220,7 +227,7 @@ fn apart_after(q: &Query, bound: &mut BTreeSet<String>) -> bool {
         let mut inside = true;
         for e in c.clone().exprs_mut() {
             e.walk(&mut |e| {
-                if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
                     inside &= apart_after(q, &mut bound.clone());
                 }
             });
@@ -449,12 +456,14 @@ impl Reference {
                 env: Env::new(),
                 asks: Vec::new(),
                 operands: Vec::new(),
+                names: Vec::new(),
             };
             all.extend(self.take(&p.pat, walk, scopes, most, env)?);
         }
         let mut out: Vec<(Found<'a>, Vec<u64>)> = Vec::new();
-        let merges = p.pat.merges();
-        // One of each set of equal matches.
+        // One of each set of equal matches: a reduced path binding is kept
+        // once, whatever the ways to match it (6.5). Neo4j keeps each way.
+        let merges = !neo4j();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for mut w in all {
             self.burn_by(w.cost() + p.decls.len() / 4)?;
@@ -462,6 +471,7 @@ impl Reference {
                 w.env.entry(v.clone()).or_insert(Value::Null);
             }
             let operands = std::mem::take(&mut w.operands);
+            let names = std::mem::take(&mut w.names);
             let mut all = env.clone();
             all.extend(w.env);
             if let Some(v) = &p.path.var {
@@ -473,7 +483,7 @@ impl Reference {
                 // Equal matches are merged once their conditions have held:
                 // those that wait, at the end of the graph pattern.
                 let id = match merges {
-                    true => format!("{:?}", (&w.elements, &all, &operands)),
+                    true => format!("{:?}", (&w.elements, &names, &all, &operands)),
                     false => out.len().to_string(),
                 };
                 if merges && wait.is_empty() && !seen.insert(id.clone()) {
@@ -625,6 +635,7 @@ impl Reference {
                 let mut out = self.take(body, walk, &scopes, most, outer)?;
                 for w in &mut out {
                     if let Some(v) = var {
+                        w.names.push((start, w.elements.len() - 1, v.clone()));
                         let part = w.elements[start..].to_vec();
                         w.env.insert(v.clone(), Value::Path(part.into()));
                     }
@@ -693,6 +704,7 @@ impl Reference {
                                 env: walk.env.clone(),
                                 asks,
                                 operands: w.operands,
+                                names: w.names,
                             };
                             self.burn_by(walk.cost() + 2 * lists.len())?;
                             next.push((walk, lists));
@@ -754,6 +766,9 @@ fn meet<'a>(e: &'a Element, v: Value, walk: &mut Walk<'a>, outer: &Env) -> bool 
             return false;
         }
         walk.env.insert(name.clone(), v.clone());
+        let last = walk.elements.len() - 1;
+        let at = last - usize::from(matches!(v, Value::Edge(_)));
+        walk.names.push((at, at, name.clone()));
     }
     let ask = |what| Ask {
         what,

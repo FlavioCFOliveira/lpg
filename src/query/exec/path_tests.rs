@@ -940,6 +940,33 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     assert!(p.is_empty(), "{p:?}");
 }
 
+/// The places where a path takes an operand of `|+|` are part of what goes to
+/// disk (rmp #572, DECISION 5072): each edge is taken by the operand or not, so
+/// a trail of one edge has two matches and one of two edges four.
+#[test]
+fn spilled_matches_keep_the_places_of_their_operands() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let mut want: Vec<u64> = Vec::new();
+    for t in dump(&e, "R").trails_from(0, false, 1, Some(2)) {
+        want.extend(std::iter::repeat_n(*t.last().unwrap(), t.len() - 1));
+    }
+    want.sort_unstable();
+    let text = "MATCH (a:S {k: 0})((-[:R]-> |+| -[:Q]->) | -[:R]->){1,2}(b:S) RETURN b";
+    let (base, _) = run_mode(&e, &sink, text, Some(48 << 20), None);
+    let mut got: Vec<u64> = (base.iter())
+        .map(|r| match r[0] {
+            Value::Node(id) => id,
+            _ => panic!("{r:?}"),
+        })
+        .collect();
+    got.sort_unstable();
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+    let (got, spilled) = run_mode(&e, &sink, text, Some(256 << 10), None);
+    assert!(spilled > 0);
+    assert!(got == base, "{} rows", got.len());
+}
+
 /// rmp #570: the path matcher, which runs the patterns that no other path
 /// operator can, completes by writing spill files under the quota in use, under
 /// a tiny one and with less of the cap free than the quota, with the rows of
@@ -954,9 +981,11 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
     let lengths: Vec<Vec<Value>> = (from1.iter().filter(|(k, _)| **k != 1))
         .map(|(k, l)| vec![Value::Int(*k), Value::Int(*l as i64)])
         .collect();
-    let trails: Vec<u64> = (d.trails_from(0, false, 1, Some(2)).iter())
-        .map(|p| *p.last().unwrap())
-        .collect();
+    let trails = |min| -> Vec<u64> {
+        (d.trails_from(0, false, min, Some(2)).iter())
+            .map(|p| *p.last().unwrap())
+            .collect()
+    };
     let nested = "((x)-[:R]->{1,2}(y))";
     let either = "((x)-[:R]->(y) | (x)-[:Q]->(y))";
     let shortest = |select: &str, group: &str| {
@@ -969,6 +998,8 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
         shortest("ANY", nested),
         shortest("ALL", either),
         format!("MATCH (a:S {{k: 0}}) {nested}{{1,1}} (b:S) RETURN b"),
+        // Two ways to match each path of one edge, of which one is kept.
+        "MATCH (a:S {k: 0})-[:R]->{0,1}-[:R]->{0,1}(b:S) RETURN b".to_string(),
     ] {
         assert!(
             plan_names(&e, &text).iter().any(|n| n == "PathMatch"),
@@ -993,7 +1024,7 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
                     _ => panic!("{r:?}"),
                 })
                 .collect();
-            let mut want = trails.clone();
+            let mut want = trails(u64::from(!text.contains("{0,1}")));
             ends.sort_unstable();
             want.sort_unstable();
             assert!(ends == want, "{text}: {} rows", ends.len());
@@ -1019,23 +1050,32 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
 
 /// rmp #570: the states of a search under `REPEATABLE ELEMENTS` that hold the
 /// values of a condition until a later node is bound can double with each
-/// edge. They go to disk under a cap of 4 MiB, with the rows of a larger cap.
+/// edge. They go to disk under a cap of 4 MiB. The reference evaluator drew
+/// the graph and the statement with `FILTER NULL` (rmp #594); without the
+/// filter, the rows are those of the search alone under a larger cap.
 #[test]
-fn states_that_hold_conditions_go_to_disk() {
-    let text = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
-                (<-[e10 WHERE e10 = n12]->+ (n12)){0,1} RETURN q3";
-    let run = |cap: u64| {
+fn a_drawn_search_whose_states_hold_conditions_fits_in_four_mebibytes() {
+    let search = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
+                  (<-[e10 WHERE (e10 = n12)]->+ (n12)){0,1}";
+    let run = |cap: u64, text: &str| {
         let (_d, e, sink) = sunk(cap);
         rows(
             &e,
-            "INSERT (a:N)-[:R]->(b:N)-[:R]->(c:N)-[:R]->(d:N)-[:R]->(a), (a)-[:R]->(c), (b)-[:R]->(b)",
+            "INSERT (n1 {uid: 1}), (n3 {uid: 3}), (n5 {uid: 5}), (n6 {uid: 6}), \
+             (n3)-[:S {uid: 102}]->(n5), (n3)-[:R {uid: 103}]->(n5), (n5)-[:R {uid: 104}]->(n6), \
+             (n1)-[:S {uid: 105}]->(n5), (n6)-[:S {uid: 106}]->(n5), (n5)-[:S {uid: 108}]->(n1)",
         );
         run_mode(&e, &sink, text, None, None)
     };
-    let (want, _) = run(64 << 20);
-    let (got, spilled) = run(4 << 20);
-    assert!(got == want, "{} rows instead of {}", got.len(), want.len());
-    assert!(spilled > 0);
+    let (want, _) = run(64 << 20, &format!("{search} RETURN q3 AS c9"));
+    assert_eq!(want.len(), 12);
+    for (filter, want) in [("", &want[..]), ("FILTER NULL", &[])] {
+        let text =
+            format!("{search} RETURN q3 AS c9 INTERSECT ALL {search} {filter} RETURN q3 AS c9");
+        let (got, spilled) = run(4 << 20, &text);
+        assert!(got == want, "{filter}: {} rows", got.len());
+        assert!(spilled > 0, "{filter}");
+    }
 }
 
 /// Runs `text` under the measured memory limit ([`bounded`]) with the
