@@ -15,7 +15,7 @@ use super::ast::{
     Agg, Clause, Cmp, Dir, Element, Expr, Form, Fun, Label, NewEnd, Op, Page, Path, Quant, Query,
     RemoveItem, Return, Select, SetItem, SetOp, Sort, Step, Truth, When,
 };
-use super::eval::{Edge, Graph, Node, pattern_variables};
+use super::eval::{Edge, Graph, Node, list_by_form, pattern_variables};
 use super::path::Rules;
 use super::typed::{Kind, Type};
 use super::value::decimal;
@@ -418,6 +418,13 @@ fn kept(e: &Expr, ty: Ty) -> Ty {
 
 fn int(i: i64) -> Expr {
     Expr::Lit(Value::Int(i), false)
+}
+
+/// Whether `e` has values of the elements of a group variable.
+fn each(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |e| found |= matches!(e, Expr::Each(..)));
+    found
 }
 
 impl<'a> Gen<'a> {
@@ -993,7 +1000,14 @@ impl<'a> Gen<'a> {
                 self.each()
             }
             Ty::List(of) => match self.rng.random_range(0..4) {
-                0 => Expr::Concat(self.sub(ty, depth), self.sub(ty, depth)),
+                0 => {
+                    let (a, mut b) = (self.sub(ty, depth), self.sub(ty, depth));
+                    // `||` of the elements of a group takes one group (TS-20).
+                    if (each(&a) || each(&b)) && !list_by_form(&a) && !list_by_form(&b) {
+                        *b = Expr::List(vec![*self.sub(of, depth)]);
+                    }
+                    Expr::Concat(a, b)
+                }
                 1 => {
                     let n = if self.risky {
                         self.rng.random_range(-1..3)
@@ -2181,7 +2195,7 @@ impl<'a> Gen<'a> {
             }
         }
         // The last clause is a result.
-        while !matches!(clauses.last(), Some(Clause::Return(_))) {
+        while !matches!(clauses.last(), Some(Clause::Return(_) | Clause::Braces(_))) {
             self.statement(&mut clauses, true);
         }
         Query { clauses }
@@ -2200,16 +2214,16 @@ impl<'a> Gen<'a> {
             return;
         }
         let left = clauses[from..].to_vec();
-        // One composite query has one operator (TS-20).
-        let all = self.rng.random();
-        let op = match self.rng.random_range(0..4) {
-            _ if self.shared => SetOp::Union(all),
-            0 => SetOp::Union(all),
-            1 => SetOp::Except(all),
-            2 => SetOp::Intersect(all),
-            _ => SetOp::Otherwise,
-        };
-        for _ in 0..*pick(self.rng, &[1, 1, 2]) {
+        // One composite query has one operator (TS-20): an operand with
+        // another one is in braces.
+        let mut op = self.set_operator();
+        for n in 0..*pick(self.rng, &[1, 1, 2]) {
+            if n > 0 && !self.shared && self.chance(50) {
+                let inner = clauses.split_off(from);
+                clauses.push(Clause::Braces(Box::new(Query { clauses: inner })));
+                op = self.set_operator();
+            }
+            let second = clauses.len() + 1;
             clauses.push(Clause::Op(op));
             if self.chance(45) {
                 // Some of the rows of the left operand.
@@ -2218,6 +2232,7 @@ impl<'a> Gen<'a> {
                 let mut same = left.clone();
                 same.insert(left.len() - 1, Clause::Filter(p));
                 clauses.extend(same);
+                self.braces(clauses, second, &left);
                 continue;
             }
             self.scope.clone_from(&before);
@@ -2238,6 +2253,7 @@ impl<'a> Gen<'a> {
                 select: false,
                 page: self.page(keys),
             }));
+            self.braces(clauses, second, &left);
         }
         let chosen = |ty| match ty {
             Ty::Node | Ty::Edge | Ty::Path => Ty::Chosen,
@@ -2246,6 +2262,29 @@ impl<'a> Gen<'a> {
         self.scope = (columns.into_iter())
             .map(|(v, ty)| (v, chosen(ty)))
             .collect();
+    }
+
+    fn set_operator(&mut self) -> SetOp {
+        let all = self.rng.random();
+        match self.rng.random_range(0..4) {
+            _ if self.shared => SetOp::Union(all),
+            0 => SetOp::Union(all),
+            1 => SetOp::Except(all),
+            2 => SetOp::Intersect(all),
+            _ => SetOp::Otherwise,
+        }
+    }
+
+    /// Now and then, the operand from `at` on becomes a composite query of
+    /// its own, in braces, whose second operand is `other`.
+    fn braces(&mut self, clauses: &mut Vec<Clause>, at: usize, other: &[Clause]) {
+        if self.shared || !self.chance(20) {
+            return;
+        }
+        let mut inner = clauses.split_off(at);
+        inner.push(Clause::Op(self.set_operator()));
+        inner.extend_from_slice(other);
+        clauses.push(Clause::Braces(Box::new(Query { clauses: inner })));
     }
 
     /// `CALL { … }`, with or without the list of its variables.

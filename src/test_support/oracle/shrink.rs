@@ -78,6 +78,9 @@ fn simpler(e: &Expr) -> Vec<Expr> {
                 out.push(Expr::Lit(Value::Null, false));
             }
         }
+        // Its expressions are reached by the walk over the statement.
+        Expr::Exists(q) => out.extend(edits(q).into_iter().map(|q| Expr::Exists(Box::new(q)))),
+        Expr::Scalar(q) => out.extend(edits(q).into_iter().map(|q| Expr::Scalar(Box::new(q)))),
         _ => {}
     }
     for v in [
@@ -94,8 +97,27 @@ fn simpler(e: &Expr) -> Vec<Expr> {
     out
 }
 
-/// Every statement one step smaller than `q`, the largest steps first.
-fn smaller(q: &Query) -> Vec<Query> {
+/// `q` without the column `n` in every operand of its set operators, which
+/// must have the same columns.
+fn without_column(q: &Query, n: usize) -> Option<Query> {
+    let mut x = q.clone();
+    for c in &mut x.clauses {
+        if let Clause::Braces(body) = c {
+            **body = without_column(body, n)?;
+        }
+        if let Clause::Return(r) = c {
+            if r.items.len() <= n.max(1) {
+                return None;
+            }
+            let (_, alias) = r.items.remove(n);
+            r.page.keys.retain(|k| k.name() != Some(alias.as_str()));
+        }
+    }
+    Some(x)
+}
+
+/// The statements that an edit of the clauses of `q` makes.
+fn edits(q: &Query) -> Vec<Query> {
     let mut out = Vec::new();
     let mut with = |f: &dyn Fn(&mut Query)| {
         let mut x = q.clone();
@@ -334,6 +356,34 @@ fn smaller(q: &Query) -> Vec<Query> {
                     });
                 }
             }
+            Clause::Braces(body) => {
+                // Without the braces, unless it is an operand.
+                let op = |c: Option<&Clause>| matches!(c, Some(Clause::Op(_)));
+                if !op(q.clauses.get(i + 1)) && (i == 0 || !op(q.clauses.get(i - 1))) {
+                    with(&|x| {
+                        x.clauses.splice(i..=i, body.clauses.clone());
+                    });
+                }
+                for b in smaller(body) {
+                    with(&|x| x.clauses[i] = Clause::Braces(Box::new(b.clone())));
+                    // An operand with one result needs no braces.
+                    if !b.clauses.iter().any(|c| matches!(c, Clause::Op(_))) {
+                        with(&|x| {
+                            x.clauses.splice(i..=i, b.clauses.clone());
+                        });
+                    }
+                }
+            }
+            Clause::Next(Some(names)) => {
+                with(&|x| x.clauses[i] = Clause::Next(None));
+                for n in (0..names.len()).filter(|_| names.len() > 1) {
+                    with(&|x| {
+                        if let Clause::Next(Some(names)) = &mut x.clauses[i] {
+                            names.remove(n);
+                        }
+                    });
+                }
+            }
             Clause::Block(body) => {
                 for b in smaller(body) {
                     with(&|x| {
@@ -357,6 +407,19 @@ fn smaller(q: &Query) -> Vec<Query> {
             _ => {}
         }
     }
+    if q.clauses.iter().any(|c| matches!(c, Clause::Op(_))) {
+        let most = q.clauses.iter().map(|c| match c {
+            Clause::Return(r) => r.items.len(),
+            _ => 0,
+        });
+        out.extend((0..most.max().unwrap_or(0)).filter_map(|n| without_column(q, n)));
+    }
+    out
+}
+
+/// Every statement one step smaller than `q`, the largest steps first.
+fn smaller(q: &Query) -> Vec<Query> {
+    let mut out = edits(q);
     // Every expression of the statement, by its place in the walk.
     let mut count = 0;
     let mut forms = Vec::new();
@@ -456,6 +519,11 @@ fn declared(q: &Query, mut bound: Vec<String>) -> bool {
         Clause::Return(_) => {
             bound.clear();
             true
+        }
+        Clause::Braces(body) => {
+            let is = declared(body, bound.clone());
+            bound.clear();
+            is
         }
         Clause::Call { scope, body, .. } => {
             let inner = match scope {
