@@ -1,0 +1,4 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg25 {
+  (:Person)-[:KNOWS => :Nearby]->(:Person),
+  (:Person)-[:KNOWS => :Distant]->(:Company)
+}

@@ -12,15 +12,17 @@ use super::scan::{Scenario, Step};
 use super::value::{self, Element, Expected};
 use crate::api::{Counters, Summary};
 use crate::auth::{Action, Authoriser, BoxFuture, Object};
-use crate::catalog::Kind;
+use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
+use crate::query::exec::graph_type_of;
+use crate::query::graph_type::GraphType;
 use crate::storage::graph::{decode_edge, element_of};
 use crate::sync::Arc;
 use crate::test_support::{OWNER, no_flush};
 use crate::tx::Isolation;
-use crate::types::{Value, lexical, record};
+use crate::types::{Table, Value, lexical, record};
 use crate::{Database, Options, Parameters, Session};
 
 /// Statements profiled to completion, and the highest number of operators
@@ -73,8 +75,9 @@ pub(super) fn detail_codes(detail: &str) -> Option<&'static [&'static str]> {
         | "AmbiguousAggregationExpression"
         | "ColumnNameConflict"
         | "NoVariablesInScope"
-        | "InvalidClauseComposition" => &["42000"],
-        "InvalidArgumentType" => &["42000", "22G03"],
+        | "InvalidClauseComposition"
+        | "DifferentColumnsInUnion" => &["42000"],
+        "InvalidArgumentType" | "InvalidDelete" => &["42000", "22G03"],
         "InvalidNumberOfArguments" => &["22N11"],
         "IntegerOverflow" | "FloatingPointOverflow" => &["22003"],
         "ProcedureNotFound" => &["42N08"],
@@ -83,7 +86,7 @@ pub(super) fn detail_codes(detail: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The side-effect keys of the TCK.
-const EFFECTS: [&str; 16] = [
+const EFFECTS: [&str; 22] = [
     "+nodes",
     "-nodes",
     "+relationships",
@@ -98,8 +101,14 @@ const EFFECTS: [&str; 16] = [
     "-schemas",
     "+directories",
     "-directories",
-    "+graphtypes",
-    "-graphtypes",
+    "+graph-types",
+    "-graph-types",
+    "+node-types",
+    "-node-types",
+    "+edge-types",
+    "-edge-types",
+    "+node-type-keys",
+    "-node-type-keys",
 ];
 
 /// The quantities of a statement's side effects that are not zero.
@@ -115,7 +124,7 @@ type Effects = BTreeMap<&'static str, usize>;
 /// It does not depend on the statement's own counters, which had hidden a
 /// removed property (rmp #471).
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Observed([BTreeSet<String>; 8]);
+struct Observed([BTreeSet<String>; 11]);
 
 impl Observed {
     /// The latest committed state of every graph of `db`.
@@ -168,6 +177,13 @@ impl Observed {
                     Kind::GraphType => 7,
                 };
                 o.0[i].insert(id.to_string());
+                if let Definition::GraphType(bytes) = &object.definition {
+                    let t = GraphType::decode(bytes).expect("a graph type");
+                    o.0[8].extend(t.nodes.iter().map(|n| format!("{id} {n:?}")));
+                    let keys = t.nodes.iter().filter(|n| !n.key.is_empty());
+                    o.0[10].extend(keys.map(|n| format!("{id} {n:?}")));
+                    o.0[9].extend(t.edges.iter().map(|e| format!("{id} {e:?}")));
+                }
             }
             Ok(o)
         };
@@ -196,7 +212,7 @@ impl Observed {
 /// label changed at all.
 fn summary_agrees(c: Counters, e: &Effects) -> bool {
     let of = |k: &str| e.get(k).copied().unwrap_or(0) as u64;
-    let catalog: u64 = EFFECTS[8..].iter().map(|k| of(k)).sum();
+    let catalog: u64 = EFFECTS[8..16].iter().map(|k| of(k)).sum();
     c.nodes_created == of("+nodes")
         && c.nodes_deleted == of("-nodes")
         && c.edges_created == of("+relationships")
@@ -224,6 +240,7 @@ impl ReadProcedure for TableProcedure {
                     | ("ANY", _)
                     | ("INTEGER", Value::Int(_))
                     | ("FLOAT" | "NUMBER", Value::Float(_))
+                    | ("FLOAT" | "NUMBER", Value::Numeric(_))
                     | ("NUMBER", Value::Int(_))
                     | ("STRING", Value::String(_))
                     | ("BOOLEAN", Value::Bool(_))
@@ -237,6 +254,8 @@ impl ReadProcedure for TableProcedure {
             coerced.push(match (ty.trim_end_matches('?'), a) {
                 #[allow(clippy::cast_precision_loss)]
                 ("FLOAT", Value::Int(i)) => Value::Float(*i as f64),
+                // The table's cells are integers and floats.
+                (_, Value::Numeric(n)) => Value::Float(n.to_f64()),
                 _ => a.clone(),
             });
         }
@@ -289,6 +308,9 @@ fn to_value(e: &Expected) -> Result<Value, String> {
         Expected::Bool(b) => Value::Bool(*b),
         Expected::Int(i) => Value::Int(*i),
         Expected::Float(f) => Value::Float(*f),
+        Expected::BigInt(digits) => {
+            Value::integer(digits).ok_or_else(|| format!("{digits} is no integer of lpg"))?
+        }
         Expected::String(s) => Value::string(s),
         Expected::List(items) => Value::List(
             items
@@ -303,8 +325,15 @@ fn to_value(e: &Expected) -> Result<Value, String> {
                 .collect::<Result<Vec<_>, String>>()?
                 .into(),
         ),
-        Expected::Node { .. } | Expected::Edge { .. } => {
-            return Err("a node or relationship cannot be a parameter".into());
+        Expected::Table(columns, rows) => {
+            let rows = rows
+                .iter()
+                .map(|r| r.iter().map(to_value).collect())
+                .collect::<Result<Vec<Vec<Value>>, _>>()?;
+            Value::Table(Table::new(columns.clone(), rows).map_err(|e| format!("table: {e}"))?)
+        }
+        Expected::Node { .. } | Expected::Edge { .. } | Expected::Graph(_) => {
+            return Err(format!("{e:?} is not a value of a parameter"));
         }
     })
 }
@@ -320,6 +349,8 @@ struct World<'a> {
     session: Option<Session>,
     params: Parameters,
     outcome: Option<Outcome>,
+    /// The text of the statement of `outcome`.
+    gql: String,
     /// The side effects of the statement of `outcome`.
     effects: Effects,
     procedures: Vec<(Signature, TableProcedure)>,
@@ -393,6 +424,7 @@ impl World<'_> {
         self.session().await?;
         let state = |w: &Self| Observed::of(w.db.as_ref().expect("opened above"));
         let before = state(self)?;
+        self.gql = gql.to_string();
         let outcome = self.execute(gql).await?;
         self.effects = before.effects(&state(self)?);
         match &outcome {
@@ -453,6 +485,18 @@ impl World<'_> {
         }
     }
 
+    /// The graph that `reference` names, as a statement writes it.
+    async fn graph(&mut self, reference: &str) -> Result<Value, String> {
+        match self
+            .execute(&format!("RETURN GRAPH {reference} AS g"))
+            .await?
+        {
+            Outcome::Rows { mut rows, .. } if rows.len() == 1 => Ok(rows.remove(0).remove(0)),
+            Outcome::Rows { rows, .. } => Err(format!("graph {reference}: {rows:?}")),
+            Outcome::Failed(e) => Err(format!("graph {reference}: {e}")),
+        }
+    }
+
     fn compare_table(&self, table: &[Vec<String>], ordered: bool) -> Result<(), String> {
         let (columns, rows, _) = self.rows()?;
         let (header, expected) = table.split_first().ok_or("an empty result table")?;
@@ -509,11 +553,16 @@ impl World<'_> {
 
     fn check_effects(&self, expected: &Effects) -> Result<(), String> {
         let (_, _, summary) = self.rows()?;
-        if self.effects != *expected {
-            return Err(format!(
-                "side effects {:?}, expected {expected:?}",
-                self.effects
-            ));
+        // Every node type of lpg has a key label set, as one without `=>`
+        // has its labels for its key; opengql/tck counts the written ones.
+        let mut got = self.effects.clone();
+        for key in ["+node-type-keys", "-node-type-keys"] {
+            if !expected.contains_key(key) {
+                got.remove(key);
+            }
+        }
+        if got != *expected {
+            return Err(format!("side effects {got:?}, expected {expected:?}"));
         }
         let got = summary.ok_or("no summary")?.counters;
         if summary_agrees(got, expected) {
@@ -553,6 +602,38 @@ impl World<'_> {
         }
     }
 
+    /// lpg's own step `the diagnostic record should hold:` (gql-compat's
+    /// `diagnostic`): `schema` is `CURRENT_SCHEMA`, `position` whether the
+    /// error has one, and `subject` a name that the statement `gql` holds at
+    /// the error's position (GA08 has no field for it; its `subject_kind` is
+    /// not observable).
+    fn check_record(&self, table: &[Vec<String>]) -> Result<(), String> {
+        let Some(Outcome::Failed(e)) = &self.outcome else {
+            return Err("the statement did not fail".into());
+        };
+        let record = e.record();
+        for r in table {
+            let [k, want] = r.as_slice() else {
+                return Err(format!("a diagnostic row {r:?}"));
+            };
+            let ok = match k.as_str() {
+                "schema" => record.current_schema() == want,
+                "position" => record.position().is_some().to_string() == *want,
+                "subject" => record
+                    .position()
+                    .and_then(|p| self.gql.get(p.offset..))
+                    .and_then(|t| t.strip_prefix(want.as_str()))
+                    .is_some_and(|t| !t.starts_with(|c: char| c.is_alphanumeric() || c == '_')),
+                "subject_kind" => true,
+                _ => return Err(format!("unknown diagnostic field {k}")),
+            };
+            if !ok {
+                return Err(format!("the record {record:?}, expected {k} {want:?}"));
+            }
+        }
+        Ok(())
+    }
+
     async fn step(&mut self, step: &Step) -> Result<(), String> {
         let text = step.text.as_str();
         let doc = || step.doc.as_deref().ok_or("the step has no docstring");
@@ -575,8 +656,11 @@ impl World<'_> {
                     let [name, v] = r.as_slice() else {
                         return Err(format!("a parameter row {r:?}"));
                     };
-                    self.params
-                        .insert(name.clone(), to_value(&value::parse(v)?)?);
+                    let v = match value::parse(v)? {
+                        Expected::Graph(g) => self.graph(&g).await?,
+                        v => to_value(&v)?,
+                    };
+                    self.params.insert(name.clone(), v);
                 }
             }
             "the result should be, in any order:" => self.compare_table(&step.table, false)?,
@@ -605,6 +689,7 @@ impl World<'_> {
                 }
                 self.check_effects(&want)?;
             }
+            "the diagnostic record should hold:" => self.check_record(&step.table)?,
             "the summary should be:" => self.check_summary(&step.table)?,
             _ => return self.other_step(step).await,
         }
@@ -618,27 +703,92 @@ impl World<'_> {
         if is_setup(&step.text) {
             return match (self.execute(&gql).await?, want) {
                 (Outcome::Failed(e), Instead::SetupFails(code)) if e.code() == code => Ok(true),
+                (Outcome::Failed(e), Instead::Rejected) if e.code() == "42001" => Ok(true),
                 (Outcome::Failed(e), _) => Err(format!("setup failed: {e}")),
                 (Outcome::Rows { .. }, _) => Ok(false),
             };
         }
         self.test(&gql).await?;
         match (self.outcome.as_ref().expect("just run"), want) {
-            (Outcome::Failed(e), Instead::Gate(code)) if is_gate(e, code) => Ok(true),
             (Outcome::Failed(e), Instead::Fails(code)) if e.code() == code => Ok(true),
+            (Outcome::Failed(e), Instead::Rejected) if e.code() == "42001" => Ok(true),
             (Outcome::Failed(e), Instead::FailsCaused(code, cause))
                 if is_caused(e, code, cause) =>
             {
                 Ok(true)
             }
             (Outcome::Failed(e), _) => Err(format!("failed with {e}")),
-            (Outcome::Rows { columns, .. }, Instead::Returns(cell)) => {
-                let table = [columns.clone(), vec![cell.to_string()]];
-                self.compare_table(&table, true)?;
+            (Outcome::Rows { columns, .. }, Instead::Returns(rows)) => {
+                let cells = |r: &&str| r.split(" | ").map(str::to_string).collect();
+                let mut table = vec![columns.clone()];
+                table.extend(rows.iter().map(cells));
+                self.compare_table(&table, false)?;
                 self.check_effects(&Effects::new())?;
                 Ok(true)
             }
             (Outcome::Rows { .. }, _) => Ok(false),
+        }
+    }
+
+    /// Whether the graphs named by `names` hold equal elements (`contents`:
+    /// nodes by labels and properties, edges by type, properties and ends)
+    /// and have equal graph types (`types`).
+    async fn compare_graphs(
+        &mut self,
+        names: &[String],
+        contents: bool,
+        types: bool,
+    ) -> Result<(), String> {
+        let mut seen = Vec::new();
+        for name in names {
+            // A name without a path is in the home schema.
+            let path = match name.strip_prefix('/') {
+                Some(_) => name.clone(),
+                None => format!("/public/{name}"),
+            };
+            let g = self.session().await?.graph(&path).await;
+            let Value::Graph(id) = g.map_err(|e| format!("graph {path}: {e}"))? else {
+                return Err(format!("{path} is no graph"));
+            };
+            let read = || -> Result<_, Error> {
+                let e = self.db.as_ref().expect("opened above").engine_handle();
+                let mut tx = e.begin(Isolation::Snapshot)?;
+                let graph = tx.graph(id)?;
+                let (mut nodes, mut edges) = (BTreeMap::new(), Vec::new());
+                tx.scan_prefix(graph.nodes, b"", |k, v| {
+                    nodes.insert(element_of(k), format!("{:?}", record::decode(v)));
+                    true
+                })?;
+                tx.scan_prefix(graph.edges, b"", |_, v| {
+                    let e = decode_edge(v).expect("an edge record");
+                    let end = |n: u64| nodes.get(&Some(n)).cloned();
+                    let ends = (end(e.src), end(e.dst), e.directed);
+                    edges.push(format!("{:?} {:?} {ends:?}", e.ty, e.props));
+                    true
+                })?;
+                let mut nodes: Vec<String> = nodes.into_values().collect();
+                nodes.sort();
+                edges.sort();
+                Ok((nodes, edges, graph_type_of(&mut tx, id)?))
+            };
+            seen.push(read().map_err(|e| format!("graph {path}: {e}"))?);
+        }
+        for w in seen.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            if contents && (&a.0, &a.1) != (&b.0, &b.1) || types && a.2 != b.2 {
+                return Err(format!("the graphs {names:?} differ: {a:?}, {b:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the statement of the file `name` of the artefact's data.
+    async fn script(&mut self, name: &str) -> Result<(), String> {
+        let path = self.data.join(name);
+        let gql = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match self.execute(&gql).await? {
+            Outcome::Failed(e) => Err(format!("{name}: {e}")),
+            Outcome::Rows { .. } => Ok(()),
         }
     }
 
@@ -701,30 +851,25 @@ impl World<'_> {
             return Ok(());
         }
         if let Some(rest) = text.strip_suffix(" catalog") {
-            // opengql/tck ships no `data/catalogs/`; `catalog-1` is read as
-            // the catalog that holds the schema its scenarios drop
-            // (`drop1.feature` [1]).
-            return match rest {
-                "catalog-1" => {
-                    if let Outcome::Failed(e) = self.execute("CREATE SCHEMA /myschema").await? {
-                        return Err(format!("catalog-1: {e}"));
-                    }
-                    Ok(())
-                }
-                _ => Err(format!("unknown catalog {rest}")),
-            };
+            return self.script(&format!("catalogs/{rest}.gql")).await;
+        }
+        let (contents, types) = match text {
+            "these graphs should have equivalent graph types:" => (false, true),
+            "these graphs should be equivalent:" => (true, false),
+            "these graphs and their types should be equivalent:" => (true, true),
+            _ => (false, false),
+        };
+        if contents || types {
+            for r in &step.table {
+                self.compare_graphs(r, contents, types).await?;
+            }
+            return Ok(());
         }
         if let Some(name) = text
             .strip_prefix("the ")
             .and_then(|t| t.strip_suffix(" graph"))
         {
-            let path = self.data.join(format!("graphs/{name}-creator.gql"));
-            let gql =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if let Outcome::Failed(e) = self.execute(&gql).await? {
-                return Err(format!("graph {name}: {e}"));
-            }
-            return Ok(());
+            return self.script(&format!("graphs/{name}-creator.gql")).await;
         }
         // `a <Type> should be raised at <phase>: <Detail>`.
         if let Some((_, detail)) = text
@@ -740,14 +885,6 @@ impl World<'_> {
     }
 }
 
-/// Whether `e` is the "feature not supported" error of `code`: 42001 with
-/// the cause 51N26 naming the code.
-fn is_gate(e: &Error, code: &str) -> bool {
-    e.code() == "42001"
-        && e.cause()
-            .is_some_and(|c| c.code() == "51N26" && c.message().contains(code))
-}
-
 /// Whether `e` has the code `code` and a cause with the code `cause`.
 fn is_caused(e: &Error, code: &str, cause: &str) -> bool {
     e.code() == code && e.cause().is_some_and(|c| c.code() == cause)
@@ -757,8 +894,6 @@ fn is_caused(e: &Error, code: &str, cause: &str) -> bool {
 /// own expectations: its statements run in order.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Instead {
-    /// A statement fails with 42001 and the cause 51N26 naming the code.
-    Gate(&'static str),
     /// A statement fails with this GQLSTATUS.
     Fails(&'static str),
     /// A statement fails with the first GQLSTATUS and a cause with the
@@ -766,9 +901,12 @@ pub(super) enum Instead {
     FailsCaused(&'static str, &'static str),
     /// The set-up fails with this GQLSTATUS.
     SetupFails(&'static str),
-    /// The statement under test gives one row with this one value, in the
-    /// notation of the TCK's tables.
-    Returns(&'static str),
+    /// A statement, of the set-up or the one under test, fails with 42001:
+    /// `GQL.g4` rejects it.
+    Rejected,
+    /// The statement under test gives these rows, in any order, each its
+    /// cells in the notation of the TCK's tables, joined by ` | `.
+    Returns(&'static [&'static str]),
 }
 
 /// Whether the step `text` runs a statement.
@@ -786,7 +924,12 @@ fn is_expectation(text: &str) -> bool {
     text.starts_with("the result")
         || text.starts_with("result should")
         || text.contains("side effect")
+        || text.starts_with("these graphs")
         || text.contains("should be raised")
+        || matches!(
+            text,
+            "the statement succeeds" | "the diagnostic record should hold:"
+        )
 }
 
 /// Runs `scenario` with its database in `dir`; `data` is its artefact's
@@ -813,6 +956,7 @@ pub(super) fn run(
             session: None,
             params: Parameters::new(),
             outcome: None,
+            gql: String::new(),
             effects: Effects::new(),
             procedures: Vec::new(),
         };

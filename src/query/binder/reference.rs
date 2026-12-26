@@ -289,7 +289,21 @@ impl Binder<'_> {
         self.named(name, what, crate::query::parser::parse_object_reference)
     }
 
-    /// The graph reference that `$$name` holds.
+    /// The graph that `$$name` holds as a value (GE04), if it holds one
+    /// (gql-compat `optional/ge04/graph-parameter`).
+    pub(super) fn given_graph(&mut self, name: &str) -> Result<Option<u64>, Error> {
+        gate("GE08")?;
+        match self.fixed_param(name)? {
+            Value::Graph(id) => {
+                gate("GE04")?;
+                crate::query::exec::stored_graph(self.tx, id)?;
+                Ok(Some(id))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The graph reference that `$$name` holds as a text.
     pub(super) fn named_graph(&mut self, name: &str) -> Result<ast::GraphRef, Error> {
         self.named(name, "graph", crate::query::parser::parse_graph_reference)
     }

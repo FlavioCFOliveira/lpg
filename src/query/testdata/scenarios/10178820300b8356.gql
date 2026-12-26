@@ -1,0 +1,3 @@
+USE CURRENT_PROPERTY_GRAPH
+INSERT (x:Person {name: 'Zoe'})
+RETURN x.name AS name

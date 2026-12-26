@@ -251,7 +251,8 @@ fn page_zero_version_differing_from_control_is_corruption() {
         patch_header(d, |h| h.format_version = FORMAT_VERSION + 1);
         let err = open(d).err().unwrap();
         assert!(matches!(err, Error::Corruption(_)), "{err}");
-        assert!(err.to_string().contains("format version 5"), "{err}");
+        let named = format!("format version {} does", FORMAT_VERSION + 1);
+        assert!(err.to_string().contains(&named), "{err}");
     }
 }
 
@@ -286,9 +287,9 @@ fn newer_format_fails_and_changes_nothing() {
             matches!(
                 err,
                 Error::NewerFormat {
-                    found: 5,
-                    supported: 4
-                }
+                    found,
+                    supported: FORMAT_VERSION
+                } if found == FORMAT_VERSION + 1
             ),
             "{err}"
         );
@@ -325,7 +326,7 @@ fn a_format_1_or_2_database_is_refused_and_left_byte_for_byte_unchanged() {
                 err,
                 Error::MigrationRequired {
                     found,
-                    required: 4
+                    required: FORMAT_VERSION
                 } if found == old
             ),
             "{err}"

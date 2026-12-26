@@ -19,7 +19,7 @@
 //!   equal, non-zero length (22N11 otherwise); a null element counts as 0.
 //!   `pearson` is 0 when undefined; `euclidean` is `1 / (1 + distance)`.
 //! * `jaccard`: lists as multisets, nulls removed, compared by numeric
-//!   value; 1 for two empty lists; 0 when an argument is null.
+//!   value (-0.0 equals 0.0, every NaN equals another); 1 for two empty lists; 0 when an argument is null.
 //! * `overlap`: the distinct values two lists share over the shorter
 //!   list's length, values compared by type and value.
 //! * Link prediction on the stored graph, in the caller's snapshot:
@@ -230,67 +230,12 @@ pub(crate) fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
         .sqrt()
 }
 
-/// A number of a list, for `jaccard`: integers and floats by value.
-#[derive(Debug, Clone)]
-enum Num {
-    Int(i64),
-    Float(f64),
-    /// A number that is neither.
-    Wide(Value),
-}
-
-impl Num {
-    fn of(v: &Value) -> Result<Option<Num>, Error> {
-        match v {
-            Value::Int(i) => Ok(Some(Num::Int(*i))),
-            Value::Float(f) => Ok(Some(Num::Float(*f))),
-            Value::Numeric(_) => Ok(Some(Num::Wide(v.clone()))),
-            Value::Null => Ok(None),
-            _ => Err(wrong("a similarity function takes lists of numbers")),
-        }
-    }
-
-    fn value(&self) -> Value {
-        match self {
-            Num::Int(i) => Value::Int(*i),
-            Num::Float(f) => Value::Float(*f),
-            Num::Wide(v) => v.clone(),
-        }
-    }
-
-    /// Numeric order, exact between the numeric types.
-    fn cmp(&self, o: &Num) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let int_float = |i: i64, f: f64| -> Ordering {
-            if f.is_nan() {
-                return Ordering::Less;
-            }
-            // Compare exactly: `i64::MAX as f64` is 2^63, and every
-            // float in [-2^63, 2^63) truncates to an `i64`.
-            let t = f.trunc();
-            let lim = i64::MAX as f64;
-            if t < -lim {
-                return Ordering::Greater;
-            }
-            if t >= lim {
-                return Ordering::Less;
-            }
-            let ti = t as i64;
-            i.cmp(&ti).then(if f > t {
-                Ordering::Less
-            } else if f < t {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            })
-        };
-        match (self, o) {
-            (Num::Int(a), Num::Int(b)) => a.cmp(b),
-            (Num::Int(a), Num::Float(b)) => int_float(*a, *b),
-            (Num::Float(a), Num::Int(b)) => int_float(*b, *a).reverse(),
-            (Num::Float(a), Num::Float(b)) => a.total_cmp(b),
-            (a, b) => total_cmp(&a.value(), &b.value()),
-        }
+/// A number of a list, `None` for a null.
+fn number(v: &Value) -> Result<Option<Value>, Error> {
+    match v {
+        Value::Int(_) | Value::Float(_) | Value::Numeric(_) => Ok(Some(v.clone())),
+        Value::Null => Ok(None),
+        _ => Err(wrong("a similarity function takes lists of numbers")),
     }
 }
 
@@ -299,16 +244,16 @@ fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     if args[0].is_null() || args[1].is_null() {
         return Ok(Value::Float(0.0));
     }
-    let mut sorted = |v: &Value| -> Result<Vec<Num>, Error> {
-        let mut out = elements(cx, v, Num::of)?;
+    let mut sorted = |v: &Value| -> Result<Vec<Value>, Error> {
+        let mut out = elements(cx, v, number)?;
         // In place; which of two equal numbers comes first changes nothing.
-        out.sort_unstable_by(Num::cmp);
+        out.sort_unstable_by(total_cmp);
         Ok(out)
     };
     let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
     let (mut i, mut j, mut inter, mut union) = (0, 0, 0u64, 0u64);
     while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
+        match total_cmp(&a[i], &b[j]) {
             std::cmp::Ordering::Equal => {
                 inter += 1;
                 union += 1;
@@ -363,7 +308,7 @@ fn key(v: &Value) -> Option<Member> {
 fn overlap(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     // The distinct values of a list, sorted, and its length without nulls.
     let mut distinct = |v: &Value| -> Result<(Vec<Member>, usize), Error> {
-        let mut out = elements(cx, v, |x| Ok(Num::of(x)?.and_then(|_| key(x))))?;
+        let mut out = elements(cx, v, |x| Ok(number(x)?.as_ref().and_then(key)))?;
         let len = out.len();
         out.sort_unstable();
         out.dedup();

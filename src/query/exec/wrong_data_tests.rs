@@ -82,6 +82,12 @@ fn a_temporal_text_is_the_same_value_in_a_literal_and_in_a_function() {
             let expected = expected.clone().and_then(|v| {
                 if v.starts_with(kind) {
                     Ok(v)
+                } else if let Some(local) =
+                    v.strip_prefix("LOCAL ").filter(|_| f.starts_with("ZONED_"))
+                {
+                    // A text without a zone is in the session's, the offset
+                    // 0 here (GS15, rmp #551).
+                    Ok(format!("ZONED {local}+00:00"))
                 } else {
                     Err(refused.to_owned())
                 }
@@ -97,7 +103,8 @@ fn a_temporal_text_is_the_same_value_in_a_literal_and_in_a_function() {
 
 /// rmp #437: a field given twice to a temporal function, in any case, fails
 /// with 22G05, or 22G07 for `DURATION`, from a literal and from a
-/// parameter. A record that enters with a repeated name fails with 22N11
+/// parameter; the same name twice is no record at all, and fails with 42000
+/// (rmp #559). A record that enters with a repeated name fails with 22N11
 /// whatever the statement does with it.
 #[test]
 fn a_repeated_record_field_is_refused() {
@@ -114,6 +121,7 @@ fn a_repeated_record_field_is_refused() {
     ] {
         for (a, b) in [(field, field), (field, upper)] {
             let text = format!("INSERT (:T {{v: {f}({{\"{a}\": 1, \"{b}\": 2}})}})");
+            let code = if a == b { "42000" } else { code };
             let err = error(&e, &text);
             assert_eq!(err.code(), code, "{text}: {err}");
         }
@@ -121,6 +129,7 @@ fn a_repeated_record_field_is_refused() {
         // fields may be parameters, and no parameter as the record.
         for (a, b) in [(field, field), (field, upper)] {
             let text = format!("INSERT (:T {{v: {f}({{\"{a}\": $p, \"{b}\": $p}})}})");
+            let code = if a == b { "42000" } else { code };
             assert_eq!(
                 attempt(&e, &text, &params(one.clone())),
                 Err(code.into()),
@@ -591,6 +600,7 @@ fn a_malformed_timezone_field_is_refused() {
         ("+0130", Some("+01:30")),
         ("+01", Some("+01:00")),
         ("Z", Some("+00:00")),
+        ("UTC", Some("+00:00[UTC]")),
         (":30+01:00", None),
         (":30:30+01:00", None),
         (".5+01:00", None),
@@ -613,8 +623,12 @@ fn a_malformed_timezone_field_is_refused() {
             ),
         ] {
             let text = record.replace("'Z'", &format!("'{zone}'"));
+            // A time keeps the offset of a zone, not its name.
             let want = offset
-                .map(|o| format!("{at}{o}"))
+                .map(|o| match o.split_once('[') {
+                    Some((o, _)) if record.starts_with("ZONED_TIME") => format!("{at}{o}"),
+                    _ => format!("{at}{o}"),
+                })
                 .ok_or("22G06".to_string());
             assert_eq!(value(&e, &text), want, "{text}");
         }
@@ -831,10 +845,10 @@ fn a_let_does_not_read_its_own_definitions() {
     ] {
         assert_eq!(rows(&e, text), [[Value::Int(1)]], "{text}");
     }
-    // `LET … IN … END` is not supported, so no definition of one is read.
+    // The same in `LET … IN … END` (GE03, rmp #568).
     assert_eq!(
         error(&e, "RETURN LET a = 1, b = a IN b END AS x").code(),
-        "42001"
+        "42002"
     );
 }
 
@@ -873,20 +887,19 @@ fn an_integer_literal_with_a_leading_zero_is_refused() {
         let r = rows(&e, &format!("RETURN {n} AS x"));
         assert_eq!(r, [[Value::Float(want)]], "{n}");
     }
-    // lpg does not support these forms: they fail for that reason, and not
-    // for their first digit.
-    for (n, feature) in [
-        ("0x1F", "GL01"),
-        ("0o17", "GL02"),
-        ("0b11", "GL03"),
-        ("0.5", "GL04"),
-        ("00.5", "GL04"),
-        ("01.5", "GL04"),
-        ("01m", "GL05"),
-        ("01d", "GL07"),
+    // The first digit of the other forms may be zero (GL01 to GL07, rmp #545
+    // and #561).
+    for (n, want) in [
+        ("0x1F", "INTEGER:31"),
+        ("0o17", "INTEGER:15"),
+        ("0b11", "INTEGER:3"),
+        ("0.5", "DECIMAL:0.5"),
+        ("00.5", "DECIMAL:0.5"),
+        ("01.5", "DECIMAL:1.5"),
+        ("01m", "DECIMAL:1"),
+        ("01d", "FLOAT:1.0"),
     ] {
-        let err = error(&e, &format!("RETURN {n} AS x"));
-        assert!(err.to_string().contains(feature), "{n}: {err}");
+        assert_eq!(value(&e, n), Ok(want.into()), "{n}");
     }
 }
 

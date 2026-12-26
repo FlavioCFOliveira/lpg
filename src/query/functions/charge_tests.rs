@@ -65,6 +65,15 @@ fn large(f: Func) -> Vec<Vec<Value>> {
         Func::CharLength | Func::Upper | Func::Lower | Func::Trim | Func::Normalize(_) => {
             texts.into_iter().map(|t| vec![t]).collect()
         }
+        // Also a set of as many characters as the text.
+        Func::TrimOf(_, set) => {
+            let mut calls: Vec<Vec<Value>> = texts.iter().map(|t| vec![t.clone()]).collect();
+            if set {
+                calls.extend(texts.iter().map(|t| vec![t.clone(), t.clone()]));
+                calls.extend(texts.iter().map(|t| vec![Value::string("b"), t.clone()]));
+            }
+            calls
+        }
         Func::Left | Func::Right => texts
             .into_iter()
             .map(|t| vec![t, Value::Int(N as i64 - 1)])

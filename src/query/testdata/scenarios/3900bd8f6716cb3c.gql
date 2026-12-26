@@ -1,0 +1,1 @@
+CREATE PROPERTY GRAPH TYPE IF NOT EXISTS gqlcompat_gt { (:Person) }

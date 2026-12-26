@@ -1,0 +1,2 @@
+MATCH (u:Solo)-[e:LINK]->
+RETURN 1 AS v

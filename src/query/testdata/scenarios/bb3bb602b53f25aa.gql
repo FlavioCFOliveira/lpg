@@ -1,0 +1,1 @@
+RETURN LTRIM('xxay', 'x') AS l, RTRIM('xxay', 'y') AS r

@@ -95,8 +95,8 @@ pub(crate) fn parse(
             .and_then(|n| sum.checked_add(n))
             .ok_or(Refused::Overflow)
     };
-    let mut fields = FIELDS.iter().filter(|f| (q.start..=q.end).contains(f));
-    while let Some(f) = fields.next() {
+    let fields = FIELDS.iter().filter(|f| (q.start..=q.end).contains(f));
+    for f in fields {
         let part = if *f == q.end {
             std::mem::take(&mut rest)
         } else {

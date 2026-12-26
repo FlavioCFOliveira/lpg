@@ -72,6 +72,8 @@ fn a_rollback_of_a_stopped_transaction_succeeds() {
             for (text, through) in [
                 ("ROLLBACK", false),
                 ("/* a */ rollback\n/* b */", false),
+                ("ROLLBACK // x", false),
+                ("ROLLBACK -- x", false),
                 ("ROLLBACK", true),
             ] {
                 let t = stopped(&f, &s, how).await;
@@ -108,9 +110,8 @@ fn a_rollback_of_a_stopped_transaction_succeeds() {
 }
 
 /// Every other request on a stopped transaction still fails with 25N14 and
-/// the reason: `COMMIT`, which stores nothing, a statement with its
-/// `ROLLBACK`, and a `ROLLBACK` with a comment that lpg does not support.
-/// They end the transaction. `explain` of `ROLLBACK` plans it and does not.
+/// the reason: `COMMIT`, which stores nothing, and a statement with its
+/// `ROLLBACK`. They end the transaction. `explain` of `ROLLBACK` plans it and does not.
 #[test]
 fn only_a_rollback_of_a_stopped_transaction_succeeds() {
     both(|| async {
@@ -118,7 +119,7 @@ fn only_a_rollback_of_a_stopped_transaction_succeeds() {
         let s = f.session().await;
         let with_statement = format!("{READ} ROLLBACK");
         for how in STOPS {
-            for text in ["COMMIT", with_statement.as_str(), "ROLLBACK // x"] {
+            for text in ["COMMIT", with_statement.as_str()] {
                 stopped(&f, &s, how).await;
                 let e = error(&s, text).await;
                 assert_eq!(e.code(), "25N14", "{how}, {text}: {e}");
@@ -171,7 +172,7 @@ fn a_rollback_after_a_failed_statement_succeeds() {
         let s = f.session().await;
         let with_statement = format!("{READ} ROLLBACK");
         for failure in FAILURES {
-            for text in ["ROLLBACK", "/* a */ ROLLBACK"] {
+            for text in ["ROLLBACK", "/* a */ ROLLBACK", "ROLLBACK // x"] {
                 let n = rollbacks(&sink);
                 let t = failed(&s, failure).await;
                 rows(&s, text).await;
@@ -192,7 +193,7 @@ fn a_rollback_after_a_failed_statement_succeeds() {
             }
             let t = failed(&s, failure).await;
             t.execute("ROLLBACK", Parameters::new()).await.unwrap();
-            for text in ["COMMIT", with_statement.as_str(), "ROLLBACK // x"] {
+            for text in ["COMMIT", with_statement.as_str()] {
                 failed(&s, failure).await;
                 let e = error(&s, text).await;
                 assert_eq!(e.code(), "25N05", "{failure:?}, {text}: {e}");

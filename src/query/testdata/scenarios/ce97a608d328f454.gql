@@ -1,0 +1,3 @@
+MATCH p = (a:Step)-[e:LINK]->(b:Step)
+WHERE a.step = 0
+RETURN PATH [a, e, b] = p AS alike

@@ -66,20 +66,19 @@ impl Parser<'_> {
             let mut names = Vec::new();
             // ISO BNF `<graph pattern yield item list>`: NO BINDINGS, which
             // `GQL.g4` lacks.
-            let none = self.eat_no_bindings();
-            while !none {
+            let mut more = !self.eat_no_bindings();
+            while more {
                 names.push(self.regular_identifier()?);
-                let more = self.peek() == T::Comma
+                more = self.peek() == T::Comma
                     && Self::is_regular_identifier(self.peek_nth(1))
                     && !(listed
                         && matches!(
                             self.peek_nth(2),
                             T::Keyword(K::Match | K::Optional) | T::Period | T::Solidus
                         ));
-                if !more {
-                    break;
+                if more {
+                    self.bump();
                 }
-                self.bump();
             }
             yield_clause = Some(self.spanned(start, names));
         }

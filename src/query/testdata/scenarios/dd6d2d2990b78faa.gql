@@ -1,0 +1,1 @@
+USE gqlcompat_two_b MATCH (n) RETURN COUNT(*) AS n

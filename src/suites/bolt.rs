@@ -72,6 +72,7 @@ fn one_workload_through_the_api_and_through_bolt() {
         let w = RandomGraphWorkload {
             steps: 80,
             plant: None,
+            bolt_values: true,
         };
         let (report, graphs) = w.run_over(ctx, !i.is_multiple_of(2));
         if i.is_multiple_of(2) {

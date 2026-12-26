@@ -1,0 +1,2 @@
+FOR r IN $$berliners
+RETURN r.name AS name

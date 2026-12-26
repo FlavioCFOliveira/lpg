@@ -1,0 +1,2 @@
+MATCH (a:Person)-[:KNOWS]->(b) |+| (a:Person)-[:WORKS_AT]->(b)
+RETURN COUNT(*) AS n

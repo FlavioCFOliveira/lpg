@@ -1,0 +1,1 @@
+RETURN CAST({a: 'x'} AS RECORD { a :: INT }) AS v

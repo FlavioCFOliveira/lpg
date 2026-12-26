@@ -6,12 +6,10 @@
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
  * noted.
  * STATUS: not expressible
- * * This text is the direct form of the reference's call. lpg refuses it, and
- *   the suite checks the refusal: 42001 with the cause 51N26 naming GV45. It
- *   is not in `bi.tasks`.
- * * The refused construct is the record constructor as the argument of `CALL
- *   gds.shortestPath.dijkstra.stream(…)`, feature GV45 (record types).
- * * GV45 alone would not be enough. The weight `1 / (w + 1)` depends on
+ * * This text is the direct form of the reference's call. It binds, but its
+ *   rows are not those of the reference, so the suite does not compare them and
+ *   it is not in `bi.tasks`.
+ * * The weight `1 / (w + 1)` depends on
  *   `$startDate` and `$endDate`, and lpg has no projection of a graph from a
  *   query (`gds.graph.project.cypher`), so the weights would first have to be
  *   stored as a property of new edges. GQL itself has no cheapest-path

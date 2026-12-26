@@ -1,0 +1,2 @@
+MATCH (p:Person)
+RETURN q.name AS name

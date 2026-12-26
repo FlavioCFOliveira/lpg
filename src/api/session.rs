@@ -6,7 +6,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::pin::pin;
 use std::time::Duration;
 
-use jiff::tz::{Offset, TimeZone};
 use tokio::sync::Notify;
 
 use super::contents::ContentStream;
@@ -34,6 +33,7 @@ use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::status::{Reason, Status};
 use crate::tx::{AccessMode, Isolation};
 use crate::types::limits::{Given, MAX_BYTES, enter};
+use crate::types::temporal::Zone;
 use crate::types::{Value, temporal};
 
 pub use crate::index::PropertyType;
@@ -158,7 +158,7 @@ struct SessionState {
     schema_path: Arc<str>,
     current_graph: u64,
     /// The time zone (GS15).
-    zone: TimeZone,
+    zone: Zone,
     /// The parameters (GS01-GS03), and the memory reserved for each.
     params: SessionParams,
     held: HashMap<Box<str>, Reservation>,
@@ -1078,7 +1078,7 @@ impl Session {
                     current_schema: home_schema,
                     schema_path: home_path,
                     current_graph: home_graph,
-                    zone: TimeZone::fixed(Offset::UTC),
+                    zone: Zone::UTC,
                     params: SessionParams::default(),
                     held: HashMap::new(),
                     noted: false,
@@ -1124,9 +1124,9 @@ impl Session {
     #[must_use]
     pub fn time_zone(&self) -> String {
         let zone = self.inner.state().zone.clone();
-        match zone.iana_name() {
+        match zone.name() {
             Some(name) => name.to_string(),
-            None => temporal::offset_text(zone.to_offset(temporal::now()).seconds()),
+            None => temporal::offset_text(zone.offset(temporal::now()).seconds()),
         }
     }
 
@@ -1237,7 +1237,7 @@ impl Session {
 
     /// The time zone becomes UTC, as with `SESSION RESET TIME ZONE` (GS07).
     pub fn reset_time_zone(&self) {
-        self.inner.state().zone = TimeZone::fixed(Offset::UTC);
+        self.inner.state().zone = Zone::UTC;
     }
 
     /// Runs `f` on a request thread for the request of `busy`, cancelled if

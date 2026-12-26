@@ -1,0 +1,5 @@
+MATCH (p:Person)
+WHERE p.age > 30
+RETURN p.name AS name
+NEXT
+RETURN COUNT(*) AS n

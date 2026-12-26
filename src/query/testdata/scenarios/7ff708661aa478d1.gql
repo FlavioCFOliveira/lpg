@@ -1,0 +1,3 @@
+USE gqlcompat_gt03_b
+MATCH (p:Person)
+RETURN p.name AS name

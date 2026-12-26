@@ -40,8 +40,6 @@
 
 use std::cmp::Ordering;
 
-use jiff::tz::TimeZone;
-
 pub(crate) mod graph;
 pub(crate) mod typed;
 
@@ -54,6 +52,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
+use crate::types::temporal::Zone;
 use crate::types::value_type::ValueType;
 use crate::types::{Group, Value, limits, numeric, sorted_fields, total_cmp};
 
@@ -377,7 +376,7 @@ pub(crate) trait Env {
     fn now(&self) -> jiff::Timestamp;
     /// The session's time zone; `None` where no session runs the
     /// expression, which then must not depend on it.
-    fn zone(&self) -> Option<&TimeZone> {
+    fn zone(&self) -> Option<&Zone> {
         None
     }
     /// Raises the warning `status` (class 01) for the statement's summary.
@@ -477,7 +476,7 @@ pub(crate) struct NoEnv {
     pub(crate) now: jiff::Timestamp,
     /// The session's zone; `None` when folding: a plan is kept for sessions
     /// of any zone, so a value that needs it is not a constant.
-    pub(crate) zone: Option<TimeZone>,
+    pub(crate) zone: Option<Zone>,
     /// Whether the evaluation raised a warning. Such an expression is not
     /// folded, or later runs of the plan would not raise it.
     pub(crate) warned: bool,
@@ -514,7 +513,7 @@ impl Env for NoEnv {
         }
         Ok(())
     }
-    fn zone(&self) -> Option<&TimeZone> {
+    fn zone(&self) -> Option<&Zone> {
         self.zone.as_ref()
     }
     fn warn(&mut self, _: GqlStatus) {

@@ -1,0 +1,1 @@
+DELETE VALUE { MATCH (p:Person) WHERE p.name = 'Ada' RETURN p }

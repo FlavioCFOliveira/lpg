@@ -1,0 +1,7 @@
+CALL {
+  CREATE PROPERTY GRAPH gqlcompat_mixed ANY
+  NEXT
+  MATCH (p:Person)
+  RETURN COUNT(*) AS n
+}
+RETURN n AS n

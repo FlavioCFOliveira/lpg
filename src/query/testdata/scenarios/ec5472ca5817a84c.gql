@@ -1,0 +1,1 @@
+RETURN CARDINALITY(BINDING TABLE { MATCH (p:Person) RETURN p.name AS name }) AS n

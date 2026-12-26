@@ -1,0 +1,7 @@
+MATCH (p:Person)
+WHERE p.city = 'Berlin'
+RETURN p.name AS name
+UNION
+MATCH (p:Person)
+WHERE p.age > 30
+RETURN p.name AS name
