@@ -182,9 +182,9 @@ pub(crate) enum Op {
     /// The rows of its operands combined from the left, with the columns of
     /// each copied into the result's.
     Combine {
-        /// The operator before each operand after the first, and whether equal
-        /// rows of its result are kept once.
-        ops: Vec<(Combination, bool)>,
+        /// The operator between the operands. The equal rows of a
+        /// `UNION DISTINCT` are removed by a [`Op::Distinct`] above.
+        op: Combination,
         /// Per operand, which are the first inputs, the slots of its columns.
         operands: Vec<Vec<Slot>>,
         /// Per operand, the names of its variables ([`Part::Combine`]).
@@ -1396,12 +1396,12 @@ impl Planner<'_> {
                     nulls,
                 } => self.nested(cur, *optional, parts, nulls, bound)?,
                 Part::Combine {
-                    ops,
+                    op,
                     operands,
                     names,
                     columns,
                 } => {
-                    let mut n = self.combine(cur, ops, operands, columns, bound)?;
+                    let mut n = self.combine(cur, *op, operands, columns, bound)?;
                     name_operands(&mut n, names);
                     n
                 }
@@ -1530,9 +1530,8 @@ impl Planner<'_> {
     /// operands read the same rows: the argument row, or a table that holds the
     /// rows of `cur`.
     ///
-    /// The equal rows of a last `UNION DISTINCT` are removed above it, by a
-    /// `Distinct` as Neo4j plans it. Those of an earlier one stay where a
-    /// later operator keeps equal rows once: the result is the same.
+    /// The equal rows of a `UNION DISTINCT` are removed above it, by a
+    /// `Distinct` as Neo4j plans it.
     ///
     /// # Errors
     ///
@@ -1542,7 +1541,7 @@ impl Planner<'_> {
     fn combine(
         &self,
         cur: Node,
-        ops: &[(Combination, bool)],
+        op: Combination,
         operands: &[(Vec<Part>, Vec<Slot>)],
         columns: &[Slot],
         bound: &mut BTreeSet<Slot>,
@@ -1564,12 +1563,12 @@ impl Planner<'_> {
         for (i, (parts, _)) in operands.iter().enumerate() {
             self.check()?;
             let n = self.parts(start.clone(), parts, &mut bound.clone())?;
-            est = match i.checked_sub(1).map(|i| ops[i].0) {
-                None => n.est,
-                Some(Combination::Union) => est + n.est,
-                Some(Combination::Otherwise) => est.max(n.est),
-                Some(Combination::Except(_)) => est,
-                Some(Combination::Intersect(_)) => est.min(n.est),
+            est = match op {
+                _ if i == 0 => n.est,
+                Combination::Union(_) => est + n.est,
+                Combination::Otherwise => est.max(n.est),
+                Combination::Except(_) => est,
+                Combination::Intersect(_) => est.min(n.est),
             };
             inputs.push(n);
         }
@@ -1577,32 +1576,15 @@ impl Planner<'_> {
             inputs.push(n);
             t
         });
-        let last = ops.last().is_some_and(|(_, distinct)| *distinct);
-        let mut ops = ops.to_vec();
-        // Whether what follows gives the same rows without the `DISTINCT`.
-        let mut later = last;
-        if let Some((_, distinct)) = ops.last_mut() {
-            *distinct = false;
-        }
-        for (op, distinct) in ops.iter_mut().rev() {
-            match op {
-                Combination::Union | Combination::Otherwise => {
-                    let own = *distinct;
-                    *distinct &= !later;
-                    later |= own;
-                }
-                Combination::Except(all) | Combination::Intersect(all) => later = !*all,
-            }
-        }
-        let op = Op::Combine {
-            ops,
+        let combine = Op::Combine {
+            op,
             operands: operands.iter().map(|(_, s)| s.clone()).collect(),
             names: Vec::new(),
             columns: columns.to_vec(),
             table,
         };
-        let mut node = Node::new(op, inputs, est);
-        if last {
+        let mut node = Node::new(combine, inputs, est);
+        if op == Combination::Union(false) {
             node = over(Op::Distinct(columns.to_vec()), node, est);
         }
         bound.extend(columns);
@@ -2449,7 +2431,7 @@ pub(crate) fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
 fn name_operands(n: &mut Node, operands: &[SlotNames]) {
     match &mut n.op {
         Op::Combine { names, .. } => *names = operands.to_vec(),
-        // The rows of a last `UNION DISTINCT`.
+        // The rows of a `UNION DISTINCT`.
         _ => n
             .children
             .iter_mut()
@@ -2478,7 +2460,7 @@ fn name_of(names: &[Box<str>], s: Slot) -> String {
 /// The name of an operator of a composite query (TS-20 "Operator names").
 fn combination_name(op: Combination) -> &'static str {
     match op {
-        Combination::Union => "Union",
+        Combination::Union(_) => "Union",
         Combination::Otherwise => "Otherwise",
         Combination::Except(false) => "Except",
         Combination::Except(true) => "ExceptAll",
@@ -2522,10 +2504,7 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Eager => "Eager",
         Op::Define(_) => "Define",
         Op::Table(_) => "Table",
-        Op::Combine { ops, .. } => match ops.split_first() {
-            Some(((op, _), rest)) if rest.iter().all(|(o, _)| o == op) => combination_name(*op),
-            _ => "Composite",
-        },
+        Op::Combine { op, .. } => combination_name(*op),
         Op::Limit { limit: None, .. } => "Skip",
         Op::Limit {
             exhaustive: true, ..
@@ -2732,24 +2711,7 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 .map(slot)
                 .collect(),
         ),
-        Op::Combine { ops, columns, .. } => (
-            // A chain of one operator is named after it.
-            if op_name(n) == "Composite" || ops.iter().any(|(_, d)| *d) {
-                ops.iter()
-                    .map(|(op, d)| {
-                        format!(
-                            "{}{}",
-                            combination_name(*op),
-                            if *d { " DISTINCT" } else { "" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                String::new()
-            },
-            columns.iter().map(slot).collect(),
-        ),
+        Op::Combine { columns, .. } => (String::new(), columns.iter().map(slot).collect()),
         Op::Insert { pattern, .. } => (
             format!(
                 "{} nodes, {} edges",

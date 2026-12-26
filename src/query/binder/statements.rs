@@ -41,8 +41,9 @@ impl Binder<'_> {
             ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
             ast::CompositeQueryExpr::Conjunction { first, rest } => (first, rest),
         };
+        let op = self.conjunction(rest.iter().map(|(c, _)| c))?;
         let scope = self.scope.clone();
-        let mut chain = Chain::new(self.operand(|b| b.bind_linear_query(first))?);
+        let mut chain = Chain::new(op, self.operand(|b| b.bind_linear_query(first))?);
         let start = self.next;
         let mut end = start;
         for (conjunction, right) in rest {
@@ -57,7 +58,7 @@ impl Binder<'_> {
             let names = self.slots[start..self.next].iter().map(|i| i.name.clone());
             right.names = (start, names.collect());
             end = end.max(self.next);
-            self.bind_conjunction(conjunction, &mut chain, right)?;
+            self.add_operand(conjunction.1, &mut chain, right)?;
         }
         self.next = end;
         self.composed(chain);
