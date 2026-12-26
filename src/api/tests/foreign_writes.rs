@@ -5,7 +5,9 @@
 use super::*;
 use crate::test_support::lpg_test;
 use crate::test_support::model::DbState;
-use crate::{ExportScope, Format, ImportMode, ImportRequest, ImportTarget};
+use crate::{
+    ExportScope, Format, ImportMode, ImportRequest, ImportTarget, Transaction, TransactionOptions,
+};
 
 const HOME: &str = "/public/lpg";
 
@@ -14,6 +16,13 @@ fn ids(state: &DbState, path: &str) -> BTreeSet<u64> {
     let (nodes, edges) = &state.graphs[path];
     let nodes = nodes.iter().map(|n| n.0);
     nodes.chain(edges.iter().map(|e| e.0)).collect()
+}
+
+/// Runs `text` in `tx` and reads its result.
+async fn run(tx: &Transaction, text: &str, p: &Parameters) -> Result<(), Error> {
+    let mut stream = tx.execute(text, p.clone()).await?;
+    while stream.next().await?.is_some() {}
+    Ok(())
 }
 
 /// Fails unless every graph of `db` has identifiers of its own, and every
@@ -71,12 +80,9 @@ lpg_test! {
             "USE $$g MATCH (n) RETURN n NEXT ",
             "MATCH (n) RETURN n NEXT USE $$g ",
         ] {
-            for write in ["SET n.i = 0", "SET n = {}", "SET n:L", "REMOVE n.i", "REMOVE n:P", "DETACH DELETE n"] {
+            for write in ["SET n.i = 0", "SET n = {}", "SET n:L", "REMOVE n.i", "REMOVE n:P", "DETACH DELETE n", "INSERT (n)-[:K]->(:Z)"] {
+                let want = if write.starts_with("INSERT") { "G1003" } else { "22G03" };
                 let q = format!("{from}{write}");
-                // `SET` and `REMOVE` take no variable of a value.
-                let value = from.starts_with("FOR") || from == "LET n = $n ";
-                let refused = value && !write.contains("DELETE");
-                let want = if refused { "42000" } else { "22G03" };
                 let r = rows_with(&s, &q, p.clone()).await;
                 assert_eq!(r.err().map(|e| e.code().to_owned()).as_deref(), Some(want), "{q}");
             }
@@ -140,6 +146,30 @@ lpg_test! {
         }
         refuses(&db, &s, &graphs, "restored, then inserted").await;
         drop(s);
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// A second `DELETE` of an element, by a later statement of the
+    /// transaction, has no effect and no error; also for an edge that went
+    /// with its node.
+    async fn a_later_statement_may_delete_an_element_again(ctx) {
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        for first in ["FOR n IN $ns DETACH DELETE n", "FOR e IN $es DELETE e NEXT FOR n IN $ns DELETE n"] {
+            rows(&s, "INSERT (:P)-[:K]->(:P)~[:K]~(:P)").await;
+            let mut p = Parameters::new();
+            p.insert("ns".into(), rows(&s, "MATCH (n) RETURN COLLECT_LIST(n)").await[0][0].clone());
+            p.insert("es".into(), rows(&s, "MATCH ()-[e]-() RETURN COLLECT_LIST(DISTINCT e)").await[0][0].clone());
+            let tx = s.begin(TransactionOptions::default()).await.unwrap();
+            for text in [first, "FOR n IN $ns DELETE n", "FOR n IN $ns DETACH DELETE n", "FOR e IN $es DELETE e"] {
+                run(&tx, text, &p).await.unwrap_or_else(|e| panic!("{first}; {text}: {e}"));
+            }
+            tx.commit().await.unwrap();
+            assert_eq!(int(&s, "MATCH (n) RETURN COUNT(*) AS c").await, 0);
+            assert!(db.check_integrity().await.unwrap().is_ok());
+        }
         db.close().await.unwrap();
     }
 }

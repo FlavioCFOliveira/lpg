@@ -54,8 +54,9 @@
 //!   ([`of_this_graph`]), and an `INSERT` of an edge to one with G1003.
 //! * **Deleted referents.** A `SET` or `REMOVE` of an element this
 //!   transaction deleted fails with 22G11, as a read of its properties does
-//!   ([`super::Cx::referent`]); an `INSERT` of an edge to such a node fails
-//!   with G1002.
+//!   ([`super::Cx::referent`]); so does one of an element that no graph
+//!   holds, which a parameter may bring (rmp #621); an `INSERT` of an edge to such a node fails
+//!   with G1002 in both cases (rmp #615).
 //! * **Property values** (IV011): a property is set to a property value;
 //!   NULL removes it (Neo4j: setting a property to null removes it); any
 //!   other value fails with 22G03.
@@ -84,7 +85,7 @@ use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{
     GraphType, adjusts, edge_violation, node_violation, unnamed_violation,
 };
-use crate::storage::error::Error as StorageError;
+use crate::storage::error::{Error as StorageError, Missing};
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
@@ -387,7 +388,13 @@ fn apply(
                 if n.existing {
                     match row[n.slot] {
                         Value::Node(id) => ids.push(id),
-                        _ => return Err(null_element()),
+                        Value::Null => return Err(null_element()),
+                        ref v => {
+                            return Err(invalid_type(&format!(
+                                "an edge at {}: its ends must be nodes",
+                                type_name(v)
+                            )));
+                        }
                     }
                     continue;
                 }
@@ -422,10 +429,16 @@ fn apply(
                 let owner = Owner::Edge(ty, src, dst, e.directed);
                 fit_props(cx, g, graph, &owner, &mut props)?;
                 let id = if e.directed {
-                    cx.tx.create_edge(g, src, dst, ty, &props)?
+                    cx.tx.create_edge(g, src, dst, ty, &props)
                 } else {
-                    cx.tx.create_undirected_edge(g, src, dst, ty, &props)?
-                };
+                    cx.tx.create_undirected_edge(g, src, dst, ty, &props)
+                }
+                .map_err(|e| match e {
+                    // No graph has it: a parameter brought a node that
+                    // another transaction deleted (rmp #615).
+                    StorageError::NotFound(Missing::EndpointNode) => StorageError::EndpointDeleted,
+                    e => e,
+                })?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
                 row[e.slot] = Value::Edge(id);
@@ -695,7 +708,7 @@ impl Changes {
     ///
     /// # Errors
     ///
-    /// 22G11 for an element this transaction deleted; 22G03 for a value
+    /// 22G11 for an element that was deleted; 22G03 for a value
     /// that is no element or one of another graph; 51N72 or 51N73 when the
     /// memory refuses the record.
     fn of(
@@ -725,7 +738,12 @@ impl Changes {
         let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
             of_this_graph(cx, g, el)?;
-            return Ok(None);
+            // No graph has it: a parameter brought an element that another
+            // transaction deleted. Skipping it would lose the write.
+            return Err(Error::new(
+                codes::C22G11,
+                "reference value, referent deleted: the element of a write no longer exists",
+            ));
         };
         let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         let mark = cx.mark();
@@ -1092,9 +1110,9 @@ impl Seen {
 /// `named`, whose message holds the element's labels and property names, if
 /// the principal may `READ` the graph, and one without them otherwise
 /// (rmp #431). The rule does not depend on how the statement got the
-/// element: today `SET`, `REMOVE` and an edge to an existing node need a
-/// `MATCH`, which asks `READ` before the statement starts, so only an
-/// `INSERT` of new elements gets here without it.
+/// element: a `MATCH` asks `READ` before the statement starts, but an
+/// `INSERT` of new elements and a write to an element of a parameter get
+/// here without it.
 ///
 /// `READ` is asked here and not before the statement, which may never need
 /// it: a principal allowed only `CREATE` still inserts. PostgreSQL also

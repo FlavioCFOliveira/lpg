@@ -30,6 +30,7 @@ mod small_cap;
 mod statuses;
 mod stop;
 mod unknown;
+mod value_writes;
 mod values;
 mod wrong_data;
 mod zones;
