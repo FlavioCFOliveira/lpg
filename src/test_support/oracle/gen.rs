@@ -2183,21 +2183,23 @@ impl<'a> Gen<'a> {
                 Agg::Percentile(true, 0),
             ],
         );
-        if matches!(kind, Agg::Percentile(..)) {
-            // Quarters, of which Neo4j computes the row without rounding.
-            let mut p = self.rng.random_range(0..=4) * 25;
-            if !self.shared && self.chance(50) {
-                p = self.rng.random_range(0..=100);
+        // Quarters, of which Neo4j computes the row without rounding.
+        let kind = match kind {
+            Agg::Percentile(..) if !self.shared && self.rng.random() => {
+                Agg::Percentile(self.rng.random(), self.rng.random_range(0..=100))
             }
-            let ty = pick(self.rng, &[Int, Float]).clone();
-            let cont = self.rng.random();
-            let x = Box::new(self.expr(&ty, 1));
-            let ty = if cont { Float } else { ty };
-            return (Expr::Agg(Agg::Percentile(cont, p), distinct, x), ty);
-        }
+            Agg::Percentile(..) => {
+                Agg::Percentile(self.rng.random(), self.rng.random_range(0..=4) * 25)
+            }
+            kind => kind,
+        };
         let number = pick(self.rng, &[Int, Float, Int, Dur]).clone();
         let (x, ty) = match kind {
-            Agg::Percentile(..) | Agg::CountStar => (int(1), Int),
+            Agg::CountStar => (int(1), Int),
+            Agg::Percentile(cont, _) => {
+                let ty = pick(self.rng, &[Int, Float]).clone();
+                (self.expr(&ty, 1), if cont { Float } else { ty })
+            }
             Agg::Count => {
                 let ty = self.any_type();
                 (self.expr(&ty, 1), Int)
