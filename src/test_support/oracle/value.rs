@@ -1275,13 +1275,18 @@ fn math(m: Math, xs: &[Value]) -> Eval<Value> {
         }
         // The base first.
         Math::Log => {
-            let base = logarithm(x)?;
-            logarithm(y)? / base
+            let (base, ln) = (logarithm(x)?, logarithm(y)?);
+            // Exact to the last digit where there is a function for it.
+            match x {
+                2.0 => y.log2(),
+                10.0 => y.log10(),
+                _ => ln / base,
+            }
         }
         Math::Sin => x.sin(),
         Math::Cos => x.cos(),
         Math::Tan => x.tan(),
-        Math::Cot => 1.0 / x.tan(),
+        Math::Cot => x.cos() / x.sin(),
         Math::Sinh => x.sinh(),
         Math::Cosh => x.cosh(),
         Math::Tanh => x.tanh(),
