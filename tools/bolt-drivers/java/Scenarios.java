@@ -145,6 +145,12 @@ final class Scenarios {
             s.run("insert_element_values");
             return m("path", s.run("path"), "path_reversed", s.run("path_reversed"), "path_zero", s.run("path_zero"));
         });
+        on("value.path_undirected", s -> {
+            s.run("insert_undirected");
+            return m("path_undirected", s.run("path_undirected"),
+                    "path_undirected_reversed", s.run("path_undirected_reversed"),
+                    "path_undirected_loop", s.run("path_undirected_loop"));
+        });
         on("value.elements_nested", s -> {
             s.run("insert_element_values");
             return s.run("elements_nested");
