@@ -87,6 +87,17 @@ lpg_test! {
                         let known = w.description();
                         assert!(d.contains(known.split(": ").last().unwrap()), "{q}: {d} / {known}");
                         assert_eq!(sent(g), standard(w), "{v:?} {q}");
+                        // Neo4j's fields of the notification, only where it has a code.
+                        let skipped = "The query contains an aggregation function that skips null values.";
+                        let named = [
+                            ("neo4j_code", "Neo.ClientNotification.Statement.AggregationSkippedNull"),
+                            ("title", skipped),
+                            ("description", skipped),
+                        ];
+                        for (k, t) in named {
+                            let want = (w.status().code() == "01G11").then(|| text(t));
+                            assert_eq!(at(g, k), want.as_ref(), "{v:?} {q}: {k}");
+                        }
                     }
                 }
             }
