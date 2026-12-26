@@ -38,6 +38,8 @@ mod compose;
 mod definitions;
 mod expr;
 mod graph_ops;
+#[cfg(test)]
+mod graph_type_tests;
 mod group;
 mod pattern;
 mod projection;
