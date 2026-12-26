@@ -1634,7 +1634,7 @@ impl Path {
 
 impl Path {
     /// The expressions of the pattern.
-    fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+    pub(super) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         if self.rich.is_none() {
             let elements = self.elements_mut().into_iter();
             return elements.flat_map(Element::exprs_mut).collect();

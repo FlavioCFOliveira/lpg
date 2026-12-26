@@ -797,6 +797,98 @@ fn path_patterns_that_read_each_other_have_an_order() {
     ]);
 }
 
+/// Rmp #614: a name between the ends of a selection may be shared when the
+/// path pattern itself makes it an end node in every match, whatever the other
+/// path patterns say of it. The statements are those that generated runs
+/// found, in both orders of the two names.
+#[test]
+fn an_end_node_of_a_selection_is_one_by_its_own_pattern() {
+    // Nodes 1 and 2 in a directed and in an undirected cycle; node 3 has a
+    // loop.
+    const CYCLES: &str = "INSERT (a {k: 1})-[:S]->(b {k: 2})-[:S]->(a), (a)-[:S]->(c {k: 3}), \
+         (a)~[:U]~(b), (a)~[:U]~(b), (c)-[:T]->(c)";
+    check_on(
+        CYCLES,
+        &[
+            // The edge to node 3, then the directed cycle from node 1.
+            (
+                "MATCH ANY <-/S/- (n5) ((n12) -[]->{2,}) (n5), (n12) RETURN n5.k, n12.k",
+                "1, 1",
+            ),
+            (
+                "MATCH ANY <-/S/- (n12) ((n5) -[]->{2,}) (n5), (n12) RETURN n5.k, n12.k",
+                "1, 1",
+            ),
+            // A simple path does not come back to a node inside it.
+            (
+                "MATCH ANY SIMPLE <-/S/- (n5) ((n12) -[]->{2,}) (n5), (n12) RETURN n5.k",
+                "",
+            ),
+            // The undirected cycle in both directions, after each of the two
+            // edges from node 1 and the one from node 2.
+            (
+                "MATCH (n1) MATCH ALL SHORTEST <-[]- (n7) (n1) ~{2,} (n7) RETURN n1.k",
+                "1; 1; 1; 1; 2; 2",
+            ),
+            (
+                "MATCH (n1) MATCH ALL SHORTEST <-[]- (n1) (n7) ~{2,} (n7) RETURN n1.k",
+                "1; 1; 1; 1; 2; 2",
+            ),
+            (
+                "MATCH (n1) MATCH ALL SHORTEST SIMPLE <-[]- (n7) (n1) ~{2,} (n7) RETURN n1.k",
+                "",
+            ),
+            // The loop, then the edge from node 1.
+            (
+                "MATCH (n11), ANY SHORTEST (n12) (~[]~> (n11)) (n12) - RETURN n11.k",
+                "3",
+            ),
+            (
+                "MATCH (n11), ANY SHORTEST (n12) (~[]~> (n12)) (n11) - RETURN n11.k",
+                "3",
+            ),
+            // Only the other path pattern makes the two names one node.
+            (
+                "MATCH (n213) (n209), ANY SHORTEST (n209) ~[]~ (n213) -> RETURN n209",
+                "!42000",
+            ),
+            (
+                "MATCH (n209) (n213), ANY SHORTEST (n209) ~[]~ (n213) -> RETURN n209",
+                "!42000",
+            ),
+            (
+                "MATCH (n183) (n180), ANY -> ((n183) <-) (n180) RETURN n180",
+                "!42000",
+            ),
+            (
+                "MATCH (n180) (n183), ANY -> ((n183) <-) (n180) RETURN n180",
+                "!42000",
+            ),
+            (
+                "MATCH (n2760) (n2761), -[]-> (n2761) <-[]-> (n2760) \
+                 KEEP SHORTEST 2 SIMPLE GROUPS RETURN n2760",
+                "!42000",
+            ),
+            (
+                "MATCH (n2761) (n2760), -[]-> (n2761) <-[]-> (n2760) \
+                 KEEP SHORTEST 2 SIMPLE GROUPS RETURN n2760",
+                "!42000",
+            ),
+            // The same search with a name of its own, joined afterwards.
+            (
+                "MATCH (n213) (n209), ANY SHORTEST (n209) ~[]~ (x) -> WHERE x = n213 \
+                 RETURN n209.k",
+                "",
+            ),
+            // `?` and a quantifier say nothing outside themselves.
+            (
+                "MATCH (m) MATCH ANY (a) ((a) (m) -[]->)? (b) RETURN m.k",
+                "!42000",
+            ),
+        ],
+    );
+}
+
 /// Rmp #614. The shortest path from node 1 to node 3 is edge 3, which does
 /// not pass node 2.
 #[test]
