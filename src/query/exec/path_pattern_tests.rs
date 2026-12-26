@@ -123,6 +123,16 @@ fn a_union_of_path_patterns_merges_equal_matches() {
         let m = format!("MATCH (a)-[:X]->(b) {op} (a)-[:X]->(b)");
         assert_eq!(count(&e, &m), n, "{m}");
     }
+    // Operands of two alternations differ, also with one index in each.
+    let step = |op: &str| format!("[-[:X]-> {op} -[:Y]->]?");
+    for (first, second, n) in [("|+|", "|+|", 2), ("|", "|+|", 2), ("|", "|", 1)] {
+        let m = format!(
+            "MATCH (a {{k: 1}}) {} {} (b {{k: 2}})",
+            step(first),
+            step(second)
+        );
+        assert_eq!(count(&e, &m), n, "{m}");
+    }
     rows(
         &e,
         "MATCH (a {k: 1}), (b {k: 2}) INSERT (a)-[:Y {w: 2}]->(b)",

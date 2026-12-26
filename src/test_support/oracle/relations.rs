@@ -554,19 +554,21 @@ impl Case<'_> {
         }
     }
 
+    /// Whether `v` holds one node or edge of a match. An aggregate of a
+    /// group variable is horizontal, and `SET` refuses one.
+    fn is_element(&self, v: &str) -> bool {
+        let Clause::Match { paths, .. } = self.pattern else {
+            unreachable!()
+        };
+        (v.starts_with('n') || v.starts_with('e')) && !group_variables(paths).iter().any(|g| g == v)
+    }
+
     /// A property of the first element, else the variable itself.
     fn scalar(&self, pick: usize) -> Expr {
         let props = ["uid", "s", "d", "i", "f", "t"];
         let e = &self.items[pick % self.items.len()].0;
-        let Clause::Match { paths, .. } = self.pattern else {
-            unreachable!()
-        };
-        // An aggregate of a group variable is horizontal.
-        let groups = group_variables(paths);
-        let element =
-            |v: &String| (v.starts_with('n') || v.starts_with('e')) && !groups.contains(v);
         match e {
-            Expr::Var(v) if element(v) => {
+            Expr::Var(v) if self.is_element(v) => {
                 Expr::Prop(Box::new(e.clone()), props[pick % props.len()].to_owned())
             }
             _ => Expr::Lit(Value::Int(1), false),
@@ -575,7 +577,7 @@ impl Case<'_> {
 
     fn affected(&self, g: &Graph) -> Result<Verdict, Verdict> {
         let node = self.items.iter().find_map(|(e, _)| match e {
-            Expr::Var(v) if v.starts_with('n') => Some(v.clone()),
+            Expr::Var(v) if v.starts_with('n') && self.is_element(v) => Some(v.clone()),
             _ => None,
         });
         let Some(v) = node else {

@@ -75,7 +75,8 @@ pub(crate) enum Inst {
     Split(Vec<usize>),
     /// Goes on at the instruction.
     Jump(usize),
-    /// Records the operand of a multiset alternation.
+    /// Records the operand of a multiset alternation, by a number that no
+    /// other operand of the pattern has.
     Tag(u32),
     /// Starts a quantified path with `lists` group variables.
     Loop { lists: usize },
@@ -299,12 +300,15 @@ impl Compiler<'_> {
                 let mut after = before.clone();
                 let mut starts = Vec::with_capacity(branches.len());
                 let mut ends = Vec::with_capacity(branches.len());
-                for (i, b) in branches.iter().enumerate() {
+                for b in branches {
                     starts.push(self.code.len());
                     self.bound = before.clone();
                     if *multiset {
+                        // Its own place names the operand in the whole
+                        // pattern, not only in its alternation.
+                        let at = self.code.len();
                         self.code
-                            .push(Inst::Tag(u32::try_from(i).unwrap_or(u32::MAX)));
+                            .push(Inst::Tag(u32::try_from(at).unwrap_or(u32::MAX)));
                     }
                     self.part(|c| c.expr(b));
                     after.append(&mut self.bound);
