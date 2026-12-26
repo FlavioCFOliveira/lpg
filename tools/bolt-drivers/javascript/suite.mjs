@@ -175,6 +175,12 @@ on('value.path', async () => {
   await run('insert_element_values')
   return { path: await run('path'), path_reversed: await run('path_reversed'), path_zero: await run('path_zero') }
 })
+on('value.path_undirected', async () => {
+  await run('insert_undirected')
+  const out = {}
+  for (const k of ['path_undirected', 'path_undirected_reversed', 'path_undirected_loop']) out[k] = await run(k)
+  return out
+})
 on('value.elements_nested', async () => {
   await run('insert_element_values')
   return run('elements_nested')

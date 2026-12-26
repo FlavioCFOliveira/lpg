@@ -199,10 +199,16 @@ fn open_error(e: &StorageError) -> Error {
 impl Database {
     /// Creates a database at `location`, an existing directory, and opens
     /// it (FR-DB-003). `memory_cap` bounds the memory the database accounts
-    /// for (FR-LIM-003). `owner` is recorded as the owner of the default
+    /// for (FR-LIM-003), in bytes. `owner` is recorded as the owner of the default
     /// schema `/public` and default graph `/public/lpg`; it is required and
     /// has no default (FR-DB-005). No authorisation request is made
     /// (FR-AUTH-001).
+    ///
+    /// A cap that a database can be created with may still be too small for
+    /// statements, which then fail with 51N72 and change nothing. In
+    /// particular, `CREATE GRAPH` needs a cap of at least about 736 KiB
+    /// (753 664 bytes): this was measured on a new database with one session
+    /// and no other work, and concurrent work needs more.
     ///
     /// Dropping the future once it was polled does not stop the creation:
     /// the database is created, then closed without a checkpoint, as when
@@ -241,6 +247,8 @@ impl Database {
     }
 
     /// Opens the database at `location` (FR-DB-004, FR-DB-006, FR-DB-007).
+    /// `memory_cap` is that of [`Database::create`], and may be another one
+    /// at each open.
     ///
     /// Dropping the future once it was polled does not stop the open: the
     /// database is recovered if it must be, then closed, as when its last

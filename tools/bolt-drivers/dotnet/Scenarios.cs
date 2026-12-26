@@ -138,6 +138,13 @@ static class Scenarios
             await s.Run("insert_element_values");
             return P(("path", await s.Run("path")), ("path_reversed", await s.Run("path_reversed")), ("path_zero", await s.Run("path_zero")));
         });
+        On("value.path_undirected", async s =>
+        {
+            await s.Run("insert_undirected");
+            return P(("path_undirected", await s.Run("path_undirected")),
+                ("path_undirected_reversed", await s.Run("path_undirected_reversed")),
+                ("path_undirected_loop", await s.Run("path_undirected_loop")));
+        });
         On("value.elements_nested", async s =>
         {
             await s.Run("insert_element_values");

@@ -44,12 +44,12 @@ fn try_type(e: &Engine, text: &str) -> Result<ValueType, String> {
     Ok(found.expect("the type of the predicate"))
 }
 
-fn type_of(e: &Engine, text: &str) -> ValueType {
+pub(super) fn type_of(e: &Engine, text: &str) -> ValueType {
     try_type(e, text).unwrap_or_else(|code| panic!("{text}: {code}"))
 }
 
 /// A type text; lists and records nest below `depth` 3.
-fn random_type(rng: &mut ChaCha8Rng, depth: u32) -> String {
+pub(super) fn random_type(rng: &mut ChaCha8Rng, depth: u32) -> String {
     const PLAIN: [&str; 33] = [
         "BOOL",
         "STRING",
