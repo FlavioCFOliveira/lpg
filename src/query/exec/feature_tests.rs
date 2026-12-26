@@ -1101,6 +1101,24 @@ fn matches_that_nest_and_hide() {
             ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN b.x AS x", "2; 3; 3"),
             ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN a", "42002"),
             ("MATCH (temp:P) RETURN temp.x AS x", "1; 2; 3; 4"),
+            // The columns are `b` and `e` alone.
+            (
+                "MATCH (TEMP a:P)-[e:KNOWS]->(b) RETURN * NEXT RETURN b.x AS x, e.w AS w",
+                "2, 1; 3, 2; 3, 3",
+            ),
+            (
+                "MATCH (TEMP a:P)-[e:KNOWS]->(b) RETURN * NEXT RETURN a",
+                "42002",
+            ),
+            // One column, and one row per edge.
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD a RETURN * NEXT RETURN a.x AS x",
+                "1; 1; 2",
+            ),
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD a RETURN * NEXT RETURN b",
+                "42002",
+            ),
             (
                 "MATCH (TEMP temp:P)-[e:KNOWS]->(b) RETURN e.w AS w",
                 "1; 2; 3",
@@ -1293,6 +1311,7 @@ fn definitions_and_let_expressions() {
             ),
             ("LET VALUE x :: INT8 = 5 RETURN x", "5"),
             ("LET VALUE x TYPED INT8 = 300 RETURN x", "22G03"),
+            ("LET VALUE x :: INT8 = 'a' RETURN x", "22G03"),
         ],
     );
 }
