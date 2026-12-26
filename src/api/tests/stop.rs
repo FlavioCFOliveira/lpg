@@ -22,6 +22,7 @@ use crate::{
 
 mod background;
 mod ends;
+mod parsing;
 mod paths;
 mod rollback;
 

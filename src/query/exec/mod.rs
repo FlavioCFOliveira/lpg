@@ -81,6 +81,8 @@ mod path;
 #[cfg(test)]
 mod path_join_tests;
 #[cfg(test)]
+mod path_order_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_split_tests;
@@ -1910,7 +1912,7 @@ fn compile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
-    let ast = super::parser::parse_program(text)?;
+    let ast = super::parser::parse_request(text, tx.status())?;
     let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),

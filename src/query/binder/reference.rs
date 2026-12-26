@@ -20,6 +20,7 @@ use crate::query::expr::{Expr, Slot, invalid_type, type_name};
 use crate::query::features::gate;
 use crate::query::functions::Func;
 use crate::sync::Arc;
+use crate::tx::status::Status;
 use crate::types::Value;
 
 /// The error of a graph expression that must name one graph when the
@@ -305,7 +306,7 @@ impl Binder<'_> {
         &mut self,
         name: &str,
         what: &str,
-        parse: impl FnOnce(&str) -> Result<(T, crate::query::parser::Invalids), Error>,
+        parse: impl FnOnce(&str, Option<&Status>) -> Result<(T, crate::query::parser::Invalids), Error>,
     ) -> Result<T, Error> {
         gate("GE08")?;
         let text = match self.fixed_param(name)? {
@@ -317,9 +318,12 @@ impl Binder<'_> {
                 )));
             }
         };
-        parse(&text)
+        parse(&text, self.tx.status())
             .and_then(|(r, invalid)| super::check_text(&text, &invalid).map(|()| r))
             .map_err(|e| {
+                if e.code() == "25N14" {
+                    return e;
+                }
                 Error::new(
                     codes::C22G03,
                     format!(
@@ -384,7 +388,7 @@ impl Binder<'_> {
         }
         let mut types = Vec::with_capacity(columns.len());
         for (column, text) in columns {
-            let t = crate::query::parser::parse_value_type(text)
+            let t = crate::query::parser::parse_value_type(text, None)
                 .and_then(|(t, invalid)| {
                     super::check_text(text, &invalid)?;
                     self.value_type(&t.0)

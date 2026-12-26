@@ -420,6 +420,11 @@ impl Transaction {
         &self.engine
     }
 
+    /// The status of the request that the transaction works for, if any.
+    pub(crate) fn status(&self) -> Option<&status::Status> {
+        self.engine.status().map(|s| &**s)
+    }
+
     /// Aborts the transaction because of `e` and returns `e`, for the
     /// layers built on this API (catalog, graph) when a rule of TS-15 fails.
     pub(crate) fn abort_with(&mut self, e: Error) -> Error {
