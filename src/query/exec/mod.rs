@@ -53,6 +53,8 @@ pub(crate) mod bounds_tests;
 pub(crate) mod charge;
 mod combine;
 mod copy;
+#[cfg(test)]
+mod criteria_tests;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;

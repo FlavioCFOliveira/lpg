@@ -279,6 +279,37 @@ const ISO_BNF: [(&str, &str); 3] = [
     ("a1d7d5d363856b07.gql", "<graph pattern yield item list>"),
 ];
 
+/// The forms of the ISO BNF insert that `GQL.g4` lacks and lpg accepts (rmp
+/// #544), each with its production, and the form next to it that the grammar
+/// has.
+const BEYOND: [(&str, &str, &str); 5] = [
+    (
+        "MATCH (TEMP a)-[e]->(b) RETURN *",
+        "<element variable declaration>",
+        "MATCH (a)-[e]->(b) RETURN *",
+    ),
+    (
+        "MATCH (n) RETURN NO BINDINGS",
+        "<return statement body>",
+        "MATCH (n) RETURN *",
+    ),
+    (
+        "MATCH (n) YIELD NO BINDINGS RETURN 1 AS x",
+        "<graph pattern yield item list>",
+        "MATCH (n) YIELD n RETURN 1 AS x",
+    ),
+    (
+        "RETURN 1 IS TYPED GROUP LIST<INT>",
+        "<list value type name>",
+        "RETURN 1 IS TYPED LIST<INT>",
+    ),
+    (
+        "RETURN 1 IS TYPED INT GROUP ARRAY",
+        "<list value type name>",
+        "RETURN 1 IS TYPED INT ARRAY",
+    ),
+];
+
 /// The corpus of the GQL texts of lpg's tests.
 const TEST_TEXTS: &str = "src/query/testdata/tests";
 
@@ -482,6 +513,30 @@ fn stored_corpora_match_the_oracle_labels() {
         if dir.ends_with(SCENARIO_TEXTS) {
             assert_eq!(beyond, ISO_BNF.len(), "a text of ISO_BNF is gone");
         }
+    }
+}
+
+/// lpg accepts each form of [`BEYOND`].
+#[test]
+fn the_forms_beyond_the_grammar_are_accepted() {
+    for (text, production, plain) in BEYOND {
+        assert!(lpg_accepts(text), "{production}: {text}");
+        assert!(lpg_accepts(plain), "{plain}");
+    }
+}
+
+/// The oracle refuses each form of [`BEYOND`], and accepts the one next to
+/// it: each is a form that the grammar lacks.
+#[test]
+#[ignore = "needs the oracle binary (tools/gql-oracle)"]
+fn differential_forms_beyond_the_grammar_are_refused_by_it() {
+    let texts: Vec<String> = (BEYOND.iter())
+        .flat_map(|(text, _, plain)| [(*text).to_owned(), (*plain).to_owned()])
+        .collect();
+    let labels = oracle_labels(&texts);
+    for (text, accepted) in texts.iter().zip(labels) {
+        let beyond = BEYOND.iter().any(|(t, _, _)| t == text);
+        assert_eq!(accepted, !beyond, "{text}");
     }
 }
 
