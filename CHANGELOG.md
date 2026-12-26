@@ -39,6 +39,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 ### Fixed
 
 - **An edge type written with a left arrow keeps its direction** (#602). Version 0.1.0 stored `(:B)<-[:T]-(:A)` and `CONNECTING (b <- a)` in a graph type with the two ends exchanged, so a closed graph of that type accepts edges from `B` to `A` and refuses those from `A` to `B` with G2000. The stored type stays so after an upgrade, because it does not say how it was written. If you created such a type with version 0.1.0, follow the [known limitations of 0.1.0](docs/releases/0.1.0.md#known-limitations).
+- **A pattern no longer matches the elements of another graph** (#613). When a variable was bound in one graph and a pattern of another graph named it again, `MATCH` gave the element of the first graph and read its labels, properties and edges there, without an error: `USE g2 MATCH (n) RETURN n NEXT MATCH (n) RETURN COUNT(*)` counted the nodes of `g2`. Now such a pattern matches nothing. Version 0.1.0 has this defect. With that version, do not name a variable of one graph in a pattern of another.
 - `point.distance` gives the distance of opposite points of the globe (#609). Before, rounding made it NaN for some pairs, and a search by distance did not find such a point.
 - A statement returns the rows that come before a row that fails, and then the error. Before, those rows were lost, and a `LIMIT` that did not need the failing row failed too.
 - A row that `OFFSET` or `LIMIT` leaves out can no longer fail the statement through an expression of `RETURN`.
