@@ -1227,6 +1227,12 @@ impl<'a> Gen<'a> {
             );
             Box::new(Expr::Lit(Value::string(text), g.rng.random()))
         };
+        // A numeric function of a FLOAT64 may give NaN, which has no exact
+        // value: an engine that casts a row the answer does not need fails.
+        let float = |g: &mut Self| match risky {
+            true => g.sub(&Float, depth),
+            false => Box::new(g.literal(&Float)),
+        };
         let (x, to) = match ty {
             Int => {
                 let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256]);
@@ -1238,7 +1244,7 @@ impl<'a> Gen<'a> {
                 match self.rng.random_range(0..4) {
                     0 if risky => (number(self), to),
                     0 | 1 => (self.sub(&Int, depth), to),
-                    2 => (self.sub(&Float, depth), to),
+                    2 => (float(self), to),
                     _ => (self.sub(&Dec, depth), to),
                 }
             }
@@ -1251,6 +1257,7 @@ impl<'a> Gen<'a> {
                 };
                 match risky && self.chance(25) {
                     true => (number(self), to),
+                    false if of == Float => (float(self), to),
                     false => (self.sub(&of, depth), to),
                 }
             }
