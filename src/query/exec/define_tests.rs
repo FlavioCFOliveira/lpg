@@ -171,7 +171,7 @@ fn definitions_below_a_page_of_no_rows_are_evaluated_in_order() {
         ),
         // A page above a write reads its input.
         (
-            "VALUE v = 7 INSERT (:Q) RETURN 1 AS x LIMIT 0 NEXT \
+            "VALUE v = 7 INSERT (:Q) RETURN 1 AS x LIMIT 0 NEXT RETURN COUNT(*) AS c NEXT \
              MATCH (q:Q) RETURN COUNT(q) + v AS a",
             vec![vec![int(8)]],
         ),
