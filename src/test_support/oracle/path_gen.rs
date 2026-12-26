@@ -376,21 +376,21 @@ impl Draw<'_> {
         let decls = |p: &Path| p.rich.as_ref().and_then(|r| r.1.decls(rules.repeats()));
         let mut all = Decls::new();
         let mut definite = BTreeSet::new();
-        for p in &mut paths {
-            let prefix = rules.prefix(p);
-            let own = decls(p)?;
+        for path in &mut paths {
+            let prefix = rules.prefix(path);
+            let own = decls(path)?;
             // The path patterns before this one are matched first.
             let mut place = Place {
                 visible: all.clone(),
-                definite: &definite | &p.rich.as_ref()?.1.definite(),
+                definite: &definite | &path.rich.as_ref()?.1.definite(),
                 strict: prefix.selective() || !prefix.walk(),
                 bounded: prefix.selective() && rules.repeats() && prefix.walk(),
             };
             place.visible.extend(own.clone());
-            self.conditions(&mut p.rich.as_mut()?.1, &place);
+            self.conditions(&mut path.rich.as_mut()?.1, &place);
             definite = place.definite;
             all.extend(own);
-            if let Some(v) = &p.var {
+            if let Some(v) = &path.var {
                 all.insert(v.clone(), (Kind::Path, Degree::One));
                 definite.insert(v.clone());
             }

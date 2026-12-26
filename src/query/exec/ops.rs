@@ -40,7 +40,7 @@ use super::write;
 use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::aggregate::{Accumulator, AggKind, varying_percentile};
+use crate::query::aggregate::{Accumulator, AggKind, same_percentile, varying_percentile};
 use crate::query::bound::Dirs;
 use crate::query::expr::{Env, Expr, Slot, admit, condition, eval};
 use crate::query::plan::{Node, Op, Seek};
@@ -399,6 +399,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             operands,
             columns,
             table,
+            names: _,
         } => {
             let mut inputs = std::mem::take(&mut kids);
             let input = table.and_then(|t| Some((t, inputs.pop()?)));
@@ -1692,19 +1693,17 @@ fn rank_key(prefix: &[u8], klen: usize, seq: u64, k: &mut Vec<u8>) -> Result<(),
 /// part of `prev`, the last key read of it.
 fn put_count(
     prev: &[u8],
-    (len, p, n): (usize, [u8; 8], u64),
+    (len, p, n): &(usize, Vec<u8>, u64),
     k: &mut Vec<u8>,
     b: &mut Sorter,
     wb: &mut Workspace,
     cx: &mut Cx<'_>,
 ) -> Result<(), Error> {
-    if n == 0 {
+    if *n == 0 {
         return Ok(());
     }
     rank_key(prev, len.checked_sub(4).ok_or_else(corrupt)?, 0, k)?;
-    let mut v = [0; 16];
-    v[..8].copy_from_slice(&p);
-    v[8..].copy_from_slice(&n.to_le_bytes());
+    let v = [&n.to_le_bytes()[..], p].concat();
     b.push_in(k, &v, &mut wb.budget(cx))?;
     Ok(())
 }
@@ -2075,7 +2074,7 @@ impl Aggregate {
                         k.extend_from_slice(&n.to_be_bytes());
                         v.clear();
                         v.extend_from_slice(&klen);
-                        v.extend_from_slice(&p.to_bits().to_le_bytes());
+                        encode_value(p, &mut v).map_err(too_large)?;
                         encode_value(x, &mut v).map_err(too_large)?;
                         s.a.push_in(&k, &v, &mut s.wa.budget(cx))?;
                     }
@@ -2141,7 +2140,7 @@ impl Aggregate {
                     (None, &v)
                 };
                 cx.room(buf, key_bytes + key::size(std::slice::from_ref(v)) + 12)?;
-                let size = klen.len() as u64 + 8 + value_size(v);
+                let size = klen.len() as u64 + p.map_or(0, value_size) + value_size(v);
                 cx.build(size)?;
                 buf.extend_from_slice(gk);
                 put_be32(buf, i)?;
@@ -2150,7 +2149,7 @@ impl Aggregate {
                 let mut val = Vec::with_capacity(size as usize);
                 val.extend_from_slice(&klen);
                 if let Some(p) = p {
-                    val.extend_from_slice(&p.to_bits().to_le_bytes());
+                    encode_value(p, &mut val).map_err(too_large)?;
                 }
                 encode_value(v, &mut val).map_err(too_large)?;
                 s.a.push_in(buf, &val, &mut s.wa.budget(cx))?;
@@ -2233,7 +2232,7 @@ impl Aggregate {
         let mut k = Vec::new();
         // The percentile whose values are being read: the length of its part
         // of `prev`, its `p` and the values so far.
-        let mut ranks: Option<(usize, [u8; 8], u64)> = None;
+        let mut ranks: Option<(usize, Vec<u8>, u64)> = None;
         let mut null = Vec::new();
         key::encode(&Value::Null, &mut null);
         let mark = cx.mark();
@@ -2251,7 +2250,7 @@ impl Aggregate {
             if let (Some(r), Some(old)) = (&ranks, &prev)
                 && old.get(..r.0) != prefix.get(..r.0)
             {
-                put_count(old, *r, &mut k, &mut b, &mut wb, cx)?;
+                put_count(old, r, &mut k, &mut b, &mut wb, cx)?;
                 ranks = None;
             }
             if !same {
@@ -2259,11 +2258,16 @@ impl Aggregate {
                 keep_key(&mut prev, prefix, 2, mark, cx)?;
             }
             if ranked {
-                let (p, v) = split_off(rest, 8)?;
-                let p: [u8; 8] = p.try_into().map_err(|_| corrupt())?;
-                let r = ranks.get_or_insert((klen + 4, p, 0));
+                let (_, n) = value_built(rest).ok_or_else(corrupt)?;
+                let (p, v) = split_off(rest, n)?;
+                let r = ranks.get_or_insert_with(|| (klen + 4, p.to_vec(), 0));
+                // One number can be a value of several types.
                 if r.1 != p {
-                    return Err(varying_percentile());
+                    let (a, _) = decode_value(&r.1).ok_or_else(corrupt)?;
+                    let (b, _) = decode_value(p).ok_or_else(corrupt)?;
+                    if !same_percentile(&a, &b) {
+                        return Err(varying_percentile());
+                    }
                 }
                 if same && *distinct || prefix.get(klen + 4..) == Some(&null[..]) {
                     continue;
@@ -2282,7 +2286,7 @@ impl Aggregate {
             b.push_in(&k, rest, &mut wb.budget(cx))?;
         }
         if let (Some(r), Some(old)) = (ranks, &prev) {
-            put_count(old, r, &mut k, &mut b, &mut wb, cx)?;
+            put_count(old, &r, &mut k, &mut b, &mut wb, cx)?;
         }
         drop((prev, k));
         cx.forget(mark);
@@ -2376,10 +2380,10 @@ impl Aggregate {
                     // The count and the percentile, then the values by rank.
                     match seq.checked_sub(1) {
                         None => {
-                            let (p, n) = split_off(val, 8)?;
-                            let p = u64::from_le_bytes(p.try_into().map_err(|_| corrupt())?);
+                            let (n, p) = split_off(val, 8)?;
                             let n = u64::from_le_bytes(n.try_into().map_err(|_| corrupt())?);
-                            acc.rank(f64::from_bits(p), n);
+                            let (p, _) = decode_value(p).ok_or_else(corrupt)?;
+                            acc.rank(&p, n);
                         }
                         Some(i) if acc.wants(i) => {
                             let (v, _) = decode_value(val).ok_or_else(corrupt)?;

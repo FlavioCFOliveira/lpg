@@ -1,0 +1,97 @@
+//! Closed graph types with implied labels and with types that share labels,
+//! and a uniqueness constraint over numbers of several types (rmp #575, #576,
+//! #592), as the acceptance criteria state them. The seeded comparison with a
+//! model is in `src/ops/bulk/tests/keyed_types.rs`.
+
+use super::*;
+use crate::test_support::lpg_test;
+use crate::{ConstraintKind, Entity};
+
+/// `ok`, or the GQLSTATUS of the failure of `gql`.
+async fn status(s: &Session, gql: &str) -> String {
+    match rows_with(s, gql, Parameters::new()).await {
+        Ok(_) => "ok".into(),
+        Err(e) => e.code().to_string(),
+    }
+}
+
+lpg_test! {
+    /// rmp #575: a node has the key labels of a type, and the implied ones or
+    /// not; two edge types of one label join different node types.
+    async fn a_node_needs_the_key_labels_of_its_type(ctx) {
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        rows(&s, "CREATE GRAPH TYPE /public/t AS {NODE TYPE P (:Person => :Employee {name STRING}), \
+                  NODE TYPE T (:Town), (P)-[:KNOWS]->(P), (P)-[:KNOWS]->(T)}").await;
+        rows(&s, "CREATE GRAPH /public/g TYPED /public/t").await;
+        for (elements, want) in [
+            ("(:Person&Employee {name: 'a'})", "ok"),
+            ("(:Person)", "ok"),
+            ("(:Employee)", "G2000"),
+            ("(:Person&Other)", "G2000"),
+            ("(:Person)-[:KNOWS]->(:Person&Employee)", "ok"),
+            ("(:Person)-[:KNOWS]->(:Town)", "ok"),
+            ("(:Town)-[:KNOWS]->(:Person)", "G2000"),
+            ("(:Town)-[:KNOWS]->(:Town)", "G2000"),
+        ] {
+            let q = format!("USE /public/g INSERT {elements}");
+            assert_eq!(status(&s, &q).await, want, "{elements}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #576: a node is of one of the types that share its label. One
+    /// statement may move it from one to the other; one that ends in neither
+    /// fails and changes nothing.
+    async fn a_node_moves_between_the_types_of_its_label(ctx) {
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        rows(&s, "CREATE GRAPH TYPE /public/t AS {(:P {name STRING}), (:P {age INT}), \
+                  (:A {c STRING}), (:B {c INT})}").await;
+        rows(&s, "CREATE GRAPH /public/g TYPED /public/t").await;
+        for (gql, want) in [
+            ("INSERT (:P {name: 'a'})", "ok"),
+            ("INSERT (:P {age: 1})", "ok"),
+            ("INSERT (:P {name: 1})", "G2000"),
+            ("INSERT (:P {name: 'a', age: 1})", "G2000"),
+            ("INSERT (:A {c: 'c'}), (:B {c: 1})", "ok"),
+            ("INSERT (:A {c: 1})", "G2000"),
+            ("INSERT (:B {c: 'c'})", "G2000"),
+            ("MATCH (n:P) WHERE n.name = 'a' SET n.age = 2", "G2000"),
+        ] {
+            assert_eq!(status(&s, &format!("USE /public/g {gql}")).await, want, "{gql}");
+        }
+        let read = "USE /public/g MATCH (n:P) RETURN n.name AS name, n.age AS age ORDER BY age";
+        let (a, null) = (Value::string("a"), Value::Null);
+        assert_eq!(rows(&s, read).await, [[null.clone(), Value::Int(1)], [a, null.clone()]]);
+        let moved = "USE /public/g MATCH (n:P) WHERE n.name = 'a' SET n.name = NULL, n.age = 2";
+        rows(&s, moved).await;
+        let want = [[null.clone(), Value::Int(1)], [null, Value::Int(2)]];
+        assert_eq!(rows(&s, read).await, want);
+    }
+}
+
+lpg_test! {
+    /// rmp #592: a uniqueness constraint takes equal numbers of different types
+    /// for one value.
+    async fn equal_numbers_of_two_types_are_not_unique(ctx) {
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        s.create_constraint("/public/lpg", ConstraintKind::Unique, Entity::Node, "N", &["v"])
+            .await
+            .unwrap();
+        for (v, want) in [
+            ("1", "ok"),
+            ("1.0M", "22N79"),
+            ("CAST(1 AS UINT256)", "22N79"),
+            ("CAST(1 AS FLOAT128)", "22N79"),
+            ("1.5M", "ok"),
+            ("1.5e0", "22N79"),
+            ("18446744073709551616", "ok"),
+            ("18446744073709551616.0M", "22N79"),
+        ] {
+            assert_eq!(status(&s, &format!("INSERT (:N {{v: {v}}})")).await, want, "{v}");
+        }
+    }
+}

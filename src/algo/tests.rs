@@ -352,16 +352,27 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     p
 }
 
-/// The second column of `gql`, whose first is a node, in node order.
-async fn by_node(s: &Session, gql: &str) -> Vec<String> {
+/// The second column of `gql`, whose first is a node's identifier, in node
+/// order.
+async fn by_node(s: &Session, gql: &str) -> Vec<Value> {
     let mut rows = rows(s, gql, Parameters::new())
         .await
         .unwrap_or_else(|e| panic!("{gql}: {e}"));
     rows.sort_by_key(|r| match r[0] {
-        Value::Node(id) => id,
-        ref v => panic!("{gql}: {v:?} is no node"),
+        Value::Int(id) => id,
+        ref v => panic!("{gql}: {v:?} is no identifier"),
     });
-    rows.iter().map(|r| format!("{:?}", r[1])).collect()
+    rows.into_iter().map(|mut r| r.swap_remove(1)).collect()
+}
+
+/// Whether two results are equal: integers exactly, floats up to the rounding
+/// of sums whose terms come in another order.
+fn close(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|v| match v {
+            (Value::Float(x), Value::Float(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+            (x, y) => crate::types::lexical::bit_eq(x, y),
+        })
 }
 
 /// rmp #580: the disk projection of a graph of directed and undirected edges,
@@ -435,6 +446,7 @@ fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
                 for (call, yields) in [
                     ("gds.pageRank.stream", "score"),
                     ("gds.degree.stream", "score"),
+                    ("gds.wcc.stream", "componentId"),
                     ("gds.triangleCount.stream", "triangleCount"),
                 ] {
                     if call == "gds.triangleCount.stream" && o != "UNDIRECTED" {
@@ -448,7 +460,10 @@ fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
                     };
                     let (got, want) = (by_node(&s, &of("lpg")).await, by_node(&s, &of(like)).await);
                     assert_eq!(got.len(), n);
-                    assert_eq!(got, want, "seed {seed}: {call} {o}: {edges:?}");
+                    assert!(
+                        close(&got, &want),
+                        "seed {seed}: {call} {o}: {got:?}, {want:?}: {edges:?}"
+                    );
                 }
             }
         }

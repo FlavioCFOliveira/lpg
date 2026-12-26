@@ -204,6 +204,10 @@ pub(crate) enum Part {
         ops: Vec<(Combination, bool)>,
         /// Per operand, its parts and the slots of its columns.
         operands: Vec<(Vec<Part>, Vec<Slot>)>,
+        /// Per operand, the names of its variables, for plan descriptions.
+        /// The operands after the first use the same slots, so a slot has not
+        /// one name; the first one has its own, and its entry is empty.
+        names: Vec<SlotNames>,
         /// The slots of the result's columns.
         columns: Vec<Slot>,
     },
@@ -245,6 +249,9 @@ pub(crate) enum Part {
         graph: usize,
     },
 }
+
+/// The names of consecutive slots, and the first of them.
+pub(crate) type SlotNames = (Slot, Vec<Box<str>>);
 
 /// How a composite query combines the rows of its operands. Rows are equal
 /// when no column distinguishes them, as for `DISTINCT`.

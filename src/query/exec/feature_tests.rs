@@ -340,11 +340,111 @@ fn a_row_of_a_long_chain_has_the_columns_of_a_short_one() {
         let short = width(&e, &chain(30));
         assert_eq!(width(&e, &chain(300)), short, "{operand}");
     }
+    // The names of the variables do not matter.
+    let named = |n: usize| {
+        let operand =
+            |i| format!("MATCH (a{i}:P)-[e{i}]->(b{i}) LET v{i} = b{i}.x RETURN v{i} AS x");
+        (0..n)
+            .map(operand)
+            .collect::<Vec<_>>()
+            .join(" INTERSECT ALL ")
+    };
+    assert_eq!(width(&e, &named(300)), width(&e, &named(3)));
     // Two kinds of operand in turn.
     let two = |n: usize| {
         vec!["MATCH (a:P) RETURN a.x AS x EXCEPT ALL FOR i IN [1] RETURN i AS x"; n].join(" UNION ")
     };
     assert_eq!(width(&e, &two(150)), width(&e, &two(20)));
+}
+
+/// What the binder knows of a variable of one operand does not hold for the
+/// variable of the same name, in the same column, in a later one: a group
+/// variable, its elements, and a plain value.
+#[test]
+fn a_name_of_two_operands_is_two_variables() {
+    let (_d, e) = db();
+    rows(&e, CHAIN);
+    let kinds = [
+        ("MATCH (a {step: 0})-[e]->{2}(b) RETURN SUM(e.k) AS x", "3"),
+        ("MATCH (a {step: 1})-[z]->{2}(e) RETURN e.step AS x", "3"),
+        (
+            "MATCH (a {step: 0}) ((e)-[z]->(b)){2} RETURN SUM(e.step) + SUM(z.k) AS x",
+            "4",
+        ),
+        (
+            "LET e = 5 RETURN CASE WHEN e = 5 THEN 1 ELSE 0 END AS x",
+            "1",
+        ),
+        ("FOR e IN [10, 20] RETURN SUM(e) AS x", "30"),
+        ("LET e = [7, 8] FOR z IN e RETURN SUM(z) AS x", "15"),
+        ("LET e = {k: 6} RETURN e.k AS x", "6"),
+    ];
+    let none = Params::new();
+    for (text, want) in kinds {
+        assert_eq!(outcome(&e, text, &none, MEMORY, false), want, "{text}");
+    }
+    for (first, x) in kinds {
+        for (second, y) in kinds {
+            let mut operands = vec!["RETURN 0 AS x"; 20];
+            operands.extend([first, second]);
+            let mut want = vec!["0"; 20];
+            want.extend([x, y]);
+            want.sort_unstable();
+            for mode in [MEMORY, quota(0)] {
+                let got = outcome(&e, &operands.join(" UNION ALL "), &none, mode, false);
+                assert_eq!(got, want.join("; "), "{first}\n{second}\n{mode:?}");
+            }
+        }
+    }
+}
+
+/// The plan of each operand has the names of its own variables, in a nested
+/// chain and in a subquery too, and so has what follows the chain.
+#[test]
+fn explain_names_the_variables_of_each_operand() {
+    fn scans(d: &crate::query::plan::Description, out: &mut Vec<String>) {
+        if d.name == "NodeByLabelScan" || d.name == "AllNodesScan" {
+            out.push(d.details.clone());
+        }
+        d.children.iter().for_each(|c| scans(c, out));
+    }
+    let (_d, e) = db();
+    let text = "MATCH (z:P) CALL { \
+                MATCH (a:P) RETURN a.x AS x \
+                UNION ALL MATCH (b:P) RETURN b.x AS x \
+                UNION ALL { MATCH (c:P) RETURN c.x AS x \
+                    UNION ALL MATCH (d:P) RETURN d.x AS x \
+                    UNION ALL MATCH (e:P) RETURN e.x AS x } \
+                UNION ALL RETURN VALUE { MATCH (f:P) RETURN COUNT(f.x) AS n } AS x \
+                } MATCH (g:P) RETURN x, z.x + g.x AS y";
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
+    let mut got = Vec::new();
+    scans(&p.plan.describe(), &mut got);
+    let mut names: Vec<String> = got
+        .iter()
+        .map(|d| d.chars().filter(char::is_ascii_lowercase).take(1).collect())
+        .collect();
+    names.sort();
+    assert_eq!(names.concat(), "abcdefgz", "{got:?}");
+}
+
+/// The elements of a group variable of the rows before a chain have a column in
+/// each operand, which a variable of another operand can have too.
+#[test]
+fn an_outer_group_variable_keeps_its_elements_in_each_operand() {
+    let (_d, e) = db();
+    rows(&e, CHAIN);
+    let chain = "MATCH (a {step: 0})-[e]->{2}(b) CALL (e) { \
+                 RETURN SUM(e.k) AS x \
+                 UNION ALL RETURN SUM(e.k * 10) AS x \
+                 UNION ALL MATCH ({step: 3})-[f]->(c) RETURN SUM(e.k + f.k) AS x \
+                 UNION ALL MATCH ({step: 4})-[g]->(c) LET h = 1 RETURN SUM(e.k + g.k + h) AS x \
+                 } RETURN x";
+    for mode in [MEMORY, quota(0)] {
+        let got = outcome(&e, chain, &Params::new(), mode, false);
+        assert_eq!(got, "11; 15; 3; 30", "{mode:?}");
+    }
 }
 
 lpg_test! {
@@ -677,6 +777,109 @@ fn percentiles() {
     );
 }
 
+/// rmp #563: the rank is that of the exact `p`. Every whole percentage of
+/// the values 10, 20, … of up to 100 rows, as a decimal, against integer
+/// arithmetic, in memory and spilled.
+#[test]
+fn percentiles_of_every_whole_percentage() {
+    let (_d, e) = db();
+    let mut params = Params::new();
+    params.insert("c".into(), ints(0..101));
+    let mut wrong = Vec::new();
+    for n in 1..=100i64 {
+        params.insert("n".into(), ints(1..n + 1));
+        for mode in [MEMORY, quota(0)] {
+            let got = outcome(
+                &e,
+                "FOR c IN $c FOR i IN $n LET p = CAST(c AS DECIMAL(5, 2)) / 100 \
+                 RETURN c, PERCENTILE_DISC(i * 10, p) AS d, PERCENTILE_CONT(i * 10, p) AS q \
+                 GROUP BY c",
+                &params,
+                mode,
+                false,
+            );
+            let rows: Vec<Vec<f64>> = got
+                .split("; ")
+                .map(|r| r.split(", ").map(|x| x.parse().expect(&got)).collect())
+                .collect();
+            assert_eq!(rows.len(), 101, "{n} {mode:?}");
+            for r in rows {
+                let c = r[0] as i64;
+                // The least i with i / n >= c / 100.
+                let disc = 10 * (1..=n).find(|i| i * 100 >= c * n).unwrap();
+                // The rank from 0 is c (n - 1) / 100: the value there is
+                // 10 (rank + 1), and exact when the rank is whole.
+                let tenths = c * (n - 1) + 100;
+                let cont = tenths as f64 / 10.0;
+                let near = if tenths % 100 == 0 { 0.0 } else { 1e-12 * cont };
+                if r[1] != disc as f64 || (r[2] - cont).abs() > near {
+                    wrong.push(format!("{n} {mode:?}: {r:?}, not {disc} and {cont}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// rmp #563: `p` as a number of each type.
+#[test]
+fn a_percentile_is_the_exact_number() {
+    let (_d, e) = db();
+    let mut params = Params::new();
+    params.insert("v".into(), ints(1..26));
+    params.insert("w".into(), ints(1..102));
+    check_with(
+        &e,
+        &params,
+        &[
+            ("FOR v IN $v RETURN PERCENTILE_DISC(v, 0.28) AS d", "7"),
+            // The FLOAT64 and the FLOAT32 nearest to 0.28 are above it.
+            ("FOR v IN $v RETURN PERCENTILE_DISC(v, 0.28E0) AS d", "8"),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, CAST(0.28 AS FLOAT32)) AS d",
+                "8",
+            ),
+            // Numbers that FLOAT64 cannot tell from 0.28, 1 and 0.
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 0.2800000000000000000000000000000000001) AS d",
+                "8",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 0.2799999999999999999999999999999999999) AS d",
+                "7",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 1.0000000000000000000000000000000000001) AS d",
+                "22003",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, -0.0000000000000000000000000000000000001) AS d",
+                "22003",
+            ),
+            // 0.07 × 100 is above 7 in FLOAT64.
+            ("FOR w IN $w RETURN PERCENTILE_CONT(w, 0.07) AS c", "8.0"),
+            ("FOR w IN $w RETURN PERCENTILE_CONT(w, 0.29) AS c", "30.0"),
+            // One number of several types is one percentile.
+            (
+                "FOR p IN [0.5, 0.5E0, 0.50, CAST(0.5 AS FLOAT128)] RETURN PERCENTILE_DISC(1, p) AS d",
+                "1",
+            ),
+            (
+                "FOR p IN [0, 0.0, 0E0, -0E0] RETURN PERCENTILE_CONT(2, p) AS d",
+                "2.0",
+            ),
+            (
+                "FOR p IN [1, 1.0, 1E0] RETURN PERCENTILE_DISC(1, p) AS d",
+                "1",
+            ),
+            (
+                "FOR p IN [0.28, 0.28E0] RETURN PERCENTILE_DISC(1, p) AS d",
+                "22000",
+            ),
+        ],
+    );
+}
+
 lpg_test! {
     /// rmp #563: percentiles of random groups against the sorted values.
     fn percentiles_of_random_groups(ctx) {
@@ -701,7 +904,7 @@ lpg_test! {
                 let text = format!(
                     "FOR r IN [{}] LET g = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 0 RETURN v }}, \
                      x = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 1 RETURN v }} \
-                     RETURN g, PERCENTILE_CONT({word}x, {p:?}E0) AS c, PERCENTILE_DISC({word}x, {p:?}E0) AS d GROUP BY g",
+                     RETURN g, PERCENTILE_CONT({word}x, {p}) AS c, PERCENTILE_DISC({word}x, {p}) AS d GROUP BY g",
                     text.join(", ")
                 );
                 let mut want = Vec::new();
@@ -772,6 +975,16 @@ fn binding_tables() {
             (
                 "FOR r IN TABLE { RETURN 1 AS b, 2 AS a } RETURN r",
                 "RECORD {b: 1, a: 2}",
+            ),
+            // The rows of a declared type, each changed, in their order.
+            (
+                "TABLE t :: TABLE {x STRING(4), y DECIMAL(6, 1)} = \
+                 { FOR x IN $n RETURN x AS y, CAST(x AS STRING) || '     ' AS x } \
+                 FOR r IN t WITH ORDINALITY i \
+                 RETURN COUNT(*) AS k, SUM(CHAR_LENGTH(r.x)) AS l, \
+                 SUM(CASE WHEN CAST(r.x AS INT) + 1 = i THEN 0 ELSE 1 END) AS wrong, \
+                 SUM(r.y) AS s",
+                "3000, 12000, 0, 4498500.0",
             ),
             ("FOR r IN TABLE { FOR x IN [] RETURN x } RETURN r", ""),
             (
@@ -988,6 +1201,24 @@ fn matches_that_nest_and_hide() {
             ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN b.x AS x", "2; 3; 3"),
             ("MATCH (TEMP a:P)-[:KNOWS]->(b) RETURN a", "42002"),
             ("MATCH (temp:P) RETURN temp.x AS x", "1; 2; 3; 4"),
+            // The columns are `b` and `e` alone.
+            (
+                "MATCH (TEMP a:P)-[e:KNOWS]->(b) RETURN * NEXT RETURN b.x AS x, e.w AS w",
+                "2, 1; 3, 2; 3, 3",
+            ),
+            (
+                "MATCH (TEMP a:P)-[e:KNOWS]->(b) RETURN * NEXT RETURN a",
+                "42002",
+            ),
+            // One column, and one row per edge.
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD a RETURN * NEXT RETURN a.x AS x",
+                "1; 1; 2",
+            ),
+            (
+                "MATCH (a:P)-[e:KNOWS]->(b) YIELD a RETURN * NEXT RETURN b",
+                "42002",
+            ),
             (
                 "MATCH (TEMP temp:P)-[e:KNOWS]->(b) RETURN e.w AS w",
                 "1; 2; 3",
@@ -1180,6 +1411,7 @@ fn definitions_and_let_expressions() {
             ),
             ("LET VALUE x :: INT8 = 5 RETURN x", "5"),
             ("LET VALUE x TYPED INT8 = 300 RETURN x", "22G03"),
+            ("LET VALUE x :: INT8 = 'a' RETURN x", "22G03"),
         ],
     );
 }
