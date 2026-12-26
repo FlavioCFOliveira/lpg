@@ -408,11 +408,11 @@ fn places(e: &PathPatternExpr) -> Vec<BTreeSet<&str>> {
     }
 }
 
-/// Whether two of `names` are one node of `e` in every match.
-pub(super) fn twins(e: &PathPatternExpr, names: &BTreeSet<&str>) -> bool {
+/// Whether one of `names` is one of several names of a node of `e`.
+pub(super) fn renames(e: &PathPatternExpr, names: &BTreeSet<&str>) -> bool {
     places(e)
         .iter()
-        .any(|at| at.intersection(names).nth(1).is_some())
+        .any(|at| at.len() > 1 && !at.is_disjoint(names))
 }
 
 /// The names in `e` that are its first or its last node in every match: those
