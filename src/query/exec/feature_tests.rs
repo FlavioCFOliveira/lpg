@@ -677,6 +677,109 @@ fn percentiles() {
     );
 }
 
+/// rmp #563: the rank is that of the exact `p`. Every whole percentage of
+/// the values 10, 20, … of up to 100 rows, as a decimal, against integer
+/// arithmetic, in memory and spilled.
+#[test]
+fn percentiles_of_every_whole_percentage() {
+    let (_d, e) = db();
+    let mut params = Params::new();
+    params.insert("c".into(), ints(0..101));
+    let mut wrong = Vec::new();
+    for n in 1..=100i64 {
+        params.insert("n".into(), ints(1..n + 1));
+        for mode in [MEMORY, quota(0)] {
+            let got = outcome(
+                &e,
+                "FOR c IN $c FOR i IN $n LET p = CAST(c AS DECIMAL(5, 2)) / 100 \
+                 RETURN c, PERCENTILE_DISC(i * 10, p) AS d, PERCENTILE_CONT(i * 10, p) AS q \
+                 GROUP BY c",
+                &params,
+                mode,
+                false,
+            );
+            let rows: Vec<Vec<f64>> = got
+                .split("; ")
+                .map(|r| r.split(", ").map(|x| x.parse().expect(&got)).collect())
+                .collect();
+            assert_eq!(rows.len(), 101, "{n} {mode:?}");
+            for r in rows {
+                let c = r[0] as i64;
+                // The least i with i / n >= c / 100.
+                let disc = 10 * (1..=n).find(|i| i * 100 >= c * n).unwrap();
+                // The rank from 0 is c (n - 1) / 100: the value there is
+                // 10 (rank + 1), and exact when the rank is whole.
+                let tenths = c * (n - 1) + 100;
+                let cont = tenths as f64 / 10.0;
+                let near = if tenths % 100 == 0 { 0.0 } else { 1e-12 * cont };
+                if r[1] != disc as f64 || (r[2] - cont).abs() > near {
+                    wrong.push(format!("{n} {mode:?}: {r:?}, not {disc} and {cont}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// rmp #563: `p` as a number of each type.
+#[test]
+fn a_percentile_is_the_exact_number() {
+    let (_d, e) = db();
+    let mut params = Params::new();
+    params.insert("v".into(), ints(1..26));
+    params.insert("w".into(), ints(1..102));
+    check_with(
+        &e,
+        &params,
+        &[
+            ("FOR v IN $v RETURN PERCENTILE_DISC(v, 0.28) AS d", "7"),
+            // The FLOAT64 and the FLOAT32 nearest to 0.28 are above it.
+            ("FOR v IN $v RETURN PERCENTILE_DISC(v, 0.28E0) AS d", "8"),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, CAST(0.28 AS FLOAT32)) AS d",
+                "8",
+            ),
+            // Numbers that FLOAT64 cannot tell from 0.28, 1 and 0.
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 0.2800000000000000000000000000000000001) AS d",
+                "8",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 0.2799999999999999999999999999999999999) AS d",
+                "7",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, 1.0000000000000000000000000000000000001) AS d",
+                "22003",
+            ),
+            (
+                "FOR v IN $v RETURN PERCENTILE_DISC(v, -0.0000000000000000000000000000000000001) AS d",
+                "22003",
+            ),
+            // 0.07 × 100 is above 7 in FLOAT64.
+            ("FOR w IN $w RETURN PERCENTILE_CONT(w, 0.07) AS c", "8.0"),
+            ("FOR w IN $w RETURN PERCENTILE_CONT(w, 0.29) AS c", "30.0"),
+            // One number of several types is one percentile.
+            (
+                "FOR p IN [0.5, 0.5E0, 0.50, CAST(0.5 AS FLOAT128)] RETURN PERCENTILE_DISC(1, p) AS d",
+                "1",
+            ),
+            (
+                "FOR p IN [0, 0.0, 0E0, -0E0] RETURN PERCENTILE_CONT(2, p) AS d",
+                "2.0",
+            ),
+            (
+                "FOR p IN [1, 1.0, 1E0] RETURN PERCENTILE_DISC(1, p) AS d",
+                "1",
+            ),
+            (
+                "FOR p IN [0.28, 0.28E0] RETURN PERCENTILE_DISC(1, p) AS d",
+                "22000",
+            ),
+        ],
+    );
+}
+
 lpg_test! {
     /// rmp #563: percentiles of random groups against the sorted values.
     fn percentiles_of_random_groups(ctx) {
@@ -701,7 +804,7 @@ lpg_test! {
                 let text = format!(
                     "FOR r IN [{}] LET g = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 0 RETURN v }}, \
                      x = VALUE {{ FOR v IN r WITH OFFSET i FILTER i = 1 RETURN v }} \
-                     RETURN g, PERCENTILE_CONT({word}x, {p:?}E0) AS c, PERCENTILE_DISC({word}x, {p:?}E0) AS d GROUP BY g",
+                     RETURN g, PERCENTILE_CONT({word}x, {p}) AS c, PERCENTILE_DISC({word}x, {p}) AS d GROUP BY g",
                     text.join(", ")
                 );
                 let mut want = Vec::new();
@@ -772,6 +875,16 @@ fn binding_tables() {
             (
                 "FOR r IN TABLE { RETURN 1 AS b, 2 AS a } RETURN r",
                 "RECORD {b: 1, a: 2}",
+            ),
+            // The rows of a declared type, each changed, in their order.
+            (
+                "TABLE t :: TABLE {x STRING(4), y DECIMAL(6, 1)} = \
+                 { FOR x IN $n RETURN x AS y, CAST(x AS STRING) || '     ' AS x } \
+                 FOR r IN t WITH ORDINALITY i \
+                 RETURN COUNT(*) AS k, SUM(CHAR_LENGTH(r.x)) AS l, \
+                 SUM(CASE WHEN CAST(r.x AS INT) + 1 = i THEN 0 ELSE 1 END) AS wrong, \
+                 SUM(r.y) AS s",
+                "3000, 12000, 0, 4498500.0",
             ),
             ("FOR r IN TABLE { FOR x IN [] RETURN x } RETURN r", ""),
             (

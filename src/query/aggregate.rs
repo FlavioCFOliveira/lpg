@@ -36,7 +36,9 @@
 //!   `p·(n − 1)`, interpolated between its two neighbours, a `FLOAT64`; DISC
 //!   is the first value whose share of the rows up to it is at least `p`, as
 //!   it is stored (ID099; Neo4j's `percentileCont` and `percentileDisc`,
-//!   orientation only). They need the values in order: the accumulator keeps
+//!   orientation only). The rank is computed from the exact number `p`, a
+//!   decimal or the binary value of a float, never in FLOAT64: DISC of 0.28
+//!   over 25 values is the seventh. They need the values in order: the accumulator keeps
 //!   them, or a spilling aggregation sorts them and feeds them by rank
 //!   ([`Accumulator::feed`]).
 //!
@@ -57,15 +59,15 @@
 
 use std::collections::BTreeSet;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 
 use super::expr::{ArithOp, as_f64, invalid_type, out_of_range, type_name};
 use super::functions::{duration, interval_overflow};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::types::numeric::{self, Exact};
+use crate::types::numeric::{self, Exact, Operand};
 use crate::types::record::{Built, TooLarge, decode_value, encode_value, value_built};
-use crate::types::wide_float::Format;
+use crate::types::wide_float::{self, Format, Rounded};
 use crate::types::{Group, IsoDuration, Value, key, total_cmp};
 
 /// An aggregate function.
@@ -143,7 +145,7 @@ impl AggKind {
     ///
     /// 22G03 for a value or a `p` that is not a number; 22004 for a NULL `p`;
     /// 22003 for one outside 0 to 1.
-    pub(crate) fn ranked(self, pair: &Value) -> Result<(f64, Option<&Value>), Error> {
+    pub(crate) fn ranked(self, pair: &Value) -> Result<(&Value, Option<&Value>), Error> {
         let Value::List(pair) = pair else {
             return Err(super::expr::internal("the input of a percentile"));
         };
@@ -160,15 +162,18 @@ impl AggKind {
         if p.group() != Group::Number {
             return Err(wrong(p));
         }
-        let p = as_f64(p);
-        if !(0.0..=1.0).contains(&p) {
+        let inside = match p {
+            Value::Float(p) => (0.0..=1.0).contains(p),
+            Value::Int(p) => (0..=1).contains(p),
+            // Not as FLOAT64, which a number just above 1 rounds to.
+            p => numeric::cmp(p, &Value::Int(0)).is_ge() && numeric::cmp(p, &Value::Int(1)).is_le(),
+        };
+        if !inside {
             return Err(Error::new(
                 codes::C22003,
                 "numeric value out of range: a percentile is from 0 to 1",
             ));
         }
-        // The two zeros are one percentile.
-        let p = p + 0.0;
         if x.is_null() {
             return Ok((p, None));
         }
@@ -179,17 +184,56 @@ impl AggKind {
     }
 
     /// The two ranks, from 0, of the `n` ordered values that the percentile
-    /// `p` reads, and the weight of the second.
-    fn between(self, p: f64, n: u64) -> (u64, u64, f64) {
+    /// `p` reads, and the weight of the second. The ranks are those of the
+    /// exact number `p`: a product in FLOAT64 passes a whole rank, as
+    /// `0.28 × 25` does, and names the value after it.
+    fn between(self, p: &Value, n: u64) -> (u64, u64, f64) {
         let last = n.saturating_sub(1);
+        let (num, den) = share(p);
         if self == AggKind::PercentileDisc {
-            let i = ((p * n as f64).ceil() as u64).saturating_sub(1).min(last);
+            // The least i for which (i + 1) / n is not below p.
+            let count = (num * n + &den - 1u8) / den;
+            let i = u64::try_from(count)
+                .unwrap_or(n)
+                .saturating_sub(1)
+                .min(last);
             return (i, i, 0.0);
         }
-        let at = p * last as f64;
-        let low = (at.floor() as u64).min(last);
-        let high = (at.ceil() as u64).min(last);
-        (low, high, at - low as f64)
+        let at = num * last;
+        let low = u64::try_from(&at / &den).unwrap_or(last).min(last);
+        let rest = at % &den;
+        if rest == BigUint::ZERO {
+            return (low, low, 0.0);
+        }
+        let weight = match wide_float::round(false, &rest, &den, 0, Format::B64) {
+            Rounded::Finite(w) => w.to_f64(),
+            // Below every FLOAT64.
+            _ => 0.0,
+        };
+        (low, (low + 1).min(last), weight)
+    }
+}
+
+/// The percentile `p`, a number from 0 to 1, as a numerator and a
+/// denominator.
+fn share(p: &Value) -> (BigUint, BigUint) {
+    let one = || BigUint::from(1u8);
+    if let Some(x) = Exact::of(p) {
+        let den = BigUint::from(10u8).pow(x.scale.into());
+        return (x.n.into_parts().1, den);
+    }
+    match Operand::of(p, Format::B256) {
+        Operand::Finite(w) if w.exp() < 0 => (w.sig().clone(), one() << w.exp().unsigned_abs()),
+        Operand::Finite(_) => (one(), one()),
+        Operand::Special(_) => (BigUint::ZERO, one()),
+    }
+}
+
+/// Whether two percentiles are one number, of whatever types.
+pub(crate) fn same_percentile(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a == b,
+        _ => numeric::cmp(a, b).is_eq(),
     }
 }
 
@@ -269,7 +313,7 @@ pub(crate) struct Accumulator {
     /// The elements of `COLLECT_LIST`; the values of a percentile.
     items: Vec<Value>,
     /// The percentile, once a row gave it.
-    p: Option<f64>,
+    p: Option<Value>,
     /// The values of a percentile fed in order.
     ranked: Option<Ranked>,
 }
@@ -419,15 +463,15 @@ impl Accumulator {
     /// The percentile and the values of a percentile kept so far, in input
     /// order: what a spilling aggregation sorts itself. There are no values
     /// when every one was null.
-    pub(crate) fn unranked(&self) -> Option<(f64, &[Value])> {
-        match self.p {
+    pub(crate) fn unranked(&self) -> Option<(&Value, &[Value])> {
+        match &self.p {
             Some(p) if self.kind.ranks() => Some((p, &self.items)),
             _ => None,
         }
     }
 
     /// Begins to feed the percentile `p` its `n` values in order.
-    pub(crate) fn rank(&mut self, p: f64, n: u64) {
+    pub(crate) fn rank(&mut self, p: &Value, n: u64) {
         let (low, high, weight) = self.kind.between(p, n);
         self.count = i64::try_from(n).unwrap_or(i64::MAX);
         self.ranked = Some(Ranked {
@@ -488,8 +532,10 @@ impl Accumulator {
         }
         let v = if self.kind.ranks() {
             let (p, x) = self.kind.ranked(v)?;
-            if *self.p.get_or_insert(p) != p {
-                return Err(varying_percentile());
+            match &self.p {
+                None => self.p = Some(p.clone()),
+                Some(q) if same_percentile(q, p) => {}
+                Some(_) => return Err(varying_percentile()),
             }
             let Some(x) = x else {
                 return Ok(());
@@ -860,7 +906,7 @@ impl Accumulator {
                     Value::Float((self.m2 / (self.count - 1) as f64).sqrt())
                 }
             }
-            AggKind::PercentileCont | AggKind::PercentileDisc => match (&self.ranked, self.p) {
+            AggKind::PercentileCont | AggKind::PercentileDisc => match (&self.ranked, &self.p) {
                 (Some(r), _) => self.kind.percentile(&r.values[0], &r.values[1], r.weight),
                 (None, Some(p)) => {
                     let mut sorted: Vec<&Value> = self.items.iter().collect();
