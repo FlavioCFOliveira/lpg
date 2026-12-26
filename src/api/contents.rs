@@ -120,13 +120,14 @@ impl Reader {
         &mut self,
         s: &SessionInner,
         t: &TxShared,
-        graphs: &[Graph],
+        graphs: &[Option<Graph>],
         tx: &mut Transaction,
         rest: Rest,
     ) -> Result<ContentBatch, Error> {
         // As a cursor does first: one stopped between two pulls was aborted in
         // place, and its reads would say no more than that (25N05).
         t.status.check()?;
+        let graphs: Vec<Graph> = graphs.iter().flatten().copied().collect();
         let engine = tx.engine().share();
         let auth = |r: &[Request]| s.db.authorise_blocking(&s.principal, r, Some(&t.status));
         let mut held = Held::default();
@@ -146,7 +147,7 @@ impl Reader {
         };
         let mut contents = ContentsMap::default();
         let mut end = from;
-        let mut how = Reading::new(&engine, &mut self.asked, &auth).charged(graphs, &mut held);
+        let mut how = Reading::new(&engine, &mut self.asked, &auth).charged(&graphs, &mut held);
         while end < rows.len() && how.held.as_ref().is_none_or(|h| h.used() < part) {
             read_contents(&mut how, tx, rows.row(end), &mut contents)?;
             end += 1;

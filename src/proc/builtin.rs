@@ -619,7 +619,7 @@ fn within(cx: &mut ReadContext<'_>, entity: Entity, args: &[Value]) -> Result<Ro
         return none();
     };
     let search = Search {
-        g: cx.st.graphs[cx.graph],
+        g: cx.st.graph(cx.graph)?,
         entity,
         token,
         prop,

@@ -388,6 +388,15 @@ pub(crate) trait Env {
         let _ = id;
         Err(internal("a graph's type read without a catalog"))
     }
+    /// The graph at `path` in the catalog.
+    ///
+    /// # Errors
+    ///
+    /// 42002 if there is none; storage errors.
+    fn named_graph(&mut self, path: &[Box<str>]) -> Result<u64, Error> {
+        let _ = path;
+        Err(internal("a graph's name read without a catalog"))
+    }
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;

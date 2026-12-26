@@ -52,11 +52,13 @@ mod tests;
 mod type_tests;
 mod types;
 
-use std::collections::HashMap;
+pub(crate) use catalog::invalid_reference;
+
+use std::collections::{BTreeMap, HashMap};
 
 use super::ast;
 use super::bound::{
-    Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
+    Body, Degree, Part, Path, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
 use super::exec::Params;
 use super::expr::{Expr, Slot};
@@ -250,6 +252,11 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The paths that the catalog-modifying statements bound so far change,
+    /// and whether each leaves an object there.
+    touched: BTreeMap<Path, bool>,
+    /// The late graphs ([`Query::late`]).
+    late: Vec<Path>,
     /// The visible binding variable definitions, by name: the slot stands for
     /// the definition, and no row holds it.
     constants: Vec<(Box<str>, Slot)>,
@@ -388,6 +395,8 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            touched: BTreeMap::new(),
+            late: Vec::new(),
             constants: Vec::new(),
             many: false,
             top_constants: Vec::new(),
@@ -442,42 +451,45 @@ impl<'a> Binder<'a> {
     }
 
     /// A slot for a new variable: a new one, or that of a like variable of an
-    /// earlier operand ([`Binder::next`]). The slots of a scope ascend in the
-    /// order of its variables either way.
+    /// earlier operand ([`Binder::next`]), of which nothing noted holds any
+    /// more. The slots of a scope ascend in the order of its variables either
+    /// way.
     fn slot(&mut self, name: &str, kind: VarKind, ty: Ty, graph: Option<usize>) -> Slot {
-        let hidden = name.starts_with('$');
-        let like = |i: &SlotInfo| {
-            (i.kind, i.ty, i.graph) == (kind, ty, graph)
-                && (*i.name == *name || hidden && i.name.starts_with('$'))
-        };
-        let from = self.next;
-        if let Some(i) = self.slots[from..].iter().position(like) {
-            let slot = from + i;
-            self.slots[slot].degree = Degree::Singleton;
-            self.known_graphs.remove(&slot);
-            self.next = slot + 1;
-            return slot;
-        }
-        self.slots.push(SlotInfo {
+        let new = SlotInfo {
             name: name.into(),
             kind,
             degree: Degree::Singleton,
             ty,
             graph,
-        });
-        self.next = self.slots.len();
-        self.next - 1
+        };
+        let like = |i: &SlotInfo| (i.kind, i.ty, i.graph) == (kind, ty, graph);
+        let slot = match self.slots[self.next..].iter().position(like) {
+            Some(i) => {
+                let slot = self.next + i;
+                self.slots[slot] = new;
+                self.known_graphs.remove(&slot);
+                self.groups.remove(&slot);
+                slot
+            }
+            None => {
+                self.slots.push(new);
+                self.slots.len() - 1
+            }
+        };
+        self.next = slot + 1;
+        slot
     }
 
     /// A slot no name refers to.
     fn hidden(&mut self, kind: VarKind, graph: Option<usize>) -> Slot {
-        let n = format!("${}", self.slots.len());
         let ty = match kind {
             VarKind::Node => Ty::Node,
             VarKind::Edge => Ty::Edge,
             VarKind::Value => Ty::Any,
         };
-        self.slot(&n, kind, ty, graph)
+        let slot = self.slot("", kind, ty, graph);
+        self.slots[slot].name = format!("${slot}").into();
+        slot
     }
 
     /// The visible variable `name`.
@@ -552,7 +564,11 @@ impl<'a> Binder<'a> {
         let outer = std::mem::replace(&mut self.outer, first);
         // A subquery reads a group variable as the list it is.
         let each = self.each.take();
+        // Its aggregates read a variable of a `LET` around it as they read
+        // any other outer variable.
+        let lets = std::mem::take(&mut self.lets);
         let r = self.watching(f);
+        self.lets = lets;
         self.each = each;
         self.many = many;
         self.outer = outer;
@@ -734,6 +750,7 @@ impl<'a> Binder<'a> {
             fixed: std::mem::take(&mut self.fixed),
             constants: std::mem::take(&mut self.top_constants),
             graphs: std::mem::take(&mut self.graphs),
+            late: std::mem::take(&mut self.late),
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

@@ -130,9 +130,40 @@ fn with_duration_qualifiers(text: &str) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
+/// `text` without the `GROUP` of each `GROUP LIST` and `GROUP ARRAY`; `None`
+/// if there is none. The ISO BNF insert has it (`<list value type name>`),
+/// and `GQL.g4` does not.
+fn without_group_lists(text: &str) -> Option<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let upper = text.to_ascii_uppercase();
+    for (i, group) in upper.match_indices("GROUP") {
+        let end = i + group.len();
+        let rest = upper[end..].trim_start();
+        let list = ["LIST", "ARRAY"]
+            .iter()
+            .any(|l| rest.strip_prefix(l).is_some_and(|r| !r.starts_with(word)));
+        if list && rest.len() < upper.len() - end && !text[..i].ends_with(word) {
+            out.push_str(&text[from..i]);
+            from = end;
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
+}
+
+/// `text` with the forms that lpg accepts beyond `GQL.g4` written in the
+/// grammar's own way; `None` if it has none.
+fn within_the_grammar(text: &str) -> Option<String> {
+    match without_group_lists(text) {
+        Some(t) => Some(with_duration_qualifiers(&t).unwrap_or(t)),
+        None => with_duration_qualifiers(text),
+    }
+}
+
 /// The texts on which lpg and `expected` differ, with the oracle's
-/// verdict, but for those that the oracle accepts with the qualifiers of
-/// [`with_duration_qualifiers`].
+/// verdict, but for those that the oracle accepts as
+/// [`within_the_grammar`] writes them.
 fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool)> {
     let got = lpg_labels(texts);
     texts
@@ -142,9 +173,27 @@ fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool
         .filter(|((_, e), g)| **e != *g)
         .map(|((t, e), _)| (t.as_str(), *e))
         .filter(|(t, oracle)| {
-            *oracle || !with_duration_qualifiers(t).is_some_and(|q| oracle_labels(&[q])[0])
+            *oracle || !within_the_grammar(t).is_some_and(|q| oracle_labels(&[q])[0])
         })
         .collect()
+}
+
+#[test]
+fn a_group_list_loses_its_group() {
+    for (text, want) in [
+        (
+            "{a group ARRAY not Null, b GROUP  LIST}",
+            Some("{a  ARRAY not Null, b   LIST}"),
+        ),
+        (
+            "GROUP LIST<DURATION>",
+            Some(" LIST<DURATION (DAY TO SECOND)>"),
+        ),
+        ("GROUP BY list", None),
+        ("GROUPLIST, a_group list, GROUP listed", None),
+    ] {
+        assert_eq!(within_the_grammar(text).as_deref(), want, "{text}");
+    }
 }
 
 #[test]

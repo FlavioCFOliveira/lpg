@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use super::path::{Pat, Prefix, Rules};
+use super::typed::Type;
 use crate::api::Parameters;
 use crate::test_support::r#gen::names::quote;
 use crate::types::Value;
@@ -159,6 +160,16 @@ pub(crate) enum Expr {
     /// A horizontal aggregate (GE09): over the elements of the group
     /// variables, in step, that its operand reads.
     Fold(Agg, bool, Vec<String>, Box<Expr>),
+    /// The list of the values of the expression over each element of a group
+    /// variable (GQ17).
+    Each(String, Box<Expr>),
+    /// `LET v = e, … IN e END`.
+    Let(Vec<(String, Expr)>, Box<Expr>),
+    Cast(Box<Expr>, Type),
+    /// `x IS [NOT] TYPED type`.
+    IsTyped(Box<Expr>, bool, Type),
+    /// `{name: e, …}`.
+    Record(Vec<(String, Expr)>),
 }
 
 /// A label expression.
@@ -425,6 +436,16 @@ pub(crate) fn print(q: &Query, d: Dialect) -> Result<(String, Parameters), &'sta
     Ok((text, p.params))
 }
 
+/// Whether `v` is or holds a number that Cypher does not have.
+fn holds_numeric(v: &Value) -> bool {
+    match v {
+        Value::Numeric(_) => true,
+        Value::List(l) => l.iter().any(holds_numeric),
+        Value::Record(r) => r.iter().any(|(_, v)| holds_numeric(v)),
+        _ => false,
+    }
+}
+
 /// A string literal both languages read back unchanged.
 fn string_literal(s: &str) -> String {
     let mut out = String::from("'");
@@ -454,6 +475,9 @@ impl Printer {
         if self.cypher && matches!(v, Value::Bytes(_)) {
             return Err("byte string");
         }
+        if self.cypher && holds_numeric(v) {
+            return Err("a decimal or a wide integer");
+        }
         let name = format!("p{}", self.params.len());
         self.params.insert(name.clone(), v.clone());
         Ok(format!("${name}"))
@@ -474,6 +498,25 @@ impl Printer {
             })
         };
         match v {
+            // A decimal with a point; one without needs its suffix.
+            Value::Numeric(_) if !self.cypher => {
+                let Some(t) = super::value::digits(v) else {
+                    let (n, _) =
+                        (super::value::is_integer(v)).then(|| super::value::ratio(v))??;
+                    let n = n.to_string();
+                    return Some(if n.starts_with('-') {
+                        format!("({n})")
+                    } else {
+                        n
+                    });
+                };
+                let suffix = if t.contains('.') { "" } else { "M" };
+                Some(if t.starts_with('-') {
+                    format!("({t}{suffix})")
+                } else {
+                    format!("{t}{suffix}")
+                })
+            }
             Value::Null => Some("NULL".to_owned()),
             Value::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_owned()),
             Value::Int(i) if *i < 0 => Some(format!("({i})")),
@@ -527,6 +570,7 @@ impl Printer {
             // Neo4j has no order of byte arrays: their place is a project
             // decision (TS-21), so they are not a shared construct.
             Expr::Prop(_, k) if self.cypher && k == "bs" => return Err("byte string"),
+            Expr::Prop(_, k) if self.cypher && k == "n" => return Err("a decimal"),
             Expr::Prop(x, k) => format!("{}.{}", self.primary(x)?, quote_plain(k)),
             Expr::Not(x) => format!("(NOT {})", self.expr(x)?),
             Expr::And(a, b) => format!("({} AND {})", self.expr(a)?, self.expr(b)?),
@@ -626,8 +670,29 @@ impl Printer {
                 }
                 format!("PATH[{}]", vars.join(", "))
             }
+            Expr::Let(..) | Expr::Cast(..) | Expr::IsTyped(..) if self.cypher => {
+                return Err("LET, CAST or IS TYPED");
+            }
+            Expr::Let(defs, x) => {
+                let mut texts = Vec::new();
+                for (v, e) in defs {
+                    texts.push(format!("{v} = {}", self.expr(e)?));
+                }
+                format!("LET {} IN {} END", texts.join(", "), self.expr(x)?)
+            }
+            Expr::Cast(x, t) => format!("CAST({} AS {})", self.expr(x)?, t.text()),
+            Expr::IsTyped(x, not, t) => format!(
+                "({} IS {}TYPED {})",
+                self.primary(x)?,
+                if *not { "NOT " } else { "" },
+                t.text()
+            ),
+            Expr::Record(fs) => format!("{{{}}}", self.fields(fs)?),
             Expr::Agg(Agg::CountStar, _, _) => "COUNT(*)".to_owned(),
-            Expr::Fold(..) if self.cypher => return Err("horizontal aggregation"),
+            Expr::Fold(..) | Expr::Each(..) if self.cypher => {
+                return Err("a group variable in an expression");
+            }
+            Expr::Each(_, x) => self.expr(x)?,
             Expr::Fold(kind, distinct, _, x) => {
                 self.expr(&Expr::Agg(*kind, *distinct, x.clone()))?
             }
@@ -1108,6 +1173,9 @@ impl Expr {
             | Expr::IsNormalized(x, ..)
             | Expr::Neg(x)
             | Expr::Agg(_, _, x)
+            | Expr::Cast(x, _)
+            | Expr::IsTyped(x, ..)
+            | Expr::Each(_, x)
             | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
@@ -1116,6 +1184,8 @@ impl Expr {
             | Expr::Concat(a, b)
             | Expr::NullIf(a, b) => vec![a, b],
             Expr::Call(_, xs) | Expr::List(xs) | Expr::Coalesce(xs) => xs.iter().collect(),
+            Expr::Let(ds, x) => ds.iter().map(|(_, e)| e).chain([&**x]).collect(),
+            Expr::Record(fs) => fs.iter().map(|(_, e)| e).collect(),
             Expr::Case(ws, o) => ws
                 .iter()
                 .flat_map(|(c, r)| [c, r])
@@ -1147,6 +1217,9 @@ impl Expr {
             | Expr::IsNormalized(x, ..)
             | Expr::Neg(x)
             | Expr::Agg(_, _, x)
+            | Expr::Cast(x, _)
+            | Expr::IsTyped(x, ..)
+            | Expr::Each(_, x)
             | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
@@ -1155,6 +1228,8 @@ impl Expr {
             | Expr::Concat(a, b)
             | Expr::NullIf(a, b) => vec![a, b],
             Expr::Call(_, xs) | Expr::List(xs) | Expr::Coalesce(xs) => xs.iter_mut().collect(),
+            Expr::Let(ds, x) => ds.iter_mut().map(|(_, e)| e).chain([&mut **x]).collect(),
+            Expr::Record(fs) => fs.iter_mut().map(|(_, e)| e).collect(),
             Expr::Case(ws, o) => ws
                 .iter_mut()
                 .flat_map(|(c, r)| [c, r])
@@ -1319,13 +1394,39 @@ impl Query {
         }
     }
 
+    /// Whether a value of the statement may be a decimal or an integer
+    /// beyond 64 bits.
+    #[cfg(feature = "bolt")]
+    pub(crate) fn numeric(&self) -> bool {
+        let mut out = false;
+        self.walk(&mut |e| {
+            out |= match e {
+                Expr::Lit(v, _) => holds_numeric(v),
+                Expr::Prop(_, k) => k == "n",
+                Expr::Cast(_, t) => t.numeric(),
+                _ => false,
+            }
+        });
+        out
+    }
+
     /// The constructs the statement uses, as the coverage tests count them.
     pub(crate) fn features(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         self.clause_features(&mut out);
         self.walk(&mut |e| {
+            let several = |q: &Query| {
+                let all = q.clauses.iter();
+                all.filter(|c| matches!(c, Clause::Match { .. })).count()
+            };
+            if matches!(e, Expr::Exists(q) if several(q) > 1) {
+                out.insert("GQ22".to_owned());
+            }
             match e {
                 Expr::Exists(q) | Expr::Scalar(q) => q.clause_features(&mut out),
+                Expr::Cast(_, t) | Expr::IsTyped(_, _, t) => t.features(&mut |s| {
+                    out.insert(s.to_owned());
+                }),
                 _ => {}
             }
             out.insert(match e {
@@ -1357,6 +1458,11 @@ impl Query {
                 Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
                 Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
                 Expr::Fold(k, ..) => format!("GE09 {k:?}"),
+                Expr::Each(..) => "GQ17".to_owned(),
+                Expr::Let(..) => "GE03".to_owned(),
+                Expr::Cast(..) => "GA05".to_owned(),
+                Expr::IsTyped(..) => "GA06".to_owned(),
+                Expr::Record(_) => "record".to_owned(),
             });
         });
         out
@@ -1376,6 +1482,22 @@ impl Query {
     /// The most edges that a path of a pattern may have, subqueries
     /// included; a quantifier without a maximum counts as `u32::MAX`.
     pub(crate) fn longest_path(&self) -> u32 {
+        self.path_length(&|_| u32::MAX)
+    }
+
+    /// The most edges of the paths that a search over walks visits before
+    /// every state is one it has seen: one more iteration than the minimum
+    /// of a quantifier without a maximum.
+    pub(crate) fn reach(&self) -> u32 {
+        self.path_length(&|q| q.min.saturating_add(1))
+    }
+
+    /// Whether a pattern has the match mode REPEATABLE ELEMENTS.
+    pub(crate) fn repeats(&self) -> bool {
+        self.features().contains("G003")
+    }
+
+    fn path_length(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
         let of = |q: &Query| {
             let mut all = Vec::new();
             q.patterns(&mut all);
@@ -1385,10 +1507,10 @@ impl Query {
                     Step::Edge(_, _, q, _) => (1, q.as_ref()),
                     Step::Group(_, inner, q, _) => (inner.len() as u32, Some(q)),
                 };
-                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or(u32::MAX)))
+                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or_else(|| open(q))))
             };
             let all = |p: &Path| match &p.rich {
-                Some(rich) => rich.1.longest(),
+                Some(rich) => rich.1.length(open),
                 None => p.steps.iter().map(edges).fold(0, u32::saturating_add),
             };
             paths.flatten().map(all).max().unwrap_or(0)
@@ -1542,6 +1664,16 @@ impl Query {
                         add("grouping");
                     }
                     page(&r.page, &mut add);
+                    let mut before = false;
+                    for k in &r.page.keys {
+                        k.by.walk(&mut |e| {
+                            before |= matches!(e, Expr::Var(v)
+                                if r.items.iter().all(|(_, alias)| alias != v));
+                        });
+                    }
+                    if before {
+                        add("GQ16");
+                    }
                 }
                 Clause::Next(None) => add("NEXT"),
                 Clause::Next(Some(_)) => add("NEXT YIELD"),

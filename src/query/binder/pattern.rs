@@ -1074,7 +1074,8 @@ impl Binder<'_> {
     }
 
     /// Adds the predicates of `distinct` to `b`, for the path of the slots
-    /// `parts` (a node, then an edge and a node per step).
+    /// `parts`: a node, then an edge and a node per edge pattern, and the walk
+    /// alone, which holds its last node, per quantified step.
     fn distinct(
         &mut self,
         distinct: Distinct,
@@ -1105,7 +1106,8 @@ impl Binder<'_> {
                 }
             }
             Distinct::Edges => {
-                let edges: Vec<Slot> = parts.iter().skip(1).step_by(2).copied().collect();
+                let edge = |s: &Slot| b.edges.iter().any(|e| e.slot == *s);
+                let edges: Vec<Slot> = parts.iter().copied().filter(edge).collect();
                 self.count_pairs(edges.len())?;
                 let walk = |s: Slot| {
                     b.edges

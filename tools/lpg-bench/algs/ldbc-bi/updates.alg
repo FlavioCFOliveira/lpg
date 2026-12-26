@@ -7,7 +7,7 @@
 #
 # Source of the queries: ldbc/ldbc_snb_bi @ 47dd38b, Apache-2.0, Copyright
 # [2020-]2026 Linked Data Benchmark Council; the changes to each are in
-# src/suites/ldbc_bi/bi-<n>.gql. BI15 is absent: lpg's GQL cannot express it.
+# src/suites/ldbc_bi/bi-<n>.gql. BI15 is in queries.alg only.
 # BI19 and BI20 use precomputed paths, as the reference does.
 #
 # Data: LDBC SNB BI SF1 (snb-bi:monster), prepared by the test

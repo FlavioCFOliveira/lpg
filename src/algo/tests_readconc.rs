@@ -52,7 +52,7 @@ impl ReadProcedure for BuildProbe {
         let Value::Int(c) = args[0] else {
             panic!("an integer readConcurrency");
         };
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let mut mem = Mem::new(cx.tx, cx.st);
         let disk = self.disk.load(std::sync::atomic::Ordering::Relaxed);
         let core = mem.tx.engine().core_arc();
