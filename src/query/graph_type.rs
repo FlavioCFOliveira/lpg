@@ -173,11 +173,11 @@ impl GraphType {
     /// type that it holds (`src/ops/bulk/dump.rs`), so that every type that a
     /// database can hold can also be imported (rmp #604).
     pub(crate) fn broken_rule(&self) -> Option<(Element, String)> {
-        let mut names = BTreeSet::new();
-        let mut twice = |name: &Option<String>| {
-            let n = name.as_ref().filter(|n| !names.insert(n.as_str()))?;
+        fn twice<'a>(names: &mut BTreeSet<&'a str>, name: Option<&'a String>) -> Option<String> {
+            let n = name.filter(|n| !names.insert(n.as_str()))?;
             Some(format!("two element types are named '{n}'"))
-        };
+        }
+        let mut names = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for (i, n) in self.nodes.iter().enumerate() {
             let broken = if n.key.len() > MAX_KEY_LABELS {
@@ -189,7 +189,7 @@ impl GraphType {
             } else if !seen.insert(n.content()) {
                 Some("two node types with the same labels and properties".into())
             } else {
-                twice(&n.name)
+                twice(&mut names, n.name.as_ref())
             };
             if let Some(rule) = broken {
                 return Some((Element::Node(i), rule));
@@ -202,7 +202,7 @@ impl GraphType {
             } else if !seen.insert(e.content()) {
                 Some("two edge types with the same label, end node types and properties".into())
             } else {
-                twice(&e.name)
+                twice(&mut names, e.name.as_ref())
             };
             if let Some(rule) = broken {
                 return Some((Element::Edge(i), rule));

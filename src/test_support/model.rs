@@ -641,7 +641,9 @@ impl DbState {
                 ));
             }
             for (a, b) in edges.iter().zip(e2) {
-                if (a.0, a.1, a.2, &a.3) != (b.0, b.1, b.2, &b.3) || !same_list(&a.4, &b.4) {
+                if (a.0, a.1, a.2, &a.3, a.5) != (b.0, b.1, b.2, &b.3, b.5)
+                    || !same_list(&a.4, &b.4)
+                {
                     return Some(format!("graph {path}: edge {b:?}, expected {a:?}"));
                 }
             }
@@ -685,7 +687,7 @@ impl DbState {
                     },
                 );
             }
-            for (id, src, dst, ty, props) in edges {
+            for (id, src, dst, ty, props, _) in edges {
                 let end = |n: &u64| {
                     by_id
                         .get(n)

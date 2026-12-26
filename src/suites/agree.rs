@@ -35,7 +35,7 @@ use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::Engine;
 use crate::storage::fault::Crash;
 use crate::storage::graph::{
-    EdgeEnds, IN, OUT, UND, UNDIRECTED, decode_edge, element_key, encode_edge, encode_edge_of,
+    EdgeEnds, IN, OUT, UND, decode_edge, element_key, encode_edge, encode_edge_of,
 };
 use crate::sync::Arc;
 use crate::test_support::algo::AllowAll;
