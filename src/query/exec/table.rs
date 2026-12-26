@@ -3,8 +3,9 @@
 //!
 //! A table's rows go to memory that the statement reserves, up to the quota
 //! of an operator, and past it to a spill file, as those of a
-//! [`RowSpool`](crate::storage::spill::RowSpool) do. The reservation and the
-//! file belong to the table: they last as long as its last holder.
+//! [`RowSpool`](crate::storage::spill::RowSpool) do. Rows within one block
+//! never go to a file. The reservation and the file belong to the table: they
+//! last as long as its last holder.
 
 use super::charge::row_size;
 use super::ops::{end_row, too_large};
@@ -46,7 +47,8 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// 51N72 or 51N73 when not even the buffers of a file fit; I/O errors;
+    /// 51N72 or 51N73 when neither one block nor the buffers of a file fit;
+    /// I/O errors;
     /// 22N11 for tables nested too deep.
     pub(crate) fn push(&mut self, row: &[Value], cx: &mut Cx<'_>) -> Result<(), Error> {
         cx.st.tick()?;
@@ -63,6 +65,14 @@ impl Builder {
                 let more =
                     ((target + buf.capacity() + WRITE_BUFFER) as u64).saturating_sub(self.ws.used);
                 fits = more == 0 || self.ws.try_grow(cx, more)?;
+                if !fits && target == BLOCK {
+                    // The rows fit in one block, and a file would take a
+                    // descriptor for as long as the table lives and a larger
+                    // buffer to write it: many small tables stay in memory.
+                    let more = (target + buf.capacity()) as u64;
+                    self.ws.must_grow(cx, more.saturating_sub(self.ws.used))?;
+                    fits = true;
+                }
                 if fits {
                     buf.reserve_exact(target - buf.len());
                 }
