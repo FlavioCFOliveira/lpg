@@ -14,6 +14,7 @@ mod durations;
 mod limits;
 mod nan_unique;
 mod obs;
+mod predicates;
 mod procs;
 mod row_errors;
 mod stop;
