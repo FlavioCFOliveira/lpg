@@ -54,7 +54,7 @@ GA04	gql-compat:optional/ga04/comparing-values-of-different-types	types::numeric
 GA05	gql-compat:optional/ga05/cast-string-to-integer; gql-compat:optional/ga05/cast-integer-to-string	query::exec::number_tests::a_value_survives_its_string	GA05_CastDate, GA05_CastToString
 GA06	gql-compat:optional/ga06/value-type-predicate; gql-compat:optional/ga06/node-reference-value-type	query::binder::type_tests::the_types_agree_with_their_values	GA06_IsTyped
 GA07	gql-compat:optional/ga07/order-by-discarded-variable	test_support::oracle::gen::page	GA07_DiscardedSortKey
-GA08	gql-compat:condition/42002/diagnostic-record-names-the-subject; gql-compat:condition/42001/diagnostic-record-points-at-the-place	- the content of a status object follows from the statement and its outcome, not from the data	- built once for a statement, beside its execution
+GA08	gql-compat:condition/42002/diagnostic-record-names-the-subject; gql-compat:condition/42001/diagnostic-record-points-at-the-place	- the content of a status object follows from the statement and its outcome, not from the data	GA08_SkippedNulls
 GA09	gql-compat:optional/ga09/comparing-two-paths; gql-compat:optional/ge06/path-value-construction	query::exec::feature_tests::element_predicates_and_paths	GA09_PathOrder
 GB01	gql-compat:optional/gb01/long-identifier	test_support::gen::names::name	GB01_LongIdentifiers
 GB02	gql-compat:optional/gb02/double-minus-comment	- the lexer removes a comment before the statement is parsed	- the comments of GB03, with another start

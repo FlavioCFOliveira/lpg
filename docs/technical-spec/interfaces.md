@@ -59,7 +59,7 @@ related:
 
 ### Status objects
 
-A `StatusObject` is a condition, its standard description and a `DiagnosticRecord` (`src/gqlstatus/record.rs`; rmp #591). The order of the objects and the operation codes are lpg's own choice and **wait for the user's confirmation**.
+A `StatusObject` is a condition, its standard description and a `DiagnosticRecord` (`src/gqlstatus/record.rs`; rmp #591). The order of the objects and the operation codes are lpg's own choice, confirmed by the user on 2026-12-26.
 
 - **Order**: exception, no data, warning, success, informational; one object per condition. Neo4j's result summary puts no data before a warning and a warning before success.
 - **`CURRENT_SCHEMA`**: the path of the statement's `AT` clause, else of the session's current schema; `/` outside a request.

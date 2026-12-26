@@ -352,7 +352,7 @@ related:
     | IE010 (338) | `00001` "omitted result" only. Same decision. | ISO conditions insert (57); Neo4j and zu use it. |
     | IW025 (514) | Every catalog-modifying procedure is under transaction control, any number in one transaction. | FR-CAT-004, FR-PROC-002. |
 
-    | ID017 (162) | The diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position if there is one ([interfaces.md](interfaces.md#gqlstatus-codes); rmp #591). The operation codes wait for the user's confirmation. | The keys are those of Neo4j's Bolt `diagnostic_record`; the numbers are lpg's own. |
+    | ID017 (162) | The diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position if there is one ([interfaces.md](interfaces.md#gqlstatus-codes); rmp #591). The user confirmed the operation codes on 2026-12-26. | The keys are those of Neo4j's Bolt `diagnostic_record`; the numbers are lpg's own. |
     | ID057, ID058 | `INT64`; `WITH ORDINALITY` counts from 1 and `WITH OFFSET` from 0 (rmp #548). | The features' names; zu. |
     | ID076 (254) | `ELEMENT_ID` returns a `STRING`, the text that Bolt sends as `element_id` (rmp #546). | Neo4j's `elementId()` returns a `STRING`. |
     | IE001 (302) | A URI after `COPY OF` in `CREATE GRAPH TYPE` names a graph type that the application supplies (rmp #588). It waits for the user's confirmation. | No reference implements GH01. |

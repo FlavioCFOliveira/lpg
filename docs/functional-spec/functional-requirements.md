@@ -195,7 +195,7 @@ Each requirement records a user decision unless it states otherwise. A requireme
   - ID069: the numeric functions return FLOAT64; `SQRT` of a FLOAT128 or FLOAT256 value keeps its format (GF01 to GF03; rmp #562).
   - ID099: `PERCENTILE_CONT` returns FLOAT64, and `PERCENTILE_DISC` a value of its input (GF11; rmp #563).
   - ID076: `ELEMENT_ID` returns a STRING (G100; rmp #546).
-  - ID017: a diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position in the text if there is one (GA08; rmp #591). The operation codes, and the order of the status objects of a result (no data, warning, success), wait for the user's confirmation.
+  - ID017: a diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position in the text if there is one (GA08; rmp #591). The operation codes, and the order of the status objects of a result (no data, warning, success), are a user decision of 2026-12-26.
   - IW018: a site of a declared type assigns the value to it and generates no other cast; `CAST` is written in the text (GA05; rmp #557 and #567). A bulk import into a closed graph assigns values as `INSERT` does; this waits for the user's confirmation.
   - IW022: setting a property to null removes it, so nothing is assigned to its site; a missing `NOT NULL` property fails with G2000 at the end of the statement, and a null for a variable, parameter or cast of a `NOT NULL` type with 22004 (GV90; rmp #555).
   - IE001: a URI is written in single quotes after `COPY OF` in `CREATE GRAPH TYPE`, and names what the application says it names ([ABS-006](application-abstractions.md#abstractions)) (GH01; rmp #588). It waits for the user's confirmation.
