@@ -1254,7 +1254,7 @@ fn math(m: Math, xs: &[Value]) -> Eval<Value> {
         false => Ok(x.ln()),
     };
     let power = |x: f64, y: f64| {
-        if x == 0.0 && y < 0.0 || x < 0.0 && x.is_finite() && y.is_finite() && y.fract() != 0.0 {
+        if x == 0.0 && y < 0.0 || x < 0.0 && y.is_finite() && y.fract() != 0.0 {
             return Err(Fault::Code("2201F"));
         }
         Ok(x.powf(y))
