@@ -13,7 +13,7 @@
 //! the result's nodes and edges the same way, which also removes
 //! duplicates.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::dump::{DumpCatalog, DumpObject, DumpWriter, Scope as DumpScope};
@@ -22,10 +22,10 @@ use super::{ExportSummary, Format};
 use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
-use crate::index::SchemaDef;
+use crate::index::{SchemaDef, SchemaKind};
 use crate::query::exec::{Held, value_bytes};
 use crate::storage::engine::Engine;
-use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::storage::graph::{Graph, UNDIRECTED, decode_edge, element_of};
 use crate::sync::Arc;
 use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
@@ -679,9 +679,47 @@ fn all_objects(tx: &mut Transaction) -> Result<Vec<crate::catalog::Object>, Erro
     Ok(out)
 }
 
-/// Writes the native dump of `scope` (TS-26): every token, the catalog
+/// The tokens that the elements of `g` which the snapshot sees and the
+/// definitions `defs` use.
+///
+/// # Errors
+///
+/// Storage errors; 50N00 for a malformed record.
+fn used_tokens(tx: &mut Transaction, g: &Graph, defs: &[SchemaDef]) -> Result<HashSet<u64>, Error> {
+    let malformed = || crate::api::internal("a malformed record");
+    let mut used: HashSet<u64> = HashSet::new();
+    for d in defs {
+        used.extend(&d.props);
+        // A lookup index is on no name: its 0 is also the first token.
+        if d.kind != SchemaKind::Lookup {
+            used.insert(d.token);
+        }
+    }
+    each_raw(tx, g.nodes, &mut |_, _, v| {
+        record::count_items(v, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    each_raw(tx, g.edges, &mut |_, _, v| {
+        let (head, record) = v.split_at_checked(24).ok_or_else(malformed)?;
+        let ty = u64::from_be_bytes(head[16..].try_into().expect("8 bytes"));
+        used.insert(ty & !UNDIRECTED);
+        record::count_items(record, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    Ok(used)
+}
+
+/// Writes the native dump of `scope` (TS-26): the tokens, the catalog
 /// objects of a database, the raw records of each graph, then the index
-/// and constraint definitions.
+/// and constraint definitions. The dump of a graph has the tokens that its
+/// elements and definitions use, which takes a read of the graph before
+/// the one that writes the records (FR-IMP-003).
 fn dump(
     engine: &Engine,
     tx: &mut Transaction,
@@ -723,7 +761,6 @@ fn dump(
             DumpScope::Graph
         }
     };
-    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     let mut defs: Vec<SchemaDef> = Vec::new();
     let mut handles = Vec::new();
     for &(did, id) in &graphs {
@@ -734,6 +771,11 @@ fn dump(
             defs.push(d);
         }
     }
+    if let (DumpScope::Graph, [(_, g)]) = (dscope, &handles[..]) {
+        let used = used_tokens(tx, g, &defs)?;
+        catalog.tokens.retain(|(id, _, _)| used.contains(id));
+    }
+    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     for (did, g) in &handles {
         each_raw(tx, g.nodes, &mut |_, k, v| {
             let id = element_of(k).ok_or_else(|| crate::api::internal("a malformed node key"))?;

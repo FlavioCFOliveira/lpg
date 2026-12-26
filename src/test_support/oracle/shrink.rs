@@ -5,6 +5,8 @@
 //! `a513c87`, MIT, studied only): try each smaller form, keep the first that
 //! fails in the same way, and start again until none does.
 
+use std::ops::Range;
+
 use super::ast::{Clause, Dialect, Element, Expr, Order, Query, Return, Step, When, print};
 use super::eval::Graph;
 use super::r#gen::Statement;
@@ -98,13 +100,13 @@ fn simpler(e: &Expr) -> Vec<Expr> {
     out
 }
 
-/// `q` without the column `n` in every operand of its set operators, which
-/// must have the same columns.
-fn without_column(q: &Query, n: usize) -> Option<Query> {
+/// `q` without the column `n` in every operand of the set operators of its
+/// clauses `part`, which must have the same columns.
+fn without_column(q: &Query, part: Range<usize>, n: usize) -> Option<Query> {
     let mut x = q.clone();
-    for c in &mut x.clauses {
+    for c in &mut x.clauses[part] {
         if let Clause::Braces(body) = c {
-            **body = without_column(body, n)?;
+            **body = without_column(body, 0..body.clauses.len(), n)?;
         }
         if let Clause::Return(r) = c {
             if r.items.len() <= n.max(1) {
@@ -429,12 +431,20 @@ fn edits(q: &Query) -> Vec<Query> {
             _ => {}
         }
     }
-    if q.clauses.iter().any(|c| matches!(c, Clause::Op(_))) {
-        let most = q.clauses.iter().map(|c| match c {
-            Clause::Return(r) => r.items.len(),
-            _ => 0,
-        });
-        out.extend((0..most.max().unwrap_or(0)).filter_map(|n| without_column(q, n)));
+    // The statements between two `NEXT`s have columns of their own.
+    let mut from = 0;
+    for part in q.clauses.split(|c| matches!(c, Clause::Next(_))) {
+        let range = from..from + part.len();
+        from = range.end + 1;
+        if part.iter().any(|c| matches!(c, Clause::Op(_))) {
+            let most = part.iter().map(|c| match c {
+                Clause::Return(r) => r.items.len(),
+                _ => 0,
+            });
+            out.extend(
+                (0..most.max().unwrap_or(0)).filter_map(|n| without_column(q, range.clone(), n)),
+            );
+        }
     }
     out
 }

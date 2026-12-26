@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Clause, Dialect, Expr, Page, Query, Return, holds_numeric, print};
+use super::ast::{Agg, Clause, Dialect, Expr, Page, Query, Return, holds_numeric, print};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
@@ -236,6 +236,16 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Known("Neo4j does not evaluate a definition that nothing reads");
     }
+    // A defect: it takes `count(e.k)` over every edge from its count store,
+    // which holds the number of edges and not of their properties (observed).
+    let elements = Statement {
+        query: with_elements_counted(&s.query),
+        risky: s.risky,
+    };
+    if elements.query != s.query && matches!(verdict(expected(g, &elements), &got), Finding::Agree)
+    {
+        return Finding::Known("Neo4j counts the edges, not their properties");
+    }
     // It evaluates adjacent filters in an order of its own, so a row that
     // one of them removes may not fail in another.
     let turned = Statement {
@@ -266,6 +276,20 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         return Finding::Known("Neo4j reads the rows below a LIMIT 0 with an order or an offset");
     }
     found
+}
+
+/// `q` with `COUNT(v)` in the place of each `COUNT(v.k)`.
+fn with_elements_counted(q: &Query) -> Query {
+    let mut q = q.clone();
+    q.walk_mut(&mut |e| {
+        if let Expr::Agg(Agg::Count, false, x) = e
+            && let Expr::Prop(v, _) = &**x
+            && matches!(**v, Expr::Var(_))
+        {
+            *x = v.clone();
+        }
+    });
+    q
 }
 
 /// `q` with each run of adjacent `FILTER`s in the opposite order; the

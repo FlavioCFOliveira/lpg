@@ -2,7 +2,12 @@
 //! exports, the scope matrix and authorisation.
 
 use super::*;
-use crate::{ExportScope, Format, ImportRequest, InputFile, OnInvalid};
+use crate::test_support::env::Suppress;
+use crate::test_support::lpg_test;
+use crate::{
+    Entity, ExportScope, Format, ImportMode, ImportRequest, ImportTarget, IndexKind, InputFile,
+    OnInvalid, TransactionOptions,
+};
 
 fn query(gql: &str) -> ExportScope {
     ExportScope::Query {
@@ -193,4 +198,104 @@ fn export_and_import_ask_their_actions() {
         let _ = InputFile::new("unused");
         db.close().await.unwrap();
     });
+}
+
+lpg_test! {
+    /// FR-IMP-003: an export of a graph holds the data of its scope, so no
+    /// file of it holds a name of another graph, nor one that only a
+    /// transaction that was rolled back or a deleted element used.
+    async fn an_export_of_a_graph_holds_no_name_of_another(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = create(&ctx.temp_dir().join("db").tap_mkdir(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        for text in [
+            "CREATE GRAPH g ANY",
+            "CREATE GRAPH h ANY",
+            "CREATE GRAPH t {(:OwnA {ownp INT, unused STRING}), (:OwnB), (:OwnA)-[:OWNK {ownq INT}]->(:OwnB)}",
+            "USE h INSERT (:ForeignA {foreignp: 1})-[:FOREIGNK {foreignq: 2}]->(:ForeignB)",
+            "USE g INSERT (:GoneA {gonep: 1})",
+            "USE g MATCH (n) DELETE n",
+        ] {
+            rows(&s, text).await;
+        }
+        for g in ["g", "t"] {
+            rows(&s, &format!("USE {g} INSERT (:OwnA {{ownp: 1}})-[:OWNK {{ownq: 2}}]->(:OwnB)")).await;
+        }
+        let tx = s.begin(TransactionOptions::default()).await.unwrap();
+        tx.execute("USE g INSERT (:GoneB)-[:GONEK {goneq: 1}]->()", Parameters::new()).await.unwrap();
+        tx.rollback().await.unwrap();
+        // Names that no element of the graph has, but one of its definitions.
+        s.create_index("/public/g", IndexKind::Range, Entity::Node, "OwnIndexed", &["ownr"]).await.unwrap();
+        s.create_index("/public/h", IndexKind::Range, Entity::Node, "ForeignC", &["foreignr"]).await.unwrap();
+
+        let out = ctx.temp_dir().join("out").tap_mkdir();
+        let mut found = Vec::new();
+        for (graph, format, files) in [
+            ("g", Format::Dump, &["a"][..]),
+            ("g", Format::Csv, &["a", "b"]),
+            ("g", Format::JsonLines, &["a"]),
+            ("g", Format::GraphMl, &["a"]),
+            ("t", Format::Dump, &["a"]),
+            ("t", Format::Csv, &["a", "b"]),
+            ("t", Format::JsonLines, &["a"]),
+            ("t", Format::GraphMl, &["a"]),
+        ] {
+            let scope = ExportScope::Graph(format!("/public/{graph}"));
+            let names: Vec<String> = files.iter().map(|f| format!("{graph}-{format:?}-{f}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            s.export(scope, format, &out, &names).await.unwrap();
+            let mut text = String::new();
+            for n in &names {
+                text += &String::from_utf8_lossy(&std::fs::read(out.join(n)).unwrap());
+            }
+            for own in ["OwnA", "OwnB", "OWNK", "ownp", "ownq"] {
+                assert!(text.contains(own), "{graph} {format:?}: no {own}");
+            }
+            // The index is a definition of `g`, which only its dump holds.
+            let mut others = vec!["Foreign", "FOREIGN", "foreign", "Gone", "GONE", "gone"];
+            if graph == "g" && format == Format::Dump {
+                assert!(text.contains("OwnIndexed") && text.contains("ownr"));
+            } else {
+                others.extend(["OwnIndexed", "ownr"]);
+            }
+            for other in others {
+                if text.contains(other) {
+                    found.push(format!("{graph} {format:?}: {other}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
+
+        // A dump of the database keeps every name.
+        s.export(ExportScope::Database, Format::Dump, &out, &["all"]).await.unwrap();
+        let all = std::fs::read(out.join("all")).unwrap();
+        let all = String::from_utf8_lossy(&all);
+        for name in ["OwnA", "unused", "ForeignA", "foreignr", "GoneB", "goneq"] {
+            assert!(all.contains(name), "no {name}");
+        }
+
+        // The identifiers of the names have gaps: another database reads them.
+        let other = create(&ctx.temp_dir().join("other").tap_mkdir(), &TestAuth::new()).await;
+        let r = session(&other, OWNER).await;
+        rows(&r, "INSERT (:Before {before: 1})").await;
+        for mode in [ImportMode::Transactional, ImportMode::FastLoad] {
+            for graph in ["g", "t"] {
+                let to = format!("{graph}{}", u8::from(mode == ImportMode::FastLoad));
+                rows(&r, &format!("CREATE GRAPH {to} ANY")).await;
+                let mut request = ImportRequest::new(
+                    Format::Dump,
+                    ImportTarget::Graph(format!("/public/{to}")),
+                    &out,
+                    &format!("{graph}-Dump-a"),
+                    &format!("report-{to}"),
+                );
+                request.mode = mode;
+                r.import(request).await.unwrap();
+                let read = format!("USE {to} MATCH (a:OwnA)-[e:OWNK]->(b:OwnB) RETURN a.ownp AS p, e.ownq AS q");
+                assert_eq!(rows(&r, &read).await, [[Value::Int(1), Value::Int(2)]], "{to}");
+            }
+        }
+        db.close().await.unwrap();
+        other.close().await.unwrap();
+    }
 }

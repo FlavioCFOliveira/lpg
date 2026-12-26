@@ -110,6 +110,10 @@ lpg_test! {
             (format!("VALUE v = {once} MATCH (p:P) CALL (p) {{ RETURN p.x + v AS y }} RETURN SUM(y) AS s"), "9", 1),
             (format!("MATCH (p:P) CALL (p) {{ VALUE v = {once} FOR i IN [1, 2] RETURN SUM(v * i) AS y }} RETURN SUM(y) AS s"), "9", 3),
             (format!("VALUE v = {once} MATCH (p:Z) RETURN COUNT(*) AS c"), "0", 1),
+            // A page of no rows, which reads none of its input (rmp #626).
+            (format!("VALUE v = {once} RETURN 1 AS x LIMIT 0 NEXT RETURN COUNT(*) + v AS s NEXT RETURN s, v"), "1, 1", 1),
+            (format!("VALUE v = {once} LIMIT 0 RETURN 1 AS x NEXT LIMIT 0 RETURN COUNT(*) + v AS s"), "1", 1),
+            (format!("MATCH (p:P) CALL (p) {{ VALUE v = {once} LIMIT 0 RETURN COUNT(*) + v AS y }} RETURN SUM(y) AS s"), "3", 3),
             ("TABLE t = { CALL test.tick(1) YIELD y RETURN y } FOR r IN t FOR q IN t RETURN COUNT(*) AS c".into(), "1", 1),
             (format!("MATCH (p:P) RETURN p.x AS x NEXT {{ VALUE v = {once} RETURN SUM(x + v) AS s }}"), "9", 1),
         ] {
