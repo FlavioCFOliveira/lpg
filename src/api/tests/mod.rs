@@ -4,19 +4,26 @@
 //! ordered by pause points (channels a procedure signals on), never by
 //! sleeping.
 
+mod access;
 mod api;
+mod at_schema;
 mod auth;
 mod authz;
 mod bulk;
+mod catalog_exists;
 mod comparisons;
 mod contents;
 mod durations;
+mod external;
+mod graph_copy;
 mod limits;
 mod nan_unique;
 mod obs;
 mod predicates;
 mod procs;
 mod row_errors;
+mod session_state;
+mod statuses;
 mod stop;
 mod unknown;
 mod values;
@@ -217,6 +224,26 @@ pub(super) async fn error(s: &Session, gql: &str) -> Error {
         Ok(r) => panic!("{gql}: expected an error, got {r:?}"),
         Err(e) => e,
     }
+}
+
+/// The summary of `gql` in `s`, once it has ended.
+pub(super) async fn summary(s: &Session, gql: &str) -> crate::Summary {
+    let mut st = s
+        .execute(gql, Parameters::new())
+        .await
+        .unwrap_or_else(|e| panic!("{gql}: {e}"));
+    while st
+        .next()
+        .await
+        .unwrap_or_else(|e| panic!("{gql}: {e}"))
+        .is_some()
+    {}
+    st.summary().expect("the statement has ended").clone()
+}
+
+/// The code of `e` and that of its cause.
+pub(super) fn codes_of(e: &Error) -> (&'static str, Option<&'static str>) {
+    (e.code(), e.cause().map(Error::code))
 }
 
 /// The single integer of a one-row, one-column result.

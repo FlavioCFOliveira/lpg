@@ -480,7 +480,7 @@ impl Binder<'_> {
     /// the sort, if either is written. Each is an INT64 literal or a
     /// parameter (ID062: the declared type of a non-negative integer
     /// specification is INT64); a parameter's value is checked when the
-    /// statement runs (22G03 unless a non-negative INT64).
+    /// statement runs (22G02 if negative, 22G03 unless an INT64).
     fn page(
         &mut self,
         offset: Option<&Spanned<ast::NonNegativeInteger>>,

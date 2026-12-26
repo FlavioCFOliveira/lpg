@@ -19,6 +19,7 @@ pub(crate) mod env;
 mod framework_tests;
 pub(crate) mod r#gen;
 pub(crate) mod generator;
+pub(crate) mod graphs;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;
