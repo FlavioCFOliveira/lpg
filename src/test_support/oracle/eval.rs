@@ -1174,6 +1174,8 @@ impl Reference {
         }
         match op {
             SetOp::Union(true) => Ok(answer(l.into_iter().chain(r).collect())),
+            // The rows before the one that fails may be given.
+            SetOp::Union(false) => Ok(answer(distinct(l.into_iter().chain(r).collect())?)),
             SetOp::Otherwise if l.is_empty() => Ok(answer(r)),
             SetOp::Otherwise => {
                 self.hidden.extend(other);
@@ -1191,7 +1193,6 @@ impl Reference {
                 }
                 Ok(answer(vec![Err(&failing | &other)]))
             }
-            SetOp::Union(false) => Ok(answer(distinct(l.into_iter().chain(r).collect())?)),
             SetOp::Except(all) | SetOp::Intersect(all) => {
                 // The rows of each class of equal rows: those of the left
                 // operand, and the number on the right.
@@ -2618,7 +2619,7 @@ fn elements(vars: &[String], lists: &[Value], env: &Env, out: &mut Vec<Env>) -> 
 }
 
 /// Whether every value of `e` is a list whatever its parts are, or it has none.
-fn list_by_form(e: &Expr) -> bool {
+pub(super) fn list_by_form(e: &Expr) -> bool {
     match e {
         Expr::List(_) | Expr::Lit(Value::List(_), false) => true,
         Expr::Call(f, _) => matches!(f, Fun::TrimList),

@@ -15,7 +15,7 @@ use super::ast::{
     Agg, Clause, Cmp, Dir, Element, Expr, Form, Fun, Label, NewEnd, Op, Page, Path, Quant, Query,
     RemoveItem, Return, Select, SetItem, SetOp, Sort, Step, Truth, When,
 };
-use super::eval::{Edge, Graph, Node, pattern_variables};
+use super::eval::{Edge, Graph, Node, list_by_form, pattern_variables};
 use super::path::Rules;
 use super::typed::{Kind, Type};
 use super::value::decimal;
@@ -418,6 +418,13 @@ fn kept(e: &Expr, ty: Ty) -> Ty {
 
 fn int(i: i64) -> Expr {
     Expr::Lit(Value::Int(i), false)
+}
+
+/// Whether `e` has values of the elements of a group variable.
+fn each(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |e| found |= matches!(e, Expr::Each(..)));
+    found
 }
 
 impl<'a> Gen<'a> {
@@ -993,7 +1000,14 @@ impl<'a> Gen<'a> {
                 self.each()
             }
             Ty::List(of) => match self.rng.random_range(0..4) {
-                0 => Expr::Concat(self.sub(ty, depth), self.sub(ty, depth)),
+                0 => {
+                    let (a, mut b) = (self.sub(ty, depth), self.sub(ty, depth));
+                    // `||` of the elements of a group takes one group (TS-20).
+                    if (each(&a) || each(&b)) && !list_by_form(&a) && !list_by_form(&b) {
+                        *b = Expr::List(vec![*self.sub(of, depth)]);
+                    }
+                    Expr::Concat(a, b)
+                }
                 1 => {
                     let n = if self.risky {
                         self.rng.random_range(-1..3)
