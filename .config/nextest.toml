@@ -32,6 +32,8 @@ disk-heavy = { max-threads = 3 }
 # slowest legitimate test, `suites::fault::restore_` in full on both lab
 # file systems, took 189.9 s (2026-10-08, docs/evidence/lab-sprint-2), and
 # 221.0 s before and 141.5 s after its runs went parallel (2026-10-11).
+# Since b03d13a it also fails each of its calls with EIO, 2 819 runs for each
+# file system instead of 666, and has a limit of its own, below.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 10 }
 
@@ -66,6 +68,9 @@ priority = 100
 [[profile.default.overrides]]
 filter = 'test(=suites::fault::restore_)'
 priority = 90
+# 311.3 s on ext4 and 374.0 s on XFS, one after the other on a machine that
+# also ran other work (2026-12-26): 25 minutes leave a factor of two.
+slow-timeout = { period = "60s", terminate-after = 25 }
 
 [[profile.default.overrides]]
 filter = 'test(=suites::fault::commits)'
