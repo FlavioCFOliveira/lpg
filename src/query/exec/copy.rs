@@ -6,7 +6,8 @@
 //! commits or rolls back with the rest of the transaction. Not through the
 //! fast load (`src/ops/bulk/fast.rs`), which commits by itself. Every
 //! element gets a new identifier; its labels, type and properties stay, and
-//! an undirected edge stays undirected. The degrees and the statistics of the
+//! an undirected edge stays undirected. The values of a copy into a graph of a
+//! closed type are adjusted to it as `INSERT` adjusts them. The degrees and the statistics of the
 //! new graph are derived at commit, as for any other write.
 //!
 //! Memory: the elements are read in chunks of at most [`CHUNK`] bytes (one
@@ -20,7 +21,7 @@
 //! (`copy_source`, `copy_into`; Apache-2.0), which resolves the source before
 //! it creates anything and copies by value.
 
-use super::write::{check_edge, check_node};
+use super::write::{Owner, check_edge, check_node, fit_to_type};
 use super::{Cx, Workspace, graph_type_of};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -53,14 +54,15 @@ fn malformed(what: &'static str) -> Error {
 ///
 /// G2000 when both graphs are closed and their graph types differ (opengql/tck
 /// @ `d5f9e88` `graphs/Create2.feature` [7]), and for an element of an open
-/// `source` that no element type of `target` describes; storage errors; 25N14 once the statement is stopped. The caller's transaction
+/// `source` that no element type of `target` describes; those of
+/// [`fit_to_type`]; storage errors; 25N14 once the statement is stopped. The caller's transaction
 /// then fails, so no part of the copy stays.
 pub(super) fn copy_graph(cx: &mut Cx<'_>, source: u64, target: u64) -> Result<(), Error> {
     let from = cx.tx.graph(source)?;
     let to = cx.tx.graph(target)?;
     // A closed graph holds nothing that its type does not describe.
     let closed = match (graph_type_of(cx.tx, target)?, graph_type_of(cx.tx, source)?) {
-        (Some(t), Some(s)) if t != s => {
+        (Some(t), Some(s)) if !t.same(&s) => {
             return Err(Error::new(
                 codes::CG2000,
                 "graph type violation: the graph type of the copied graph is another one",
@@ -77,8 +79,11 @@ pub(super) fn copy_graph(cx: &mut Cx<'_>, source: u64, target: u64) -> Result<()
         let (chunk, resume) = read(cx, &from, What::Nodes, lo)?;
         for (id, raw) in chunk {
             cx.st.tick()?;
-            let (labels, props) =
+            let (labels, mut props) =
                 record::decode(&raw).ok_or_else(|| malformed("malformed node record"))?;
+            if let Some(gt) = &closed {
+                fit_to_type(cx, &to, gt, &Owner::Node(&labels), &mut props)?;
+            }
             let new = cx.tx.create_node(&to, &labels, &props)?;
             ids.insert(&id.to_be_bytes(), &new.to_be_bytes(), &mut ws.budget(cx))?;
             if let Some(gt) = &closed {
@@ -94,13 +99,17 @@ pub(super) fn copy_graph(cx: &mut Cx<'_>, source: u64, target: u64) -> Result<()
         let (chunk, resume) = read(cx, &from, What::Edges, lo)?;
         for (_, raw) in chunk {
             cx.st.tick()?;
-            let e = decode_edge(&raw).ok_or_else(|| malformed("malformed edge record"))?;
+            let mut e = decode_edge(&raw).ok_or_else(|| malformed("malformed edge record"))?;
             let (src, dst) = (renamed(&mut ids, e.src)?, renamed(&mut ids, e.dst)?);
             let ends = if e.directed {
                 EdgeEnds::directed(src, dst, e.ty)
             } else {
                 EdgeEnds::undirected(src, dst, e.ty)
             };
+            if let Some(gt) = &closed {
+                let owner = Owner::Edge(e.ty, src, dst, e.directed);
+                fit_to_type(cx, &to, gt, &owner, &mut e.props)?;
+            }
             let new = cx.tx.insert_edge(&to, ends, &e.props)?;
             if let Some(gt) = &closed {
                 check_edge(cx, &to, gt, new, None)?;

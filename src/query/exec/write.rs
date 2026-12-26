@@ -237,8 +237,8 @@ fn eval_props(
     Ok(out)
 }
 
-/// The element whose properties [`fit_props`] prepares.
-enum Owner<'a> {
+/// The element whose properties [`fit_to_type`] prepares.
+pub(super) enum Owner<'a> {
     /// A node with these labels.
     Node(&'a [u64]),
     /// An edge of this type, from a node to a node, and whether it is
@@ -246,14 +246,12 @@ enum Owner<'a> {
     Edge(u64, u64, u64, bool),
 }
 
-/// Adjusts the properties `props` of `owner` to the types that the closed type
-/// of graph `graph` of the statement declares
-/// ([`crate::query::graph_type::fit_props`]). A value or an element of another
-/// type is left to the check at the end of the statement.
+/// [`fit_to_type`] for graph `graph` of the statement, `g`, if its type is
+/// closed.
 ///
 /// # Errors
 ///
-/// Those of [`crate::types::cast::fit`]; storage errors.
+/// As [`fit_to_type`].
 fn fit_props(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -261,9 +259,30 @@ fn fit_props(
     owner: &Owner<'_>,
     props: &mut [(u64, Value)],
 ) -> Result<(), Error> {
-    let Some(gt) = &cx.st.graph_types[graph] else {
+    // Taken out for the call, which needs `cx`: a copy for each row would cost.
+    let Some(gt) = cx.st.graph_types[graph].take() else {
         return Ok(());
     };
+    let r = fit_to_type(cx, g, &gt, owner, props);
+    cx.st.graph_types[graph] = Some(gt);
+    r
+}
+
+/// Adjusts the properties `props` of `owner` to the types that `gt`, the
+/// closed type of `g`, declares ([`crate::query::graph_type::fit_props`]). A
+/// value or an element of another type is left to the check at the end of the
+/// statement.
+///
+/// # Errors
+///
+/// Those of [`crate::types::cast::fit`]; storage errors.
+pub(super) fn fit_to_type(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    owner: &Owner<'_>,
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
     // The types the element may be of. Those that share labels (GG24) may
     // declare different lengths.
     let declared: Vec<Vec<(String, ValueType)>> = match *owner {
@@ -652,18 +671,15 @@ struct Change {
 
 /// The records a row's `SET` or `REMOVE` items are changing, written once
 /// each and not once per item: a list of `n` items on one element writes
-/// its record once, not `n` records of up to `n` properties (rmp #417). A
-/// constraint is checked on the record the items leave.
+/// its record once, not `n` records of up to `n` properties (rmp #417). The
+/// constraints and the declared types see the record that all the items leave,
+/// so none is written before the last item. Each is charged from its read to
+/// its write.
 struct Changes {
     /// The graph, by its index in the statement.
     graph: usize,
     list: Vec<Change>,
 }
-
-/// The most records [`Changes`] holds at once: enough for items that
-/// alternate between the variables of a pattern. Each is charged from its
-/// read to its write.
-const CHANGES: usize = 8;
 
 impl Changes {
     fn of_graph(graph: usize) -> Changes {
@@ -681,7 +697,7 @@ impl Changes {
     ///
     /// 22G11 for an element this transaction deleted; 22G03 for a value
     /// that is no element or one of another graph; 51N72 or 51N73 when the
-    /// memory refuses the record; errors of [`Changes::write`].
+    /// memory refuses the record.
     fn of(
         &mut self,
         cx: &mut Cx<'_>,
@@ -711,9 +727,6 @@ impl Changes {
             of_this_graph(cx, g, el)?;
             return Ok(None);
         };
-        if self.list.len() == CHANGES {
-            self.write(cx, g)?;
-        }
         let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         let mark = cx.mark();
         cx.build(bytes as u64)?;
