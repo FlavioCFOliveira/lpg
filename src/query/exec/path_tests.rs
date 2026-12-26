@@ -974,7 +974,7 @@ fn spilled_matches_are_checked_for_the_other_path_pattern() {
 #[test]
 fn a_quantified_step_does_not_follow_the_edges_already_taken() {
     let (_d, e) = db();
-    let loops = vec!["(a)-[:R]->(a)"; 5].join(", ");
+    let loops = ["(a)-[:R]->(a)"; 5].join(", ");
     rows(&e, &format!("INSERT (a), {loops}"));
     for (text, want, most) in [
         (
