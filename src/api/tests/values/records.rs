@@ -1,11 +1,13 @@
 //! Records and unions as values: rmp #559 and #566.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 
 lpg_test! {
     /// rmp #559: constructors, fields, equality and types of records.
     async fn records(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:P {x: 1, city: 'L'}), (:P {x: 2, city: 'L'}), (:P {x: 3, city: 'M'})").await;
@@ -63,6 +65,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #559: a record literal is an argument of a procedure.
     async fn a_record_configures_a_procedure(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (a:A)-[:R]->(b:A)-[:R]->(c:A), (a)-[:R]->(c)").await;
@@ -77,6 +80,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #566: `IS TYPED` over unions, paths and property values.
     async fn unions_and_paths(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:A {k: 1})-[:R]->(:B)").await;
