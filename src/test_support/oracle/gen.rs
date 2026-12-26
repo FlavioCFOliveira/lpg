@@ -999,6 +999,9 @@ impl<'a> Gen<'a> {
             Ty::List(of) if **of == Int && !self.groups().is_empty() && self.chance(25) => {
                 self.each()
             }
+            Ty::List(of) if **of == Str && !self.groups().is_empty() && self.chance(25) => {
+                self.each_text(depth)
+            }
             Ty::List(of) => match self.rng.random_range(0..4) {
                 0 => {
                     let (a, mut b) = (self.sub(ty, depth), self.sub(ty, depth));
@@ -1382,6 +1385,21 @@ impl<'a> Gen<'a> {
             x = Expr::Arith(op, Box::new(x), Box::new(other));
         }
         Expr::Each(v, Box::new(x))
+    }
+
+    /// The strings of the elements of a group variable, joined with the same
+    /// string for each or with another one of the element.
+    fn each_text(&mut self, depth: u32) -> Expr {
+        let groups = self.groups();
+        let v = pick(self.rng, &groups).clone();
+        let text = |v: &str| Box::new(Expr::Each(v.to_owned(), Box::new(prop(v, "s"))));
+        let own = text(&v);
+        match self.rng.random_range(0..4) {
+            0 => *own,
+            1 => Expr::Concat(own, text(&v)),
+            2 => Expr::Concat(own, self.sub(&Str, depth)),
+            _ => Expr::Concat(self.sub(&Str, depth), own),
+        }
     }
 
     fn list(&mut self, depth: u32) -> Expr {

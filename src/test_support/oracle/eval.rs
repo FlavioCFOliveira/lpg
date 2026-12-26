@@ -1659,10 +1659,15 @@ impl Reference {
             }
             Expr::Neg(x) => negate(&self.expr(x, env)?)?,
             Expr::Concat(a, b) => {
-                let each = |e: &Expr| matches!(e, Expr::Each(..));
-                if (each(a) && !list_by_form(b)) || (each(b) && !list_by_form(a)) {
-                    // `||` of each element (TS-20).
-                    return Err(Fault::Skip("|| of the elements of a group"));
+                if let Some((v, x)) = per_element(e) {
+                    let mut whole = false;
+                    x.walk(&mut |e| {
+                        whole |= matches!(e, Expr::Fold(_, _, vars, _) if vars.contains(&v));
+                    });
+                    if whole {
+                        return Err(Fault::Skip("an aggregate over the elements of its group"));
+                    }
+                    return self.expr(&Expr::Each(v, Box::new(x)), env);
                 }
                 let (a, b) = (self.expr(a, env)?, self.expr(b, env)?);
                 concat(&a, &b)?
@@ -2626,6 +2631,24 @@ pub(super) fn list_by_form(e: &Expr) -> bool {
         Expr::Concat(a, b) => list_by_form(a) || list_by_form(b),
         _ => false,
     }
+}
+
+/// The group variable of `e` and what `e` is for one of its elements, when
+/// it has a value for each: `||` too, unless an operand is a list by its form
+/// (TS-20).
+pub(super) fn per_element(e: &Expr) -> Option<(String, Expr)> {
+    let (a, b) = match e {
+        Expr::Each(v, x) => return Some((v.clone(), (**x).clone())),
+        Expr::Concat(a, b) if !list_by_form(a) && !list_by_form(b) => (a, b),
+        _ => return None,
+    };
+    let (v, a, b) = match (per_element(a), per_element(b)) {
+        (Some((v, x)), Some((w, y))) if v == w => (v, x, y),
+        (Some((v, x)), None) => (v, x, (**b).clone()),
+        (None, Some((v, y))) => (v, (**a).clone(), y),
+        _ => return None,
+    };
+    Some((v, Expr::Concat(Box::new(a), Box::new(b))))
 }
 
 fn truth(t: Option<bool>) -> Value {

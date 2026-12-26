@@ -449,13 +449,15 @@ pub(crate) fn print(q: &Query, d: Dialect) -> Result<(String, Parameters), &'sta
     let mut p = Printer {
         cypher: d == Dialect::Cypher,
         params: Parameters::new(),
+        bound: BTreeSet::new(),
+        hidden: 0,
     };
     let text = p.query(q)?;
     Ok((text, p.params))
 }
 
 /// Whether `v` is or holds a number that Cypher does not have.
-fn holds_numeric(v: &Value) -> bool {
+pub(super) fn holds_numeric(v: &Value) -> bool {
     match v {
         Value::Numeric(_) => true,
         Value::List(l) => l.iter().any(holds_numeric),
@@ -484,6 +486,10 @@ fn string_literal(s: &str) -> String {
 pub(super) struct Printer {
     cypher: bool,
     params: Parameters,
+    /// The variables in scope, for the translation of `OPTIONAL { … }`.
+    bound: BTreeSet<String>,
+    /// How many variables the translation has added.
+    hidden: usize,
 }
 
 pub(super) type Text = Result<String, &'static str>;
@@ -639,7 +645,10 @@ impl Printer {
                 format!("({} {op} {})", self.expr(a)?, self.expr(b)?)
             }
             Expr::Neg(x) => format!("(-{})", self.expr(x)?),
-            Expr::Concat(a, b) => format!("({} || {})", self.expr(a)?, self.expr(b)?),
+            Expr::Concat(a, b) => match super::eval::per_element(e) {
+                Some((v, x)) if self.cypher => self.expr(&Expr::Each(v, Box::new(x)))?,
+                _ => format!("({} || {})", self.expr(a)?, self.expr(b)?),
+            },
             Expr::Call(f, xs) => self.call(*f, xs)?,
             Expr::List(xs) => format!("[{}]", self.list(xs)?),
             Expr::Case(ws, other) => {
@@ -688,8 +697,19 @@ impl Printer {
                 }
                 format!("PATH[{}]", vars.join(", "))
             }
-            Expr::Let(..) | Expr::Cast(..) | Expr::IsTyped(..) if self.cypher => {
-                return Err("LET, CAST or IS TYPED");
+            Expr::Cast(..) | Expr::IsTyped(..) if self.cypher => {
+                return Err("CAST or IS TYPED");
+            }
+            Expr::Let(defs, x) if self.cypher => {
+                if x.aggregates() || defs.iter().any(|(_, e)| e.aggregates()) {
+                    return Err("an aggregate in LET … IN");
+                }
+                // One element of a list is a variable for the expression.
+                let mut out = self.expr(x)?;
+                for (v, e) in defs.iter().rev() {
+                    out = format!("head([{v} IN [{}] | {out}])", self.expr(e)?);
+                }
+                out
             }
             Expr::Let(defs, x) => {
                 let mut texts = Vec::new();
@@ -707,8 +727,26 @@ impl Printer {
             ),
             Expr::Record(fs) => format!("{{{}}}", self.fields(fs)?),
             Expr::Agg(Agg::CountStar, _, _) => "COUNT(*)".to_owned(),
-            Expr::Fold(..) | Expr::Each(..) if self.cypher => {
-                return Err("a group variable in an expression");
+            // A group variable of Cypher is the list of its elements.
+            Expr::Each(v, x) if self.cypher => format!("[{v} IN {v} | {}]", self.expr(x)?),
+            Expr::Fold(kind, false, vars, x) if self.cypher && vars.len() == 1 => {
+                let (v, x) = (&vars[0], self.expr(x)?);
+                let values = format!("[y__ IN [{v} IN {v} | {x}] WHERE y__ IS NOT NULL]");
+                match kind {
+                    Agg::CountStar => format!("size({v})"),
+                    Agg::Count => format!("size({values})"),
+                    Agg::Collect => values,
+                    Agg::Sum => format!(
+                        "CASE WHEN size({values}) = 0 THEN null \
+                         ELSE reduce(s__ = 0, y__ IN {values} | s__ + y__) END"
+                    ),
+                    Agg::Min => format!("coll.min({values})"),
+                    Agg::Max => format!("coll.max({values})"),
+                    _ => return Err("a horizontal aggregate without a Cypher form"),
+                }
+            }
+            Expr::Fold(..) if self.cypher => {
+                return Err("a horizontal aggregate without a Cypher form");
             }
             Expr::Each(_, x) => self.expr(x)?,
             Expr::Fold(kind, distinct, _, x) => {
@@ -890,10 +928,13 @@ impl Printer {
             return Err("a selective path pattern beside another");
         }
         let texts: Result<Vec<String>, _> = paths.iter().map(|p| self.path(p)).collect();
-        if self.cypher && *rules != Rules::default() {
-            return Err("a match mode");
+        if self.cypher && (rules.keep.is_some() || rules.only.is_some()) {
+            return Err("KEEP or YIELD of a graph pattern");
         }
-        let (mode, keep) = rules.text();
+        let (mut mode, keep) = rules.text();
+        if self.cypher && rules.repeatable == Some(false) {
+            mode = "DIFFERENT RELATIONSHIPS ";
+        }
         let mut out = format!("MATCH {mode}{}{keep}", texts?.join(", "));
         if let Some(c) = cond {
             out.push_str(&format!(" WHERE {}", self.expr(c)?));
@@ -935,15 +976,50 @@ impl Printer {
         Ok(out)
     }
 
+    /// A result with `GROUP BY` in Cypher, which groups by the items: the
+    /// groups first, then the items over them.
+    fn grouped(&mut self, r: &Return, keys: &[String]) -> Text {
+        if r.page.keys.iter().any(|k| k.by.aggregates()) {
+            return Err("an aggregate in a sort key");
+        }
+        let (mut groups, mut items) = (keys.to_vec(), Vec::new());
+        // One group without a key, also of no row.
+        groups.push("count(*) AS size__".to_owned());
+        for (e, alias) in &r.items {
+            let x = self.expr(e)?;
+            if e.aggregates() {
+                groups.push(format!("{x} AS {alias}__"));
+                items.push(format!("{alias}__ AS {alias}"));
+            } else {
+                items.push(format!("{x} AS {alias}"));
+            }
+        }
+        let having = match &r.having {
+            Some(h) => {
+                groups.push(format!("{} AS having__", self.expr(h)?));
+                " WHERE having__"
+            }
+            None => "",
+        };
+        Ok(format!(
+            "WITH {}{having} RETURN {}{}{}",
+            groups.join(", "),
+            if r.distinct { "DISTINCT " } else { "" },
+            items.join(", "),
+            self.page(&r.page)?
+        ))
+    }
+
     fn result(&mut self, r: &Return) -> Text {
+        if let (true, Some(keys)) = (self.cypher, &r.group) {
+            return self.grouped(r, keys);
+        }
         let mut items = Vec::new();
         for (e, alias) in &r.items {
             items.push(format!("{} AS {alias}", self.expr(e)?));
         }
         let distinct = if r.distinct { "DISTINCT " } else { "" };
         let group = match &r.group {
-            // Cypher groups by the items alone.
-            Some(_) if self.cypher => return Err("GROUP BY"),
             Some(keys) if keys.is_empty() => " GROUP BY ()".to_owned(),
             Some(keys) => format!(" GROUP BY {}", keys.join(", ")),
             None => String::new(),
@@ -1015,8 +1091,157 @@ impl Printer {
             out.push_str(&self.page(&r.page)?);
             return Ok(out);
         }
+        if !self.cypher {
+            return self.clauses(&q.clauses, &BTreeSet::new());
+        }
+        let outer = self.bound.clone();
+        let text = self.composite(&q.clauses, &outer);
+        self.bound = outer;
+        text
+    }
+
+    /// The clauses of a statement in Cypher. A set operator that Cypher lacks
+    /// is written with the number of times that each operand gives a row.
+    fn composite(&mut self, clauses: &[Clause], outer: &BTreeSet<String>) -> Text {
+        let end = (clauses.iter())
+            .position(|c| matches!(c, Clause::Next(_)))
+            .unwrap_or(clauses.len());
+        let lacks = |c: &Clause| match c {
+            Clause::Op(op) => !matches!(op, SetOp::Union(_)),
+            c => matches!(c, Clause::Braces(_)),
+        };
+        if clauses[end..].iter().any(lacks) {
+            // Its operands read a table of several rows.
+            return Err("a set operator but UNION after NEXT");
+        }
+        if !clauses.iter().any(lacks) {
+            return self.clauses(clauses, outer);
+        }
+        let (first, rest) = clauses.split_at(end);
+        let Some(op) = first.iter().find_map(|c| match c {
+            Clause::Op(op) => Some(*op),
+            _ => None,
+        }) else {
+            return Err("a statement in braces");
+        };
+        let mut names: Vec<String> = Vec::new();
+        let mut operands = Vec::new();
+        for operand in first.split(|c| matches!(c, Clause::Op(_))) {
+            self.bound.clone_from(outer);
+            let text = match operand {
+                [Clause::Braces(q)] => self.query(q)?,
+                operand => self.clauses(operand, outer)?,
+            };
+            names = columns(operand);
+            operands.push(text);
+        }
+        let list = |f: &dyn Fn(usize, &String) -> String| {
+            let all: Vec<String> = names.iter().enumerate().map(|(i, n)| f(i, n)).collect();
+            all.join(", ")
+        };
+        let kept = list(&|_, n| format!("{n} AS {n}"));
+        let several = operands.len();
+        let calls = operands.iter().enumerate().map(|(i, text)| match op {
+            SetOp::Union(_) => format!("CALL (*) {{ {text} }} RETURN {kept}"),
+            _ => format!("CALL (*) {{ {text} }} RETURN {kept}, {i} AS k__"),
+        });
+        let calls: Vec<String> = calls.collect();
+        let count = |i: usize| format!("sum(CASE k__ WHEN {i} THEN 1 ELSE 0 END) AS n{i}__");
+        let counts: Vec<String> = (0..several).map(count).collect();
+        let counted = format!(
+            "CALL (*) {{ {} }} WITH {}, {}",
+            calls.join(" UNION ALL "),
+            names.join(", "),
+            counts.join(", ")
+        );
+        let others = |f: &dyn Fn(usize) -> String, by: &str| {
+            let all: Vec<String> = (1..several).map(f).collect();
+            all.join(by)
+        };
+        let mut out = match op {
+            SetOp::Union(_) => calls.join(&format!(" {} ", op.text())),
+            SetOp::Except(false) => {
+                let none = others(&|i| format!("n{i}__ = 0"), " AND ");
+                format!("{counted} WHERE n0__ > 0 AND {none} RETURN {kept}")
+            }
+            SetOp::Intersect(false) => {
+                let each = others(&|i| format!("n{i}__ > 0"), " AND ");
+                format!("{counted} WHERE n0__ > 0 AND {each} RETURN {kept}")
+            }
+            SetOp::Except(true) => {
+                let left = others(&|i| format!("n{i}__"), " - ");
+                format!("{counted} UNWIND range(1, n0__ - {left}) AS u__ RETURN {kept}")
+            }
+            SetOp::Intersect(true) => {
+                let all = others(&|i| format!("n{i}__"), ", ");
+                format!(
+                    "{counted} UNWIND range(1, reduce(m__ = n0__, x__ IN [{all}] | \
+                     CASE WHEN x__ < m__ THEN x__ ELSE m__ END)) AS u__ RETURN {kept}"
+                )
+            }
+            SetOp::Otherwise => {
+                let row = names.join(", ");
+                let rows = |i| format!("collect(CASE k__ WHEN {i} THEN [{row}] END) AS n{i}__");
+                let rows: Vec<String> = (0..several).map(rows).collect();
+                let when = |i| format!("WHEN size(n{i}__) > 0 THEN n{i}__");
+                let when: Vec<String> = (0..several).map(when).collect();
+                format!(
+                    "CALL (*) {{ {} }} WITH {} UNWIND CASE {} ELSE [] END AS u__ RETURN {}",
+                    calls.join(" UNION ALL "),
+                    rows.join(", "),
+                    when.join(" "),
+                    list(&|i, n| format!("u__[{i}] AS {n}"))
+                )
+            }
+        };
+        self.bound.clone_from(outer);
+        self.bound.extend(names);
+        if !rest.is_empty() {
+            out.push(' ');
+            out.push_str(&self.clauses(rest, outer)?);
+        }
+        Ok(out)
+    }
+
+    /// The variables in scope after `c`; `outer` are those of the statement
+    /// around, `start` those that each operand of a set operator starts with.
+    fn follow(&mut self, c: &Clause, outer: &BTreeSet<String>, start: &mut BTreeSet<String>) {
+        match c {
+            Clause::Match { paths, .. } => self.bound.extend(super::eval::pattern_variables(paths)),
+            Clause::Let(defs) | Clause::Define(defs) => {
+                self.bound.extend(defs.iter().map(|(v, _)| v.clone()));
+            }
+            Clause::For(v, _, count) => {
+                self.bound.insert(v.clone());
+                self.bound.extend(count.iter().map(|(_, n)| n.clone()));
+            }
+            Clause::Return(_) => {
+                self.bound.clone_from(outer);
+                self.bound.extend(columns(std::slice::from_ref(c)));
+            }
+            Clause::Call { .. } => self.bound.extend(columns(std::slice::from_ref(c))),
+            Clause::Block(q) => self.bound.extend(super::eval::query_variables(q)),
+            Clause::Op(_) => self.bound.clone_from(start),
+            Clause::Next(names) => {
+                if let Some(names) = names {
+                    self.bound.clone_from(outer);
+                    self.bound.extend(names.iter().map(|(_, a)| a.clone()));
+                }
+                start.clone_from(&self.bound);
+            }
+            _ => {}
+        }
+    }
+
+    /// The text of `clauses`, one after the other.
+    #[allow(clippy::too_many_lines)]
+    fn clauses(&mut self, clauses: &[Clause], outer: &BTreeSet<String>) -> Text {
+        let mut start = self.bound.clone();
+        // What each operand of the statement starts with: Cypher has no
+        // YIELD after NEXT.
+        let mut renamed = String::new();
         let mut out = Vec::new();
-        for c in &q.clauses {
+        for (at, c) in clauses.iter().enumerate() {
             out.push(match c {
                 Clause::Match {
                     optional,
@@ -1036,7 +1261,16 @@ impl Printer {
                     format!("LET {}", texts.join(", "))
                 }
                 Clause::Filter(e) => format!("FILTER {}", self.expr(e)?),
-                Clause::For(_, _, Some(_)) if self.cypher => return Err("FOR with a counter"),
+                Clause::For(v, e, Some((offset, n))) if self.cypher => {
+                    self.hidden += 1;
+                    let (h, e) = (self.hidden, self.expr(e)?);
+                    let from = if *offset { "" } else { " + 1" };
+                    format!(
+                        "LET l{h}__ = {e} UNWIND CASE WHEN l{h}__ IS NULL THEN [] \
+                         ELSE range(0, size(l{h}__) - 1) END AS i{h}__ \
+                         LET {v} = l{h}__[i{h}__], {n} = i{h}__{from}"
+                    )
+                }
                 Clause::For(v, e, _) if self.cypher => format!("UNWIND {} AS {v}", self.expr(e)?),
                 Clause::For(v, e, count) => {
                     let count = match count {
@@ -1046,7 +1280,22 @@ impl Printer {
                     };
                     format!("FOR {v} IN {}{count}", self.expr(e)?)
                 }
-                Clause::Define(_) if self.cypher => return Err("a value definition"),
+                // The definitions are in scope after a result too.
+                Clause::Define(_)
+                    if self.cypher
+                        && (at > 0
+                            || (clauses.iter())
+                                .any(|c| matches!(c, Clause::Next(_) | Clause::Op(_)))) =>
+                {
+                    return Err("a value definition of several results");
+                }
+                Clause::Define(defs) if self.cypher => {
+                    let mut texts = Vec::new();
+                    for (v, e) in defs {
+                        texts.push(format!("LET {v} = {}", self.expr(e)?));
+                    }
+                    texts.join(" ")
+                }
                 Clause::Define(defs) => {
                     let mut texts = Vec::new();
                     for (v, e) in defs {
@@ -1054,12 +1303,7 @@ impl Printer {
                     }
                     texts.join(" ")
                 }
-                Clause::Op(op) => match op {
-                    SetOp::Except(_) | SetOp::Intersect(_) | SetOp::Otherwise if self.cypher => {
-                        return Err("a set operator but UNION");
-                    }
-                    op => op.text().to_owned(),
-                },
+                Clause::Op(op) => format!("{}{renamed}", op.text()),
                 Clause::Call {
                     optional,
                     scope,
@@ -1073,9 +1317,21 @@ impl Printer {
                     let optional = if *optional { "OPTIONAL " } else { "" };
                     format!("{optional}CALL {scope}{{ {} }}", self.query(body)?)
                 }
-                Clause::Block(_) if self.cypher => return Err("OPTIONAL with a block"),
+                Clause::Block(q) if self.cypher => {
+                    let mut new = super::eval::query_variables(q);
+                    new.retain(|v| !self.bound.contains(v));
+                    let mut new: Vec<String> = new.iter().map(|v| format!("{v} AS {v}")).collect();
+                    if new.is_empty() {
+                        self.hidden += 1;
+                        new.push(format!("1 AS u{}__", self.hidden));
+                    }
+                    format!(
+                        "OPTIONAL CALL (*) {{ {} RETURN {} }}",
+                        self.query(q)?,
+                        new.join(", ")
+                    )
+                }
                 Clause::Block(q) => format!("OPTIONAL {{ {} }}", self.query(q)?),
-                Clause::Braces(_) if self.cypher => return Err("an operand in braces"),
                 Clause::Braces(q) => format!("{{ {} }}", self.query(q)?),
                 Clause::Order(p) if self.cypher => format!("WITH *{}", self.page(p)?),
                 Clause::Order(p) => self.page(p)?.trim_start().to_owned(),
@@ -1085,13 +1341,16 @@ impl Printer {
                     }
                     self.result(r)?
                 }
-                Clause::Next(None) => "NEXT".to_owned(),
+                Clause::Next(None) => {
+                    renamed.clear();
+                    "NEXT".to_owned()
+                }
                 Clause::Next(Some(names)) => {
                     let texts: Vec<String> =
                         names.iter().map(|(n, a)| format!("{n} AS {a}")).collect();
                     if self.cypher {
-                        // Cypher has no YIELD after NEXT.
-                        format!("NEXT WITH {}", texts.join(", "))
+                        renamed = format!(" WITH {}", texts.join(", "));
+                        format!("NEXT{renamed}")
                     } else {
                         format!("NEXT YIELD {}", texts.join(", "))
                     }
@@ -1136,8 +1395,20 @@ impl Printer {
                     format!("{detach}DELETE {}", texts?.join(", "))
                 }
             });
+            if self.cypher {
+                self.follow(c, outer, &mut start);
+            }
         }
         Ok(out.join(" "))
+    }
+}
+
+/// The names of the columns that `clauses` give in the end.
+fn columns(clauses: &[Clause]) -> Vec<String> {
+    match clauses.last() {
+        Some(Clause::Return(r)) => r.items.iter().map(|(_, a)| a.clone()).collect(),
+        Some(Clause::Braces(q) | Clause::Call { body: q, .. }) => columns(&q.clauses),
+        _ => Vec::new(),
     }
 }
 
@@ -1464,6 +1735,7 @@ impl Query {
                 Expr::Cmp(op, ..) => format!("compare {op:?}"),
                 Expr::Arith(op, ..) => format!("arithmetic {op:?}"),
                 Expr::Neg(_) => "unary minus".to_owned(),
+                Expr::Concat(..) if super::eval::per_element(e).is_some() => "GQ17 ||".to_owned(),
                 Expr::Concat(..) => "concatenation".to_owned(),
                 Expr::Call(Fun::Normalize(_), _) => "function Normalize".to_owned(),
                 Expr::Call(f, _) => format!("function {f:?}"),

@@ -759,6 +759,7 @@ const CONSTRUCTS: &[&str] = &[
     "GQ15",
     "GQ16",
     "GQ17",
+    "GQ17 ||",
     "GQ19",
     "GQ21",
     "GQ22",
