@@ -614,6 +614,40 @@ fn graph_pattern_takes_the_where_clause() {
     assert!(table.0.pattern.0.where_clause.is_some());
 }
 
+/// `CREATE GRAPH TYPE t AS COPY OF …` creates a graph type, although `TYPE` can
+/// be the name of a graph (rmp #588).
+#[test]
+fn a_copied_graph_type_is_not_a_graph_named_type() {
+    let creates_type = |text: &str| {
+        let Statement::Catalog(list) = statement(text).0 else {
+            panic!("not catalog-modifying: {text}");
+        };
+        matches!(list[0].0, CatalogModifyingStatement::CreateGraphType(_))
+    };
+    for text in [
+        "CREATE GRAPH TYPE t AS COPY OF u",
+        "CREATE PROPERTY GRAPH TYPE t AS COPY OF /s/u",
+        "CREATE OR REPLACE GRAPH TYPE /s/t AS COPY OF u",
+        "CREATE GRAPH TYPE IF NOT EXISTS t AS COPY OF u",
+        "CREATE GRAPH TYPE t AS COPY OF 'urn:t'",
+        "CREATE GRAPH TYPE t COPY OF 'urn:t'",
+        "CREATE GRAPH TYPE t LIKE g",
+        "CREATE GRAPH TYPE t {(:A)}",
+    ] {
+        assert!(creates_type(text), "{text}");
+    }
+    for text in [
+        "CREATE GRAPH TYPE :: t AS COPY OF g",
+        "CREATE GRAPH TYPE ANY AS COPY OF g",
+        "CREATE GRAPH TYPE LIKE g AS COPY OF g",
+        "CREATE GRAPH \"TYPE\" t AS COPY OF g",
+        "CREATE GRAPH TYPE {(:A)}",
+        "CREATE GRAPH g t AS COPY OF g",
+    ] {
+        assert!(!creates_type(text), "{text}");
+    }
+}
+
 /// The direction of the third element type of a `CREATE GRAPH TYPE`.
 fn third_edge_direction(s: Statement) -> EdgeDirection {
     let Statement::Catalog(list) = s else {
@@ -775,4 +809,43 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "RETURN CASE w WHEN 1 THEN 2 END",
         "Case(Simple { operand: (Variable(\"w\"))",
     );
+}
+
+/// rmp #544: what the ISO BNF accepts and `GQL.g4` does not: `NO BINDINGS`,
+/// `TEMP` before an element variable and `GROUP` before a list type. The
+/// same words are still names where one is allowed. The texts are in a
+/// table, not in the calls, since the oracle of `GQL.g4` has no label for
+/// them.
+#[test]
+fn constructs_that_only_the_iso_bnf_accepts() {
+    for (text, expected) in [
+        ("MATCH (n) RETURN NO BINDINGS", "NoBindings"),
+        (
+            "MATCH (n) YIELD NO BINDINGS FINISH",
+            "yield_clause: Some(([]))",
+        ),
+        (
+            "MATCH (TEMP a)-[TEMP e]->(b) FINISH",
+            "temporary: [\"a\", \"e\"]",
+        ),
+        ("MATCH (temp) RETURN temp", "temporary: []"),
+        ("MATCH (temp:A) RETURN temp", "temporary: []"),
+        ("MATCH (TEMP temp) FINISH", "temporary: [\"temp\"]"),
+        (
+            "RETURN 1 IS TYPED GROUP LIST<INT>",
+            "List { element: Some((",
+        ),
+        ("RETURN 1 IS TYPED INT GROUP ARRAY", "name: Array"),
+    ] {
+        ast_contains(text, expected);
+    }
+    for text in [
+        "MATCH (n) RETURN NO BINDINGS, n",
+        "MATCH (n) RETURN DISTINCT NO BINDINGS",
+        "MATCH (TEMP TEMP a) FINISH",
+        "RETURN 1 IS TYPED GROUP INT",
+        "RETURN 1 AS a NEXT YIELD NO BINDINGS RETURN 1 AS b",
+    ] {
+        assert!(parse_program(text).is_err(), "{text}");
+    }
 }

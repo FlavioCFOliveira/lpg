@@ -6,6 +6,8 @@
 //! says of it, that no other number of the format is nearer, and that a tie
 //! has an even significand.
 
+mod vectors;
+
 use std::cmp::Ordering;
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -271,9 +273,9 @@ lpg_test! {
                 (wide_int(&y), y, 0)
             } else {
                 let y = decimal(rng);
-                (Value::from(y.clone()), BigInt::from(y.unscaled()), y.scale())
+                (Value::from(y), BigInt::from(y.unscaled()), y.scale())
             };
-            let a = Value::from(x.clone());
+            let a = Value::from(x);
             let (x, s) = (BigInt::from(x.unscaled()), x.scale());
             let scale = s.max(t);
             let (p, q) = (&x * ten((scale - s).into()), &y * ten((scale - t).into()));

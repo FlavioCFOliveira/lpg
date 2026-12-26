@@ -46,6 +46,8 @@ mod simplified;
 mod statements;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod type_tests;
 mod types;
 
 use std::collections::HashMap;
@@ -193,9 +195,7 @@ pub(crate) fn bind(
                 if !start.0.is_empty() {
                     b.at(*span, |_| gate("GT02"))?;
                 }
-                let mode = access_mode(start).ok_or_else(|| {
-                    statements::rule("READ ONLY and READ WRITE in one START TRANSACTION")
-                });
+                let mode = access_mode(start);
                 out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
@@ -213,9 +213,12 @@ pub(crate) fn bind(
 }
 
 /// The access mode that `start` asks for: read write unless it says
-/// otherwise (ID006); `None` if it names both modes. An access mode of our
-/// own (IE002) does not exist.
-pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
+/// otherwise (ID006). An access mode of our own (IE002) does not exist.
+///
+/// # Errors
+///
+/// 42000 if it names both modes.
+pub(crate) fn access_mode(start: &ast::StartTransaction) -> Result<AccessMode, Error> {
     let mut mode = None;
     for Spanned(m, _) in &start.0 {
         let m = match m {
@@ -223,10 +226,12 @@ pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
             ast::TransactionMode::ReadWrite => AccessMode::ReadWrite,
         };
         if *mode.get_or_insert(m) != m {
-            return None;
+            return Err(statements::rule(
+                "READ ONLY and READ WRITE in one START TRANSACTION",
+            ));
         }
     }
-    Some(mode.unwrap_or_default())
+    Ok(mode.unwrap_or_default())
 }
 
 /// The names and the slots of a query's result columns.
@@ -250,10 +255,14 @@ pub(crate) struct Binder<'a> {
     top_constants: Vec<Slot>,
     /// The values that this program's `SESSION SET` commands give to
     /// parameters.
-    session_values: Vec<(Box<str>, Expr)>,
+    session_values: Vec<(Box<str>, Slot, Expr)>,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
+    /// The slot that the next variable can take: the slots from it on belong
+    /// to earlier operands of a chain of set operators
+    /// ([`Binder::bind_composite`]), and are otherwise none.
+    next: Slot,
     params: Vec<Box<str>>,
     graphs: Vec<u64>,
     subqueries: Vec<Vec<Part>>,
@@ -384,6 +393,7 @@ impl<'a> Binder<'a> {
             current_schema: session.current_schema,
             current_graph: session.current_graph,
             slots: Vec::new(),
+            next: 0,
             params: Vec::new(),
             graphs: Vec::new(),
             subqueries: Vec::new(),
@@ -429,8 +439,23 @@ impl<'a> Binder<'a> {
             .unwrap_or("")
     }
 
-    /// A new slot.
+    /// A slot for a new variable: a new one, or that of a like variable of an
+    /// earlier operand ([`Binder::next`]). The slots of a scope ascend in the
+    /// order of its variables either way.
     fn slot(&mut self, name: &str, kind: VarKind, ty: Ty, graph: Option<usize>) -> Slot {
+        let hidden = name.starts_with('$');
+        let like = |i: &SlotInfo| {
+            (i.kind, i.ty, i.graph) == (kind, ty, graph)
+                && (*i.name == *name || hidden && i.name.starts_with('$'))
+        };
+        let from = self.next;
+        if let Some(i) = self.slots[from..].iter().position(like) {
+            let slot = from + i;
+            self.slots[slot].degree = Degree::Singleton;
+            self.known_graphs.remove(&slot);
+            self.next = slot + 1;
+            return slot;
+        }
         self.slots.push(SlotInfo {
             name: name.into(),
             kind,
@@ -438,7 +463,8 @@ impl<'a> Binder<'a> {
             ty,
             graph,
         });
-        self.slots.len() - 1
+        self.next = self.slots.len();
+        self.next - 1
     }
 
     /// A slot no name refers to.
@@ -480,7 +506,7 @@ impl<'a> Binder<'a> {
         self.watched.push(Watched {
             own,
             first,
-            end: self.slots.len(),
+            end: self.next,
             foreign: std::cell::RefCell::default(),
         });
         let bound = self.bind_value(e);
@@ -496,7 +522,7 @@ impl<'a> Binder<'a> {
         self.watched.push(Watched {
             own: Slot::MAX,
             first: 0,
-            end: self.slots.len(),
+            end: self.next,
             foreign: std::cell::RefCell::default(),
         });
         let r = f(self);
@@ -520,7 +546,7 @@ impl<'a> Binder<'a> {
         let columns = std::mem::take(&mut self.columns);
         let unit = self.unit_result;
         let graph = self.current_graph;
-        let first = self.slots.len();
+        let first = self.next;
         let outer = std::mem::replace(&mut self.outer, first);
         // A subquery reads a group variable as the list it is.
         let each = self.each.take();

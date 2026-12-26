@@ -20,9 +20,12 @@ mod csv_split;
 mod fast;
 mod formats;
 mod framework;
+mod graph_types;
 mod import_spill;
+mod keyed_types;
 mod robust;
 mod types;
+mod undirected;
 mod workers;
 
 /// Every request is allowed.

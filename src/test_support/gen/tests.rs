@@ -91,13 +91,16 @@ fn value_variants(v: &Value, depth: u32, cov: &mut Coverage) {
     }
 }
 
-/// Every variant [`value_variants`] reports: the 19 runtime types and the
+/// Every variant [`value_variants`] reports: the 22 names of runtime types and the
 /// edge cases of `values.rs`'s module documentation.
-const VALUE_VARIANTS: [&str; 34] = [
+const VALUE_VARIANTS: [&str; 37] = [
     "type NULL",
     "type BOOLEAN",
     "type INTEGER",
     "type FLOAT",
+    "type DECIMAL",
+    "type FLOAT128",
+    "type FLOAT256",
     "type NODE",
     "type RELATIONSHIP",
     "type DATE",

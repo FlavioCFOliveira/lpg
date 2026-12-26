@@ -1852,9 +1852,9 @@ fn a_dump_with_a_broken_catalog_is_refused_and_changes_nothing() {
             *t.definition.last_mut().unwrap() = 0xFF;
         }),
         ("graph type rules", |c, _| {
-            // A node type without labels, no edge types.
+            // Two node types without labels, which GG23 allows once.
             let t = c.objects.iter_mut().find(|o| o.name == "gt").unwrap();
-            t.definition = vec![1, 1, 0, 0, 0];
+            t.definition = vec![1, 2, 0, 0, 0, 0, 0];
         }),
         ("the type of a graph is a graph", |c, _| {
             let id = c.objects.iter().find(|o| o.name == "og").unwrap().id;
