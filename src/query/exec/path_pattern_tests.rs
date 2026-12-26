@@ -116,6 +116,39 @@ fn path_and_match_modes_bound_what_a_path_repeats() {
 }
 
 #[test]
+fn a_trail_repeats_no_edge_across_its_steps() {
+    let (_d, e) = db();
+    // Two undirected self-loops: a trail has at most two edges.
+    rows(&e, "INSERT (n:N {k: 1}), (n)~[:S]~(n), (n)~[:R]~(n)");
+    let mut wrong = Vec::new();
+    for (path, n) in [
+        ("~[]~{2,} ~[]~ (n)", 0),
+        ("~[]~{2,} ~[]~ ()", 0),
+        ("(m) ~[]~{2,} (o) ~[]~ (n)", 0),
+        ("(m) ~[x]~{2,} (o) ~[y]~ (n)", 0),
+        ("~[]~ ~[]~{2,} (n)", 0),
+        ("~[]~{2} ~[]~ (n)", 0),
+        ("~[]~{1} ~[]~ ~[]~ (n)", 0),
+        ("~[]~ ~[]~{1} ~[]~ (n)", 0),
+        ("~[]~{1,} ~[]~ (n)", 2),
+        ("~[]~{1,} ~[]~{1,} (n)", 2),
+        ("~[]~ ~[]~ (n)", 2),
+        ("~[]~{2,} (n)", 2),
+        ("-[]-{2,} -[]- (n)", 0),
+    ] {
+        for rules in ["DIFFERENT EDGES", "REPEATABLE ELEMENTS TRAIL", "TRAIL"] {
+            let m = format!("MATCH {rules} {path}");
+            let got = count(&e, &m);
+            let kept = rows(&e, &format!("{m} RETURN 1 AS one")).len() as i64;
+            if (got, kept) != (n, n) {
+                wrong.push(format!("{m}: {got} and {kept} instead of {n}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn a_union_of_path_patterns_merges_equal_matches() {
     let (_d, e) = db();
     rows(&e, "INSERT (:N {k: 1})-[:X {w: 1}]->(:N {k: 2})");

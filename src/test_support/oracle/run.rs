@@ -60,10 +60,10 @@ pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
 /// The MiB that one statement may add to the process.
-const MOST_MEMORY: u64 = 1024;
+pub(super) const MOST_MEMORY: u64 = 1024;
 
 /// The resident memory of this process, in MiB.
-fn resident() -> u64 {
+pub(super) fn resident() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();

@@ -816,7 +816,14 @@ impl Reference {
     }
 
     pub(super) fn burn(&mut self) -> Eval<()> {
-        self.fuel = self.fuel.checked_sub(1).ok_or(Fault::Skip("too large"))?;
+        self.burn_by(1)
+    }
+
+    pub(super) fn burn_by(&mut self, n: usize) -> Eval<()> {
+        let left = usize::try_from(self.fuel)
+            .ok()
+            .and_then(|f| f.checked_sub(n));
+        self.fuel = left.ok_or(Fault::Skip("too large"))? as u32;
         Ok(())
     }
 

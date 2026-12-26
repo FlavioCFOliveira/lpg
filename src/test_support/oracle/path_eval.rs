@@ -69,6 +69,13 @@ impl Walk<'_> {
     fn edges(&self) -> usize {
         self.elements.len() / 2
     }
+
+    /// The fuel of one more walk like this one. The fuel bounds the memory
+    /// too, and what a walk holds is mostly its variables and conditions.
+    fn cost(&self) -> usize {
+        let asks = self.asks.iter().map(|a| 1 + a.env.len() / 4);
+        1 + self.env.len() / 4 + self.operands.len() / 8 + asks.sum::<usize>()
+    }
 }
 
 /// Whether the walk `w` is one of the path mode `m`.
@@ -373,7 +380,7 @@ impl Reference {
         // One of each set of equal matches.
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for mut w in all {
-            self.burn()?;
+            self.burn_by(w.cost() + p.decls.len() / 4)?;
             for v in p.decls.keys() {
                 w.env.entry(v.clone()).or_insert(Value::Null);
             }
@@ -453,7 +460,7 @@ impl Reference {
         most: usize,
         outer: &Env,
     ) -> Eval<Vec<Walk<'a>>> {
-        self.burn()?;
+        self.burn_by(walk.cost())?;
         Ok(match p {
             Pat::Node(e) => {
                 let labels = self.graph.nodes[&walk.end()].labels.clone();
@@ -489,7 +496,7 @@ impl Reference {
                     if !type_is(e.label.as_ref(), &edge.label) {
                         continue;
                     }
-                    self.burn()?;
+                    self.burn_by(walk.cost())?;
                     let mut walk = walk.clone();
                     walk.elements.extend([id, other]);
                     if scopes
@@ -567,6 +574,7 @@ impl Reference {
                 while !level.is_empty() {
                     if count >= q.min {
                         for (walk, lists) in &level {
+                            self.burn_by(walk.cost() + 2 * lists.len())?;
                             let mut walk = walk.clone();
                             for (v, l) in lists {
                                 walk.env.insert(v.clone(), Value::List(l.clone().into()));
@@ -609,6 +617,7 @@ impl Reference {
                                 asks,
                                 operands: w.operands,
                             };
+                            self.burn_by(walk.cost() + 2 * lists.len())?;
                             next.push((walk, lists));
                         }
                     }
