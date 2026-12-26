@@ -743,6 +743,8 @@ lpg_test! {
         let e = db.engine_handle();
         // Each element of the source by its identifier, which the files hold.
         let mut named: BTreeMap<String, i64> = BTreeMap::new();
+        // The refused edges in the order of the files.
+        let mut edges = Vec::new();
         {
             let of = |props: &[(String, Value)], key: &str| {
                 let found = props.iter().find(|p| p.0 == key).map(|p| p.1.clone());
@@ -757,7 +759,9 @@ lpg_test! {
             })
             .expect("the nodes");
             each_edge(&e, &mut tx, &g, &mut |x| {
-                named.insert(x.id.to_string(), -of(&x.props, "eid"));
+                let id = -of(&x.props, "eid");
+                named.insert(x.id.to_string(), id);
+                edges.extend(codes.contains_key(&id).then_some(id));
                 Ok(())
             })
             .expect("the edges");
@@ -796,11 +800,17 @@ lpg_test! {
                 lines.retain(|l| l.get("definition").is_none());
                 assert_eq!(lines.len(), codes.len(), "{what}");
                 assert!(lines.iter().all(|l| !l["record"].is_null()), "{what}: {lines:?}");
+                // An edge of a CSV file has no identifier.
+                lines.sort_by_key(|l| l["record"].as_u64());
+                let mut unnamed = edges.iter();
                 let got: BTreeMap<i64, String> = (lines.iter())
                     .map(|l| {
-                        let id = l["id"].as_str().unwrap_or_else(|| panic!("{what}: {l}"));
-                        let code = l["gqlstatus"].as_str().expect("a code");
-                        (named[id], code.to_owned())
+                        let of = match l["id"].as_str() {
+                            // GraphML writes `n1` and `e1`.
+                            Some(id) => named[id.trim_start_matches(['n', 'e'])],
+                            None => *unnamed.next().unwrap_or_else(|| panic!("{what}: {l}")),
+                        };
+                        (of, l["gqlstatus"].as_str().expect("a code").to_owned())
                     })
                     .collect();
                 assert_eq!(got, codes, "{what}");
