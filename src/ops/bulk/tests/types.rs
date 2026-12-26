@@ -195,6 +195,45 @@ fn an_element_the_type_refuses_is_an_invalid_record() {
     assert_intact(&e, "refused elements");
 }
 
+/// rmp #555: a record without a property that its closed type needs (`NOT
+/// NULL`) is refused, as `INSERT` refuses it.
+#[test]
+fn a_record_without_a_needed_property_is_invalid() {
+    let ty = "{(a:A {uid INT, x INT NOT NULL}), (b:B {uid INT, x INT}), \
+              (a)-[:K {eid INT, w INT NOT NULL}]->(b)}";
+    let whole = "(a:A {uid: 1, x: 1})-[:K {eid: 1, w: 1}]->(b:B {uid: 2})";
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let base = graph(&e, "base", ty);
+    run(&e, &format!("USE /public/base INSERT {whole}")).unwrap();
+    let base = content(&e, base);
+    for (i, extra) in ["(:A {uid: 9})", "(a)-[:K {eid: 9}]->(b)"]
+        .iter()
+        .enumerate()
+    {
+        let refused = format!("USE /public/base INSERT {whole}, {extra}");
+        assert_eq!(run(&e, &refused), Err("G2000".into()), "{extra}");
+        let src = graph(&e, &format!("src{i}"), "ANY");
+        run(&e, &format!("USE /public/src{i} INSERT {whole}, {extra}")).unwrap();
+        for (j, format) in FORMATS.into_iter().enumerate() {
+            let names = export_graph(&e, src, format, &dir, &format!("f{i}{j}"));
+            for (k, mode) in MODES.into_iter().enumerate() {
+                let what = format!("{extra}: {format:?} {mode:?}");
+                let to = format!("to{i}x{j}x{k}");
+                let g = graph(&e, &to, ty);
+                let req = into(&to, format, &dir, &names, mode, OnInvalid::Abort);
+                let err = import(&e, &req).expect_err(&what);
+                assert_eq!(err.code(), "G2000", "{what}: {err}");
+                let req = into(&to, format, &dir, &names, mode, OnInvalid::Skip);
+                let s = import(&e, &req).unwrap_or_else(|err| panic!("{what}: {err}"));
+                assert_eq!((s.nodes, s.edges, s.invalid), (2, 1, 1), "{what}");
+                assert_eq!(statuses(&dir), ["G2000"], "{what}");
+                assert_same(&base, &content(&e, g), &what);
+            }
+        }
+    }
+}
+
 /// rmp #430 acceptance: a database dump whose records do not match the type
 /// that the dump gives their graph fails with G2000 and leaves that graph
 /// empty; with skip, they are reported and the rest is loaded. The dump

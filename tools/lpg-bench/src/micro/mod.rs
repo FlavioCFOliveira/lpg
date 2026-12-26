@@ -68,7 +68,9 @@ mod btree;
 mod codec;
 mod gql;
 mod latch;
+mod numeric;
 mod ops;
+mod path;
 mod pool;
 pub(crate) mod queries;
 mod rows;
@@ -296,6 +298,8 @@ const MAKERS: &[Maker] = &[
     wal::make,
     codec::make,
     gql::make,
+    numeric::make,
+    path::make,
     ops::make,
     queries::make,
     rows::make,
@@ -312,6 +316,7 @@ pub const NAMES: &[&str] = &[
     "btree.insert",
     "btree.seek",
     "btree.scan",
+    "btree.adjacency",
     "btree.leaf_search",
     "btree.leaf_decode",
     "btree.leaf_encode",
@@ -342,6 +347,11 @@ pub const NAMES: &[&str] = &[
     "gql.bind",
     "gql.plan",
     "gql.call",
+    "numeric.arith",
+    "numeric.less",
+    "numeric.cast",
+    "numeric.typed",
+    "path.match",
     "storage.read",
     "storage.write_sync",
     "files.create",
@@ -625,8 +635,12 @@ impl PerfTask for MicroTask {
         let d = self
             .bench
             .run(&Cx { run: ctx.run, env }, black_box(self.batch))?;
-        self.last = Some(black_box(d));
-        Ok(d.ops)
+        let ops = d.ops;
+        // `planted.wrong` (rmp #599): another result, for the check of
+        // `after` to refuse.
+        let result = d.result ^ u64::from(crate::task::planted_wrong());
+        self.last = Some(black_box(Done { ops, result }));
+        Ok(ops)
     }
 
     fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {

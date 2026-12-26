@@ -290,7 +290,7 @@ impl Binder<'_> {
         let outer_parts = std::mem::take(&mut self.parts);
         let many = std::mem::replace(&mut self.many, false);
         let outer_columns = std::mem::take(&mut self.columns);
-        let outer = std::mem::replace(&mut self.outer, self.slots.len());
+        let outer = std::mem::replace(&mut self.outer, self.next);
         let graph = self.current_graph;
         // The body may write where the statement may: a nested query checks
         // its writes itself (`Binder::bind_query_body`).

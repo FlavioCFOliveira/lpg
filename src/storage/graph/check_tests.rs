@@ -190,7 +190,7 @@ fn each_damage_of_an_undirected_edge_is_reported() {
     ] {
         raw(&e, &|tx, g| tx.put(g.edges, &element_key(ab), &v).unwrap());
         collect();
-        let all = e.check_graphs().map_or_else(|x| vec![x.to_string()], |p| p);
+        let all = e.check_graphs().unwrap_or_else(|x| vec![x.to_string()]);
         assert!(all.iter().any(|x| x.contains(needle)), "{what}: {all:?}");
         raw(&e, &|tx, g| {
             tx.put(g.edges, &element_key(ab), &good).unwrap()

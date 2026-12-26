@@ -12,6 +12,7 @@ use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
+use super::path::Rules;
 use super::run::{
     Lpg, Outcome, Verdict, check, describe, expected, extra, graph_difference, writes,
 };
@@ -309,14 +310,20 @@ fn without_unread(q: &Query) -> Query {
             let after = format!("{:?}", &q.clauses[i + 1..]);
             let named = |v: &str| after.contains(&format!("{v:?}"));
             let last = i + 1 == q.clauses.len();
+            let operand = q.clauses.iter().any(|c| matches!(c, Clause::Op(_)));
             match &mut q.clauses[i] {
                 Clause::Let(defs) => defs.retain(|(v, _)| named(v)),
-                Clause::Return(r) if !last && !r.distinct => {
+                Clause::Return(r) if !last && !r.distinct && !operand => {
                     let grouped = r.items.iter().any(|(e, _)| e.aggregates());
-                    let keys: Vec<String> = r.page.keys.iter().map(|k| k.0.clone()).collect();
+                    let keys: Vec<String> = (r.page.keys.iter())
+                        .map(|k| format!("{:?}", k.by))
+                        .collect();
                     let mut left = r.items.len();
                     r.items.retain(|(_, v)| {
-                        let keep = grouped || left == 1 || named(v) || keys.contains(v);
+                        let keep = grouped || left == 1 || named(v) || {
+                            let v = format!("{v:?}");
+                            keys.iter().any(|k| k.contains(&v))
+                        };
                         left -= usize::from(!keep);
                         keep
                     });
@@ -340,6 +347,7 @@ fn what_nothing_reads_is_left_out() {
         Clause::Return(Return {
             distinct: false,
             items: vec![(e, alias.to_owned())],
+            group: None,
             having: None,
             select: false,
             page: Page::default(),
@@ -376,6 +384,7 @@ fn filters_are_turned_with_the_where_before_them() {
     let filter = |n: i64| Clause::Filter(Expr::Lit(Value::Int(n), false));
     let matching = |optional, n: i64| Clause::Match {
         optional,
+        rules: Rules::default(),
         paths: vec![],
         cond: Some(Expr::Lit(Value::Int(n), false)),
     };

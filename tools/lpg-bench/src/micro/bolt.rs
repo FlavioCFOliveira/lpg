@@ -15,7 +15,9 @@
 //!
 //! The kinds are `null`, `bool`, `int`, `float`, `string`, `bytes`,
 //! `list`, `map`, `date`, `local_time`, `zoned_time`, `local_datetime`,
-//! `zoned_datetime`, `duration`, `point`, `node`, `edge` and `path`.
+//! `zoned_datetime`, `duration`, `point`, `node`, `edge` and `path`; and two
+//! that no version of Bolt carries, sent as an `UnsupportedType` (rmp #599):
+//! `graph`, a graph reference, and `int256`, an integer above INT64.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -31,7 +33,7 @@ use super::{Bench, Cx, Done, OrFail, Params, expect_eq, fnv, wrong};
 use crate::task::TaskError;
 
 /// The kinds of value, in the order of the module documentation.
-const KINDS: [&str; 18] = [
+const KINDS: [&str; 20] = [
     "null",
     "bool",
     "int",
@@ -50,6 +52,8 @@ const KINDS: [&str; 18] = [
     "node",
     "edge",
     "path",
+    "graph",
+    "int256",
 ];
 
 /// The bytes of the connection in memory, each way.
@@ -228,6 +232,29 @@ fn cases(kind: &str) -> Result<Case, String> {
             ]
             .concat(),
         ),
+        // UnsupportedType: tag 3F, the type's name, the lowest version that
+        // carries it (none does: lpg sends 255, INT_16 00FF, for both parts),
+        // and a dictionary with a message.
+        "graph" | "int256" => {
+            let (value, name, message) = if kind == "graph" {
+                (Value::Graph(7), "GRAPH", "a graph reference")
+            } else {
+                let n = Value::integer("170141183460469231731687303715884105728");
+                let what = "an integer outside the 64-bit range";
+                (n.ok_or("no integer")?, "INTEGER", what)
+            };
+            let length = u8::try_from(message.len()).map_err(|e| e.to_string())?;
+            let bytes = [
+                &[0xB4, 0x3F][..],
+                &tiny(name),
+                &[0xC9, 0x00, 0xFF, 0xC9, 0x00, 0xFF, 0xA1],
+                &tiny("message"),
+                &[0xD0, length],
+                message.as_bytes(),
+            ]
+            .concat();
+            (value, bytes)
+        }
         "node" | "edge" | "path" => {
             let person = |id: u64, who: &str| {
                 (
@@ -345,6 +372,8 @@ fn reads_as(got: &Data, value: &Value, elements: &Elements) -> bool {
                 && matches!(&p.edges[..], [e] if edge(e, ids[1]))
                 && matches!(&p.steps[..], [s] if (s.edge, s.forward, s.node) == (0, true, 1))
         }
+        (Data::Unsupported(u), Value::Graph(_)) => &*u.name == "GRAPH",
+        (Data::Unsupported(u), Value::Numeric(_)) => &*u.name == "INTEGER",
         (got, value) => *got == Data::Value(value.clone()),
     }
 }

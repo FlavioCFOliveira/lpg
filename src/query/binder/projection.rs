@@ -343,9 +343,9 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// The keys of `GROUP BY` (GQ15): each element is a variable visible
-    /// before the projection, or else the alias of an item without an
-    /// aggregate. An item that is a key is taken out of `plain`.
+    /// The keys of `GROUP BY` (GQ15): each element is a variable or a
+    /// definition visible before the projection, or else the alias of an
+    /// item without an aggregate. An item that is a key is taken out of `plain`.
     fn group_keys(
         &mut self,
         elements: &ast::GroupBy,
@@ -356,9 +356,10 @@ impl Binder<'_> {
         gate("GQ15")?;
         let mut keys: Vec<(Slot, Expr)> = Vec::new();
         for Spanned(name, span) in elements {
-            let at = match self.lookup(name) {
-                Some(s) => {
-                    let e = Expr::Slot(s);
+            let of_rows = self.lookup(name).map(|s| (s, Expr::Slot(s)));
+            let key = of_rows.or_else(|| self.constant(name).map(|s| (s, Expr::Const(s))));
+            let at = match key {
+                Some((s, e)) => {
                     if keys.iter().any(|(_, k)| *k == e) {
                         continue;
                     }
