@@ -308,7 +308,8 @@ impl Reference {
         }
         for most in LENGTHS {
             let all = self.walks(p, env, &scopes, most, later)?;
-            if decided(&all, &p.prefix, most) {
+            // A pair of ends without a walk may have a longer one.
+            if p.pat.shortest() as usize <= most / 2 && decided(&all, &p.prefix, most) {
                 self.most = self.most.min(most);
                 return Ok(self.selected(all, &p.prefix));
             }

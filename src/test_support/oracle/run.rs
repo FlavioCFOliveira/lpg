@@ -70,9 +70,10 @@ fn resident() -> u64 {
     kib / 1024
 }
 
-/// The walks of at most `most` edges without a repeated one from `at`, over
-/// the edges not yet `used`, in either direction, counted up to `left`.
-fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
+/// The walks of at most `most` edges from `at`, over the edges not yet
+/// `used`, in either direction, counted up to `left`. An edge is used once,
+/// unless `repeats`.
+fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, repeats: bool, left: &mut u32) {
     if most == 0 {
         return;
     }
@@ -83,7 +84,8 @@ fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
         if used & (1 << i) == 0 && (*a == at || *b == at) {
             *left -= 1;
             let next = if *a == at { *b } else { *a };
-            walks(ends, next, most - 1, used | 1 << i, left);
+            let used = if repeats { 0 } else { used | 1 << i };
+            walks(ends, next, most - 1, used, repeats, left);
         }
     }
 }
@@ -325,8 +327,10 @@ impl Lpg {
             // Slow, or without an end: only a statement that has to visit
             // very many walks may be slow.
             let mut left = MANY_WALKS;
+            let repeats = q.repeats();
+            let most = if repeats { q.reach() } else { q.longest_path() };
             for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
-                walks(&self.ends, at, q.longest_path(), 0, &mut left);
+                walks(&self.ends, at, most, 0, repeats, &mut left);
             }
             assert!(
                 left == 0,

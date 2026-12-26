@@ -60,6 +60,7 @@ impl From<Kind> for Type {
 impl Type {
     /// Whether a conversion to it may give a decimal or an integer beyond 64
     /// bits.
+    #[cfg(feature = "bolt")]
     pub(crate) fn numeric(&self) -> bool {
         match &self.kind {
             Kind::Decimal(..) => true,

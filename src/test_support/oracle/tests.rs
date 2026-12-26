@@ -745,8 +745,11 @@ const CONSTRUCTS: &[&str] = &[
     "GQ11",
     "GQ14",
     "GQ15",
+    "GQ16",
+    "GQ17",
     "GQ19",
     "GQ21",
+    "GQ22",
     "GQ24",
     "GV01",
     "GV02",
@@ -1019,11 +1022,11 @@ lpg_test! {
                 rare.push(format!("{c}: {n}"));
             }
         }
-        for i in 0..COMBINED.len() {
-            for j in i + 1..COMBINED.len() {
+        for (i, a) in COMBINED.iter().enumerate() {
+            for (j, b) in COMBINED.iter().enumerate().skip(i + 1) {
                 let n = pairs.get(&(i, j)).copied().unwrap_or(0);
                 if n < 1_000 / share {
-                    rare.push(format!("{} with {}: {n}", COMBINED[i][0], COMBINED[j][0]));
+                    rare.push(format!("{} with {}: {n}", a[0], b[0]));
                 }
             }
         }

@@ -989,6 +989,9 @@ impl<'a> Gen<'a> {
                 Expr::Arith(op, self.sub(ty, depth), d)
             }
             Dur => self.duration(depth),
+            Ty::List(of) if **of == Int && !self.groups().is_empty() && self.chance(25) => {
+                self.each()
+            }
             Ty::List(of) => match self.rng.random_range(0..4) {
                 0 => Expr::Concat(self.sub(ty, depth), self.sub(ty, depth)),
                 1 => {
@@ -1066,7 +1069,7 @@ impl<'a> Gen<'a> {
         };
         let (x, to) = match ty {
             Int => {
-                let bits = *pick(self.rng, &[8, 16, 32, 64, 128]);
+                let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256]);
                 let to = match self.rng.random_range(0..4) {
                     0 if risky => Kind::Digits(1),
                     1 if risky => Kind::Int(false, bits),
@@ -1176,10 +1179,12 @@ impl<'a> Gen<'a> {
     fn typed(&mut self, depth: u32) -> Expr {
         let ty = match self.rng.random_range(0..5) {
             0 => Mixed,
+            // The integers have the most types.
+            1 => Int,
             _ => self.any_type(),
         };
         let x = self.sub(&ty, depth);
-        let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256]);
+        let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256, 256]);
         let near = |g: &mut Self| match (&ty, g.rng.random_range(0..4)) {
             (Int | Big, 0) => Kind::Int(g.rng.random(), bits),
             (Int | Big, 1) => Kind::Digits(g.rng.random_range(1..4)),
@@ -1347,6 +1352,22 @@ impl<'a> Gen<'a> {
             x = Expr::Arith(Op::Add, Box::new(x), Box::new(prop(&v, "i")));
         }
         Some(Expr::Fold(kind, self.chance(25), vec![v], Box::new(x)))
+    }
+
+    /// The integers of the elements of a group variable (GQ17).
+    fn each(&mut self) -> Expr {
+        let groups = self.groups();
+        let v = pick(self.rng, &groups).clone();
+        let mut x = prop(&v, pick(self.rng, &["w", "uid"]));
+        if self.chance(50) {
+            let op = *pick(self.rng, &[Op::Add, Op::Sub, Op::Mul]);
+            let other = match self.chance(50) {
+                true => prop(&v, "uid"),
+                false => int(self.rng.random_range(-3..=3)),
+            };
+            x = Expr::Arith(op, Box::new(x), Box::new(other));
+        }
+        Expr::Each(v, Box::new(x))
     }
 
     fn list(&mut self, depth: u32) -> Expr {

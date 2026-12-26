@@ -661,12 +661,12 @@ pub(crate) fn from_fractions(c: [f64; 4]) -> Eval<Value> {
             return Err(DURATION_RANGE);
         }
     }
-    duration(
-        c[0].trunc() as i128,
-        days.trunc() as i128,
-        seconds.trunc() as i128,
-        nanos.trunc() as i128,
-    )
+    // 2^63 stands for the largest INT64, which a float rounds to it.
+    let whole = |x: f64| match x.trunc() {
+        9_223_372_036_854_775_808.0 => i128::from(i64::MAX),
+        x => x as i128,
+    };
+    duration(whole(c[0]), whole(days), whole(seconds), whole(nanos))
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`, public

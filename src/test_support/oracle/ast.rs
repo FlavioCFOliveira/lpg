@@ -160,6 +160,9 @@ pub(crate) enum Expr {
     /// A horizontal aggregate (GE09): over the elements of the group
     /// variables, in step, that its operand reads.
     Fold(Agg, bool, Vec<String>, Box<Expr>),
+    /// The list of the values of the expression over each element of a group
+    /// variable (GQ17).
+    Each(String, Box<Expr>),
     /// `LET v = e, … IN e END`.
     Let(Vec<(String, Expr)>, Box<Expr>),
     Cast(Box<Expr>, Type),
@@ -686,7 +689,10 @@ impl Printer {
             ),
             Expr::Record(fs) => format!("{{{}}}", self.fields(fs)?),
             Expr::Agg(Agg::CountStar, _, _) => "COUNT(*)".to_owned(),
-            Expr::Fold(..) if self.cypher => return Err("horizontal aggregation"),
+            Expr::Fold(..) | Expr::Each(..) if self.cypher => {
+                return Err("a group variable in an expression");
+            }
+            Expr::Each(_, x) => self.expr(x)?,
             Expr::Fold(kind, distinct, _, x) => {
                 self.expr(&Expr::Agg(*kind, *distinct, x.clone()))?
             }
@@ -1169,6 +1175,7 @@ impl Expr {
             | Expr::Agg(_, _, x)
             | Expr::Cast(x, _)
             | Expr::IsTyped(x, ..)
+            | Expr::Each(_, x)
             | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
@@ -1212,6 +1219,7 @@ impl Expr {
             | Expr::Agg(_, _, x)
             | Expr::Cast(x, _)
             | Expr::IsTyped(x, ..)
+            | Expr::Each(_, x)
             | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
@@ -1388,6 +1396,7 @@ impl Query {
 
     /// Whether a value of the statement may be a decimal or an integer
     /// beyond 64 bits.
+    #[cfg(feature = "bolt")]
     pub(crate) fn numeric(&self) -> bool {
         let mut out = false;
         self.walk(&mut |e| {
@@ -1406,6 +1415,13 @@ impl Query {
         let mut out = BTreeSet::new();
         self.clause_features(&mut out);
         self.walk(&mut |e| {
+            let several = |q: &Query| {
+                let all = q.clauses.iter();
+                all.filter(|c| matches!(c, Clause::Match { .. })).count()
+            };
+            if matches!(e, Expr::Exists(q) if several(q) > 1) {
+                out.insert("GQ22".to_owned());
+            }
             match e {
                 Expr::Exists(q) | Expr::Scalar(q) => q.clause_features(&mut out),
                 Expr::Cast(_, t) | Expr::IsTyped(_, _, t) => t.features(&mut |s| {
@@ -1442,6 +1458,7 @@ impl Query {
                 Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
                 Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
                 Expr::Fold(k, ..) => format!("GE09 {k:?}"),
+                Expr::Each(..) => "GQ17".to_owned(),
                 Expr::Let(..) => "GE03".to_owned(),
                 Expr::Cast(..) => "GA05".to_owned(),
                 Expr::IsTyped(..) => "GA06".to_owned(),
@@ -1465,6 +1482,22 @@ impl Query {
     /// The most edges that a path of a pattern may have, subqueries
     /// included; a quantifier without a maximum counts as `u32::MAX`.
     pub(crate) fn longest_path(&self) -> u32 {
+        self.path_length(&|_| u32::MAX)
+    }
+
+    /// The most edges of the paths that a search over walks visits before
+    /// every state is one it has seen: one more iteration than the minimum
+    /// of a quantifier without a maximum.
+    pub(crate) fn reach(&self) -> u32 {
+        self.path_length(&|q| q.min.saturating_add(1))
+    }
+
+    /// Whether a pattern has the match mode REPEATABLE ELEMENTS.
+    pub(crate) fn repeats(&self) -> bool {
+        self.features().contains("G003")
+    }
+
+    fn path_length(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
         let of = |q: &Query| {
             let mut all = Vec::new();
             q.patterns(&mut all);
@@ -1474,10 +1507,10 @@ impl Query {
                     Step::Edge(_, _, q, _) => (1, q.as_ref()),
                     Step::Group(_, inner, q, _) => (inner.len() as u32, Some(q)),
                 };
-                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or(u32::MAX)))
+                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or_else(|| open(q))))
             };
             let all = |p: &Path| match &p.rich {
-                Some(rich) => rich.1.longest(),
+                Some(rich) => rich.1.length(open),
                 None => p.steps.iter().map(edges).fold(0, u32::saturating_add),
             };
             paths.flatten().map(all).max().unwrap_or(0)
@@ -1631,6 +1664,16 @@ impl Query {
                         add("grouping");
                     }
                     page(&r.page, &mut add);
+                    let mut before = false;
+                    for k in &r.page.keys {
+                        k.by.walk(&mut |e| {
+                            before |= matches!(e, Expr::Var(v)
+                                if r.items.iter().all(|(_, alias)| alias != v));
+                        });
+                    }
+                    if before {
+                        add("GQ16");
+                    }
                 }
                 Clause::Next(None) => add("NEXT"),
                 Clause::Next(Some(_)) => add("NEXT YIELD"),
