@@ -1381,6 +1381,11 @@ lpg_test! {
         let mut longer = b.clone();
         longer.push(0);
         assert!(record::decode_row(&longer).is_none(), "trailing bytes");
+        // A damaged count of slots, whose size does not fit 64 bits.
+        let mut count = vec![0xff; 8];
+        count.push(0x21);
+        assert!(record::decode_row(&count).is_none(), "a damaged count");
+        assert!(record::row_built(&count).is_none(), "a damaged count");
     }
 }
 
