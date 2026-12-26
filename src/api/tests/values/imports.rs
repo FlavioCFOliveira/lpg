@@ -108,3 +108,24 @@ lpg_test! {
         assert_eq!(stored(&graph).await, want);
     }
 }
+
+lpg_test! {
+    /// A fixed length far above the memory cap fails the import with a
+    /// memory error, and nothing is stored.
+    async fn an_import_of_a_huge_fixed_length_fails_within_the_cap(ctx) {
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        rows(&s, "CREATE GRAPH g {(:P {c CHAR(4000000000)})}").await;
+        let dir = ctx.temp_dir().join("files");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("n.csv"), ":ID,c:string,:LABEL\n1,a,P\n").unwrap();
+        for (mode, name) in [(ImportMode::FastLoad, "fast"), (ImportMode::Transactional, "tx")] {
+            let nodes = vec![InputFile::new("n.csv")];
+            let mut req = ImportRequest::csv("/public/g", &dir, nodes, Vec::new(), name);
+            req.mode = mode;
+            let e = s.import(req).await.unwrap_err();
+            assert!(["51N72", "51N73"].contains(&e.code()), "{mode:?}: {e}");
+            assert_eq!(int(&s, "USE g MATCH (n) RETURN COUNT(*) AS c").await, 0, "{mode:?}");
+        }
+    }
+}
