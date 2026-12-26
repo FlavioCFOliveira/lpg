@@ -258,10 +258,8 @@ mod tests {
 
     #[test]
     fn error_exposes_code_message_position_and_cause() {
-        // No failure carries a cause yet (the binder's "feature not
-        // supported" is the first, rmp #43): the field is set directly.
         let e = Error {
-            cause: Some(Box::new(Error::new(codes::C51N26, "inner"))),
+            cause: Some(Box::new(Error::new(codes::C22N28, "inner"))),
             ..Error::new(codes::C42001, "invalid syntax").at(Position::of("MATCH\n (n", 8))
         };
         assert_eq!(e.code(), "42001");
@@ -276,13 +274,13 @@ mod tests {
             })
         );
         let cause = e.cause().expect("cause");
-        assert_eq!(cause.code(), "51N26");
+        assert_eq!(cause.code(), "22N28");
         assert!(cause.cause().is_none());
         // `Display` names the code; `source` is the cause.
         assert_eq!(e.to_string(), "42001: invalid syntax (at line 2, column 3)");
         let source = std::error::Error::source(&e).expect("source");
         // Without a position, `Display` is the code and the message.
-        assert_eq!(source.to_string(), "51N26: inner");
+        assert_eq!(source.to_string(), "22N28: inner");
     }
 
     #[test]

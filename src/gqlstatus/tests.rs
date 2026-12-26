@@ -305,7 +305,7 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     // The constants and the table agree.
     assert_eq!(codes::C25N11.code(), "25N11");
     assert_eq!(codes::C50N05.code(), "50N05");
-    assert_eq!(codes::C51N26.code(), "51N26");
+    assert_eq!(codes::C51N66.code(), "51N66");
     assert_eq!(codes::C42001.code(), "42001");
     assert_eq!(
         codes::C42001.description(),

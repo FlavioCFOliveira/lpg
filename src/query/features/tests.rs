@@ -16,7 +16,7 @@ fn insert() -> String {
 }
 
 /// The text of each `<tag>` element of `body`, in order.
-fn elements(body: &str, tag: &str) -> Vec<String> {
+pub(super) fn elements(body: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
     let mut out = Vec::new();
     let mut rest = body;
@@ -78,7 +78,7 @@ fn generated_table_matches_the_insert() {
 }
 
 #[test]
-fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
+fn every_code_is_supported_and_the_supported_codes_exist() {
     let all = features();
     assert_eq!(all.len(), 228);
     for &code in SUPPORTED {
@@ -88,23 +88,18 @@ fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
         );
     }
     for f in all {
-        match gate(f.code) {
-            Ok(()) => assert!(is_supported(f.code)),
-            Err(e) => {
-                assert_eq!(e.code(), "42001");
-                let cause = e.cause().expect("a cause");
-                assert_eq!(cause.code(), "51N26");
-                assert!(cause.message().contains(f.code), "{}", cause.message());
-            }
-        }
+        assert!(gate(f.code).is_ok(), "{}", f.code);
     }
+    let e = gate("G001").unwrap_err();
+    assert_eq!((e.code(), e.cause()), ("42001", None));
+    assert!(e.message().contains("G001"), "{e}");
     // Full GQL support, the user's goal of 2026-12-25 (sprint 14).
     assert_eq!(SUPPORTED.len(), 228);
 }
 
 /// The published list of supported feature identifiers (FR-GQL-002),
 /// rendered from the gate table: [`SUPPORTED`] with the insert's
-/// descriptions, and the count of the codes that fail with 42001 + 51N26.
+/// descriptions.
 fn render_feature_list() -> String {
     let mut out = String::from(
         "---\n\
@@ -132,16 +127,7 @@ fn render_feature_list() -> String {
             .map_or("", |f| f.description);
         out.push_str(&format!("| {code} | {d} |\n"));
     }
-    let gates = features().len() - SUPPORTED.len();
-    if gates == 0 {
-        out.push_str("\nThese are all the optional features of the insert.\n");
-        return out;
-    }
-    out.push_str(&format!(
-        "\nThe other {gates} optional features of the insert are not supported. A request that \
-         uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature \
-         identifier.\n"
-    ));
+    out.push_str("\nThese are all the optional features of the insert.\n");
     out
 }
 
@@ -167,7 +153,7 @@ fn published_feature_list_matches_the_gate_table() {
 
 /// Whether the function that `path` names (`module::function`) is in the
 /// sources.
-fn function_exists(path: &str) -> bool {
+pub(super) fn function_exists(path: &str) -> bool {
     let Some((module, name)) = path.rsplit_once("::") else {
         return false;
     };

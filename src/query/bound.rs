@@ -802,9 +802,8 @@ pub(crate) enum OnExisting {
 /// object exists), 42002 (a name resolves to nothing or to an object of
 /// another kind) or G1000 (the object still has dependants): 42000, with
 /// that error as its cause, as opengql/tck expects 42000 for each of them
-/// (`Create1.feature`, `drop1.feature`). The pair follows the 42001 +
-/// 51N26 pattern of an unsupported feature (`interfaces.md` "GQLSTATUS
-/// codes"; DECISION 386 on rmp #52). Any other error is returned as it is.
+/// (`Create1.feature`, `drop1.feature`). (DECISION
+/// 386 on rmp #52). Any other error is returned as it is.
 pub(crate) fn catalog_failure(e: crate::error::Error) -> crate::error::Error {
     use crate::gqlstatus::codes;
     let what = match e.status() {
