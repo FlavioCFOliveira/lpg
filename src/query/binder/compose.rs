@@ -14,7 +14,7 @@ use super::Binder;
 use super::statements::{rule, undefined};
 use crate::error::Error;
 use crate::query::ast;
-use crate::query::bound::{Combination, Part, Project, Ty, VarKind};
+use crate::query::bound::{Combination, Part, Project, SlotNames, Ty, VarKind};
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::gate;
 use crate::query::span::Spanned;
@@ -26,6 +26,8 @@ pub(super) struct Operand {
     columns: Vec<(Box<str>, Slot)>,
     /// Whether it has rows without a column.
     unit: bool,
+    /// The names of its variables ([`Part::Combine`]).
+    pub(super) names: SlotNames,
 }
 
 /// The bound operands of a composite query so far. The operators have equal
@@ -34,6 +36,7 @@ pub(super) struct Chain {
     ops: Vec<(Combination, bool)>,
     /// Per operand, its parts and its columns, in the order of `columns`.
     operands: Vec<(Vec<Part>, Vec<Slot>)>,
+    names: Vec<SlotNames>,
     /// The columns of the first operand, which name those of the result.
     columns: Vec<(Box<str>, Slot)>,
     unit: bool,
@@ -45,6 +48,7 @@ impl Chain {
         Chain {
             ops: Vec::new(),
             operands: vec![(first.parts, slots)],
+            names: vec![first.names],
             columns: first.columns,
             unit: first.unit,
         }
@@ -119,6 +123,7 @@ impl Binder<'_> {
         }
         chain.ops.push((op, distinct));
         chain.operands.push((right.parts, slots));
+        chain.names.push(right.names);
         Ok(())
     }
 
@@ -143,6 +148,7 @@ impl Binder<'_> {
         self.parts.push(Part::Combine {
             ops: chain.ops,
             operands: chain.operands,
+            names: chain.names,
             columns: out.iter().map(|(_, s)| *s).collect(),
         });
         self.unit_result = chain.unit;
@@ -176,6 +182,7 @@ impl Binder<'_> {
             parts: own,
             columns: std::mem::take(&mut self.columns),
             unit: std::mem::take(&mut self.unit_result),
+            names: SlotNames::default(),
         })
     }
 

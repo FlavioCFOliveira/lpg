@@ -399,6 +399,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             operands,
             columns,
             table,
+            names: _,
         } => {
             let mut inputs = std::mem::take(&mut kids);
             let input = table.and_then(|t| Some((t, inputs.pop()?)));
@@ -708,7 +709,7 @@ impl Operator for Scan {
                 a
             }
         };
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         let chunk = cx.batch_rows();
         let mut ids: Vec<u64> = Vec::new();
         // A chunk can hold no id and still not end the scan: its entries
@@ -858,7 +859,7 @@ impl Expand {
     /// neighbour)`; without a type, that lookup for each type the node
     /// has in the direction, by a skip scan).
     fn chunk(&mut self, cx: &mut Cx<'_>, from: Option<&[u8]>) -> Result<(), Error> {
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         self.adj.clear();
         self.pos = 0;
         let dir = self.phase;
@@ -1298,10 +1299,18 @@ impl Call {
                     }
                 }
             }
+            let graphs = cx.tx.dropped_graphs.len();
             let rows = self
                 .routine
                 .get()
                 .invoke(cx, &mut self.held, self.graph, &args);
+            // A statement of the routine may have dropped a graph that this
+            // one has open, or created a late one.
+            let late =
+                !cx.st.late.is_empty() && self.routine.get().mode() == crate::proc::Mode::ReadWrite;
+            if late || cx.tx.dropped_graphs.len() != graphs {
+                cx.reopen_graphs()?;
+            }
             if args.iter().any(|v| matches!(v, Value::Table(_))) {
                 self.tables = cx.claim(before);
             } else {

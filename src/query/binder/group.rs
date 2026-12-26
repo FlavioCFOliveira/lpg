@@ -42,7 +42,7 @@ pub(super) struct Group {
     kind: VarKind,
     graph: Option<usize>,
     /// The slot of an element, once an expression needs it.
-    element: Option<Slot>,
+    pub(super) element: Option<Slot>,
 }
 
 impl Binder<'_> {

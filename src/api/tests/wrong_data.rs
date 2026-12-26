@@ -263,7 +263,9 @@ lpg_test! {
                 "MATCH (n:T) DETACH DELETE n RETURN 1 AS x LIMIT $p",
                 "INSERT (:T) RETURN 1 AS x OFFSET $p",
             ] {
-                cases.push((gql, p, "22G03"));
+                // A negative number has a condition of its own.
+                let code = if matches!(p[0].1, Value::Int(_)) { "22G02" } else { "22G03" };
+                cases.push((gql, p, code));
             }
         }
         let shortest = "MATCH p = SHORTEST $p (a:T)-[:R]->*(b:U) RETURN PATH_LENGTH(p) AS x";

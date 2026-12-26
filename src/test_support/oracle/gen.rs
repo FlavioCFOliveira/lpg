@@ -17,6 +17,8 @@ use super::ast::{
 };
 use super::eval::{Edge, Graph, Node, pattern_variables};
 use super::path::Rules;
+use super::typed::{Kind, Type};
+use super::value::decimal;
 use crate::test_support::r#gen::values::{offset_zoned, point, zoned};
 use crate::types::{IsoDuration, Srid, Value, ZonedTime, temporal};
 
@@ -35,6 +37,11 @@ pub(crate) enum Ty {
     Dur,
     Point,
     Bytes,
+    /// A decimal of a small scale.
+    Dec,
+    /// An integer, of up to 256 bits.
+    Big,
+    Record(Vec<(String, Ty)>),
     /// The property `m`: a value of any scalar type.
     Mixed,
     List(Box<Ty>),
@@ -48,10 +55,12 @@ pub(crate) enum Ty {
     Chosen,
 }
 
-use Ty::{Bool, Bytes, Date, Dur, Float, Int, Local, Mixed, Point as Pt, Str, Time, Zoned};
+use Ty::{
+    Big, Bool, Bytes, Date, Dec, Dur, Float, Int, Local, Mixed, Point as Pt, Str, Time, Zoned,
+};
 
 /// The scalar types.
-pub(crate) const SCALARS: [Ty; 12] = [
+pub(crate) const SCALARS: [Ty; 13] = [
     Int,
     Float,
     Str,
@@ -64,11 +73,12 @@ pub(crate) const SCALARS: [Ty; 12] = [
     Dur,
     Pt,
     Bytes,
+    Dec,
 ];
 
 /// The properties of the generated graph. Each is on about 70 % of the
 /// elements; `uid` is on every one and unique.
-pub(crate) const PROPS: [(&str, Ty, bool); 16] = [
+pub(crate) const PROPS: [(&str, Ty, bool); 17] = [
     // name, type, whether its values may overflow or have no order
     ("i", Int, false),
     ("j", Int, true),
@@ -86,6 +96,7 @@ pub(crate) const PROPS: [(&str, Ty, bool); 16] = [
     ("bs", Bytes, false),
     ("m", Mixed, false),
     ("w", Int, false),
+    ("n", Dec, false),
 ];
 
 pub(crate) const LABELS: [&str; 3] = ["A", "B", "C d`e"];
@@ -127,6 +138,33 @@ pub(crate) fn value(rng: &mut ChaCha8Rng, ty: &Ty, wild: bool) -> Value {
             ],
         )),
         Int => Value::Int(rng.random_range(-3..=3)),
+        Dec => {
+            // Equal numbers of different scales among them.
+            let scale = rng.random_range(0..=2u32);
+            let n = *pick(rng, &[-15i128, -10, -1, 0, 1, 10, 15, 20, 100, 125]);
+            decimal(&n.into(), scale).unwrap()
+        }
+        Big => {
+            let near = rng.random_range(-1i128..=1);
+            let base = *pick(
+                rng,
+                &[0, 1 << 53, 1 << 63, -1 << 63, 1 << 64, 1 << 100, -1 << 100],
+            );
+            (base + near).into()
+        }
+        Ty::Record(fields) => Value::Record(
+            (fields.iter())
+                .map(|(n, ty)| {
+                    let null = percent(rng, 15);
+                    let v = if null {
+                        Value::Null
+                    } else {
+                        value(rng, ty, wild)
+                    };
+                    (n.as_str().into(), v)
+                })
+                .collect(),
+        ),
         Float if wild => Value::Float(*pick(
             rng,
             &[
@@ -330,7 +368,7 @@ pub(crate) fn graph(rng: &mut ChaCha8Rng) -> Graph {
                 label,
                 from,
                 to,
-                directed: true,
+                directed: !percent(rng, 10),
                 props,
             },
         );
@@ -346,6 +384,8 @@ pub(crate) struct Gen<'a> {
     risky: bool,
     /// How many subqueries deep.
     nested: u32,
+    /// Only constructs that Cypher has too.
+    shared: bool,
     /// The variables of each edge pattern and of its end nodes.
     links: Vec<[String; 3]>,
 }
@@ -370,6 +410,8 @@ fn prop(v: &str, k: &str) -> Expr {
 fn kept(e: &Expr, ty: Ty) -> Ty {
     match ty {
         Ty::Node | Ty::Edge | Ty::Path if !matches!(e, Expr::Var(_)) => Ty::Chosen,
+        // The list that a group variable gives is no group variable.
+        Ty::List(t) if matches!(*t, Ty::Node | Ty::Edge) => Ty::List(Box::new(Ty::Chosen)),
         ty => ty,
     }
 }
@@ -387,6 +429,7 @@ impl<'a> Gen<'a> {
             names: 0,
             risky,
             nested: 0,
+            shared: false,
             links: Vec::new(),
         }
     }
@@ -399,6 +442,26 @@ impl<'a> Gen<'a> {
             query,
             risky: g.risky,
         }
+    }
+
+    /// [`Gen::read`] in the constructs that Neo4j has too, for the most
+    /// part.
+    pub(crate) fn read_shared(rng: &mut ChaCha8Rng) -> Statement {
+        let mut g = Gen::new(rng);
+        g.shared = true;
+        let query = g.query();
+        Statement {
+            query,
+            risky: g.risky,
+        }
+    }
+
+    /// [`Gen::write`] in the same way.
+    pub(crate) fn write_shared(rng: &mut ChaCha8Rng) -> Statement {
+        let mut g = Gen::new(rng);
+        g.shared = true;
+        let query = g.writing();
+        Statement { query, risky: true }
     }
 
     /// A statement that writes.
@@ -762,6 +825,12 @@ impl<'a> Gen<'a> {
         }
         let mut choices: Vec<Expr> = self.vars(ty).iter().map(|v| var(v)).collect();
         let elements: Vec<String> = [self.vars(&Ty::Node), self.vars(&Ty::Edge)].concat();
+        for (v, t) in &self.scope {
+            if let Ty::Record(fields) = t {
+                let of = fields.iter().filter(|(_, t)| t == ty);
+                choices.extend(of.map(|(k, _)| prop(v, k)));
+            }
+        }
         for v in &elements {
             for (k, t, wild) in &PROPS {
                 if t == ty && (!wild || self.risky) {
@@ -810,7 +879,14 @@ impl<'a> Gen<'a> {
             return self.leaf(ty);
         }
         // The forms every type has.
+        if !self.shared
+            && self.chance(7)
+            && let Some(e) = self.cast(ty, depth)
+        {
+            return e;
+        }
         match self.rng.random_range(0..24) {
+            4 if !self.shared => return self.definitions(ty, depth),
             0 => {
                 let n = self.rng.random_range(1..3);
                 let ws = (0..n)
@@ -846,6 +922,30 @@ impl<'a> Gen<'a> {
         }
         match ty {
             Int => self.int(depth),
+            Dec => {
+                let with = if self.chance(40) { Int } else { Dec };
+                let turned = self.rng.random();
+                let (a, b) = (self.sub(&Dec, depth), self.sub(&with, depth));
+                let (a, b) = if turned { (b, a) } else { (a, b) };
+                match self.rng.random_range(0..5) {
+                    0 => Expr::Arith(Op::Add, a, b),
+                    1 => Expr::Arith(Op::Sub, a, b),
+                    2 => Expr::Arith(Op::Mul, a, b),
+                    3 => {
+                        let x = self.sub(&Dec, depth);
+                        let by = self.divisor(&with, depth);
+                        Expr::Arith(Op::Div, x, by)
+                    }
+                    _ => Expr::Neg(self.sub(&Dec, depth)),
+                }
+            }
+            Ty::Record(fields) => {
+                let mut out = Vec::new();
+                for (n, ty) in fields.clone() {
+                    out.push((n, *self.sub(&ty, depth)));
+                }
+                Expr::Record(out)
+            }
             Float => {
                 let with = if self.chance(40) { Int } else { Float };
                 match self.rng.random_range(0..5) {
@@ -889,6 +989,9 @@ impl<'a> Gen<'a> {
                 Expr::Arith(op, self.sub(ty, depth), d)
             }
             Dur => self.duration(depth),
+            Ty::List(of) if **of == Int && !self.groups().is_empty() && self.chance(25) => {
+                self.each()
+            }
             Ty::List(of) => match self.rng.random_range(0..4) {
                 0 => Expr::Concat(self.sub(ty, depth), self.sub(ty, depth)),
                 1 => {
@@ -916,11 +1019,205 @@ impl<'a> Gen<'a> {
         Box::new(Expr::Lit(
             if *ty == Int {
                 Value::Int(i)
+            } else if *ty == Dec {
+                decimal(&(i * 5).into(), 1).unwrap()
             } else {
                 Value::Float(i as f64)
             },
             false,
         ))
+    }
+
+    /// `LET … IN … END`.
+    fn definitions(&mut self, ty: &Ty, depth: u32) -> Expr {
+        let mut defs = Vec::new();
+        let mut new = Vec::new();
+        for _ in 0..self.rng.random_range(1..3) {
+            let of = self.any_type();
+            let e = *self.sub(&of, depth);
+            let v = self.fresh("l");
+            new.push((v.clone(), kept(&e, of)));
+            defs.push((v, e));
+        }
+        let scope = self.scope.clone();
+        self.scope.extend(new);
+        let x = self.sub(ty, depth);
+        self.scope = scope;
+        Expr::Let(defs, x)
+    }
+
+    /// A conversion to a value of `ty`; one that can fail only where the
+    /// statement may.
+    fn cast(&mut self, ty: &Ty, depth: u32) -> Option<Expr> {
+        let risky = self.risky;
+        let number = |g: &mut Self| {
+            let text = *pick(
+                g.rng,
+                &[
+                    "42",
+                    " -7 ",
+                    "1.5",
+                    "-2.5",
+                    "+3",
+                    "1e2",
+                    "12345678901234567890",
+                    "x",
+                    "",
+                ],
+            );
+            Box::new(Expr::Lit(Value::string(text), g.rng.random()))
+        };
+        let (x, to) = match ty {
+            Int => {
+                let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256]);
+                let to = match self.rng.random_range(0..4) {
+                    0 if risky => Kind::Digits(1),
+                    1 if risky => Kind::Int(false, bits),
+                    _ => Kind::Int(true, if risky { bits } else { 64 }),
+                };
+                match self.rng.random_range(0..4) {
+                    0 if risky => (number(self), to),
+                    0 | 1 => (self.sub(&Int, depth), to),
+                    2 => (self.sub(&Float, depth), to),
+                    _ => (self.sub(&Dec, depth), to),
+                }
+            }
+            Dec => {
+                let of = pick(self.rng, &[Int, Dec, Float]).clone();
+                let to = match self.rng.random_range(0..3) {
+                    0 if risky => Kind::Decimal(3, 1),
+                    1 => Kind::Decimal(38, 0),
+                    _ => Kind::Decimal(30, 2),
+                };
+                match risky && self.chance(25) {
+                    true => (number(self), to),
+                    false => (self.sub(&of, depth), to),
+                }
+            }
+            Float => match risky && self.chance(25) {
+                true => (number(self), Kind::Float(64)),
+                false => {
+                    let of = pick(self.rng, &[Int, Dec]).clone();
+                    (self.sub(&of, depth), Kind::Float(64))
+                }
+            },
+            Str => {
+                let of = pick(self.rng, &[Int, Dec, Bool, Date, Local, Time, Str]).clone();
+                let to = match self.rng.random_range(0..3) {
+                    0 if risky => Kind::Str(0, Some(2)),
+                    1 => Kind::Str(3, None),
+                    _ => Kind::Str(0, None),
+                };
+                (self.sub(&of, depth), to)
+            }
+            Bool if risky => {
+                let text = *pick(self.rng, &["true", " FALSE ", "True", "no"]);
+                (Box::new(Expr::Lit(Value::string(text), false)), Kind::Bool)
+            }
+            Date => {
+                let of = pick(self.rng, &[Local, Zoned]).clone();
+                (self.sub(&of, depth), Kind::Date)
+            }
+            Local => {
+                let of = pick(self.rng, &[Date, Zoned]).clone();
+                (self.sub(&of, depth), Kind::LocalDateTime)
+            }
+            Time => {
+                let of = pick(self.rng, &[Local, Zoned, Ty::ZonedTime]).clone();
+                (self.sub(&of, depth), Kind::LocalTime)
+            }
+            Ty::List(of) if **of == Str => {
+                let list = Ty::List(Box::new(Int));
+                let to = Kind::List(Box::new(Kind::Str(0, None).into()), None);
+                (self.sub(&list, depth), to)
+            }
+            Ty::Record(fields) => {
+                let mut to = Vec::new();
+                for (n, ty) in fields {
+                    to.push((n.clone(), Self::declared(ty)?.into()));
+                }
+                (self.sub(ty, depth), Kind::Record(to))
+            }
+            _ => return None,
+        };
+        let not_null = risky && self.chance(20);
+        Some(Expr::Cast(x, Type { kind: to, not_null }))
+    }
+
+    /// The type that `ty` is declared as.
+    fn declared(ty: &Ty) -> Option<Kind> {
+        Some(match ty {
+            Int => Kind::Int(true, 64),
+            Big => Kind::Int(true, 256),
+            Float => Kind::Float(64),
+            Dec => Kind::Decimal(38, 6),
+            Str => Kind::Str(0, None),
+            Bool => Kind::Bool,
+            Date => Kind::Date,
+            Local => Kind::LocalDateTime,
+            Zoned => Kind::ZonedDateTime,
+            Time => Kind::LocalTime,
+            Ty::ZonedTime => Kind::ZonedTime,
+            Dur => Kind::Duration,
+            Ty::Node => Kind::Node,
+            Ty::Edge => Kind::Edge,
+            Ty::Path => Kind::Path,
+            Ty::List(t) => Kind::List(Box::new(Self::declared(t)?.into()), None),
+            Ty::Record(fs) => {
+                let mut out = Vec::new();
+                for (n, t) in fs {
+                    out.push((n.clone(), Self::declared(t)?.into()));
+                }
+                Kind::Record(out)
+            }
+            Mixed => Kind::Any,
+            _ => return None,
+        })
+    }
+
+    /// `x IS [NOT] TYPED t`, where `t` is near the type of `x`.
+    fn typed(&mut self, depth: u32) -> Expr {
+        let ty = match self.rng.random_range(0..5) {
+            0 => Mixed,
+            // The integers have the most types.
+            1 => Int,
+            _ => self.any_type(),
+        };
+        let x = self.sub(&ty, depth);
+        let bits = *pick(self.rng, &[8, 16, 32, 64, 128, 256, 256]);
+        let near = |g: &mut Self| match (&ty, g.rng.random_range(0..4)) {
+            (Int | Big, 0) => Kind::Int(g.rng.random(), bits),
+            (Int | Big, 1) => Kind::Digits(g.rng.random_range(1..4)),
+            (Int | Big | Dec, 2) => {
+                Kind::Decimal(g.rng.random_range(2..5), g.rng.random_range(0..3))
+            }
+            (Float, 0 | 1) => Kind::Float(*pick(g.rng, &[16, 32, 64])),
+            (Str, 0) => Kind::Str(0, Some(g.rng.random_range(1..3))),
+            (Str, 1) => Kind::Str(1, Some(2)),
+            (Ty::List(t), 0) => {
+                let t = Self::declared(t).unwrap_or(Kind::Any);
+                let not_null = g.rng.random();
+                Kind::List(
+                    Box::new(Type { kind: t, not_null }),
+                    Some(g.rng.random_range(1..3)),
+                )
+            }
+            (_, 3) => {
+                let of = pick(g.rng, &SCALARS).clone();
+                Self::declared(&of).unwrap_or(Kind::Any)
+            }
+            _ => Self::declared(&ty).unwrap_or(Kind::Any),
+        };
+        let mut kind = near(self);
+        if self.chance(15) {
+            kind = Kind::Union(vec![
+                Kind::Bool.into(),
+                Kind::Str(0, None).into(),
+                Kind::Date.into(),
+            ]);
+        }
+        let not_null = !matches!(kind, Kind::Union(_)) && self.chance(30);
+        Expr::IsTyped(x, self.chance(30), Type { kind, not_null })
     }
 
     fn form(&mut self) -> Form {
@@ -1057,6 +1354,22 @@ impl<'a> Gen<'a> {
         Some(Expr::Fold(kind, self.chance(25), vec![v], Box::new(x)))
     }
 
+    /// The integers of the elements of a group variable (GQ17).
+    fn each(&mut self) -> Expr {
+        let groups = self.groups();
+        let v = pick(self.rng, &groups).clone();
+        let mut x = prop(&v, pick(self.rng, &["w", "uid"]));
+        if self.chance(50) {
+            let op = *pick(self.rng, &[Op::Add, Op::Sub, Op::Mul]);
+            let other = match self.chance(50) {
+                true => prop(&v, "uid"),
+                false => int(self.rng.random_range(-3..=3)),
+            };
+            x = Expr::Arith(op, Box::new(x), Box::new(other));
+        }
+        Expr::Each(v, Box::new(x))
+    }
+
     fn list(&mut self, depth: u32) -> Expr {
         let of = pick(self.rng, &[Int, Str, Float]).clone();
         let elements = [self.vars(&Ty::Node), self.vars(&Ty::Edge)].concat();
@@ -1096,6 +1409,20 @@ impl<'a> Gen<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn predicate(&mut self, depth: u32) -> Expr {
+        if !self.shared && self.chance(8) {
+            return self.typed(depth);
+        }
+        if !self.shared && self.chance(5) {
+            let ty = Self::record();
+            let op = if self.rng.random() { Cmp::Eq } else { Cmp::Ne };
+            return Expr::Cmp(op, self.sub(&ty, depth), self.sub(&ty, depth));
+        }
+        if !self.shared && self.chance(5) {
+            // Numbers of every type and size against each other.
+            let types = [Int, Float, Dec, Big, Big];
+            let [a, b] = [(); 2].map(|()| pick(self.rng, &types).clone());
+            return Expr::Cmp(self.cmp(), Box::new(self.leaf(&a)), Box::new(self.leaf(&b)));
+        }
         match self.rng.random_range(0..20) {
             0 | 1 => Expr::And(self.sub(&Bool, depth), self.sub(&Bool, depth)),
             2 | 3 => Expr::Or(self.sub(&Bool, depth), self.sub(&Bool, depth)),
@@ -1105,7 +1432,7 @@ impl<'a> Gen<'a> {
                 Expr::IsTruth(self.sub(&Bool, depth), self.rng.random(), t)
             }
             6 => {
-                let ty = pick(self.rng, &SCALARS).clone();
+                let ty = self.scalar();
                 Expr::IsNull(self.sub(&ty, depth), self.rng.random())
             }
             7 => {
@@ -1156,10 +1483,11 @@ impl<'a> Gen<'a> {
                 Expr::Cmp(self.cmp(), Box::new(x), Box::new(y))
             }
             _ => {
-                let ty = pick(self.rng, &SCALARS).clone();
+                let ty = self.scalar();
                 // Mixed numeric comparisons.
                 let with = match ty {
                     Int if self.chance(30) => Float,
+                    Dec if self.chance(50) => pick(self.rng, &[Int, Float]).clone(),
                     _ => ty.clone(),
                 };
                 Expr::Cmp(self.cmp(), self.sub(&ty, depth), self.sub(&with, depth))
@@ -1415,12 +1743,13 @@ impl<'a> Gen<'a> {
     /// A `MATCH` and the variables it adds to the scope.
     fn pattern(&mut self, correlated: bool) -> Clause {
         let before = self.scope.clone();
-        let mut c = if self.chance(20) {
+        let mut c = if !self.shared && self.chance(20) {
             self.rich(correlated)
         } else {
             self.simple(correlated)
         };
-        if self.chance(10)
+        if !self.shared
+            && self.chance(10)
             && let Clause::Match { rules, paths, .. } = &mut c
         {
             let mut new = pattern_variables(paths);
@@ -1550,8 +1879,24 @@ impl<'a> Gen<'a> {
 
     // Statements.
 
+    /// The one record type of the statements, so that two records compare.
+    fn record() -> Ty {
+        let field = |n: &str, ty| (n.to_owned(), ty);
+        Ty::Record(vec![field("a", Int), field("b", Str)])
+    }
+
+    fn scalar(&mut self) -> Ty {
+        let types = &SCALARS[..SCALARS.len() - usize::from(self.shared)];
+        pick(self.rng, types).clone()
+    }
+
     fn any_type(&mut self) -> Ty {
         let mut types = SCALARS.to_vec();
+        if self.shared {
+            types.pop();
+        } else {
+            types.push(Self::record());
+        }
         types.extend([Int, Str, Float, Bool, Mixed]);
         types.push(Ty::List(Box::new(
             pick(self.rng, &[Int, Str, Float]).clone(),
@@ -1574,7 +1919,7 @@ impl<'a> Gen<'a> {
 
     /// A sort key of an expression that is no variable.
     fn sort(&mut self) -> Sort {
-        let ty = pick(self.rng, &SCALARS).clone();
+        let ty = self.scalar();
         let nested = std::mem::replace(&mut self.nested, 9);
         let mut by = self.expr(&ty, 2);
         self.nested = nested;
@@ -1619,7 +1964,7 @@ impl<'a> Gen<'a> {
                 (self.expr(&ty, 1), Int)
             }
             Agg::Min | Agg::Max | Agg::Collect => {
-                let mut ty = pick(self.rng, &SCALARS).clone();
+                let mut ty = self.scalar();
                 if self.chance(15) {
                     ty = Mixed;
                 }
@@ -1667,7 +2012,7 @@ impl<'a> Gen<'a> {
         let grouped = self.chance(35);
         // The variables that `GROUP BY` names; the others are read by
         // aggregates only.
-        let group = (grouped && self.chance(35)).then(|| {
+        let group = (grouped && !self.shared && self.chance(35)).then(|| {
             let mut keys: Vec<String> = (self.scope.iter())
                 .filter(|(_, ty)| !matches!(ty, Ty::Length))
                 .map(|(v, _)| v.clone())
@@ -1790,7 +2135,7 @@ impl<'a> Gen<'a> {
         }
         let mut clauses = Vec::new();
         let mut defined = Vec::new();
-        if self.chance(8) {
+        if !self.shared && self.chance(8) {
             // Whether an engine evaluates one that no row reads is open.
             let risky = std::mem::take(&mut self.risky);
             let mut defs = Vec::new();
@@ -1858,6 +2203,7 @@ impl<'a> Gen<'a> {
         for _ in 0..*pick(self.rng, &[1, 1, 2]) {
             let all = self.rng.random();
             clauses.push(Clause::Op(match self.rng.random_range(0..4) {
+                _ if self.shared => SetOp::Union(all),
                 0 => SetOp::Union(all),
                 1 => SetOp::Except(all),
                 2 => SetOp::Intersect(all),
@@ -1941,7 +2287,7 @@ impl<'a> Gen<'a> {
         for _ in 0..*pick(self.rng, &[0, 0, 1, 1, 2, 3]) {
             let c = match self.rng.random_range(0..14) {
                 12 if self.nested < 2 => self.call_body(),
-                13 => self.block(),
+                13 if !self.shared => self.block(),
                 0 => self.pattern(true),
                 1..=3 => {
                     let mut c = self.pattern(true);
@@ -1974,7 +2320,7 @@ impl<'a> Gen<'a> {
                         (self.expr(&Ty::List(Box::new(ty.clone())), 2), ty)
                     };
                     self.scope.push((v.clone(), ty));
-                    let count = self.chance(25).then(|| {
+                    let count = (!self.shared && self.chance(25)).then(|| {
                         let n = self.fresh("o");
                         self.scope.push((n.clone(), Int));
                         (self.rng.random(), n)
