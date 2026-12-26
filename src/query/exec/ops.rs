@@ -152,9 +152,19 @@ impl Queue {
         row: impl FnOnce() -> Result<Vec<Value>, Error>,
     ) -> Result<(), Error> {
         cx.build(bytes)?;
-        self.values += bytes;
-        self.push(row()?);
+        self.push_charged(bytes, row()?);
         Ok(())
+    }
+
+    /// Queues `row`, for which `bytes` of values were built and charged.
+    pub(super) fn push_charged(&mut self, bytes: u64, row: Vec<Value>) {
+        self.values += bytes;
+        self.push(row);
+    }
+
+    /// The bytes of the queued rows: their slots and the values built.
+    pub(super) fn bytes(&self) -> u64 {
+        (size_of::<Value>() * self.data.len()) as u64 + self.values
     }
 
     /// Queues the row of the row codec `rec`, charging its values.

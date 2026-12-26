@@ -573,6 +573,57 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #570: a `RowSpool` that is written out while it takes records, or
+    /// after some of them were read, returns the same records in the same
+    /// order, again after a rewind, and gives back all of its grant but one
+    /// buffer.
+    fn a_row_spool_written_out_goes_on_where_it_was(ctx) {
+        let (e, _) = engine(ctx.temp_dir(), no_flush());
+        let mut rng = ChaCha8Rng::seed_from_u64(ctx.rng().random());
+        let n = 600;
+        let mut recs = spool_records(n, 300, &mut rng);
+        recs[n / 2].resize(100_000, 7);
+        // (records pushed, records read) at the time it is written out.
+        for (pushed, read) in [(0, 0), (1, 0), (n / 3, 0), (n, 0), (n, 1), (n, n / 2 + 1), (n, n)] {
+            let mut b = Quota::new(e.pool(), 4 << 20);
+            let mut spool = RowSpool::new(e.spill_dir(OP_KIND));
+            for r in &recs[..pushed] {
+                spool.push(r, &mut b).unwrap();
+            }
+            let mut got = Vec::with_capacity(n);
+            for _ in 0..read {
+                got.push(spool.next(&mut b).unwrap().unwrap().to_vec());
+            }
+            assert!(!spool.spilled());
+            let held = spool.granted;
+            let freed = spool.write_out(&mut b).unwrap();
+            // Nothing is left to write before the first and after the last.
+            let some = pushed > 0 && read < n;
+            assert_eq!((freed > 0, spool.spilled()), (some, some), "{pushed} {read}");
+            if some {
+                let longest = recs[..pushed].iter().map(Vec::len).max().unwrap() + RECORD_HEAD;
+                let buffer = (longest + BLOCK).max(WRITE_BUFFER) as u64;
+                assert_eq!((spool.granted, freed), (buffer, held - buffer));
+                assert_eq!(spool.write_out(&mut b).unwrap(), 0, "it is on disk");
+            }
+            for r in &recs[pushed..] {
+                spool.push(r, &mut b).unwrap();
+            }
+            while let Some(r) = spool.next(&mut b).unwrap() {
+                got.push(r.to_vec());
+            }
+            assert!(got == recs, "{pushed} pushed, {read} read");
+            spool.rewind();
+            got.clear();
+            while let Some(r) = spool.next(&mut b).unwrap() {
+                got.push(r.to_vec());
+            }
+            assert!(got == recs, "{pushed} pushed, {read} read, rewound");
+        }
+    }
+}
+
+lpg_test! {
     /// rmp #86: a `SpillMap` gives the lookups of a `BTreeMap` model under a
     /// seeded sequence of inserts (new keys and overwrites, values of 0 to 200
     /// bytes and, one in 40, of 5 000 bytes, longer than a block) and lookups that freezes 1, 2, 5, 8, 9, 13 and 20 runs, so that

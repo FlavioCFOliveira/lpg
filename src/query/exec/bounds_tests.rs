@@ -296,24 +296,47 @@ fn a_plan_of_any_size_runs_or_is_refused() {
     );
 }
 
-/// The bytes in memory of the mapping that holds this thread's stack
-/// (`Rss` of `/proc/self/smaps`, proc_pid_smaps(5)).
-fn stack_in_memory() -> usize {
+/// The bytes from this frame down to the deepest page that this thread's
+/// stack has touched: in memory or in swap (`/proc/self/pagemap`, bits 63 and
+/// 62, proc_pid_pagemap(5)). `Rss` of the mapping will not do: it leaves out
+/// swapped pages, and the kernel may join the stack and its neighbour above
+/// into one mapping. Below the stack is its guard, so the mapping starts with
+/// the stack.
+fn stack_depth() -> usize {
+    use std::os::unix::fs::FileExt;
     let marker = 0u8;
     let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
-    let mut mine = false;
+    let mut mapping = None;
+    let mut page = 0;
     for line in smaps.lines() {
-        let first = line.split(' ').next().unwrap();
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap();
         if let Some((lo, hi)) = first.split_once('-') {
             let at = |s| usize::from_str_radix(s, 16).unwrap();
-            mine = (at(lo)..at(hi)).contains(&here);
-        } else if mine && first == "Rss:" {
-            let kb = line.split_whitespace().nth(1).unwrap();
-            return kb.parse::<usize>().unwrap() << 10;
+            if (at(lo)..at(hi)).contains(&here) {
+                mapping = Some(at(lo));
+            }
+        } else if mapping.is_some() && first == "KernelPageSize:" {
+            page = words.next().unwrap().parse::<usize>().unwrap() << 10;
+            break;
         }
     }
-    panic!("no mapping holds the stack");
+    let low = mapping.expect("a mapping holds the stack") / page;
+    let mut entries = vec![0; (here / page - low + 1) * 8];
+    std::fs::File::open("/proc/self/pagemap")
+        .unwrap()
+        .read_exact_at(&mut entries, low as u64 * 8)
+        .unwrap();
+    let deepest = entries
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|e| u64::from_le_bytes(*e))
+        // Bit 58: a guard page of a libc that installs it with madvise(2).
+        .position(|e| e >> 62 != 0 && e >> 58 & 1 == 0)
+        .expect("this frame's page is touched");
+    here - (low + deepest) * page
 }
 
 /// Runs `f` on a new thread with a stack of [`REQUEST_STACK`] bytes and
@@ -323,14 +346,39 @@ fn stack_used(f: impl FnOnce() + Send) -> usize {
         std::thread::Builder::new()
             .stack_size(REQUEST_STACK)
             .spawn_scoped(s, || {
-                let before = stack_in_memory();
+                // A stack used before would hide what `f` uses.
+                let before = stack_depth();
+                assert!(before < 1 << 20, "{before} bytes touched before the run");
                 f();
-                stack_in_memory() - before
+                stack_depth()
             })
             .unwrap()
             .join()
             .unwrap()
     })
+}
+
+/// rmp #382: the measure of the other tests sees the depth that a thread has
+/// reached and left.
+#[test]
+fn stack_used_is_the_depth_reached() {
+    #[inline(never)]
+    fn down(levels: usize) -> u8 {
+        let frame = std::hint::black_box([levels as u8; 4096]);
+        if levels == 0 {
+            return frame[0];
+        }
+        down(levels - 1).wrapping_add(std::hint::black_box(&frame)[1])
+    }
+    for levels in [1_000, 4_000] {
+        let used = stack_used(|| {
+            std::hint::black_box(down(levels));
+        });
+        assert!(
+            (levels * 4096..REQUEST_STACK).contains(&used),
+            "{used} bytes for {levels} frames of 4 KiB"
+        );
+    }
 }
 
 /// Runs `f` on a thread with a stack of [`SMALL_STACK`] bytes.

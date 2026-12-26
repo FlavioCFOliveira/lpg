@@ -311,6 +311,22 @@ impl Sink {
         spool.next(&mut counted(ws, cx, granted))
     }
 
+    /// Ends the pushes ([`RowSpool::start`]).
+    pub(super) fn start(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let Sink { spool, granted } = self;
+        spool.start(&mut counted(ws, cx, granted))
+    }
+
+    /// Writes the records in memory to the file and gives their grant back;
+    /// how many bytes ([`RowSpool::write_out`]).
+    pub(super) fn write_out(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<u64, Error> {
+        let Sink { spool, granted } = self;
+        let freed = spool.write_out(&mut counted(ws, cx, granted))?;
+        *granted -= freed;
+        ws.give_back(freed);
+        Ok(freed)
+    }
+
     fn push_node(&mut self, v: u64, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
         self.push(&v.to_le_bytes(), ws, cx)
     }

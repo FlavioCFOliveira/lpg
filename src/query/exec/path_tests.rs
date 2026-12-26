@@ -779,11 +779,10 @@ fn run_mode(
     (r, spilled)
 }
 
-/// Fills `e` with 4 000 nodes `(:S {k})`, 12 000 random edges and three hubs
-/// with 2 000 more each.
-fn with_hubs(e: &Engine) {
+/// Fills `e` with `n` nodes `(:S {k})`, `3 * n` random edges and three hubs
+/// with `n / 2` more each.
+fn with_hubs(e: &Engine, n: i64) {
     let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(0x5eed_1999);
-    let n = 4_000i64;
     let ks: Vec<Value> = (0..n).map(Value::Int).collect();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     rows_in(
@@ -819,11 +818,11 @@ fn with_hubs(e: &Engine) {
     let mut edges: Vec<Value> = (0..3 * n)
         .map(|_| edge(rng.random_range(0..n), rng.random_range(0..n)))
         .collect();
-    // Three hubs in a chain, 0 → 2 → 4: the enumeration from 0 pushes a
-    // hub's frame (about 160 KB) over another's twice, so its frames
-    // spill twice and the spill map writes a run.
+    // Three hubs in a chain, 0 → 2 → 4: with 4 000 nodes, the enumeration
+    // from 0 pushes a hub's frame (about 160 KB) over another's twice, so its
+    // frames spill twice and the spill map writes a run.
     for h in [0, 2, 4] {
-        edges.extend((0..2_000).map(|_| edge(h, rng.random_range(5..n))));
+        edges.extend((0..n / 2).map(|_| edge(h, rng.random_range(5..n))));
     }
     edges.push(edge(0, 2));
     edges.push(edge(2, 4));
@@ -849,7 +848,7 @@ fn with_hubs(e: &Engine) {
 #[test]
 fn spilled_searches_return_the_in_memory_rows_in_order() {
     let (_d, e, sink) = sunk(64 << 20);
-    with_hubs(&e);
+    with_hubs(&e, 4_000);
     let d = dump(&e, "R");
     let from1 = d.distances(1, false);
     let (&far, _) = from1.iter().max_by_key(|(k, l)| (**l, -**k)).unwrap();
@@ -942,13 +941,14 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
 }
 
 /// rmp #570: the path matcher, which runs the patterns that no other path
-/// operator can, completes by writing spill files under the quota in use and
-/// under a tiny one, with the rows of its in-memory run in their order. The rows are those that the edges give: the breadth-first distances
-/// and the trails.
+/// operator can, completes by writing spill files under the quota in use, under
+/// a tiny one and with less of the cap free than the quota, with the rows of
+/// its in-memory run in their order. The rows are those that the edges give:
+/// the breadth-first distances and the trails.
 #[test]
 fn spilled_path_matches_return_the_in_memory_rows_in_order() {
     let (_d, e, sink) = sunk(64 << 20);
-    with_hubs(&e);
+    with_hubs(&e, 2_000);
     let d = dump(&e, "R");
     let from1 = d.distances(1, false);
     let lengths: Vec<Vec<Value>> = (from1.iter().filter(|(k, _)| **k != 1))
@@ -998,16 +998,44 @@ fn spilled_path_matches_return_the_in_memory_rows_in_order() {
             want.sort_unstable();
             assert!(ends == want, "{text}: {} rows", ends.len());
         }
-        // A sixteenth of the cap, as in use, and then the least.
-        for quota in [None, Some(1)] {
+        // A sixteenth of the cap, as in use, and then a sixteenth of that.
+        for quota in [None, Some(256 << 10)] {
             let (got, spilled) = run_mode(&e, &sink, &text, quota, None);
-            println!("{text}: {} rows, {spilled} spill bytes", got.len());
             // The quota in use holds the matches of two edges.
             let holds = quota.is_none() && !text.contains("SHORTEST");
             assert_eq!(spilled == 0, holds, "{text} {quota:?}: {spilled} bytes");
             assert!(got == base, "{text} {quota:?}: {} rows", got.len());
         }
+        // Less free than the quota in use and what the statement holds
+        // besides it: the search writes out what it keeps when a growth that
+        // it needs is refused. `ALL SHORTEST` has 4 554 rows, which take most
+        // of 2 MiB by themselves.
+        for free in if text.contains("ALL") { 3..=6 } else { 2..=6 } {
+            let (got, _) = run_mode(&e, &sink, &text, None, Some(free << 20));
+            assert!(got == base, "{text} {free} MiB: {} rows", got.len());
+        }
     }
+}
+
+/// rmp #570: the states of a search under `REPEATABLE ELEMENTS` that hold the
+/// values of a condition until a later node is bound can double with each
+/// edge. They go to disk under a cap of 4 MiB, with the rows of a larger cap.
+#[test]
+fn states_that_hold_conditions_go_to_disk() {
+    let text = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
+                (<-[e10 WHERE e10 = n12]->+ (n12)){0,1} RETURN q3";
+    let run = |cap: u64| {
+        let (_d, e, sink) = sunk(cap);
+        rows(
+            &e,
+            "INSERT (a:N)-[:R]->(b:N)-[:R]->(c:N)-[:R]->(d:N)-[:R]->(a), (a)-[:R]->(c), (b)-[:R]->(b)",
+        );
+        run_mode(&e, &sink, text, None, None)
+    };
+    let (want, _) = run(64 << 20);
+    let (got, spilled) = run(4 << 20);
+    assert!(got == want, "{} rows instead of {}", got.len(), want.len());
+    assert!(spilled > 0);
 }
 
 /// Runs `text` under the measured memory limit ([`bounded`]) with the

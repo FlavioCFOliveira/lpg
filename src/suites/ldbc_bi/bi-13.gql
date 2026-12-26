@@ -5,12 +5,10 @@
  * neo4j/queries/bi-13.cypher. Copyright [2020-]2026 Linked Data Benchmark
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
  * noted.
- * STATUS: translated with a rewrite
+ * STATUS: translated
  * * `messageCount / months` divides INT64 values and truncates, as in the
  *   reference.
  * * `toFloat(x)` is `CAST(x AS FLOAT64)`.
- * * The variable of a FOR is a value, which a pattern does not take as a node
- *   (TS-24 FOR), so `zombie` is matched again by its id.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
  * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
  * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
@@ -27,8 +25,7 @@ LET months = 12 * ($endDate.`year` - zombie.creationDate.`year`)
 FILTER messageCount / months < 1
 RETURN country, COLLECT_LIST(zombie) AS zombies
 NEXT
-FOR z1 IN zombies
-MATCH (zombie:Person {id: z1.id})
+FOR zombie IN zombies
 OPTIONAL MATCH (zombie)<-[:HAS_CREATOR]-(:Message)<-[:LIKES]-(likerZombie:Person)
   WHERE EXISTS { FOR z IN zombies FILTER z = likerZombie RETURN z }
 RETURN zombie, COUNT(likerZombie) AS zombieLikeCount

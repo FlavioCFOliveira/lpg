@@ -794,22 +794,12 @@ pub(crate) mod probe {
 
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
-    thread_local! {
-        /// The largest [`Heap::beyond`] of the calls this thread made since
-        /// [`take_worker_heap`] (rmp #95).
-        pub(crate) static WORKER_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
-
-    /// The largest worker heap since the last call, which resets it.
-    pub(crate) fn take_worker_heap() -> u64 {
-        WORKER_HEAP.with(|c| c.replace(0))
-    }
-
     /// The heap of one call's tasks on the pool's threads. The allocation
     /// counter is per thread, and the caller frees the results of the tasks:
     /// what a task leaves allocated is moved to the caller's count, as every
     /// call would otherwise lower it and hide as much real growth (rmp #416).
-    /// The rest of a task's peak is counted here, so no byte counts twice.
+    /// The rest of a task's peak raises the caller's peak when the call ends,
+    /// not the peak of the whole run, which may come later.
     #[derive(Default)]
     pub(crate) struct Heap {
         /// The bytes the tasks left allocated, or freed when negative.
@@ -829,24 +819,24 @@ pub(crate) mod probe {
             self.largest = self.largest.max(beyond);
         }
 
-        /// Moves the bytes left to the calling thread's count, and records
-        /// the peaks. The bytes left join that count only when the call
-        /// ends, so it can miss the peak of the blocks that the caller
-        /// computed itself, by at most the bytes left. That peak is taken
-        /// as the largest task's.
+        /// Moves the bytes left to the calling thread's count, and raises that
+        /// thread's peak to the call's: what it holds now, with the tasks'
+        /// peaks all at once. The peak of the blocks that the caller computed
+        /// itself is no longer known here, and is taken as the largest task's.
         pub(crate) fn take_over(self) {
-            let missed = self.largest.min(u64::try_from(self.kept).unwrap_or(0));
-            WORKER_HEAP.with(|c| c.set(c.get().max(self.beyond + missed)));
             let size = usize::try_from(self.kept.unsigned_abs()).expect("a heap size");
-            let mut block: Vec<u8> = Vec::new();
+            let peak = usize::try_from(self.beyond + self.largest).expect("a heap size");
             // `black_box`: the compiler may drop an allocation nobody reads.
-            let mut reserve = || std::hint::black_box(&mut block).reserve_exact(size);
+            let block = |n| std::hint::black_box(Vec::<u8>::with_capacity(n));
             if self.kept > 0 {
-                reserve();
-                allocation_counter::opt_out(|| drop(block));
+                let left = block(size);
+                allocation_counter::opt_out(|| drop(left));
+                drop(block(peak));
             } else {
-                allocation_counter::opt_out(reserve);
-                drop(block);
+                drop(block(peak));
+                let mut freed = Vec::new();
+                allocation_counter::opt_out(|| freed = block(size));
+                drop(freed);
             }
         }
     }
@@ -936,6 +926,31 @@ mod tests {
         assert_eq!(Sched::new(5000, 64, true, None).workers(), cap(64));
         assert_eq!(Sched::new(500, 16, false, None).workers(), 1);
         assert_eq!(Sched::new(0, 4, true, None).blocks(), 0);
+    }
+
+    /// The heap of a call is at its peak while the call runs: it is not added
+    /// to what the caller allocates later, and nothing of it is missed.
+    #[test]
+    fn a_calls_heap_peak_is_not_added_to_a_later_one() {
+        let task = allocation_counter::AllocationInfo {
+            bytes_current: 100,
+            bytes_max: 300,
+            ..Default::default()
+        };
+        let info = |later: usize| {
+            allocation_counter::measure(|| {
+                let mut heap = probe::Heap::default();
+                heap.add(&task);
+                heap.add(&task);
+                heap.take_over();
+                drop(std::hint::black_box(Vec::<u8>::with_capacity(later)));
+            })
+        };
+        // What the two tasks left, their peaks beyond it and the caller's own.
+        assert_eq!(info(0).bytes_max, 200 + 400 + 200);
+        assert_eq!(info(500).bytes_max, 800);
+        assert_eq!(info(700).bytes_max, 900);
+        assert_eq!(info(700).bytes_current, 200);
     }
 
     /// Results come back in block order however the workers interleave;

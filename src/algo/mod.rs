@@ -1811,8 +1811,8 @@ fn distribution<G: Gate>(mut xs: Vec<f64>, pace: &mut Pace<G>) -> Value {
 /// The memory check of every run under test (rmp #95 acceptance): the
 /// bytes the run's reservations added at their peak cover the heap the
 /// run grew by, measured by the allocation counter on the calling thread
-/// (with what the workers left allocated) plus the worker threads' peaks
-/// beyond that (`sched::probe::Heap`), within
+/// (with what the workers left allocated), which each call raises to its
+/// own peak on all threads as it ends (`sched::probe::Heap`), within
 /// [`mem_check::TOLERANCE`]. Reservations are counted by their guards
 /// (`MemoryAccountant::guarded_peak`), not by the accountant's total, in
 /// which the pool's evictions release frame charges as a reservation
@@ -1858,7 +1858,6 @@ pub(crate) mod mem_check {
         pub(crate) fn start(mem: &Mem<'_>) -> Window {
             let a = &mem.tx.engine().core().accountant;
             a.reset_guarded_peak();
-            super::sched::probe::take_worker_heap();
             crate::storage::memory::UNCOUNTED_RUNS
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Window {
@@ -1868,7 +1867,7 @@ pub(crate) mod mem_check {
         }
 
         /// Checks and records the run of entry `e` on `n` nodes and `m`
-        /// edges whose calling thread's heap peak was `heap`.
+        /// edges whose heap peak was `heap`.
         ///
         /// # Panics
         ///
@@ -1883,9 +1882,6 @@ pub(crate) mod mem_check {
                 .accountant
                 .guarded_peak()
                 .saturating_sub(self.guarded);
-            let main = heap;
-            let workers = super::sched::probe::take_worker_heap();
-            let heap = main + workers;
             if let Some(r) = RECORD
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1905,8 +1901,8 @@ pub(crate) mod mem_check {
             }
             assert!(
                 heap <= reserved + TOLERANCE,
-                "{}: the run grew the heap by {heap} bytes ({main} on the calling thread, \
-                 {workers} on the workers), its reservations by {reserved} (n = {n}, m = {m})",
+                "{}: the run grew the heap by {heap} bytes, its reservations by {reserved} \
+                 (n = {n}, m = {m})",
                 e.stream
             );
         }

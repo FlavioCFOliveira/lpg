@@ -24,6 +24,7 @@ mod differential;
 mod eval;
 mod r#gen;
 mod laws;
+mod mode_tests;
 mod neo4j;
 mod path;
 mod path_eval;
