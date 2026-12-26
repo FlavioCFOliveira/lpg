@@ -300,6 +300,7 @@ impl Neo4j {
                     label: e["_type"].as_str().unwrap().to_owned(),
                     from: end("_start_node_element_id"),
                     to: end("_end_node_element_id"),
+                    directed: true,
                     props: props(e),
                 },
             );

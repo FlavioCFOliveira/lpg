@@ -9,6 +9,7 @@
 //! | `value.encode` | encode one node record (3 labels, `props` properties of mixed types) | bytes written equal the bytes of the checked encodings |
 //! | `value.decode` | decode one record | properties decoded equal those encoded |
 //! | `value.key` | order-preserving key encoding of one property value | bytes written equal the checked encodings |
+//! | | with `kind:`, `props` properties of one kind (rmp #599): `int256`, `decimal`, `float128`, `float256` | as above; and the keys in the order of the numbers |
 //! | `mvcc.visible` | snapshot read of a key with `versions` versions, at the snapshot of version `at` (1 is the oldest: the chain is walked) | every read returns version `at`'s value |
 //! | `spill.spool` | push one `record`-byte row into a `RowSpool` under a `limit`-byte budget, then read it back in order | every row read back equals the row pushed |
 //! | `spill.map` | insert one key into a `SpillMap` under a `limit`-byte budget | every key reads back its value |
@@ -19,7 +20,6 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use lpg::Value;
 use lpg::bench::engine::{Engine, Put, Tree};
 use lpg::bench::obs::Recording;
 use lpg::bench::sort::Sorted;
@@ -28,6 +28,7 @@ use lpg::bench::tuning::Tuning;
 use lpg::bench::value::{Decoded, decode_record, encode_key, encode_record};
 use lpg::obs::MetricsSink;
 use lpg::obs::names::transactions::COMMITTED;
+use lpg::{Decimal, Value};
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
@@ -37,6 +38,24 @@ use crate::task::TaskError;
 
 /// Records of the codec cycle.
 const RECORDS: usize = 1_024;
+
+/// The kinds of property value: the mix of the types that the first
+/// release had, or one kind.
+const VALUES: [&str; 5] = ["mixed", "int256", "decimal", "float128", "float256"];
+
+/// A value of kind `of` that INT64 and FLOAT64 do not hold; of two numbers,
+/// the one of the greater `n` is greater.
+fn wide(of: &str, n: u64) -> Option<Value> {
+    // Odd, so that no shorter significand holds it.
+    let odd = |bits: u32| ((1u128 << bits) + 2 * u128::from(n) + 1).to_string();
+    match of {
+        "int256" => Value::integer(&format!("7{n:020}{}", "3".repeat(50))),
+        "decimal" => Decimal::new((1i128 << 110) + i128::from(n), 4).map(Value::from),
+        "float128" => Value::float128(&odd(110)),
+        "float256" => Value::float256(&odd(125)),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -69,6 +88,11 @@ pub(super) fn make(name: &str, p: &mut Params) -> Option<Result<Box<dyn Bench>, 
 
 struct CodecBench {
     kind: Kind,
+    /// The kind of the properties: one of [`VALUES`].
+    of: &'static str,
+    /// The rank of each value of [`Self::values`] among them, of a number
+    /// of [`wide`].
+    ranks: Vec<u64>,
     props: usize,
     keys: u64,
     versions: u64,
@@ -101,6 +125,8 @@ impl CodecBench {
     fn new(kind: Kind, p: &mut Params) -> Result<CodecBench, String> {
         let mut b = CodecBench {
             kind,
+            of: "mixed",
+            ranks: Vec::new(),
             props: 8,
             keys: 10_000,
             versions: 8,
@@ -129,7 +155,10 @@ impl CodecBench {
             n: 0,
         };
         match kind {
-            Kind::Encode | Kind::Decode | Kind::Key => b.props = p.get("props", 8usize)?,
+            Kind::Encode | Kind::Decode | Kind::Key => {
+                b.props = p.get("props", 8usize)?;
+                b.of = p.choice("kind", &VALUES, "mixed")?;
+            }
             Kind::Visible => {
                 b.keys = p.get("keys", 10_000u64)?;
                 b.versions = p.get("versions", 8u64)?;
@@ -174,8 +203,10 @@ impl CodecBench {
 
     /// The records of the cycle, labels and keys sorted as the encoding
     /// stores them.
-    fn make_records(&mut self) {
+    fn make_records(&mut self) -> Result<(), TaskError> {
         let mut rng = ChaCha8Rng::seed_from_u64(21);
+        let of = self.of;
+        let ranks = &mut self.ranks;
         self.records = (0..RECORDS)
             .map(|_| {
                 let mut labels = vec![
@@ -185,11 +216,41 @@ impl CodecBench {
                 ];
                 labels.sort_unstable();
                 let props = (0..self.props)
-                    .map(|k| (k as u64 * 3 + 1, Self::value(&mut rng, k)))
-                    .collect();
-                (labels, props)
+                    .map(|k| {
+                        let v = if of == "mixed" {
+                            Self::value(&mut rng, k)
+                        } else {
+                            let n = rng.random();
+                            ranks.push(n);
+                            wide(of, n).ok_or_else(|| wrong(format!("no {of} of {n}")))?
+                        };
+                        Ok((k as u64 * 3 + 1, v))
+                    })
+                    .collect::<Result<_, TaskError>>()?;
+                Ok((labels, props))
+            })
+            .collect::<Result<_, TaskError>>()?;
+        Ok(())
+    }
+
+    /// The keys of the numbers sort as their ranks.
+    fn check_order(&self) -> Result<(), TaskError> {
+        let mut keys: Vec<(Vec<u8>, u64)> = self
+            .values
+            .iter()
+            .zip(&self.ranks)
+            .map(|(v, n)| {
+                let mut out = Vec::new();
+                encode_key(v, &mut out);
+                (out, *n)
             })
             .collect();
+        keys.sort();
+        expect_eq(
+            "keys in the order of their numbers",
+            keys.is_sorted_by_key(|k| k.1),
+            true,
+        )
     }
 
     fn engine(&self) -> Result<&Engine, TaskError> {
@@ -258,7 +319,7 @@ impl Bench for CodecBench {
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         match self.kind {
             Kind::Encode | Kind::Decode | Kind::Key => {
-                self.make_records();
+                self.make_records()?;
                 let mut total = 0u64;
                 for (labels, props) in &self.records {
                     let mut out = Vec::new();
@@ -296,11 +357,19 @@ impl Bench for CodecBench {
                     }
                     let n: u64 = self.lens.iter().sum();
                     cx.run.log(&format!("micro: {n} key bytes"));
+                    if self.of != "mixed" {
+                        self.check_order()?;
+                        return Ok(format!("{} keys of kind {}", self.values.len(), self.of));
+                    }
                     return Ok(format!("{} values; integer order kept", self.values.len()));
                 }
                 cx.run.log(&format!("micro: {total} record bytes"));
+                let of = match self.of {
+                    "mixed" => String::new(),
+                    of => format!(" of kind {of}"),
+                };
                 Ok(format!(
-                    "{RECORDS} records of {} properties round-trip",
+                    "{RECORDS} records of {} properties{of} round-trip",
                     self.props
                 ))
             }

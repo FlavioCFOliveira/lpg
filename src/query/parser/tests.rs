@@ -743,11 +743,6 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "Relative { up: 1, path: SchemaPath { directories: [(\"d\")], name: (\"e\") } \
              })), objects: [] })), name: (\"f\")",
     );
-    ast_contains(
-        "VALUE v = TABLE / d / e FINISH",
-        "Binary { op: (Div), left: (BindingTable((Reference(Object(CatalogObjectRef { \
-             parent: Some((ParentRef { schema: Some((Root)), objects: [] })), name: (\"d\")",
-    );
     // valueType: inside ANY < >, a union member may itself be a
     // union; a list's NOT NULL belongs to the list.
     ast_contains(
@@ -793,6 +788,13 @@ fn the_longest_path_is_a_name() {
             "{text}: {tree}"
         );
     }
+    // Not the lowest alternative, table `d` of the root divided by `e`.
+    ast_contains(
+        "VALUE v = TABLE / d / e FINISH",
+        "init: (BindingTable((Reference(Object(CatalogObjectRef { parent: Some((ParentRef { \
+             schema: Some((Absolute(SchemaPath { directories: [], name: (\"d\") }))), \
+             objects: [] })), name: (\"e\")",
+    );
     // Shorter ones where only they parse.
     for text in ["CREATE GRAPH /s/g /s/t", "RETURN GRAPH /s/g / 2 AS x"] {
         let _ = parse(text);
@@ -802,4 +804,43 @@ fn the_longest_path_is_a_name() {
     let e = syntax_error(text);
     let at = e.position().expect("a position");
     assert_eq!(at.offset, text.find("same").unwrap(), "{e}");
+}
+
+/// rmp #544: what the ISO BNF accepts and `GQL.g4` does not: `NO BINDINGS`,
+/// `TEMP` before an element variable and `GROUP` before a list type. The
+/// same words are still names where one is allowed. The texts are in a
+/// table, not in the calls, since the oracle of `GQL.g4` has no label for
+/// them.
+#[test]
+fn constructs_that_only_the_iso_bnf_accepts() {
+    for (text, expected) in [
+        ("MATCH (n) RETURN NO BINDINGS", "NoBindings"),
+        (
+            "MATCH (n) YIELD NO BINDINGS FINISH",
+            "yield_clause: Some(([]))",
+        ),
+        (
+            "MATCH (TEMP a)-[TEMP e]->(b) FINISH",
+            "temporary: [\"a\", \"e\"]",
+        ),
+        ("MATCH (temp) RETURN temp", "temporary: []"),
+        ("MATCH (temp:A) RETURN temp", "temporary: []"),
+        ("MATCH (TEMP temp) FINISH", "temporary: [\"temp\"]"),
+        (
+            "RETURN 1 IS TYPED GROUP LIST<INT>",
+            "List { element: Some((",
+        ),
+        ("RETURN 1 IS TYPED INT GROUP ARRAY", "name: Array"),
+    ] {
+        ast_contains(text, expected);
+    }
+    for text in [
+        "MATCH (n) RETURN NO BINDINGS, n",
+        "MATCH (n) RETURN DISTINCT NO BINDINGS",
+        "MATCH (TEMP TEMP a) FINISH",
+        "RETURN 1 IS TYPED GROUP INT",
+        "RETURN 1 AS a NEXT YIELD NO BINDINGS RETURN 1 AS b",
+    ] {
+        assert!(parse_program(text).is_err(), "{text}");
+    }
 }

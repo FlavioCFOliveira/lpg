@@ -115,7 +115,7 @@ lpg_test! {
                 let mut p = param("a", a.clone());
                 p.insert("b".into(), b.clone());
                 let got = rows_with(&s, &direct, p.clone()).await.unwrap();
-                assert_eq!(got, [want.clone()], "{} and {}: {a:?}, {b:?}", ga.1, gb.1);
+                assert_eq!(got, std::slice::from_ref(&want), "{} and {}: {a:?}, {b:?}", ga.1, gb.1);
                 // A list compares as its element, but two equal lists of
                 // elements without an order are UNKNOWN for `<` and `>`.
                 let got = rows_with(&s, &listed, p).await.unwrap();

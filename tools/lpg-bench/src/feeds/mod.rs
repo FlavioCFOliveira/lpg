@@ -76,6 +76,7 @@ fn shape(run: &PerfRunData) -> String {
         "synthetic.edges",
         "synthetic.types",
         "synthetic.skew",
+        "synthetic.props",
         "tasks.static.seed",
     ] {
         s.push_str(k);

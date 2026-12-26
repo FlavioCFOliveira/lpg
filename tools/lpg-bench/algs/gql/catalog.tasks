@@ -1,0 +1,36 @@
+# gql/catalog.tasks - catalog and session statements, the statements of
+# gql/catalog.alg (rmp #598). Form and category names: gql/paths.tasks.
+# GqlWrite runs each one: `# expected: <n>` is the number of changes it
+# counts: nodes, edges, properties and labels. What a catalog statement did
+# is checked by the statements that use it afterwards: catalog.alg creates,
+# uses and drops each object in turn, so that a creation or a removal that
+# did nothing fails the next statement.
+GC01_CreateSchema: CREATE SCHEMA /bench_schema # expected: 0
+GC02_CreateSchemaAgain: CREATE SCHEMA IF NOT EXISTS /bench_schema # expected: 0
+GC01_DropSchema: DROP SCHEMA /bench_schema # expected: 0
+GC04_CreateGraph: CREATE GRAPH bench_open ANY # expected: 0
+GC05_CreateGraphAgain: CREATE GRAPH IF NOT EXISTS bench_open ANY # expected: 0
+GQ01_InsertInGraph: USE bench_open INSERT (:P {k: 1})-[:K]->(:P {k: 2}) # expected: 7
+GC04_DropGraph: DROP GRAPH bench_open # expected: 0
+GC03_CreateGraphType: CREATE PROPERTY GRAPH TYPE IF NOT EXISTS bench_type { NODE TYPE P (:P {k :: INT64, name :: STRING}), NODE TYPE Q (:Q => :Extra {k :: INT64}), DIRECTED EDGE TYPE K (:P)-[:K {w :: FLOAT64}]->(:P), DIRECTED EDGE TYPE L (:P)-[:L]->(:Q) } # expected: 0
+GG02_CreateClosedGraph: CREATE PROPERTY GRAPH bench_closed TYPED bench_type # expected: 0
+GG02_InsertInClosedGraph: USE bench_closed INSERT (:P {k: 1, name: 'a'})-[:K {w: 1.5D}]->(:P {k: 2, name: 'b'}) # expected: 10
+GG04_CreateGraphLike: CREATE PROPERTY GRAPH bench_like LIKE bench_closed # expected: 0
+GG05_CopyGraph: CREATE PROPERTY GRAPH bench_copy TYPED bench_type AS COPY OF bench_closed # expected: 0
+GG05_ReadCopy: USE bench_copy MATCH (a:P)-[e:K]->(b:P) RETURN a.k AS a, b.name AS b, e.w AS w # same as: RETURN 1 AS a, 'b' AS b, 1.5D AS w
+GG04_DropGraphLike: DROP GRAPH bench_like # expected: 0
+GG05_DropCopy: DROP GRAPH bench_copy # expected: 0
+GG02_DropClosedGraph: DROP GRAPH bench_closed # expected: 0
+GC03_DropGraphType: DROP PROPERTY GRAPH TYPE bench_type # expected: 0
+GG03_InlineType: CREATE PROPERTY GRAPH bench_inline { (:P {k :: INT64 NOT NULL}), (:P)-[:K]->(:P) } # expected: 0
+GG03_DropInline: DROP PROPERTY GRAPH bench_inline # expected: 0
+GP18_MixedStatement: CALL { CREATE PROPERTY GRAPH bench_mixed ANY NEXT MATCH (n:N) RETURN count(*) AS n } RETURN n # same as: MATCH (n:N) RETURN count(*) AS n
+GP18_DropMixed: DROP GRAPH bench_mixed # expected: 0
+GS15_SetTimeZone: SESSION SET TIME ZONE '+02:00' # expected: 0
+GS15_ReadTimeZone: RETURN RIGHT(CAST(CURRENT_TIMESTAMP AS STRING), 6) AS z # same as: RETURN '+02:00' AS z
+GS07_ResetTimeZone: SESSION RESET TIME ZONE # expected: 0
+GS04_ResetAll: SESSION RESET ALL CHARACTERISTICS # expected: 0
+GT01_StartTransaction: START TRANSACTION READ WRITE # expected: 0
+GD01_InsertInTransaction: INSERT (:Tmp {k: 1}) # expected: 3
+GT01_Rollback: ROLLBACK # expected: 0
+GT01_AfterRollback: MATCH (n:Tmp) RETURN count(*) AS n # same as: RETURN 0 AS n
