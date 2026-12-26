@@ -1126,7 +1126,7 @@ fn malformed(file: &Arc<str>, pos: Pos, id: Option<&str>) -> Invalid {
 
 impl Source for GraphSource<'_, '_> {
     fn stored(&self) -> bool {
-        true
+        self.dump.scope == Scope::Database
     }
 
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {

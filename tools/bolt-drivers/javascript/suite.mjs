@@ -338,6 +338,7 @@ on('summary.schema', async () => {
   }
 })
 on('summary.notification', () => summarise('unknown_label'))
+on('summary.warning', () => summarise('sum_with_null'))
 on('summary.cartesian', async () => {
   await numbers(2)
   return summarise('cartesian')
@@ -385,6 +386,14 @@ on('error.constraint', async () => {
 on('error.delete_connected', async () => {
   await run('insert_element_values')
   return attempt(() => run('delete_n'))
+})
+on('error.in_schema', async () => {
+  if (q('create_schema')) await run('create_schema')
+  try {
+    return await attempt(() => run('unknown_variable_in_schema'))
+  } finally {
+    if (q('drop_schema')) await run('drop_schema')
+  }
 })
 on('error.empty_text', () => session(async x => ({
   empty: await attempt(() => raw(x.run(''))), space: await attempt(() => raw(x.run(' ')))

@@ -2155,8 +2155,11 @@ impl Session {
     /// one transaction, or by the fast initial load into an empty graph; a
     /// database-scope native dump into a catalog that holds only the
     /// default schema and an empty default graph. New element identifiers
-    /// are assigned; input identifiers only connect edges to nodes. Each
-    /// invalid record is a line of the report file the request names;
+    /// are assigned; input identifiers only connect edges to nodes. The values
+    /// for a graph of a closed type are adjusted to the length, scale and
+    /// precision that their properties declare, as `INSERT` adjusts them, and
+    /// a value that `INSERT` refuses makes its record invalid; those of a
+    /// database dump are checked and not changed. Each invalid record is a line of the report file the request names;
     /// with [`crate::ops::bulk::OnInvalid::Abort`], the default, the import
     /// stops at the first and adds nothing. Asks `CREATE`, `SET LABEL` and
     /// `SET PROPERTY` on the target graph, and for a database dump the

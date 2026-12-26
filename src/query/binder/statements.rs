@@ -728,21 +728,42 @@ impl Binder<'_> {
         optional: bool,
     ) -> Result<(), Error> {
         let graph = self.graph_index(self.current_graph);
-        let before = self.scope.len();
+        let (before, first, parts) = (self.scope.len(), self.next, self.parts.len());
         let (pattern, read) =
             self.watching(|b| b.at(t.pattern.1, |b| b.bind_graph_pattern(&t.pattern.0, graph)))?;
         self.reads = true;
-        self.parts.push(Part::Match {
-            optional,
-            graph,
-            pattern,
-        });
         let temporary = &t.pattern.0.temporary;
         let mut new = self.scope.split_off(before);
         new.retain(|(n, _)| !temporary.contains(n));
         if let Some(Spanned(names, span)) = &t.yield_clause {
             new = self.at(*span, |b| b.pattern_yield(names, &new, &read))?;
         }
+        // The slots of the joins with values (`Binder::join_values`) are in
+        // the incoming row too.
+        let joined: Vec<Slot> = (self.parts[parts..].iter())
+            .filter_map(|p| match p {
+                Part::Project(p) => Some(p.output.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let copy = optional
+            .then(|| self.own_slots(&mut new, |s| s < first || joined.contains(&s)))
+            .flatten();
+        let found = Part::Match {
+            optional: optional && copy.is_none(),
+            graph,
+            pattern,
+        };
+        self.parts.push(match copy {
+            None => found,
+            Some(copy) => Part::Nested {
+                optional: true,
+                parts: vec![found, copy],
+                nulls: new.iter().map(|(_, s)| *s).collect(),
+            },
+        });
         self.scope.append(&mut new);
         Ok(())
     }
