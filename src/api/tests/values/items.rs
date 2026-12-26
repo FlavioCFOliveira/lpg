@@ -192,6 +192,12 @@ lpg_test! {
         let s = session(&db, OWNER).await;
         let two = "INSERT (:P {g: 1}) ;; CREATE GRAPH g ANY ;; USE g INSERT (:P {g: 2}) ;; ";
         let two = |text: &str| format!("{two}{text}");
+        let three = |hops: &str| {
+            format!(
+                "INSERT (:P)-[:R]->(:P)-[:R]->(:P)-[:R]->(:P) ;; MATCH p = (:P){hops}(:P) \
+                 FILTER PATH_LENGTH(p) = 3 RETURN COUNT(*)"
+            )
+        };
         let cases = [
             // One set operator in a composite query, ALL and DISTINCT apart.
             ("RETURN 1 AS x UNION RETURN 2 AS x EXCEPT RETURN 2 AS x".into(), "!42000"),
@@ -213,6 +219,10 @@ lpg_test! {
             // once for each operand.
             ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> | -[:R]->) (b) RETURN COUNT(*)".into(), "1"),
             ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> |+| -[:R]->) (b) RETURN COUNT(*)".into(), "2"),
+            // One row for each path and binding, and not for each way to
+            // divide the path among the quantifiers; nested lists differ.
+            (three("->{1,2}->{1,2}"), "1"),
+            (three("((-[e]->){1,2}){2}"), "2"),
             // A statement sees the catalog that those before it left.
             ("CREATE GRAPH n ANY NEXT USE n INSERT (:P) ;; USE n MATCH (p) RETURN COUNT(*)".into(), "1"),
             // IF EXISTS: an object of another kind is not the one named.
