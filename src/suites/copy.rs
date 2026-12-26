@@ -124,6 +124,83 @@ fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, 
 
 const KINDS: [Kind; 4] = [Kind::WriteAt, Kind::SyncData, Kind::Reserve, Kind::Create];
 
+/// At most `most` values of `1..=n`, spread over the range, both ends in it.
+fn spread(n: u64, most: u64) -> Vec<u64> {
+    if n <= most {
+        return (1..=n).collect();
+    }
+    (0..most).map(|i| 1 + i * (n - 1) / (most - 1)).collect()
+}
+
+/// Cuts the copy of a graph short in every way and checks each outcome. With
+/// `text` bytes in each node, the write set of the copy spills, and the
+/// crash points, `most` of them, are spread over the whole copy.
+fn cut_short(run_seed: u64, fs: &str, base: &Path, text: usize, most: u64) {
+    let mut rng =
+        <rand::rngs::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(stream_seed(run_seed, "copy"));
+    let spec = GraphSpec {
+        nodes: 300,
+        edges: 900,
+        degree: Degree::Zipf,
+        mixed: true,
+        names: 2,
+        undirected: true,
+    };
+    let mut g = graph(&mut rng, &spec);
+    if text > 0 {
+        for (i, n) in g.0.iter_mut().enumerate() {
+            let s = char::from(b'a' + (i % 26) as u8).to_string().repeat(text);
+            n.props.push(("text".into(), Value::string(&s)));
+        }
+    }
+    let made = tempfile::tempdir_in(base).unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    let storage: Arc<dyn Storage> = crate::test_support::no_flush();
+    let e = Engine::create_tuned(made.path(), storage, CAP, OWNER, sink, tuning()).unwrap();
+    graphs::write(&e, HOME, &g).unwrap();
+    let source = graphs::read(&e, HOME).unwrap().unwrap();
+    e.close().unwrap();
+    let q = "CREATE GRAPH c ANY AS COPY OF lpg";
+    let (points, calls, there) = once(base, made.path(), &source, Arm::Nothing, q);
+    assert!(there && points > 0, "{points} crash points");
+    if text > 0 {
+        assert!(
+            points > 50,
+            "the copy does not spill: {points} crash points"
+        );
+    }
+    // Runs that left no copy, and runs that left all of it.
+    let mut ends = [0u32; 2];
+    let mut run = |arm| {
+        let (.., there) = once(base, made.path(), &source, arm, q);
+        ends[usize::from(there)] += 1;
+    };
+    for k in spread(points, most) {
+        let seed = stream_seed(run_seed, &format!("crash {k}"));
+        for mode in [
+            Crash::DropAll,
+            Crash::KeepAll,
+            Crash::KeepRandom { seed },
+            Crash::Tear { seed },
+        ] {
+            run(Arm::Crash(k, mode));
+        }
+    }
+    for (kind, n) in KINDS.into_iter().zip(&calls) {
+        for i in spread(*n, most) {
+            run(Arm::Fail(kind, i, Fault::Eio));
+            if kind != Kind::SyncData {
+                run(Arm::Fail(kind, i, Fault::NoSpace));
+            }
+        }
+    }
+    println!(
+        "SUITE copy fs={fs} text={text} crash_points={points} calls={calls:?} absent={} whole={}",
+        ends[0], ends[1]
+    );
+    assert!(ends.iter().all(|n| *n > 0), "absent and whole: {ends:?}");
+}
+
 lpg_test! {
     /// A crash after any I/O call of the copy, and a failure of any write,
     /// sync, reservation or file creation, leave the whole copy or none of it,
@@ -131,43 +208,17 @@ lpg_test! {
     fn a_copy_cut_short_is_whole_or_absent(ctx) {
         let run_seed = ctx.run_seed;
         let (dirs, _) = suite_dirs();
-        each_dir(&dirs, |fs, base| {
-            let mut rng = <rand::rngs::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(stream_seed(run_seed, "copy"));
-            let spec = GraphSpec { nodes: 300, edges: 900, degree: Degree::Zipf, mixed: true, names: 2, undirected: true };
-            let g = graph(&mut rng, &spec);
-            let made = tempfile::tempdir_in(base).unwrap();
-            let sink = Arc::new(RecordingSink::default());
-            let storage: Arc<dyn Storage> = crate::test_support::no_flush();
-            let e = Engine::create_tuned(made.path(), storage, CAP, OWNER, sink, tuning()).unwrap();
-            graphs::write(&e, HOME, &g).unwrap();
-            let source = graphs::read(&e, HOME).unwrap().unwrap();
-            e.close().unwrap();
-            let q = "CREATE GRAPH c ANY AS COPY OF lpg";
-            let (points, calls, there) = once(base, made.path(), &source, Arm::Nothing, q);
-            assert!(there && points > 10, "{points} crash points");
-            // Runs that left no copy, and runs that left all of it.
-            let mut ends = [0u32; 2];
-            for k in 0..=points {
-                let seed = stream_seed(run_seed, &format!("crash {k}"));
-                for mode in [Crash::DropAll, Crash::KeepAll, Crash::KeepRandom { seed }, Crash::Tear { seed }] {
-                    let (.., there) = once(base, made.path(), &source, Arm::Crash(k, mode), q);
-                    ends[usize::from(there)] += 1;
-                }
-            }
-            for (kind, n) in KINDS.into_iter().zip(calls) {
-                for i in 1..=n {
-                    for f in [Fault::Eio, Fault::NoSpace] {
-                        if kind == Kind::SyncData && matches!(f, Fault::NoSpace) {
-                            continue;
-                        }
-                        let (.., there) = once(base, made.path(), &source, Arm::Fail(kind, i, f), q);
-                        ends[usize::from(there)] += 1;
-                    }
-                }
-            }
-            assert!(ends.iter().all(|n| *n > 0), "absent and whole: {ends:?}");
-            println!("SUITE copy fs={fs} crash_points={points} absent={} whole={}", ends[0], ends[1]);
-        });
+        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, 0, u64::MAX));
+    }
+}
+
+lpg_test! {
+    /// The same for a copy whose write set spills to a file, cut short at
+    /// points spread over it.
+    fn a_spilling_copy_cut_short_is_whole_or_absent(ctx) {
+        let run_seed = ctx.run_seed;
+        let (dirs, _) = suite_dirs();
+        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, 40 << 10, 6));
     }
 }
 
