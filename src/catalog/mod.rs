@@ -23,6 +23,15 @@
 //! name entry holds one name, at most [`MAX_NAME`] bytes (BR-GQL-002 item
 //! IL020, user decision 2026-10-07).
 //!
+//! **Long names** (GB01, rmp #545; format version 5). A name whose key would
+//! pass the key limit has a *cut* key: its first [`CUT`] bytes and a 128-bit
+//! hash of the whole name ([`name_hash`]). In a name key the two are parted by
+//! 0x00 0x01, which no escaped name holds, so the keys stay prefix-free; the
+//! value then starts with the length (4 bytes, little-endian) and the bytes of
+//! the name. In a token key they are parted by 0x00, and the name is in the
+//! identifier entry. Two names with one cut key are told apart by the name in
+//! the value: the second one is refused.
+//!
 //! **Escaped names** (format version 2; TS-17, design D1). The name in a
 //! name key is the UTF-8 bytes with 0x00 written as 0x00 0xFF and ended by
 //! 0x00 0x00, the string escape of the index key encoding
@@ -148,15 +157,23 @@ pub(crate) const DEFAULT_SCHEMA: &str = "public";
 /// `/public/lpg` (user decision 2026-10-08, rmp #31): named after the
 /// product, as Neo4j and Memgraph name their default database.
 pub(crate) const DEFAULT_GRAPH: &str = "lpg";
-/// The longest name, in bytes, each 0x00 byte counted twice: a name key is
-/// the kind byte, the parent identifier and the escaped name with its
-/// 2-byte terminator, at most 1 000 bytes, the stamped-key limit (TS-05
-/// Key size, format version 2).
-pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 2;
-/// The longest token name, in bytes: a token key is the kind byte, the
-/// token kind and the name; token entries are unstamped (TS-17 Tokens),
-/// so the 1 024-byte limit applies. The value is that of format version 1.
-pub(crate) const MAX_TOKEN_NAME: usize = 1014;
+/// The longest name of a catalog object, a label, an edge type or a property,
+/// in bytes: 16 383 characters, the longest identifier of GB01, of 4 bytes
+/// each.
+pub(crate) const MAX_NAME: usize = 4 * 16_383;
+/// The longest name that a name key holds whole, in bytes, each 0x00 byte
+/// counted twice: the key is the kind byte, the parent identifier and the
+/// escaped name with its 2-byte terminator, at most 1 000 bytes, the
+/// stamped-key limit (TS-05 Key size, format version 2).
+const WHOLE_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 2;
+/// The longest name that a token key holds whole, in bytes: a token key is the
+/// kind byte, the token kind and the name; token entries are unstamped (TS-17
+/// Tokens), so the 1 024-byte limit applies. The value is that of format
+/// version 1.
+const WHOLE_TOKEN: usize = 1014;
+/// The first bytes of a longer name that its key holds (module documentation,
+/// "Long names"): escaped, they are at most twice as many.
+const CUT: usize = 480;
 /// Names of one commit of [`Engine::create_tokens`], at most.
 pub(crate) const TOKEN_BATCH: usize = 1024;
 /// Bytes of the names of one commit of [`Engine::create_tokens`], at most:
@@ -243,11 +260,33 @@ pub(crate) struct Object {
 /// The name key of `name` in `parent`, with the name escaped (module
 /// documentation, "Escaped names").
 pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9 + name_len(name) + 2);
+    let mut k = Vec::with_capacity(9 + name_len(name).min(WHOLE_NAME) + 2);
     k.push(NAME);
     k.extend_from_slice(&parent.to_be_bytes());
-    crate::types::key::put_bytes(&mut k, name.as_bytes());
+    if name_len(name) <= WHOLE_NAME {
+        crate::types::key::put_bytes(&mut k, name.as_bytes());
+    } else {
+        crate::types::key::put_bytes(&mut k, &name.as_bytes()[..CUT]);
+        // The end of an escaped name, 0x00 0x00, made that of a cut one.
+        let end = k.len() - 1;
+        k[end] = CUT_NAME;
+        k.extend_from_slice(&name_hash(name));
+    }
     k
+}
+
+/// The byte after 0x00 that ends the first bytes of a cut name.
+const CUT_NAME: u8 = 1;
+
+/// The hash of a name in its cut key: FNV-1a of 128 bits
+/// (<https://datatracker.ietf.org/doc/html/rfc9923>), big-endian. It is part
+/// of the storage format.
+fn name_hash(name: &str) -> [u8; 16] {
+    name.bytes()
+        .fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128, |h, b| {
+            (h ^ u128::from(b)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013B)
+        })
+        .to_be_bytes()
 }
 
 /// Whether a statement or a new token may use `name`: it is not empty and
@@ -266,15 +305,23 @@ fn no_nul(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
+/// The length of `name` as [`WHOLE_NAME`] counts it: its bytes, each 0x00
 /// counted twice, as the escape writes it.
-pub(crate) fn name_len(name: &str) -> usize {
+fn name_len(name: &str) -> usize {
     name.len() + name.bytes().filter(|&b| b == 0).count()
 }
 
-/// The name an escaped name `b` holds, or `None` unless `b` is exactly one
-/// escaped name and its terminator.
-fn unescape_name(b: &[u8]) -> Option<String> {
+/// What the name part of a name key holds.
+enum KeyName {
+    /// A whole name.
+    Whole(String),
+    /// A cut one: the name is in the value.
+    Cut,
+}
+
+/// The name that the escaped name `b` holds, or `None` unless `b` is exactly
+/// one escaped name and its terminator, or a cut one and its hash.
+fn unescape_name(b: &[u8]) -> Option<KeyName> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -285,7 +332,8 @@ fn unescape_name(b: &[u8]) -> Option<String> {
         }
         match *b.get(i + 1)? {
             0xFF => out.push(0),
-            0 if i + 2 == b.len() => return String::from_utf8(out).ok(),
+            0 if i + 2 == b.len() => return String::from_utf8(out).ok().map(KeyName::Whole),
+            CUT_NAME if i + 18 == b.len() => return Some(KeyName::Cut),
             _ => return None,
         }
         i += 2;
@@ -312,6 +360,11 @@ pub(crate) fn reverse_key(id: u64) -> [u8; 9] {
 
 fn encode_object(o: &Object) -> Vec<u8> {
     let mut v = Vec::with_capacity(32 + o.owner.len());
+    if name_len(&o.name) > WHOLE_NAME {
+        // At most `MAX_NAME` bytes.
+        v.extend_from_slice(&(o.name.len() as u32).to_le_bytes());
+        v.extend_from_slice(o.name.as_bytes());
+    }
     v.push(o.kind as u8);
     v.extend_from_slice(&o.id.to_le_bytes());
     put_varint(&mut v, o.owner.len() as u64);
@@ -338,7 +391,15 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
         return None;
     }
     let parent = u64::from_be_bytes(key[1..9].try_into().ok()?);
-    let name = unescape_name(&key[9..])?;
+    let (name, value) = match unescape_name(&key[9..])? {
+        KeyName::Whole(name) => (name, value),
+        KeyName::Cut => {
+            let (n, rest) = value.split_first_chunk::<4>()?;
+            let (name, rest) = rest.split_at_checked(u32::from_le_bytes(*n) as usize)?;
+            let name = String::from_utf8(name.to_vec()).ok()?;
+            (name_key(parent, &name) == key).then_some((name, rest))?
+        }
+    };
     let kind = Kind::from_byte(*value.first()?)?;
     let id = le(value.get(1..9)?)?;
     let mut at = 9;
@@ -517,11 +578,23 @@ impl TokenKind {
     }
 }
 
+/// The key of the name entry of the token `(kind, name)`.
+fn token_key(kind: TokenKind, name: &str) -> Vec<u8> {
+    let mut k = vec![TOKEN, kind as u8];
+    if name.len() <= WHOLE_TOKEN {
+        k.extend_from_slice(name.as_bytes());
+    } else {
+        k.extend_from_slice(&name.as_bytes()[..CUT]);
+        k.push(0);
+        k.extend_from_slice(&name_hash(name));
+    }
+    k
+}
+
 /// The token entries of `(kind, name)` with identifier `id`: the name
 /// entry and the identifier entry.
 fn token_entries(kind: TokenKind, name: &str, id: u64) -> [(Vec<u8>, Vec<u8>); 2] {
-    let mut k = vec![TOKEN, kind as u8];
-    k.extend_from_slice(name.as_bytes());
+    let k = token_key(kind, name);
     let mut r = vec![TOKEN_ID];
     r.extend_from_slice(&id.to_be_bytes());
     let mut v = vec![kind as u8];
@@ -1136,15 +1209,32 @@ fn check_tokens(
     push: &mut dyn FnMut(String),
 ) -> Result<()> {
     let mut err = None;
-    let mut other = Vec::new();
+    let (mut other, mut long) = (Vec::new(), Vec::new());
     for prefix in [TOKEN, TOKEN_ID] {
         store.scan_prefix(tree, &[prefix], |k, v| {
-            // The kind and name, and the identifier, of either entry.
-            let (name, id) = if prefix == TOKEN {
+            // The kind and name, and the identifier, of either entry. A cut
+            // key has the length below, which a whole name can have too: the
+            // name of the identifier entry tells.
+            let (mut name, id) = if prefix == TOKEN {
                 (&k[1..], le(v))
             } else {
                 (v, k[1..].try_into().ok().map(u64::from_be_bytes))
             };
+            if prefix == TOKEN
+                && k.len() == 2 + CUT + 17
+                && let Some(id) = id
+            {
+                let mut key = vec![TOKEN_ID];
+                key.extend_from_slice(&id.to_be_bytes());
+                match store.get(tree, &key, &mut long) {
+                    Ok(true) if long.len() > 1 + WHOLE_TOKEN => name = &long,
+                    Ok(_) => {}
+                    Err(e) => {
+                        err = Some(e);
+                        return false;
+                    }
+                }
+            }
             let entries = id
                 .zip(name.first().copied().and_then(TokenKind::from_byte))
                 .zip(name.get(1..).and_then(|n| std::str::from_utf8(n).ok()))
@@ -1158,7 +1248,16 @@ fn check_tokens(
                     "token {id} is not below the next identifier {next}"
                 ));
             }
-            let (key, want) = if prefix == TOKEN { by_id } else { by_name };
+            let ((key, want), own) = if prefix == TOKEN {
+                (by_id, by_name.0)
+            } else {
+                (by_name, by_id.0)
+            };
+            if own != k {
+                push(format!(
+                    "catalog: the key of token {id} is not that of its name"
+                ));
+            }
             match store.get(tree, &key, &mut other) {
                 Ok(true) if other == want => {}
                 Ok(_) => push(format!(
@@ -1525,7 +1624,7 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes, or
+    /// [`Error::InvalidArgument`] for a name longer than [`MAX_NAME`] bytes, or
     /// for a new one that is not [`valid_name`]; errors of
     /// [`Engine::commit`].
     pub(crate) fn token(&self, kind: TokenKind, name: &str) -> Result<u64> {
@@ -1540,9 +1639,9 @@ impl Engine {
 
     /// [`Engine::token`] without the check of the name.
     pub(crate) fn create_token(&self, kind: TokenKind, name: &str) -> Result<u64> {
-        if name.len() > MAX_TOKEN_NAME {
+        if name.len() > MAX_NAME {
             return Err(Error::InvalidArgument(
-                "a token name longer than 1 014 bytes",
+                "a token name longer than 65 532 bytes",
             ));
         }
         let core = self.core();
@@ -1553,6 +1652,11 @@ impl Engine {
             let id = core.ids.token()?;
             let tree = catalog_tree(&self.store())?;
             let entries = token_entries(kind, name, id);
+            if name.len() > WHOLE_TOKEN && self.store().get(tree, &entries[0].0, &mut Vec::new())? {
+                return Err(Error::InvalidArgument(
+                    "a long token name with the key of another one",
+                ));
+            }
             let batch: Vec<Write<'_>> = entries
                 .iter()
                 .map(|(k, v)| Write {
@@ -1600,7 +1704,13 @@ impl Engine {
             let (now, later) = rest.split_at(n);
             rest = later;
             let mut now = now.to_vec();
-            now.retain(|(_, name)| name.len() <= MAX_TOKEN_NAME && valid_name(name));
+            // A longer name is created by itself, which looks at its key.
+            for (kind, name) in now.extract_if(.., |(_, name)| name.len() > WHOLE_TOKEN) {
+                if name.len() <= MAX_NAME && valid_name(&name) {
+                    self.create_token(kind, &name)?;
+                }
+            }
+            now.retain(|(_, name)| valid_name(name));
             // The tokens' charge, reserved before they are created (TS-08
             // Caches).
             let mut grant = None;
@@ -1680,8 +1790,9 @@ impl Transaction {
         let key = name_key(parent, name);
         match self.get(t, &key)? {
             None => Ok(None),
+            // A cut key can be that of another name.
             Some(v) => decode_object(&key, &v)
-                .map(Some)
+                .map(|o| (o.name == name).then_some(o))
                 .ok_or_else(|| Error::Corruption("malformed catalog name entry".into())),
         }
     }
@@ -1721,6 +1832,8 @@ impl Transaction {
         if bad {
             return Err(Error::Corruption("malformed catalog name entry".into()));
         }
+        // Their keys have this order, except those of cut names.
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
@@ -1801,9 +1914,9 @@ impl Transaction {
         definition: impl FnOnce(&mut Self) -> Result<Definition>,
     ) -> Result<u64> {
         self.check_active()?;
-        if name.is_empty() || name_len(name) > MAX_NAME {
+        if name.is_empty() || name.len() > MAX_NAME {
             return Err(Error::InvalidArgument(
-                "a catalog name is empty or longer than 989 bytes",
+                "a catalog name is empty or longer than 65 532 bytes",
             ));
         }
         // Objects are addressed, and named to the authoriser, by their

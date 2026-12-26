@@ -410,6 +410,29 @@ fn released_locks_give_their_slots_back() {
     assert!(t.entries.capacity() <= KEEP_SLOTS * 2);
 }
 
+/// A table that fills and empties repeatedly keeps its capacity: the marks
+/// of the removed entries do not make it grow beyond what its locks are
+/// charged.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn a_table_that_empties_forgets_its_removed_entries() {
+    let lt = LockTable::default();
+    let mut most = Vec::new();
+    for round in 0..50 {
+        for i in 0..800 {
+            let res = Resource::Existence {
+                graph: 2,
+                node: round * 800 + i,
+            };
+            assert_eq!(lt.lock(1, &res, Mode::X).unwrap(), Granted::Now);
+        }
+        most.push(lt.table().entries.capacity());
+        lt.release_all(1);
+        assert!(lt.is_empty());
+    }
+    assert!(most.iter().all(|c| *c == most[0]), "{most:?}");
+}
+
 /// rmp #408: a stopped waiter leaves the queue with `Stopped`, and the
 /// requests behind it are granted in their order: S requests that waited
 /// only behind its X request at once, an X request after them. An upgrade

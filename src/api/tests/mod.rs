@@ -25,6 +25,7 @@ mod session_state;
 mod statuses;
 mod stop;
 mod unknown;
+mod values;
 mod wrong_data;
 mod zones;
 

@@ -314,7 +314,17 @@ impl Table {
     /// 5 000 nodes per transaction (rmp #88, heaptrack). The quarter gives
     /// hysteresis, so a table that fills and empties repeatedly does not
     /// reallocate on every release.
+    ///
+    /// An empty map forgets its removed entries. The marks they leave take
+    /// slots, so without this a table that fills and empties repeatedly
+    /// doubled when half full, and held twice what its locks are charged
+    /// ([`LOCK_ENTRY`]). They are more on ARM64, whose groups of slots are
+    /// smaller (hashbrown 0.17 `RawTableInner::erase`, `reserve_rehash`).
     fn shrink(&mut self) {
+        if self.entries.is_empty() {
+            // `clear` does nothing to an empty map; `drain` resets it.
+            self.entries.drain();
+        }
         let (len, cap) = (self.entries.len(), self.entries.capacity());
         if cap > KEEP_SLOTS && cap > 4 * len {
             self.entries.shrink_to(len.max(KEEP_SLOTS / 2));
