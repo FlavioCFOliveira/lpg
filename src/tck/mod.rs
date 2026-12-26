@@ -901,6 +901,11 @@ fn the_selection_manifest_matches_the_vendored_files() {
         };
         assert!(sel.get(&k).is_some_and(Selection::selected), "{e:?}");
     }
+    // A condition case that the grammar refuses names the rule (rmp #593).
+    for (k, x) in &sel {
+        let refused = x.state == "not-gql" && k.3 == "condition";
+        assert!(!refused || !x.codes.is_empty(), "{k:?} names no rule");
+    }
 }
 
 /// The subclause headings of `GQL.g4`, such as `14.4 <match statement>`.

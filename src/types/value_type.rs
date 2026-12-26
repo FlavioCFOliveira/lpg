@@ -519,6 +519,7 @@ impl ValueType {
             | (K::Node(_), K::Node(None))
             | (K::Edge(_), K::Edge(None))
             | (K::Graph(_), K::Graph(None)) => true,
+            (K::Graph(Some(a)), K::Graph(Some(b))) => a.same(b),
             (K::Record(Some(a)), K::Record(Some(b))) | (K::Table(a), K::Table(b)) => {
                 a.len() == b.len()
                     && a.iter()

@@ -2,6 +2,7 @@
 //! #506, #557, #566.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::{ConstraintKind, Entity, IndexKind};
 
@@ -9,7 +10,8 @@ lpg_test! {
     /// rmp #506, #557 and #566: a write assigns its values to the declared
     /// types, on nodes and on edges, whose type depends on their ends.
     async fn writes_fit_the_declared_types(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE ty AS { \
             (:P {x STRING(3), c CHAR(3), b BYTES(2), f BINARY(2), m STRING(2, 4), \
@@ -76,7 +78,8 @@ lpg_test! {
     /// rmp #557: a fixed length larger than the memory fails before the pad is
     /// built, and leaves nothing.
     async fn a_huge_fixed_length_fails_within_the_cap(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH g {(:P {c CHAR(4000000000)})}").await;
         let e = error(&s, "USE g INSERT (:P {c: 'a'})").await;
@@ -91,7 +94,8 @@ lpg_test! {
     /// rmp #557 and #566: padded, byte string and union properties under
     /// indexes and constraints, before and after a reopen.
     async fn declared_properties_survive_indexes_and_a_reopen(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH g {(:P {c CHAR(3), b BYTES, u INT | STRING | BOOL, i INT})}").await;
         let g = "/public/g";

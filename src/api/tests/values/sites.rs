@@ -1,6 +1,7 @@
 //! Every site of a declared type takes a value by one rule (rmp #567, #581).
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::{ExportScope, Format, ImportRequest, ImportTarget};
 
@@ -99,7 +100,8 @@ fn expected<'a>(site: &str, t: &str, held: &'a str) -> &'a str {
 lpg_test! {
     /// Each value at each kind of site.
     async fn every_site_takes_a_value_by_one_rule(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let dir = ctx.temp_dir().join("files");
         std::fs::create_dir(&dir).unwrap();
         let mut wrong = Vec::new();

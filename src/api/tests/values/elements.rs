@@ -2,6 +2,7 @@
 //! rmp #605.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 
 /// The only value of the only row of `q`.
@@ -14,7 +15,8 @@ lpg_test! {
     /// value; NULL and an element of another graph match nothing, and another
     /// value fails.
     async fn a_pattern_joins_with_a_value(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:P {x: 1})-[:K {w: 1}]->(:P {x: 2})-[:K {w: 2}]->(:P {x: 3})").await;
         rows(&s, "CREATE GRAPH g2 ANY").await;

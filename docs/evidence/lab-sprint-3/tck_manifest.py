@@ -15,7 +15,8 @@ verdict logic, same probe) and writes one line per scenario instance:
   an implementation-defined item);
 * codes: for `selected` and `unsupported`, every optional feature the instance needs, joined by
   `,`; an item `A+B|C` is met by A with B, or by C, and `!A` by an engine without A. The tags for
-  `tag`, the item for `limit`.
+  `tag`, the item for `limit`, the rule of GQL.g4 for `not-gql` where one is recorded
+  (`gqlcompat_translate.py`, `NOT_GQL_RULE`).
 
 The runner (`src/tck/mod.rs`) reads the codes of `selected` and `unsupported` against its own
 supported set, so switching a feature on selects its instances without a new manifest.
@@ -245,7 +246,7 @@ def main():
             state, codes = "limit", c["limit"]
         elif c["id"] not in gt.ISO_BNF and any(
                 r is None for r in (results[:-1] if refused else results)):
-            state, codes = "not-gql", ""
+            state, codes = "not-gql", gt.NOT_GQL_RULE.get(c["id"], "")
         else:
             items = items_of(results, codes)
             state, codes = verdict(items), ",".join(items)

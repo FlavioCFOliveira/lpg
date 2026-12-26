@@ -5,6 +5,7 @@ use crate::auth::{Action, Object};
 use crate::proc::{
     Parameter, ReadContext, ReadProcedure, Rows, Signature, WriteContext, WriteProcedure,
 };
+use crate::test_support::env::Suppress;
 use crate::test_support::{graph_dir, lpg_test};
 
 fn one(row: Vec<Value>) -> Rows {
@@ -120,7 +121,8 @@ fn register(db: &Database) -> Arc<Order> {
 lpg_test! {
     /// Every form of an argument, and the ones refused.
     async fn arguments(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         register(&db);
         rows(&s, "INSERT (:P {x: 1}), (:P {x: 2}), (:P {x: 3})").await;
@@ -170,7 +172,8 @@ lpg_test! {
 lpg_test! {
     /// A table of 100 000 rows, in memory or in a file, within the cap.
     async fn a_large_table_is_streamed(ctx) {
-        let db = new_database(ctx).await;
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         register(&db);
         let l = Value::List((0..100_000).map(Value::Int).collect());

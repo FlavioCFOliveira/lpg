@@ -7,6 +7,7 @@
 //! another one.
 
 mod compare;
+mod conversions;
 mod definitions;
 mod elements;
 mod imports;
@@ -21,18 +22,7 @@ mod unions;
 
 use super::*;
 use crate::TransactionOptions;
-use crate::test_support::env::Suppress;
 use crate::types::lexical::lexical;
-
-/// A database whose answers are the ones under test: no memory reservation is
-/// refused at random and the cap is not extreme, for a case must not give way
-/// to 51N72.
-async fn new_database(ctx: &mut crate::test_support::TestContext) -> Database {
-    ctx.env()
-        .suppress(Suppress::Cranky)
-        .suppress(Suppress::ExtremeCap);
-    ctx.new_database().await
-}
 
 /// `rows` as a case writes them: `, ` between columns and `; ` between rows.
 fn shown(rows: &[Vec<Value>]) -> String {
