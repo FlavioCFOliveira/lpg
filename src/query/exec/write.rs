@@ -49,6 +49,9 @@
 //!   b` needs (openCypher TCK `Delete4.feature` [1]). `DETACH` deletes the
 //!   node's edges with it. Deleting an element twice, or one already
 //!   deleted, changes nothing.
+//! * **Elements of another graph.** A row may hold them, after `NEXT` with
+//!   another `USE`. A `SET`, `REMOVE` or `DELETE` of one fails with 22G03
+//!   ([`of_this_graph`]), and an `INSERT` of an edge to one with G1003.
 //! * **Deleted referents.** A `SET` or `REMOVE` of an element this
 //!   transaction deleted fails with 22G11, as a read of its properties does
 //!   ([`super::Cx::referent`]); an `INSERT` of an edge to such a node fails
@@ -535,11 +538,39 @@ fn apply(
 }
 
 /// Deletes edge `id` of `g` and counts it if the snapshot saw it.
+///
+/// # Errors
+///
+/// As [`of_this_graph`]; errors of [`crate::tx::Transaction::delete_edge`].
 fn delete_edge(cx: &mut Cx<'_>, g: &Graph, id: u64) -> Result<(), Error> {
     if cx.tx.delete_edge(g, id)? {
         cx.st.counters.edges_deleted += 1;
+        Ok(())
+    } else {
+        of_this_graph(cx, g, (false, id))
     }
-    Ok(())
+}
+
+/// Fails if `el`, which `g` does not hold, is an element of another graph: a
+/// statement writes the elements of the graph in use, and leaving one out
+/// would lose the write without an error (rmp #616).
+///
+/// # Errors
+///
+/// 22G03: no source states the rule, and G1003 is for an endpoint of an edge
+/// (Neo4j @ `60ecacb5` refuses with 22000 and the cause 42N04, whose text is
+/// about the database of a session); those of
+/// [`crate::tx::Transaction::elsewhere`].
+fn of_this_graph(cx: &mut Cx<'_>, g: &Graph, el: Element) -> Result<(), Error> {
+    let (node, id) = el;
+    // First, so that a second `DELETE` of one element searches no graph.
+    if cx.tx.deleted_here(g, node, id)? || !cx.tx.elsewhere(g, node, id)? {
+        return Ok(());
+    }
+    let what = if node { "a node" } else { "an edge" };
+    Err(invalid_type(&format!(
+        "a write to {what} of another graph than the one in use"
+    )))
 }
 
 /// The nodes a `DELETE` deletes after its last row (module
@@ -563,7 +594,8 @@ impl Nodes<'_> {
     ///
     /// # Errors
     ///
-    /// G1001 for a node that still has an edge without `detach`; errors of
+    /// G1001 for a node that still has an edge without `detach`; as
+    /// [`of_this_graph`]; errors of
     /// [`crate::tx::Transaction::delete_node`]; the spool's read errors.
     fn delete(&mut self, cx: &mut Cx<'_>, g: &Graph, detach: bool) -> Result<(), Error> {
         let Some(spool) = &mut self.spool else {
@@ -581,6 +613,8 @@ impl Nodes<'_> {
             if let Some(edges) = cx.tx.delete_node_counting(g, id, detach)? {
                 cx.st.counters.nodes_deleted += 1;
                 cx.st.counters.edges_deleted += edges;
+            } else {
+                of_this_graph(cx, g, (true, id))?;
             }
         }
         self.spool = None;
@@ -646,8 +680,8 @@ impl Changes {
     /// # Errors
     ///
     /// 22G11 for an element this transaction deleted; 22G03 for a value
-    /// that is no element; 51N72 or 51N73 when the memory refuses the
-    /// record; errors of [`Changes::write`].
+    /// that is no element or one of another graph; 51N72 or 51N73 when the
+    /// memory refuses the record; errors of [`Changes::write`].
     fn of(
         &mut self,
         cx: &mut Cx<'_>,
@@ -674,6 +708,7 @@ impl Changes {
         };
         let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
+            of_this_graph(cx, g, el)?;
             return Ok(None);
         };
         if self.list.len() == CHANGES {

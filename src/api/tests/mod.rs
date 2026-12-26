@@ -25,6 +25,7 @@ mod procs;
 mod references;
 mod row_errors;
 mod session_state;
+mod small_cap;
 mod statuses;
 mod stop;
 mod unknown;
