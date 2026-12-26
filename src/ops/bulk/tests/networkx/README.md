@@ -1,6 +1,6 @@
 # GraphML files written by NetworkX
 
-NetworkX 3.7 wrote these files on 2026-12-26 with `write_graphml`. They are unchanged. The graphs are the project's own data: an undirected graph with attributes and a self-loop, and an undirected multigraph with parallel edges and a self-loop. Test: `files_of_networkx_need_only_an_edge_type` in `../undirected.rs`.
+NetworkX 3.7 wrote these files on 2026-12-26 with `write_graphml`. They are unchanged. The graphs are the project's own data: an undirected graph with attributes and a self-loop, and an undirected multigraph with parallel edges and a self-loop. Test: `files_of_networkx_import_with_an_edge_type` in `../undirected.rs`.
 
 | Directory | Installation | Writer that `write_graphml` uses |
 |---|---|---|
