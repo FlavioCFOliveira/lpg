@@ -14,7 +14,22 @@ This document states how `lpg` conforms to ISO/IEC 39075:2024, *Database languag
 
 ## Edition
 
-The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corrigendum 1 (ISO/IEC 39075:2024/Cor 1:2026). The project does not have the text of the corrigendum. [OQ-005](functional-spec/open-questions.md#oq-005) lists the changes known from public sources and their effect on `lpg`. Three of them would need a change of the code or of this statement: six new optional features, `TYPE` as a reserved word, and a closed dynamic union of at least two types.
+The statement is about ISO/IEC 39075:2024, edition 1, and makes **no claim for Technical Corrigendum 1** (ISO/IEC 39075:2024/Cor 1:2026). The text of the corrigendum was not available to the project. What it changes is known only in part, from a public preview of its first pages, from the project [gql-proof](https://github.com/hydra-db/gql-proof), whose authors read the document, and from Microsoft's documentation. For each change known, `lpg` does what the open-source GQL projects do where they agree, and otherwise keeps the behaviour of the 2024 edition. [OQ-005](functional-spec/open-questions.md#oq-005) lists every change with its source, the projects compared and what `lpg` does.
+
+- **`lpg` does what the corrigendum asks**, by these sources, on these points:
+  - it supports GC04, one of the two features of which minimum conformance needs one;
+  - a relative directory path ends in `/`, and `|+|` is one token;
+  - each definition of a `LET` sees only the variables from before the statement;
+  - the name of a node type is also its alias;
+  - a grouping key holds no aggregate;
+  - an inline call whose body has no result adds no column, and a column of an inline call may not have the name of a variable of the row.
+- **`lpg` keeps the 2024 edition** on these points, as the projects compared do or because they differ:
+  - `TYPE` is a name without quotes; with the corrigendum it is a reserved word;
+  - a closed dynamic union may name one type, `ANY<INT>`; with the corrigendum it names two or more;
+  - a sort key of a `RETURN` may hold an aggregate also when no item does;
+  - a label that a closed graph type does not have is no error in a pattern: it matches nothing.
+- **Six optional features are new in the corrigendum** and are not among the 228 below: GC00, GS09, GS17, GS18, GQ27 and GV51. `lpg` has the statements that four of them cover, `SESSION SET SCHEMA` (GS09), `SESSION SET GRAPH` (GS17), `SESSION CLOSE` (GS18) and `FINISH` (GQ27), which are mandatory in the 2024 edition. It does not have GC00, "Automatic graph population": a new schema is empty. What GV51 covers is not known to the project.
+- **The other changes are not known**, among them those to General Rules and to exception codes.
 
 ## Minimum conformance
 
