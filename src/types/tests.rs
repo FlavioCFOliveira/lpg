@@ -1452,6 +1452,10 @@ lpg_test! {
         count.push(0x21);
         assert!(record::decode_row(&count).is_none(), "a damaged count");
         assert!(record::row_built(&count).is_none(), "a damaged count");
+        // The same with a list in its first slot, whose size is added to
+        // that of the slots.
+        count.extend([0x31, 1, 0, 0]);
+        assert!(record::row_built(&count).is_none(), "a damaged count, a list");
     }
 }
 

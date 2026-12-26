@@ -180,6 +180,27 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #619: a small table takes no file, and so no descriptor, however
+    /// little memory its operator may use. The storage under test refuses the
+    /// 2 049th open handle.
+    async fn many_small_tables_take_no_files(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::CapBelow(16 << 20))
+            .suppress(Suppress::SpillQuota);
+        let db = ctx.new_database().await;
+        *db.engine_handle().core().spill_quota_override.lock().expect("a lock") = Some(0);
+        let s = session(&db, OWNER).await;
+        let q = "RETURN TABLE { FOR x IN $l RETURN x, TABLE { RETURN x AS z } AS t } AS t";
+        let l = Value::List((0..5_000).map(Value::Int).collect());
+        let r = rows_with(&s, q, param("l", l)).await.unwrap();
+        let sum = "FOR r IN $t FOR q IN r.t RETURN COUNT(*) AS c, SUM(q.z) AS s";
+        let r = rows_with(&s, sum, param("t", r[0][0].clone())).await.unwrap();
+        assert_eq!(r, [[Value::Int(5_000), Value::Int(4_999 * 5_000 / 2)]]);
+    }
+}
+
 /// rmp #582: the authoriser is asked for the graph that a parameter names or
 /// holds, and for nothing when the value is no reference.
 #[test]

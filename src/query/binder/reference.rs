@@ -214,7 +214,7 @@ impl Binder<'_> {
         match x {
             Expr::Lit(Value::List(l)) => l
                 .iter()
-                .all(|v| !matches!(v, Value::Node(_) | Value::Edge(_))),
+                .all(|v| !matches!(v, Value::Null | Value::Node(_) | Value::Edge(_))),
             Expr::Call(Func::List, xs) => xs.iter().all(|x| self.is_plain(x)),
             _ => false,
         }

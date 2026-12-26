@@ -77,7 +77,11 @@ impl Binder<'_> {
         match lq {
             ast::LinearQueryStatement::Focused(f) => match f {
                 ast::FocusedLinearQueryStatement::Parts { parts, result } => {
+                    let graph = self.current_graph;
                     for Spanned(part, _) in parts {
+                        // The parts are siblings: `CURRENT_GRAPH` is not
+                        // the graph of the part before.
+                        self.current_graph = graph;
                         self.use_graph(&part.use_graph)?;
                         for Spanned(s, span) in &part.statements {
                             self.at(*span, |b| b.bind_simple_query(s))?;
@@ -871,12 +875,27 @@ impl Binder<'_> {
         }));
     }
 
-    /// The slot of the visible element variable `name`.
-    pub(super) fn element(&self, name: &str) -> Result<Slot, Error> {
-        match self.lookup(name) {
-            Some(s) if self.slots[s].kind != VarKind::Value => Ok(s),
-            Some(_) => Err(rule(&format!("'{name}' is not a node or edge variable"))),
-            None => Err(undefined(name)),
+    /// The slot of the visible variable `name`, whose element a `SET` or a
+    /// `REMOVE` item changes or an `INSERT` joins: a variable of a pattern, or one that may hold a
+    /// node or an edge as a value, which the row decides (rmp #621). A
+    /// definition is copied to a slot of the row.
+    pub(super) fn element(&mut self, name: &str) -> Result<Slot, Error> {
+        let (slot, defined) = match (self.lookup(name), self.constant(name)) {
+            (Some(s), _) => (s, false),
+            (None, Some(s)) => (s, true),
+            (None, None) => return Err(undefined(name)),
+        };
+        if self.slots[slot].kind == VarKind::Value && self.plain.contains(&slot) {
+            return Err(rule(&format!("'{name}' is not a node or edge variable")));
+        }
+        if !defined {
+            return Ok(slot);
+        }
+        let mut value = Expr::Const(slot);
+        self.before_writing([&mut value]);
+        match value {
+            Expr::Slot(s) => Ok(s),
+            _ => Err(undefined(name)),
         }
     }
 
@@ -911,7 +930,7 @@ impl Binder<'_> {
     /// inserted (TS-06), so a label item on an edge variable is an access
     /// rule violation (42000), as openCypher rejects `SET r:L` at compile
     /// time.
-    fn label_item(&self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
+    fn label_item(&mut self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
         gate("GD02")?;
         let s = self.element(variable)?;
         if self.slots[s].kind == VarKind::Edge {
@@ -958,8 +977,11 @@ impl Binder<'_> {
         if let Some(body) = &sel.body {
             match &body.from.0 {
                 ast::SelectFrom::GraphMatches(list) => {
+                    let graph = self.current_graph;
                     for Spanned(gm, span) in list {
                         self.at(*span, |b| {
+                            // As the parts of a query with `USE`.
+                            b.current_graph = graph;
                             b.current_graph = b.resolve_graph_expr(&gm.graph.0)?;
                             b.bind_match(&gm.statement.0, false)
                         })?;

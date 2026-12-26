@@ -11,7 +11,9 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, Sort, print};
+use super::ast::{
+    Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, SetOp, Sort, print,
+};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
@@ -19,6 +21,7 @@ use super::relations::{RELATIONS, holds, pick, subject};
 use super::run::{Failure, Lpg, Outcome, Verdict, check, describe, expected, judge};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
+use super::tally::{self, Tally};
 use super::value::{call, component};
 use crate::types::{IsoDuration, Value};
 
@@ -133,6 +136,7 @@ pub(super) fn against(
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = through(&rt, Lpg::new(&rt, db, &Graph::default()), ctx.rng());
@@ -152,6 +156,7 @@ pub(super) fn against(
                 v => format!("{v:?}"),
             };
             *counts.entry(key).or_default() += 1;
+            tally.add(&s, [&v]);
             if let Verdict::Wrong(class, _) = v {
                 if keep_going() > 1 {
                     println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
@@ -173,6 +178,7 @@ pub(super) fn against(
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -485,6 +491,7 @@ fn over_graphs(
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
@@ -499,6 +506,7 @@ fn over_graphs(
         for _ in 0..statements {
             let s = draw(ctx.rng(), &g);
             let pick = pick(ctx.rng());
+            let mut verdicts = Vec::new();
             for kind in 0..kinds {
                 let v = judge(&rt, &mut lpg, &g, &s, kind, pick);
                 let key = match &v {
@@ -507,6 +515,7 @@ fn over_graphs(
                     v => format!("{kind} {v:?}"),
                 };
                 *counts.entry(key).or_default() += 1;
+                verdicts.push(v.clone());
                 if let Verdict::Wrong(class, _) = v {
                     println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
                     let judge =
@@ -519,9 +528,11 @@ fn over_graphs(
                     lpg.load(&rt, &g);
                 }
             }
+            tally.add(&s, &verdicts);
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -736,6 +747,7 @@ const CONSTRUCTS: &[&str] = &[
     "GP03",
     "GP05",
     "GQ02",
+    "operand in braces",
     "GQ03 ALL",
     "GQ03 DISTINCT",
     "GQ04",
@@ -1000,26 +1012,34 @@ lpg_test! {
         let share = if ctx.config.nightly { 1 } else { 50 };
         let mut alone: BTreeMap<String, usize> = BTreeMap::new();
         let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut shared = 0;
         for _ in 0..1_000_000 / share {
-            let seen = any(ctx.rng()).query.features();
-            let of: Vec<usize> = (0..COMBINED.len())
-                .filter(|i| COMBINED[*i].iter().any(|n| seen.contains(*n)))
-                .collect();
-            for (n, i) in of.iter().enumerate() {
-                for j in &of[n + 1..] {
-                    *pairs.entry((*i, *j)).or_default() += 1;
-                }
+            let s = any(ctx.rng());
+            shared += usize::from(!super::path_eval::apart(&s.query));
+            let seen = s.query.features();
+            for pair in tally::pairs(|n| seen.contains(n)) {
+                *pairs.entry(pair).or_default() += 1;
             }
             for f in seen {
                 *alone.entry(f).or_default() += 1;
             }
         }
         println!("{alone:#?}{pairs:?}");
+        assert_eq!(shared, 0, "selections that share an inner variable (rmp #614)");
         let mut rare: Vec<String> = Vec::new();
         for c in CONSTRUCTS {
             let n = alone.get(*c).copied().unwrap_or(0);
             if n < 100 / share {
                 rare.push(format!("{c}: {n}"));
+            }
+        }
+        for inner in SetOp::ALL {
+            for op in SetOp::ALL {
+                let name = SetOp::in_braces(inner, op);
+                let n = alone.get(&name).copied().unwrap_or(0);
+                if n < 100 / share {
+                    rare.push(format!("{name}: {n}"));
+                }
             }
         }
         for (i, a) in COMBINED.iter().enumerate() {
