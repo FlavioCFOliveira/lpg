@@ -184,6 +184,9 @@ lpg_test! {
                  CALL test.total(t) YIELD rows, total RETURN rows, total, CARDINALITY(t) AS c";
         let r = rows_with(&s, q, param("l", l)).await.unwrap();
         assert_eq!(r, [[Value::Int(100_000), Value::Int(4_999_950_000), Value::Int(100_000)]]);
+        let engine = db.engine_handle();
+        let acc = engine.accountant();
+        assert!(acc.peak() <= acc.cap(), "peak {} over cap {}", acc.peak(), acc.cap());
     }
 }
 

@@ -32,7 +32,7 @@ fn values() -> Vec<Value> {
 }
 
 /// A type drawn by `rng` that nests at most `depth` more levels.
-fn drawn(rng: &mut impl rand::Rng, depth: usize) -> ValueType {
+pub(super) fn drawn(rng: &mut impl rand::Rng, depth: usize) -> ValueType {
     let length = |max| Length {
         min: 0,
         max,
