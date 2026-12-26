@@ -12,7 +12,7 @@ One list of scenarios runs on a Bolt server through the official Neo4j drivers f
 
 - The suites are `python`, `go`, `java`, `javascript`, `dotnet` and `raw`; without `--drivers` all run. With `record`, the suites that are not chosen keep their record.
 - Every run needs docker, curl, `jq` and Python 3 with `venv` and `pip`. The other suites need Go, Java 22 or later with the module `jdk.compiler` (the JDK compiles the suite when it starts), Node.js 18 or later with npm, and the .NET SDK 8.
-- The run downloads the drivers to its temporary directory (Go: to the module cache), at the versions and hashes in `python/requirements.txt`, `go/go.sum`, `java/jars.sha256`, `javascript/package-lock.json` and `dotnet/packages.lock.json`.
+- The run downloads the drivers to its temporary directory, where the caches of pip, npm, NuGet and Go are too, at the versions and hashes in `python/requirements.txt`, `go/go.sum`, `java/jars.sha256`, `javascript/package-lock.json` and `dotnet/packages.lock.json`.
 - The run prints `LPG_TEST_SEED` first and last. The same seed gives the same generated values and graph; `LPG_TEST_MULTIPLIER` scales their number.
 - Exit status: 0 when every result is equal to the record or differs only as a rule allows; 1 otherwise; 2 for a wrong argument.
 
