@@ -1,6 +1,7 @@
 //! Undirected edges in files that other programs write (rmp #580).
 
 use super::*;
+use crate::query::exec::tests::support::rows;
 
 /// The form in which NetworkX writes an `nx.Graph` (`write_graphml` with
 /// `named_key_ids=True`, which gives the key `label` the identifier that an edge
@@ -49,5 +50,98 @@ fn the_edges_of_an_undirected_networkx_graph_are_undirected() {
             .map(|(i, a, b, t)| (i, a, b, t.to_owned(), false));
         assert_eq!(got, want, "{mode:?}");
         assert_intact(&e, "networkx");
+    }
+}
+
+/// Files that NetworkX wrote (`networkx/README.md`), a graph and a multigraph
+/// by each of its two writers. Its edges have no type: without
+/// [`InputFile::edge_type`] lpg refuses the files and stores nothing. With it
+/// every edge is undirected and every value is that of the script, also where
+/// two edges have one `id`, which NetworkX writes for a multigraph.
+#[test]
+fn files_of_networkx_import_with_an_edge_type() {
+    let str = |s: &str| Value::String(s.into());
+    let (ana, bo, zoe) = (str("Ana"), str("Bo"), str("Zoë & <Co>"));
+    let (int, float, null) = (Value::Int, Value::Float, Value::Null);
+    // Each edge but the self-loop is matched from both ends.
+    let graph = [
+        (
+            "MATCH (n) RETURN n.name AS a, n.age AS b ORDER BY a",
+            vec![
+                vec![ana.clone(), int(30)],
+                vec![bo.clone(), int(41)],
+                vec![zoe.clone(), int(7)],
+                vec![null.clone(), null.clone()],
+            ],
+        ),
+        (
+            "MATCH (a)~[e:R]~(b) \
+             RETURN a.name AS a, b.name AS b, e.weight AS w, e.since AS s ORDER BY a, b",
+            vec![
+                vec![ana.clone(), bo.clone(), float(1.5), int(2001)],
+                vec![bo.clone(), ana, float(1.5), int(2001)],
+                vec![bo.clone(), zoe.clone(), float(2.0), int(1999)],
+                vec![zoe.clone(), bo, float(2.0), int(1999)],
+                vec![zoe.clone(), zoe, float(0.25), null],
+            ],
+        ),
+    ];
+    let multigraph = [
+        ("MATCH (n) RETURN COUNT(*) AS n", vec![vec![int(2)]]),
+        (
+            "MATCH (a)~[e:R]~(b) RETURN e.w AS w, COUNT(*) AS n, COUNT(DISTINCT a) AS a ORDER BY w",
+            vec![
+                vec![int(1), int(2), int(2)],
+                vec![int(2), int(2), int(2)],
+                vec![int(3), int(1), int(1)],
+            ],
+        ),
+    ];
+    for (text, nodes, want) in [
+        (
+            include_str!("networkx/etree/networkx-undirected.graphml"),
+            4,
+            &graph,
+        ),
+        (
+            include_str!("networkx/lxml/networkx-undirected.graphml"),
+            4,
+            &graph,
+        ),
+        (
+            include_str!("networkx/etree/networkx-undirected-multi.graphml"),
+            2,
+            &multigraph,
+        ),
+        (
+            include_str!("networkx/lxml/networkx-undirected-multi.graphml"),
+            2,
+            &multigraph,
+        ),
+    ] {
+        for mode in [ImportMode::Transactional, ImportMode::FastLoad] {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            std::fs::write(dir.join("g.graphml"), text).unwrap();
+            let import = |ty: Option<&str>, report: &str| {
+                let names = ["g.graphml".to_owned()];
+                let mut req = request(Format::GraphMl, "/public/lpg", &dir, &names, report);
+                req.mode = mode;
+                req.nodes[0].edge_type = ty.map(str::to_owned);
+                import(&e, &req)
+            };
+            let refused = import(None, "r0").unwrap_err();
+            assert_eq!(refused.code(), "22N05", "{mode:?}: {refused}");
+            let all = "MATCH (n) RETURN COUNT(*) AS n";
+            assert_eq!(rows(&e, all), [[int(0)]], "{mode:?}");
+            let s = import(Some("R"), "r1").unwrap();
+            assert_eq!((s.nodes, s.edges, s.invalid), (nodes, 3, 0), "{mode:?}");
+            for (query, want) in want {
+                assert_eq!(&rows(&e, query), want, "{mode:?}: {query}");
+            }
+            let directed = "MATCH ()-[e]->() RETURN COUNT(*) AS n";
+            assert_eq!(rows(&e, directed), [[int(0)]], "{mode:?}");
+            assert_intact(&e, "networkx");
+        }
     }
 }

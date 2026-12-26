@@ -529,6 +529,20 @@ pub(crate) struct Product {
     pub(crate) named: Vec<Slot>,
     /// Every slot the pattern binds that no earlier part bound.
     pub(crate) fresh: Vec<Slot>,
+    /// The conditions that wait for path patterns matched after this one.
+    pub(crate) later: Option<Later>,
+}
+
+/// The conditions of a path pattern that read what path patterns matched
+/// after it bind: it is matched without them, and each of its matches is
+/// checked once those slots are bound.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Later {
+    /// The slots not yet bound.
+    pub(crate) reads: Vec<Slot>,
+    /// The slot that keeps what a match has besides its path and variables:
+    /// their places and the operands of alternations.
+    pub(crate) mark: Slot,
 }
 
 /// A node variable of a pattern.
@@ -568,6 +582,16 @@ impl Dirs {
     /// ([`crate::storage::graph`]).
     pub(crate) fn has(self, dir: u8) -> bool {
         self.0 & (1 << dir) != 0
+    }
+
+    /// The directions of both sets.
+    pub(crate) fn or(self, other: Dirs) -> Dirs {
+        Dirs(self.0 | other.0)
+    }
+
+    /// Whether the sets have a direction in common.
+    pub(crate) fn meets(self, other: Dirs) -> bool {
+        self.0 & other.0 != 0
     }
 
     /// The same edges seen from the node at their other end.

@@ -1628,7 +1628,7 @@ pub(crate) fn edge_record(
         }
     }
     let Some(ty) = ty else {
-        return Err(invalid(invalid_input("an edge without a type")));
+        return Err(invalid(invalid_input(super::NO_TYPE)));
     };
     let props = props(fields, values, o.array).map_err(invalid)?;
     Ok(EdgeIn {
