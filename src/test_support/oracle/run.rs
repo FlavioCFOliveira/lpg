@@ -551,7 +551,13 @@ pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Ve
         // Only a shrunk statement has lost a variable that it reads.
         Err(e) if e.code == "42002" => Verdict::Skipped("a variable that is not defined"),
         Err(e) if e.code == UNFINISHED => unfinished(&e),
-        got => Verdict::Wrong(format!("not refused: {:?}", why[0]), format!("{got:?}")),
+        // The class tells another refusal apart, so that shrinking keeps this
+        // one.
+        got => {
+            let other = got.as_ref().err().map(|e| class_of(&e.text));
+            let class = format!("not refused: {:?} {}", why[0], other.unwrap_or_default());
+            Verdict::Wrong(class, format!("{got:?}"))
+        }
     })
 }
 

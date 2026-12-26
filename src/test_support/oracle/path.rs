@@ -577,20 +577,6 @@ impl Pat {
         }
     }
 
-    /// The fewest edges of a match that takes the longest way through every
-    /// union and enters every optional part.
-    pub(crate) fn through(&self) -> u32 {
-        match self {
-            Pat::Node(_) => 0,
-            Pat::Edge(..) => 1,
-            Pat::Concat(xs) => xs.iter().map(Pat::through).sum(),
-            Pat::Union(_, xs) => xs.iter().map(Pat::through).max().unwrap_or(0),
-            Pat::Quant(x, q) => x.through() * q.min.max(1),
-            Pat::Opt(x) | Pat::Group { body: x, .. } => x.through(),
-            Pat::Simplified(..) => self.full().through(),
-        }
-    }
-
     /// The most edges of a match, `u32::MAX` for no bound.
     pub(crate) fn longest(&self) -> u32 {
         self.length(&|_| u32::MAX)
@@ -608,6 +594,18 @@ impl Pat {
             Pat::Quant(x, q) => of(x).saturating_mul(q.max.unwrap_or_else(|| open(q))),
             Pat::Opt(x) | Pat::Group { body: x, .. } => of(x),
             Pat::Simplified(..) => self.full().length(open),
+        }
+    }
+
+    /// The most edges of an iteration of an unbounded quantifier; `open` as in
+    /// [`Pat::length`].
+    pub(crate) fn iteration(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
+        let of = |x: &Pat| x.iteration(open);
+        match self {
+            Pat::Quant(x, q) if q.max.is_none() => x.length(open).max(of(x)),
+            Pat::Quant(x, _) => of(x),
+            Pat::Simplified(..) => self.full().iteration(open),
+            p => p.parts().into_iter().map(of).max().unwrap_or(0),
         }
     }
 

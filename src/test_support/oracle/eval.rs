@@ -2038,8 +2038,18 @@ impl Reference {
             return Ok(Cell::Exact(Value::Int(rows.len() as i64)));
         }
         let mut values: Vec<Vec<Value>> = Vec::new();
-        for env in rows {
-            let v = self.expr(x, env)?;
+        for (i, env) in rows.iter().enumerate() {
+            let v = match self.expr(x, env) {
+                Err(Fault::Code(c)) => {
+                    // Any row of the group may be the first to fail.
+                    for env in &rows[i..] {
+                        let codes = self.others(&[x], env)?;
+                        self.met.extend(codes);
+                    }
+                    return Err(Fault::Code(c));
+                }
+                v => v?,
+            };
             if matches!(v, Value::Null) {
                 continue;
             }
