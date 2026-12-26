@@ -1932,9 +1932,9 @@ gql-compat	23-optional-data.yaml	optional/gs15/session-set-time-zone	optional	se
 gql-compat	23-optional-data.yaml	optional/gs07/session-reset-time-zone	optional	selected	GS04|GS05|GS06|GS07|GS08|GS16,GS07,GS15
 gql-compat	23-optional-data.yaml	optional/gs05/session-reset-schema	optional	selected	GS04|GS05|GS06|GS07|GS08|GS16,GS05
 gql-compat	23-optional-data.yaml	optional/gs16/session-reset-one-parameter	optional	selected	GS03,GS04|GS05|GS06|GS07|GS08|GS16,GS16
-gql-compat	23-optional-data.yaml	optional/gs11/session-set-value-from-a-subquery	optional	not-gql	
-gql-compat	23-optional-data.yaml	optional/gs02/session-set-binding-table-from-a-subquery	optional	not-gql	
-gql-compat	23-optional-data.yaml	optional/gs13/session-set-binding-table-from-a-reference	optional	not-gql	
+gql-compat	23-optional-data.yaml	optional/gs11/session-set-value-from-a-subquery	optional	not-gql	valueInitializer: a value; a subquery is one as `VALUE {...}`
+gql-compat	23-optional-data.yaml	optional/gs02/session-set-binding-table-from-a-subquery	optional	not-gql	valueExpression: `$$name` is a referenceParameterSpecification, which is no value
+gql-compat	23-optional-data.yaml	optional/gs13/session-set-binding-table-from-a-reference	optional	not-gql	valueExpression: `$$name` is a referenceParameterSpecification, which is no value
 gql-compat	23-optional-data.yaml	optional/gs04/session-reset-all-characteristics	optional	selected	GS04,GS04|GS05|GS06|GS07|GS08|GS16
 gql-compat	24-optional-procedure.yaml	optional/gp01/inline-procedure	optional	selected	GD01,GP01
 gql-compat	24-optional-procedure.yaml	optional/gp02/implicit-variable-scope	optional	selected	GD01,GP01,GP02
@@ -2052,12 +2052,12 @@ gql-compat	30-conditions.yaml	condition/22012/division-by-zero	condition	selecte
 gql-compat	30-conditions.yaml	condition/22012/modulus-by-zero	condition	selected	GD01,GF01
 gql-compat	30-conditions.yaml	condition/42001/invalid-syntax	condition	selected	GD01
 gql-compat	30-conditions.yaml	condition/42001/unbalanced-parenthesis	condition	selected	GD01
-gql-compat	30-conditions.yaml	condition/42002/unbound-variable	condition	not-gql	
+gql-compat	30-conditions.yaml	condition/42002/unbound-variable	condition	not-gql	bindingVariable: NOTHING is a reserved word
 gql-compat	30-conditions.yaml	condition/42002/unbound-variable-in-predicate	condition	selected	GD01
 gql-compat	30-conditions.yaml	condition/42002/redeclared-variable	condition	selected	GD01
 gql-compat	30-conditions.yaml	condition/22g03/non-boolean-search-condition	condition	selected	GD01
-gql-compat	30-conditions.yaml	condition/22g02/negative-limit	condition	not-gql	
-gql-compat	30-conditions.yaml	condition/22g02/negative-offset	condition	not-gql	
+gql-compat	30-conditions.yaml	condition/22g02/negative-limit	condition	not-gql	nonNegativeIntegerSpecification: an unsigned integer or a parameter, without a sign
+gql-compat	30-conditions.yaml	condition/22g02/negative-offset	condition	not-gql	nonNegativeIntegerSpecification: an unsigned integer or a parameter, without a sign
 gql-compat	30-conditions.yaml	condition/2201e/logarithm-of-zero	condition	selected	GD01,GF03
 gql-compat	30-conditions.yaml	condition/2201f/power-with-invalid-arguments	condition	selected	GD01,GF01,GF01|GF03
 gql-compat	30-conditions.yaml	condition/22018/invalid-character-value-for-cast	condition	selected	GA05,GD01
@@ -2084,8 +2084,8 @@ gql-compat	31-conditions-value.yaml	condition/22g0c/list-element-that-does-not-f
 gql-compat	31-conditions-value.yaml	condition/22g03/cast-between-unrelated-types	condition	selected	GA05,GD01,GV39
 gql-compat	31-conditions-value.yaml	condition/22g04/comparing-a-number-with-a-string	condition	unsupported	!GA04,GD01
 gql-compat	31-conditions-value.yaml	condition/22g12/arithmetic-on-a-string	condition	selected	GD01
-gql-compat	31-conditions-value.yaml	condition/22g05/datetime-field-that-is-not-a-field	condition	not-gql	
-gql-compat	31-conditions-value.yaml	condition/22g06/datetime-field-out-of-range	condition	not-gql	
+gql-compat	31-conditions-value.yaml	condition/22g05/datetime-field-that-is-not-a-field	condition	not-gql	fieldName: YEAR, MONTH and DAY are reserved words, so a field of these names is delimited
+gql-compat	31-conditions-value.yaml	condition/22g06/datetime-field-out-of-range	condition	not-gql	fieldName: YEAR, MONTH and DAY are reserved words, so a field of these names is delimited
 gql-compat	31-conditions-value.yaml	condition/22g07/duration-field-that-is-not-a-field	condition	selected	GD01,GV41
 gql-compat	31-conditions-value.yaml	condition/22g0u/records-with-different-fields	condition	selected	GD01,GV45
 gql-compat	31-conditions-value.yaml	condition/22g0y/record-missing-a-field-its-type-declares	condition	selected	GA05,GD01,GV45,GV46
