@@ -913,6 +913,14 @@ fn write_graph(f: &mut fmt::Formatter<'_>, g: &GraphType) -> fmt::Result {
     f.write_str("}")
 }
 
+/// The text that a graph type definition has in GQL, its element types in the
+/// order they are stored in; [`GraphType::normal`] sorts them.
+impl fmt::Display for GraphType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_graph(f, self)
+    }
+}
+
 /// The filler of the node type `n`: `:A => :B {x INT}`, or `:A&B {x INT}`
 /// when its key label set is its whole label set.
 fn write_node(f: &mut fmt::Formatter<'_>, n: &NodeType, props: bool) -> fmt::Result {

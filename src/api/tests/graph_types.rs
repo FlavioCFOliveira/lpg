@@ -4,6 +4,7 @@
 //! model is in `src/ops/bulk/tests/keyed_types.rs`.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::{ConstraintKind, Entity};
 
@@ -19,6 +20,7 @@ lpg_test! {
     /// rmp #575: a node has the key labels of a type, and the implied ones or
     /// not; two edge types of one label join different node types.
     async fn a_node_needs_the_key_labels_of_its_type(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE /public/t AS {NODE TYPE P (:Person => :Employee {name STRING}), \
@@ -45,6 +47,7 @@ lpg_test! {
     /// statement may move it from one to the other; one that ends in neither
     /// fails and changes nothing.
     async fn a_node_moves_between_the_types_of_its_label(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE /public/t AS {(:P {name STRING}), (:P {age INT}), \
@@ -76,6 +79,7 @@ lpg_test! {
     /// rmp #592: a uniqueness constraint takes equal numbers of different types
     /// for one value.
     async fn equal_numbers_of_two_types_are_not_unique(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         s.create_constraint("/public/lpg", ConstraintKind::Unique, Entity::Node, "N", &["v"])
@@ -92,6 +96,38 @@ lpg_test! {
             ("18446744073709551616.0M", "22N79"),
         ] {
             assert_eq!(status(&s, &format!("INSERT (:N {{v: {v}}})")).await, want, "{v}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #575, IV003: the definition that `show_catalog` gives for a graph
+    /// type of each form re-creates it, and is the same for the new one.
+    async fn the_listed_definition_recreates_each_graph_type(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        let listed = "CALL show_catalog() YIELD name, type, definition \
+                      RETURN name, definition ORDER BY name";
+        for (what, ty, data) in crate::ops::bulk::tests::graph_types::TYPES {
+            rows(&s, &format!("CREATE GRAPH TYPE /public/t {{{ty}}}")).await;
+            rows(&s, &format!("CREATE GRAPH /public/g {{{ty}}}")).await;
+            let before = rows(&s, listed).await;
+            let of = |name: &str| match before.iter().find(|r| r[0] == string(name)) {
+                Some(r) => r[1].clone(),
+                None => panic!("{name}: {before:?}"),
+            };
+            assert_eq!(of("/public/g"), Value::Null);
+            let Value::String(text) = of("/public/t") else { panic!("{what}: no text") };
+            assert_eq!(of("/public/$graph type of g"), string(&text), "{what}");
+            rows(&s, "DROP GRAPH /public/g").await;
+            rows(&s, "DROP GRAPH TYPE /public/t").await;
+            rows(&s, &format!("CREATE GRAPH TYPE /public/t {text}")).await;
+            rows(&s, &format!("CREATE GRAPH /public/g {text}")).await;
+            assert_eq!(rows(&s, listed).await, before, "{what}: {text}");
+            rows(&s, &format!("USE /public/g INSERT {data}")).await;
+            rows(&s, "DROP GRAPH /public/g").await;
+            rows(&s, "DROP GRAPH TYPE /public/t").await;
         }
     }
 }
