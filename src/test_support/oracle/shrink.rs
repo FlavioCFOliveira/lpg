@@ -133,6 +133,10 @@ fn edits(q: &Query) -> Vec<Query> {
                 x.clauses.drain(i - 1..=i);
             });
         }
+        // The statement that ends here.
+        if matches!(q.clauses[i], Clause::Next(_)) {
+            with(&|x| x.clauses.truncate(i));
+        }
         match &q.clauses[i] {
             Clause::Match {
                 rules,
@@ -321,13 +325,24 @@ fn edits(q: &Query) -> Vec<Query> {
                 let ends = |c: &Clause| matches!(c, Clause::Op(_) | Clause::Next(_));
                 let after = q.clauses[i + 1..].iter().position(ends);
                 let after = after.map_or(q.clauses.len(), |n| i + 1 + n);
-                with(&|x| {
-                    x.clauses.drain(i..after);
-                });
-                let before = q.clauses[..i].iter().rposition(ends).map_or(0, |n| n + 1);
-                with(&|x| {
-                    x.clauses.drain(before..=i);
-                });
+                let mut before = q.clauses[..i].iter().rposition(ends).map_or(0, |n| n + 1);
+                // The definitions belong to the statement, not to an operand.
+                while matches!(q.clauses[before], Clause::Define(_)) {
+                    before += 1;
+                }
+                for gone in [i..after, before..i + 1] {
+                    with(&|x| {
+                        x.clauses.drain(gone.clone());
+                    });
+                    // An operand that is left alone needs no braces.
+                    with(&|x| {
+                        x.clauses.drain(gone.clone());
+                        if let Some(Clause::Braces(body)) = x.clauses.get(before) {
+                            let body = body.clauses.clone();
+                            x.clauses.splice(before..=before, body);
+                        }
+                    });
+                }
             }
             Clause::Call {
                 optional,
@@ -364,10 +379,16 @@ fn edits(q: &Query) -> Vec<Query> {
                         x.clauses.splice(i..=i, body.clauses.clone());
                     });
                 }
+                let several = |c: &Clause| matches!(c, Clause::Op(_) | Clause::Next(_));
+                // An operand with one result needs no braces.
+                if !body.clauses.iter().any(several) {
+                    with(&|x| {
+                        x.clauses.splice(i..=i, body.clauses.clone());
+                    });
+                }
                 for b in smaller(body) {
                     with(&|x| x.clauses[i] = Clause::Braces(Box::new(b.clone())));
-                    // An operand with one result needs no braces.
-                    if !b.clauses.iter().any(|c| matches!(c, Clause::Op(_))) {
+                    if !b.clauses.iter().any(several) {
                         with(&|x| {
                             x.clauses.splice(i..=i, b.clauses.clone());
                         });

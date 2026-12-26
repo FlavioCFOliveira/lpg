@@ -2392,16 +2392,16 @@ impl Reference {
                 if let Some(seed) = self.shuffled {
                     rows.shuffle(&mut ChaCha8Rng::seed_from_u64(seed));
                 }
-                // Neo4j carries out consecutive items of one variable for
+                // Neo4j carries out consecutive items `v.k = …` of one variable for
                 // every row before the items after them (an `Eager` between
                 // them, when one reads what the other writes), and reads
-                // the values of all of them before it writes the first. An
-                // item `v = {…}` stands alone.
+                // the values of all of them before it writes the first. Any
+                // other item stands alone.
                 let groups: Vec<&[SetItem]> = if neo4j() {
                     items
                         .chunk_by(|a, b| {
-                            let all = |i: &SetItem| matches!(i, SetItem::All(..));
-                            a.variable() == b.variable() && !all(a) && !all(b)
+                            let one = |i: &SetItem| matches!(i, SetItem::Prop(..));
+                            a.variable() == b.variable() && one(a) && one(b)
                         })
                         .collect()
                 } else {
