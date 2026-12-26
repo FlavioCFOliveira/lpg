@@ -57,7 +57,7 @@ use std::collections::BTreeSet;
 use super::aggregate::AggKind;
 use super::bound::{
     CatalogOp, Combination, Dirs, GraphTypeSource, InsertPattern, PEdge, Part, PathExpr, Pattern,
-    Project, Query, RemoveItem, Selector, SetItem, StatementKind, VarKind,
+    Project, Query, RemoveItem, Selector, SetItem, SlotNames, StatementKind, VarKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -187,6 +187,8 @@ pub(crate) enum Op {
         ops: Vec<(Combination, bool)>,
         /// Per operand, which are the first inputs, the slots of its columns.
         operands: Vec<Vec<Slot>>,
+        /// Per operand, the names of its variables ([`Part::Combine`]).
+        names: Vec<SlotNames>,
         /// The slots of the result's columns.
         columns: Vec<Slot>,
         /// The last input fills this table first, which the operands read
@@ -1394,8 +1396,13 @@ impl Planner<'_> {
                 Part::Combine {
                     ops,
                     operands,
+                    names,
                     columns,
-                } => self.combine(cur, ops, operands, columns, bound)?,
+                } => {
+                    let mut n = self.combine(cur, ops, operands, columns, bound)?;
+                    name_operands(&mut n, names);
+                    n
+                }
                 Part::Insert { graph, pattern } => {
                     for n in &pattern.nodes {
                         bound.insert(n.slot);
@@ -1588,6 +1595,7 @@ impl Planner<'_> {
         let op = Op::Combine {
             ops,
             operands: operands.iter().map(|(_, s)| s.clone()).collect(),
+            names: Vec::new(),
             columns: columns.to_vec(),
             table,
         };
@@ -2283,24 +2291,28 @@ impl Plan {
             next += count(s);
         }
         let mut at = 0;
-        self.describe_node(&self.root, &mut at, &mut starts, measured)
+        let mut names = self.names.clone();
+        self.describe_node(&self.root, &mut names, &mut at, &mut starts, measured)
     }
 
     fn describe_node(
         &self,
         n: &Node,
+        names: &mut Vec<Box<str>>,
         at: &mut usize,
         starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
     ) -> Description {
-        let mut d = describe(n, &self.names);
+        let mut d = describe(n, names);
         d.profile = measured.map(|m| m.ops.get(*at).copied().unwrap_or_default());
         *at += 1;
         d.children.reserve_exact(n.children.len());
-        for c in &n.children {
-            d.children.push(self.describe_node(c, at, starts, measured));
+        for (i, c) in n.children.iter().enumerate() {
+            rename(n, i, names);
+            d.children
+                .push(self.describe_node(c, names, at, starts, measured));
         }
-        self.describe_subs(n, &mut d, starts, measured);
+        self.describe_subs(n, names, &mut d, starts, measured);
         d
     }
 
@@ -2311,6 +2323,7 @@ impl Plan {
     fn describe_subs(
         &self,
         n: &Node,
+        names: &mut Vec<Box<str>>,
         d: &mut Description,
         starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
@@ -2327,7 +2340,7 @@ impl Plan {
                 identifiers: Vec::new(),
                 estimated_rows: sub.est,
                 profile: measured.map(|m| m.subs.get(i).copied().unwrap_or_default()),
-                children: vec![self.describe_node(sub, &mut sub_at, starts, measured)],
+                children: vec![self.describe_node(sub, names, &mut sub_at, starts, measured)],
             });
         }
     }
@@ -2408,7 +2421,7 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
 
 /// The subplans the expressions of `op` evaluate, by index, ascending,
 /// each with its kind: `Exists` or `Value` (a value query expression).
-fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
+pub(crate) fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
     let mut out = std::collections::BTreeMap::new();
     op_exprs(op, &mut |e| {
         e.walk(&mut |x| match x {
@@ -2425,6 +2438,31 @@ fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
         });
     });
     out.into_iter().collect()
+}
+
+/// Gives the composite query that `n` ends in the names of the variables of its
+/// operands.
+fn name_operands(n: &mut Node, operands: &[SlotNames]) {
+    match &mut n.op {
+        Op::Combine { names, .. } => *names = operands.to_vec(),
+        // The rows of a last `UNION DISTINCT`.
+        _ => n
+            .children
+            .iter_mut()
+            .for_each(|c| name_operands(c, operands)),
+    }
+}
+
+/// Sets in `names` those of the variables of input `i` of `n`, when it is an
+/// operand of a composite query. No operator above the operand, or beside it,
+/// names a slot of it.
+fn rename(n: &Node, i: usize, names: &mut [Box<str>]) {
+    if let Op::Combine { names: own, .. } = &n.op
+        && let Some((first, own)) = own.get(i)
+        && let Some(names) = names.get_mut(*first..*first + own.len())
+    {
+        names.clone_from_slice(own);
+    }
 }
 
 fn name_of(names: &[Box<str>], s: Slot) -> String {
