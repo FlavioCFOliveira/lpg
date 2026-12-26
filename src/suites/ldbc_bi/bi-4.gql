@@ -14,6 +14,8 @@
  * * `topForum2 IN topForums` keeps a message whose creator is a member of any
  *   top forum: an EXISTS over the forums of the creator. The count is of
  *   distinct messages, so one row per message gives the same number.
+ * * The variable of a FOR is a value, which a pattern does not take as a node
+ *   (TS-24 FOR), so `topForum1` is matched again by its id.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
  * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
  * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
@@ -31,16 +33,16 @@ NEXT
 RETURN COLLECT_LIST(topForum) AS topForums
 NEXT
 CALL (topForums) {
-  FOR topForum1 IN topForums
-  MATCH (topForum1)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(message:Message)-[:HAS_CREATOR]->(person:Person)
+  FOR f1 IN topForums
+  MATCH (topForum1:Forum {id: f1.id})-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(message:Message)-[:HAS_CREATOR]->(person:Person)
   WHERE EXISTS {
     MATCH (person)<-[:HAS_MEMBER]-(topForum2:Forum)
     WHERE EXISTS { FOR f IN topForums FILTER f = topForum2 RETURN f }
     RETURN topForum2 }
   RETURN person, COUNT(DISTINCT message) AS messageCount
   UNION ALL
-  FOR topForum1 IN topForums
-  MATCH (person:Person)<-[:HAS_MEMBER]-(topForum1)
+  FOR f1 IN topForums
+  MATCH (person:Person)<-[:HAS_MEMBER]-(topForum1:Forum {id: f1.id})
   RETURN person, 0 AS messageCount
 }
 RETURN person, SUM(messageCount) AS messageCount

@@ -16,12 +16,12 @@
  * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
  * are GQL identifiers.
  */
-FOR param IN [{letter: 'A', tag: $tagA, day: $dateA}, {letter: 'B', tag: $tagB, day: $dateB}]
+FOR param IN [{letter: 'A', tag: $tagA, `day`: $dateA}, {letter: 'B', tag: $tagB, `day`: $dateB}]
 CALL (param) {
   MATCH (person1:Person)<-[:HAS_CREATOR]-(message1:Message)-[:HAS_TAG]->(tag:Tag {name: param.tag})
-  WHERE CAST(message1.creationDate AS DATE) = CAST(param.day AS DATE)
+  WHERE CAST(message1.creationDate AS DATE) = CAST(param.`day` AS DATE)
   OPTIONAL MATCH (person1)-[:KNOWS]-(person2:Person)<-[:HAS_CREATOR]-(message2:Message)-[:HAS_TAG]->(tag)
-    WHERE CAST(message2.creationDate AS DATE) = CAST(param.day AS DATE)
+    WHERE CAST(message2.creationDate AS DATE) = CAST(param.`day` AS DATE)
   RETURN person1, COUNT(DISTINCT message1) AS cm, COUNT(DISTINCT person2) AS cp2
   NEXT
   FILTER cp2 <= $maxKnowsLimit

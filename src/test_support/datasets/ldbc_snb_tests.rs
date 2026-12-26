@@ -500,17 +500,30 @@ struct Drawn {
 type Runs = Vec<(Vec<String>, Vec<Vec<Value>>)>;
 
 /// Runs `d` twice on `graphs[0]`, then once on each other graph, all on
-/// session `s`. The error says whether a statement was refused by the
-/// memory cap (51N72).
+/// session `s`, whose current graph is `graphs[0]` again afterwards. The
+/// graph is the session's, because `USE` holds up to the first `NEXT` only,
+/// and the statement after it reads the session's graph. The error says
+/// whether a statement was refused by the memory cap (51N72).
 async fn run_drawn(s: &Session, graphs: &[String], d: &Drawn) -> Result<Runs, (bool, String)> {
-    let mut out = Vec::new();
+    let mut out = Runs::new();
+    let mut failed = None;
     for g in std::iter::once(&graphs[0]).chain(graphs) {
-        let r = run_read(On::Session(s), g, d.ty, d.params.clone())
-            .await
-            .map_err(|e| (e.starts_with("51N72"), format!("{} on {g}: {e}", d.what)))?;
-        out.push(r);
+        current_graph(s, g).await;
+        match run_read(On::Session(s), g, d.ty, d.params.clone()).await {
+            Ok(r) => out.push(r),
+            Err(e) => {
+                failed = Some((e.starts_with("51N72"), format!("{} on {g}: {e}", d.what)));
+                break;
+            }
+        }
     }
-    Ok(out)
+    current_graph(s, &graphs[0]).await;
+    failed.map_or(Ok(out), Err)
+}
+
+/// Makes `graph` the current graph of session `s`.
+async fn current_graph(s: &Session, graph: &str) {
+    query(s, &format!("SESSION SET GRAPH {graph}"), Parameters::new()).await;
 }
 
 /// Step 4 (module documentation): `samples` drawn operations of every
