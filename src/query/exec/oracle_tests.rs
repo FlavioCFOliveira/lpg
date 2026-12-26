@@ -1,7 +1,7 @@
 //! The shrunk statements of the defects that the statement oracles found
 //! (rmp #594; TS-30, "Statement oracles").
 
-use super::tests::support::rows;
+use super::tests::support::{error, rows};
 use crate::tx::tests::db;
 use crate::types::Value;
 
@@ -50,5 +50,23 @@ fn a_group_by_follows_a_kept_path_prefix() {
         );
         let one = vec![Value::Int(1), Value::Int(1)];
         assert_eq!(rows(&e, &q), [one.clone(), one], "{q}");
+    }
+}
+
+/// An aggregate of a subquery may read a variable of the `LET` expression
+/// around the subquery; one of the same query may not.
+#[test]
+fn an_aggregate_of_a_subquery_reads_a_let_variable_outside_it() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A {k: 1}), (:A {k: 2})");
+    let q = "MATCH (a:A) \
+             RETURN LET y = a.k * 10 IN VALUE { MATCH (b:A) RETURN MAX(y + b.k) AS m } END AS r \
+             ORDER BY r";
+    assert_eq!(rows(&e, q), [[Value::Int(12)], [Value::Int(22)]]);
+    for q in [
+        "MATCH (a:A) RETURN LET y = a.k IN SUM(y) END AS r",
+        "MATCH (a:A) RETURN LET y = a.k IN SUM(VALUE { RETURN y AS m }) END AS r",
+    ] {
+        assert_eq!(error(&e, q).code(), "42000", "{q}");
     }
 }

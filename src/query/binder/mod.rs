@@ -550,7 +550,11 @@ impl<'a> Binder<'a> {
         let outer = std::mem::replace(&mut self.outer, first);
         // A subquery reads a group variable as the list it is.
         let each = self.each.take();
+        // Its aggregates read a variable of a `LET` around it as they read
+        // any other outer variable.
+        let lets = std::mem::take(&mut self.lets);
         let r = self.watching(f);
+        self.lets = lets;
         self.each = each;
         self.many = many;
         self.outer = outer;
