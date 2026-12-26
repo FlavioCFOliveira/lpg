@@ -709,12 +709,14 @@ impl Held {
     pub(crate) fn grow_in(&mut self, tx: &mut Transaction, bytes: u64) -> Result<bool, Error> {
         // Saturating: a sum past `u64` is refused below, where a wrapped one
         // would be granted (rmp #416).
-        self.used = self.used.saturating_add(bytes);
+        let used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
-        if self.used > have {
-            let need = (self.used - have).max(CHUNK);
+        if used > have {
+            let need = (used - have).max(CHUNK);
             tx.make_room(need)?;
             let r = tx.reserve_merging_reads(need)?;
+            // Only now: a holder that makes room asks for the same bytes again.
+            self.used = used;
             let c = self
                 .counted
                 .get_or_insert_with(|| tx.operator_bytes.clone());
@@ -728,6 +730,7 @@ impl Held {
                 .max(self.res.as_ref().map_or(0, Reservation::bytes));
             return Ok(true);
         }
+        self.used = used;
         Ok(false)
     }
 

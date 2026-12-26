@@ -25,6 +25,11 @@
 //! * **Matches found twice** (a union, a questioned path or nested
 //!   quantifiers): the path, the variables and the operands of multiset
 //!   alternations of each match returned are kept in a [`SpillMap`].
+//! * **Memory**: the map and the spools of one search each grow until a
+//!   growth is refused. When what the search cannot go on without is refused,
+//!   it writes all of them out, gives the memory back and asks once more
+//!   ([`Store::retry`]); it does so too before it reads the graph with little
+//!   memory left ([`Store::leave_room`]).
 //!
 //! The checks of the path modes and the split between the two searches
 //! follow selene-db @ `19b39d1`
@@ -40,7 +45,7 @@ use std::hash::{DefaultHasher, Hasher};
 use super::charge::Charge;
 use super::ops::{Queue, corrupt};
 use super::path::{Sink, counted, path_count};
-use super::{BATCH, Batch, Cx, Operator, Workspace, take, value_bytes};
+use super::{BATCH, Batch, CHUNK, Cx, MIN_WORKSPACE, Operator, Workspace, take, value_bytes};
 use crate::error::Error;
 use crate::query::ast::PathMode;
 use crate::query::bound::{Dirs, Selector};
@@ -336,6 +341,16 @@ impl Table {
         Ok((keep, more))
     }
 
+    /// Writes the entries in memory out and gives their grant back; how many
+    /// bytes.
+    fn write_out(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<u64, Error> {
+        let Table { map, granted } = self;
+        let freed = map.release_spare(&mut counted(ws, cx, granted))?;
+        *granted -= freed;
+        ws.give_back(freed);
+        Ok(freed)
+    }
+
     fn close(self, ws: &mut Workspace) {
         ws.give_back(self.granted);
     }
@@ -350,14 +365,151 @@ struct Levels {
     state: Option<Charge>,
 }
 
+/// The memory of the operator and what the search of the current input row
+/// keeps in it that can be written out.
+#[derive(Default)]
+struct Store {
+    ws: Workspace,
+    levels: Option<Levels>,
+    table: Option<Table>,
+}
+
+/// Whether `e` is a refusal of memory, by the cap or by the transaction's
+/// limit.
+fn refused(e: &Error) -> bool {
+    matches!(e.code(), "51N72" | "51N73")
+}
+
+impl Store {
+    /// Writes out what the search keeps in memory and gives the memory back;
+    /// whether there was any.
+    fn write_out(&mut self, cx: &mut Cx<'_>) -> Result<bool, Error> {
+        let had = self.ws.reserved();
+        if let Some(l) = &mut self.levels {
+            l.next.write_out(&mut self.ws, cx)?;
+            l.now.write_out(&mut self.ws, cx)?;
+        }
+        if let Some(t) = &mut self.table {
+            t.write_out(&mut self.ws, cx)?;
+        }
+        self.ws.trim();
+        Ok(self.ws.reserved() < had)
+    }
+
+    /// Writes out what the search keeps in memory when less than [`ROOM`] may
+    /// be left for a read of the transaction. Its refusal aborts the
+    /// transaction, so that the search cannot ask again as in
+    /// [`Store::retry`].
+    fn leave_room(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        if self.ws.reserved() > MIN_WORKSPACE
+            && (cx.tx.check_memory(ROOM).is_err() || !cx.tx.engine().pool().could_fit(ROOM))
+        {
+            self.write_out(cx)?;
+        }
+        Ok(())
+    }
+
+    /// Writes out what the search keeps in memory when the operators above
+    /// may not find `bytes` for the rows of a batch and a read. The pool is
+    /// asked for them, which evicts pages: only that tells whether it can.
+    fn leave_batch(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        let room = ROOM + bytes;
+        if self.ws.reserved() > MIN_WORKSPACE
+            && (cx.tx.check_memory(room).is_err() || cx.tx.engine().pool().reserve(room).is_err())
+        {
+            self.write_out(cx)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f`, which changes nothing when memory is refused, and once more
+    /// after such a refusal if the search could give memory back.
+    fn retry<T>(
+        &mut self,
+        cx: &mut Cx<'_>,
+        mut f: impl FnMut(&mut Store, &mut Cx<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mark = cx.mark();
+        match f(self, cx) {
+            Err(e) if refused(&e) && cx.tx.is_active() => {
+                cx.forget(mark);
+                if !self.write_out(cx)? {
+                    return Err(e);
+                }
+                f(self, cx)
+            }
+            r => r,
+        }
+    }
+
+    /// Grants `bytes` that the search cannot go on without.
+    fn must_grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        self.retry(cx, |s, cx| s.ws.must_grow(cx, bytes))
+    }
+
+    /// As [`Cx::build`].
+    fn build(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        self.retry(cx, |_, cx| cx.build(bytes))
+    }
+
+    /// The bytes of `row` in the row codec, their charge ended.
+    fn encoded(&mut self, cx: &mut Cx<'_>, row: &[Value]) -> Result<Vec<u8>, Error> {
+        self.retry(cx, |_, cx| {
+            let mark = cx.mark();
+            let mut out = Vec::new();
+            cx.encode(row, &mut out)?;
+            cx.forget(mark);
+            Ok(out)
+        })
+    }
+
+    /// As [`Table::add`].
+    fn add(&mut self, cx: &mut Cx<'_>, kind: u8, key: &[u8]) -> Result<bool, Error> {
+        self.retry(cx, |s, cx| {
+            let t = s.table.as_mut().ok_or_else(|| internal(NO_TABLE))?;
+            t.add(kind, key, &mut s.ws, cx)
+        })
+    }
+
+    /// As [`Table::admit`].
+    fn admit(
+        &mut self,
+        cx: &mut Cx<'_>,
+        kind: u8,
+        key: &[u8],
+        quota: Quota,
+        len: u64,
+    ) -> Result<(bool, bool), Error> {
+        self.retry(cx, |s, cx| {
+            let t = s.table.as_mut().ok_or_else(|| internal(NO_TABLE))?;
+            t.admit(kind, key, quota, len, &mut s.ws, cx)
+        })
+    }
+
+    /// Ends the search of an input row: its files and its grants.
+    fn close(&mut self) {
+        if let Some(l) = self.levels.take() {
+            l.now.close(&mut self.ws);
+            l.next.close(&mut self.ws);
+        }
+        if let Some(t) = self.table.take() {
+            t.close(&mut self.ws);
+        }
+    }
+}
+
+/// The memory that a search leaves for the reads of its transaction: those of
+/// a read set whose intervals were merged, and more than once.
+const ROOM: u64 = CHUNK;
+
+const NO_TABLE: &str = "a path search without its table";
+
 /// The search of one input row.
 struct Active {
     run: Run,
     base: Vec<Value>,
     target: Option<u64>,
-    levels: Option<Levels>,
     quota: Option<Quota>,
-    table: Table,
 }
 
 /// Where a run stopped.
@@ -382,7 +534,7 @@ pub(super) struct Match {
     row: usize,
     active: Option<Box<Active>>,
     out: Queue,
-    ws: Workspace,
+    store: Store,
     done: bool,
 }
 
@@ -422,7 +574,7 @@ impl Match {
             row: 0,
             active: None,
             out: Queue::default(),
-            ws: Workspace::default(),
+            store: Store::default(),
             done: false,
         }
     }
@@ -433,7 +585,7 @@ impl Match {
         // The change is made: it must be in the log whether or not the
         // memory allows it.
         run.log.push((u, bytes));
-        self.ws.must_grow(cx, bytes)
+        self.store.must_grow(cx, bytes)
     }
 
     /// Sets a slot; `bytes`: those of a value built for it.
@@ -455,7 +607,7 @@ impl Match {
             let Some((u, bytes)) = run.log.pop() else {
                 return;
             };
-            self.ws.give_back(bytes);
+            self.store.ws.give_back(bytes);
             match u {
                 Undo::Slot(s, v) => run.row[s] = v,
                 Undo::Step(edge, node) => {
@@ -499,7 +651,7 @@ impl Match {
 
     /// Adds a choice point.
     fn choose(&mut self, cx: &mut Cx<'_>, run: &mut Run, choice: Choice) -> Result<(), Error> {
-        self.ws.must_grow(cx, frame_bytes(&choice))?;
+        self.store.must_grow(cx, frame_bytes(&choice))?;
         run.frames.push(Frame {
             mark: run.log.len(),
             choice,
@@ -536,8 +688,9 @@ impl Match {
                 c.pos = 0;
             }
             c.dropped = false;
-            c.adj.clear();
             let g = cx.st.graph(self.spec.graph)?;
+            self.store.leave_room(cx)?;
+            c.adj.clear();
             c.resume = cx.tx.expand_chunk(
                 &g,
                 c.node,
@@ -550,7 +703,7 @@ impl Match {
             let bytes = (size_of::<Adj>() * c.adj.capacity()) as u64;
             if bytes > c.bytes {
                 let more = bytes - c.bytes;
-                if !self.ws.try_grow(cx, more)? {
+                if !self.store.ws.try_grow(cx, more)? {
                     // The entries read ahead below make room.
                     for f in below.iter_mut() {
                         if let Choice::Edges(_, c) = &mut f.choice
@@ -561,11 +714,11 @@ impl Match {
                             if !c.dropped {
                                 c.pos = 0;
                             }
-                            self.ws.give_back(c.bytes);
+                            self.store.ws.give_back(c.bytes);
                             c.bytes = 0;
                         }
                     }
-                    self.ws.must_grow(cx, more)?;
+                    self.store.must_grow(cx, more)?;
                 }
                 c.bytes = bytes;
             }
@@ -582,12 +735,12 @@ impl Match {
             match &mut f.choice {
                 Choice::At(pcs) => {
                     let Some(pc) = pcs.pop() else {
-                        self.ws.give_back(bytes);
+                        self.store.ws.give_back(bytes);
                         continue;
                     };
                     run.pc = pc;
                     if pcs.is_empty() {
-                        self.ws.give_back(bytes);
+                        self.store.ws.give_back(bytes);
                     } else {
                         run.frames.push(f);
                     }
@@ -595,7 +748,7 @@ impl Match {
                 }
                 Choice::Iterate(head) => {
                     let head = *head;
-                    self.ws.give_back(bytes);
+                    self.store.ws.give_back(bytes);
                     self.iterate(cx, run, head)?;
                     return Ok(true);
                 }
@@ -631,7 +784,7 @@ impl Match {
                         run.pc = pc + 1;
                         return Ok(true);
                     }
-                    self.ws.give_back(bytes + c.bytes);
+                    self.store.ws.give_back(bytes + c.bytes);
                 }
             }
         }
@@ -711,7 +864,7 @@ impl Match {
                     self.choose(cx, run, Choice::Edges(at, Box::new(c)))?;
                     false
                 }
-                Inst::Test(e, _) => holds(e, &run.row, cx)?,
+                Inst::Test(e, _) => self.store.retry(cx, |_, cx| holds(e, &run.row, cx))?,
                 Inst::Hold { id, keep, .. } => {
                     let vals: Vec<Value> = keep.iter().map(|s| run.row[*s].clone()).collect();
                     let bytes = (size_of::<Value>() * vals.len() + 32) as u64;
@@ -865,7 +1018,7 @@ impl Match {
             for (s, v) in keep.iter().zip(vals) {
                 row[*s] = v.clone();
             }
-            if !holds(expr, &row, cx)? {
+            if !self.store.retry(cx, |_, cx| holds(expr, &row, cx))? {
                 return Ok(false);
             }
         }
@@ -1031,25 +1184,16 @@ impl Match {
         r
     }
 
-    /// The bytes of `row` in the row codec, their charge ended.
-    fn encoded(cx: &mut Cx<'_>, row: &[Value]) -> Result<Vec<u8>, Error> {
-        let mark = cx.mark();
-        let mut out = Vec::new();
-        cx.encode(row, &mut out)?;
-        cx.forget(mark);
-        Ok(out)
-    }
-
     /// Keeps the state of `a`, which waits for an edge, for the next length,
     /// unless enough equal states came before it.
     fn wait(&mut self, cx: &mut Cx<'_>, a: &mut Active) -> Result<(), Error> {
         let spec = self.spec.clone();
         let mark = cx.mark();
-        cx.build(16 * a.run.nodes.len() as u64)?;
+        self.store.build(cx, 16 * a.run.nodes.len() as u64)?;
         if let (Some(live), Some(quota)) = (&spec.live, a.quota) {
             let live = live.get(a.run.pc).map_or(&[][..], Vec::as_slice);
             let mut key = self.state_key(&a.run, live);
-            let short = Self::encoded(cx, &key)?;
+            let short = self.store.encoded(cx, &key)?;
             if let Some(named) = &spec.distinct {
                 // The same match again is no other arrival.
                 key.push(Value::Path(a.run.ids(0, true).into()));
@@ -1061,25 +1205,24 @@ impl Match {
                     key.extend(l.lists.iter().map(|x| Value::List(x.clone().into())));
                 }
                 key.extend(a.run.scopes.iter().map(|s| int(s.start)));
-                let long = Self::encoded(cx, &key)?;
-                if !a.table.add(STATE, &long, &mut self.ws, cx)? {
+                let long = self.store.encoded(cx, &key)?;
+                if !self.store.add(cx, STATE, &long)? {
                     cx.forget(mark);
                     return Ok(());
                 }
             }
             let len = a.run.edges.len() as u64;
-            let (keep, _) = a
-                .table
-                .admit(ARRIVALS, &short, quota, len, &mut self.ws, cx)?;
+            let (keep, _) = self.store.admit(cx, ARRIVALS, &short, quota, len)?;
             if !keep {
                 cx.forget(mark);
                 return Ok(());
             }
         }
         let rec = self.record(&a.run);
-        if let Some(l) = &mut a.levels {
-            l.next.push_row(&rec, &mut self.ws, cx)?;
-        }
+        self.store.retry(cx, |s, cx| match &mut s.levels {
+            Some(l) => l.next.push_row(&rec, &mut s.ws, cx),
+            None => Ok(()),
+        })?;
         cx.forget(mark);
         Ok(())
     }
@@ -1088,18 +1231,37 @@ impl Match {
     /// there is none.
     fn next_state(&mut self, cx: &mut Cx<'_>, a: &mut Active) -> Result<bool, Error> {
         self.undo(&mut a.run, 0);
-        let Some(l) = &mut a.levels else {
-            return Ok(false);
-        };
-        l.state = None;
+        if let Some(l) = &mut self.store.levels {
+            l.state = None;
+        }
         loop {
+            let Store { ws, levels, .. } = &mut self.store;
+            let Some(l) = levels else {
+                return Ok(false);
+            };
             let mark = cx.mark();
-            if let Some(rec) = l.now.next(&mut self.ws, cx)? {
-                let row = cx.decode_row(rec)?;
+            if let Some(rec) = l.now.next(ws, cx)? {
+                let row = match cx.decode_row(rec) {
+                    Err(e) if refused(&e) => {
+                        // The record leaves the buffer that is written out.
+                        let rec = rec.to_vec();
+                        cx.forget(mark);
+                        if !self.store.write_out(cx)? {
+                            return Err(e);
+                        }
+                        cx.build(rec.len() as u64)?;
+                        cx.decode_row(&rec)?
+                    }
+                    r => r?,
+                };
                 // The record's values, then their copies in the state.
-                cx.build(row.iter().map(value_bytes).sum::<usize>() as u64)?;
+                let copies = row.iter().map(value_bytes).sum::<usize>() as u64;
+                self.store.build(cx, copies)?;
                 a.run = self.load(&a.base, row)?;
-                l.state = cx.claim(mark);
+                let state = cx.claim(mark);
+                if let Some(l) = &mut self.store.levels {
+                    l.state = state;
+                }
                 let Some(Inst::Edge { dirs, ty, .. }) = self.spec.code.get(a.run.pc) else {
                     return Err(corrupt());
                 };
@@ -1112,7 +1274,11 @@ impl Match {
                 return Ok(false);
             }
             let next = std::mem::replace(&mut l.next, Sink::new(cx));
-            std::mem::replace(&mut l.now, next).close(&mut self.ws);
+            std::mem::replace(&mut l.now, next).close(ws);
+            self.store.retry(cx, |s, cx| match &mut s.levels {
+                Some(l) => l.now.start(&mut s.ws, cx),
+                None => Ok(()),
+            })?;
         }
     }
 
@@ -1128,7 +1294,7 @@ impl Match {
             return Ok(true);
         }
         let mark = cx.mark();
-        cx.build(8 * (2 * a.run.nodes.len()) as u64)?;
+        self.store.build(cx, 8 * (2 * a.run.nodes.len()) as u64)?;
         let ids = a.run.ids(0, spec.forward);
         if let Some(named) = &spec.distinct {
             let mut key = vec![
@@ -1136,8 +1302,8 @@ impl Match {
                 Value::Path(a.run.tags.iter().map(|t| u64::from(*t)).collect()),
             ];
             key.extend(named.iter().map(|s| a.run.row[*s].clone()));
-            let key = Self::encoded(cx, &key)?;
-            if !a.table.add(MATCH, &key, &mut self.ws, cx)? {
+            let key = self.store.encoded(cx, &key)?;
+            if !self.store.add(cx, MATCH, &key)? {
                 cx.forget(mark);
                 return Ok(true);
             }
@@ -1145,9 +1311,7 @@ impl Match {
         let mut more = true;
         if let Some(quota) = a.quota {
             let len = a.run.edges.len() as u64;
-            let (keep, left) =
-                a.table
-                    .admit(END, &end.to_be_bytes(), quota, len, &mut self.ws, cx)?;
+            let (keep, left) = self.store.admit(cx, END, &end.to_be_bytes(), quota, len)?;
             more = left || a.target.is_none();
             if !keep {
                 cx.forget(mark);
@@ -1161,13 +1325,11 @@ impl Match {
                 bytes += value_bytes(v) as u64;
             }
         }
-        let row = &a.run.row;
-        self.out.push_built(cx, bytes, || {
-            let mut row = row.clone();
-            row[spec.to] = Value::Node(end);
-            row[spec.path] = Value::Path(ids.into());
-            Ok(row)
-        })?;
+        self.store.build(cx, bytes)?;
+        let mut row = a.run.row.clone();
+        row[spec.to] = Value::Node(end);
+        row[spec.path] = Value::Path(ids.into());
+        self.out.push_charged(bytes, row);
         Ok(more)
     }
 
@@ -1199,17 +1361,17 @@ impl Match {
         for s in &self.spec.slots {
             base[*s] = Value::Null;
         }
+        self.store.levels = quota.map(|_| Levels {
+            now: Sink::new(cx),
+            next: Sink::new(cx),
+            state: None,
+        });
+        self.store.table = Some(Table::new(cx));
         Ok(Active {
             run: Run::new(base.clone(), source),
             base,
             target,
-            levels: quota.map(|_| Levels {
-                now: Sink::new(cx),
-                next: Sink::new(cx),
-                state: None,
-            }),
             quota,
-            table: Table::new(cx),
         })
     }
 
@@ -1217,7 +1379,7 @@ impl Match {
     #[inline(never)]
     fn search(&mut self, cx: &mut Cx<'_>, a: &mut Active) -> Result<bool, Error> {
         while !self.out.full(cx) {
-            match self.step(cx, &mut a.run, a.levels.is_none())? {
+            match self.step(cx, &mut a.run, self.store.levels.is_none())? {
                 Stop::Accept => {
                     if !self.accept(cx, a)? {
                         return Ok(false);
@@ -1239,15 +1401,11 @@ impl Match {
         self.undo(&mut a.run, 0);
         for f in &a.run.frames {
             if let Choice::Edges(_, c) = &f.choice {
-                self.ws.give_back(c.bytes);
+                self.store.ws.give_back(c.bytes);
             }
-            self.ws.give_back(frame_bytes(&f.choice));
+            self.store.ws.give_back(frame_bytes(&f.choice));
         }
-        if let Some(l) = a.levels {
-            l.now.close(&mut self.ws);
-            l.next.close(&mut self.ws);
-        }
-        a.table.close(&mut self.ws);
+        self.store.close();
     }
 
     /// Queues rows until the queue is full or the input ends.
@@ -1352,7 +1510,10 @@ impl Operator for Match {
         let r = if self.out.waits() {
             Ok(())
         } else {
+            // The operators above charge these rows, and those that they make
+            // of them.
             self.fill(cx)
+                .and_then(|()| self.store.leave_batch(cx, 2 * self.out.bytes()))
         };
         self.out.finish(cx, self.input.as_ref(), r)
     }
@@ -1364,7 +1525,9 @@ impl Operator for Match {
         self.row = 0;
         self.active = None;
         self.out.clear();
-        self.ws.release();
+        self.store.levels = None;
+        self.store.table = None;
+        self.store.ws.release();
         self.done = false;
     }
 
@@ -1373,6 +1536,6 @@ impl Operator for Match {
     }
 
     fn held(&self) -> u64 {
-        self.ws.peak()
+        self.store.ws.peak()
     }
 }
