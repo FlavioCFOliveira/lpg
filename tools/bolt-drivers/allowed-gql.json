@@ -1123,6 +1123,34 @@
           ]
         }
       }
+    },
+    {
+      "id": "path-nodes-go",
+      "requirement": "GH02 (rmp #577, #580); bolt.md, Paths",
+      "reason": "A path structure lists each distinct node once, and its indices name the nodes again. The Go driver (6.4.0, internal/bolt/path.go, buildPath) gives that list as Path.Nodes; the other drivers follow the indices. So the path of a loop has one node in Go and two elsewhere.",
+      "suites": [
+        "go*"
+      ],
+      "scenarios": [
+        "value.path_undirected"
+      ],
+      "expect": {
+        "/path_undirected_loop/0/0/path/nodes": [
+          {
+            "node": {
+              "id": "e1",
+              "labels": [
+                "N"
+              ],
+              "properties": {
+                "i": {
+                  "int": "2"
+                }
+              }
+            }
+          }
+        ]
+      }
     }
   ]
 }
