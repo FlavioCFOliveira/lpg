@@ -684,8 +684,13 @@ pub(crate) fn holds(
         return Verdict::Skipped("another shape");
     }
     // The evaluator gives up on a statement that is too large, also for lpg.
-    if let Err(Fault::Skip(why)) = Reference::new(g.clone()).run(&s.query) {
-        return Verdict::Skipped(why);
+    match Reference::new(g.clone()).run(&s.query) {
+        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
+        // The relations are between the rows of statements that do not fail.
+        Ok(answer) if !answer.faults.is_empty() => {
+            return Verdict::Skipped("a predicate that fails");
+        }
+        _ => {}
     }
     // Every variant keeps the pattern, so GQL refuses it too.
     if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
