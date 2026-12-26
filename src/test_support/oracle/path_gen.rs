@@ -447,8 +447,13 @@ impl Draw<'_> {
                 bounded: prefix.selective() && rules.repeats() && prefix.walk(),
             };
             place.visible.extend(own.clone());
+            // No condition reads the path variable of its own path pattern.
+            if let Some(v) = &path.var {
+                place.visible.remove(v);
+                place.definite.remove(v);
+            }
             self.conditions(&mut path.rich.as_mut()?.1, &place);
-            definite = place.definite;
+            definite.extend(place.definite);
             all.extend(own);
             if let Some(v) = &path.var {
                 all.insert(v.clone(), (Kind::Path, Degree::One));

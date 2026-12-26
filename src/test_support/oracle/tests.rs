@@ -968,7 +968,14 @@ lpg_test! {
             }
             let (text, params) = print(&s.query, Dialect::Gql).unwrap();
             let plan = rt.block_on(lpg.session.explain(&text, params));
-            let mut plans = vec![plan.unwrap_or_else(|e| panic!("{e}\n{text}"))];
+            let mut plans = match plan {
+                Ok(plan) => vec![plan],
+                Err(e) => {
+                    let why = refusals(&s.query);
+                    assert!(why.iter().any(|r| r.is_in(&e.to_string())), "{e}\n{text}");
+                    continue;
+                }
+            };
             while let Some(p) = plans.pop() {
                 *operators.entry(p.name.clone()).or_default() += 1;
                 plans.extend(p.children.iter().cloned());

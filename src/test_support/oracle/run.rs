@@ -523,6 +523,18 @@ pub(crate) fn extra(s: &Statement) -> Codes {
     }
 }
 
+impl Refusal {
+    /// Whether `text` is the message of lpg for this refusal.
+    pub(super) fn is_in(&self, text: &str) -> bool {
+        text.contains(match self {
+            Refusal::Shares => "only the variables of its end nodes",
+            Refusal::Circle => {
+                "path patterns with a path search prefix read each other's variables"
+            }
+        })
+    }
+}
+
 /// Judges a statement whose pattern GQL refuses ([`refusals`]; rmp #614,
 /// #627); `None` for any other. A right refusal does not count as judged.
 pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Verdict> {
@@ -530,16 +542,8 @@ pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Ve
     if why.is_empty() {
         return None;
     }
-    let says = |text: &str, r: &Refusal| {
-        text.contains(match r {
-            Refusal::Shares => "only the variables of its end nodes",
-            Refusal::Circle => {
-                "path patterns with a path search prefix read each other's variables"
-            }
-        })
-    };
     Some(match run() {
-        Err(e) if e.code == "42000" && why.iter().any(|r| says(&e.text, r)) => {
+        Err(e) if e.code == "42000" && why.iter().any(|r| r.is_in(&e.text)) => {
             Verdict::Skipped("a pattern that GQL refuses")
         }
         got => Verdict::Wrong(format!("not refused: {:?}", why[0]), format!("{got:?}")),

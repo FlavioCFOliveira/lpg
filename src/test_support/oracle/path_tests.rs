@@ -15,6 +15,7 @@ use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, execute, judge, r
 use super::tests::{Through, against, rounds};
 use super::value::Fault;
 use crate::Parameters;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::types::Value;
 use tokio::runtime::Runtime;
@@ -262,6 +263,7 @@ lpg_test! {
     async fn a_reduced_path_binding_is_one_match(ctx) {
         const LOOP: &str = "INSERT (n)-[:R]->(n)";
         const CHAIN: &str = "INSERT (a)-[:R]->(b)-[:R]->(c)";
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = db.session("owner", None, None).await.unwrap();
         for (graph, patterns) in [
