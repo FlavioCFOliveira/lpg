@@ -5,7 +5,8 @@
 //! of an operator, and past it to a spill file, as those of a
 //! [`RowSpool`](crate::storage::spill::RowSpool) do. Rows within one block
 //! never go to a file. The reservation and the file belong to the table: they
-//! last as long as its last holder.
+//! last as long as its last holder, and the file is open only while it is
+//! written or read.
 
 use super::charge::row_size;
 use super::ops::{end_row, too_large};
@@ -66,9 +67,8 @@ impl Builder {
                     ((target + buf.capacity() + WRITE_BUFFER) as u64).saturating_sub(self.ws.used);
                 fits = more == 0 || self.ws.try_grow(cx, more)?;
                 if !fits && target == BLOCK {
-                    // The rows fit in one block, and a file would take a
-                    // descriptor for as long as the table lives and a larger
-                    // buffer to write it: many small tables stay in memory.
+                    // The rows fit in one block, and a file would ask for a
+                    // larger buffer to write it: they stay in memory.
                     let more = (target + buf.capacity()) as u64;
                     self.ws.must_grow(cx, more.saturating_sub(self.ws.used))?;
                     fits = true;
@@ -129,7 +129,13 @@ impl Builder {
                 self.ws.trim();
                 (Rows::Memory(buf), Some(self.ws))
             }
-            Out::File(w, _) => (Rows::File(w.finish()?.0), None),
+            Out::File(w, _) => {
+                let mut file = w.finish()?.0;
+                // Its readers open it for each read: no number of tables
+                // reaches the limit of open files.
+                file.rest();
+                (Rows::File(file), None)
+            }
         };
         Ok(self.shape.finish(rows, held, pins))
     }

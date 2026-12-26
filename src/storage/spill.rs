@@ -32,7 +32,9 @@
 //!   is then added to the metric [`SPILL_BYTES`]. A file can be closed
 //!   ([`SpillFile::close`]) and reopened ([`SpillFile::reopen`]): its
 //!   handle is dropped, its path and length kept, so a user with many
-//!   files (the sorter's runs) holds open only those it reads.
+//!   files (the sorter's runs) holds open only those it reads. A file at
+//!   rest ([`SpillFile::rest`]) is opened by each read for that read alone,
+//!   for a user that cannot tell how many it will hold (binding tables).
 //! - **[`SpillWriter`]** appends through a buffer the caller sizes and
 //!   accounts: [`WRITE_BUFFER`] for a run, the sort buffer's share for the
 //!   sorter ([`super::sort`]).
@@ -533,12 +535,13 @@ impl SpillFile {
     }
 
     /// Reads into `buf` from the file's position `at`, across segments.
-    /// Returns the bytes read, fewer than `buf.len()` only at the end.
+    /// Returns the bytes read, fewer than `buf.len()` only at the end. A
+    /// file at rest is open during the call only.
     ///
     /// # Errors
     ///
     /// An `InvalidData` [`Error::Io`] for a file removed after an error;
-    /// [`Error::InvalidArgument`] for a closed file; any I/O error.
+    /// any I/O error.
     pub(crate) fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.removed {
             return Err(damaged("the spill file was removed after an error"));
@@ -555,9 +558,15 @@ impl SpillFile {
                 continue;
             }
             let n = ((end - pos).min((buf.len() - done) as u64)) as usize;
-            let got = self
-                .handle_of(k)?
-                .read_at(&mut buf[done..done + n], pos - seg.start)?;
+            let opened;
+            let file = match &seg.file {
+                Some(f) => f.as_ref(),
+                None => {
+                    opened = self.tiers.open_resting(seg.tier as usize, &seg.path)?;
+                    opened.as_ref()
+                }
+            };
+            let got = file.read_at(&mut buf[done..done + n], pos - seg.start)?;
             done += got;
             if got < n {
                 break;
@@ -573,6 +582,16 @@ impl SpillFile {
     pub(crate) fn close(&mut self) {
         for s in self.segs.iter_mut() {
             s.file = None;
+        }
+    }
+
+    /// As [`SpillFile::close`], for a file that stays shared: its reads open
+    /// it, and go on past the end of the database's open.
+    pub(crate) fn rest(&mut self) {
+        for s in self.segs.iter_mut() {
+            if self.tiers.rest(s.tier as usize, &s.path) {
+                s.file = None;
+            }
         }
     }
 
