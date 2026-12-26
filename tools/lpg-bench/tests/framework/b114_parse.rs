@@ -280,22 +280,22 @@ fn every_shipped_algorithm_checks() {
 }
 
 /// rmp #124: `run --check` sends the GQL of task files, `gql=` and
-/// `tasks.sample.*` through lpg; a planted `ORDER BY` on a column the
-/// statement does not project (42001, GQ14) is reported with its file and
-/// line, the projected form passes, and placeholders are bound.
+/// `tasks.sample.*` through lpg; a planted reference to
+/// an undefined variable (42002) is reported with its file and line, the
+/// correct form passes, and placeholders are bound.
 #[test]
 fn check_reports_a_gql_bind_error_with_its_line() {
     let dir = support::Scratch::results("b114-check-gql");
     std::fs::write(
         dir.path().join("q.tasks"),
         "# planted\nGood: MATCH (n:N {id: $nodeId}) RETURN n.id AS k ORDER BY k\n\
-         Bad: MATCH (n:N) RETURN n.name ORDER BY n.id\n",
+         Bad: MATCH (n:N) RETURN m.name AS name\n",
     )
     .unwrap();
     let alg = "tasks.file=q.tasks\n\
                tasks.sample.Good=MATCH (n:N) RETURN n.id AS nodeId\n\
                QueryAll\n\
-               GqlWrite(gql=MATCH (n:N) SET n.x = 1 RETURN n.id ORDER BY n.name)\n";
+               GqlWrite(gql=MATCH (n:N) SET m.x = 1)\n";
     let reg = lpg_bench::task::Registry::builtin();
     let r = lpg_bench::check::check_text(alg, &[], &reg, dir.path());
     let q = dir.path().join("q.tasks");
@@ -303,12 +303,10 @@ fn check_reports_a_gql_bind_error_with_its_line() {
         r.problems,
         [
             format!(
-                "{} line 3: Bad: 42001 feature GQ14 (Complex expressions in sort keys) is not \
-                 supported",
+                "{} line 3: Bad: 42002 invalid reference: the variable 'm' is not defined",
                 q.display()
             ),
-            "line 4: GqlWrite gql=: 42001 feature GQ14 (Complex expressions in sort keys) is \
-             not supported"
+            "line 4: GqlWrite gql=: 42002 invalid reference: the variable 'm' is not defined"
                 .to_owned(),
         ],
         "{r:?}"

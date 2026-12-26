@@ -401,6 +401,140 @@ fn date(text: &str) -> Result<Value, TaskError> {
         .map_err(|e| wrong(format!("reference date {text}: {e}")))
 }
 
+/// A statement of an area of `algs/gql/`: the area, GQL text, parameters,
+/// reference rows (rmp #599).
+pub(super) type AreaStatement = (&'static str, String, Parameters, Vec<Vec<Value>>);
+
+/// One statement for each area of `algs/gql/`, over the SNB-shaped graph,
+/// that uses several of the area's features. That of `catalog` returns no
+/// rows and has no plan.
+pub(super) fn area_statements() -> Vec<AreaStatement> {
+    let ids: std::collections::BTreeSet<i64> = PERSONS.iter().map(|p| p.id).collect();
+    // The shortest walk of 1 to 3 edges from person 1 to each person.
+    let mut lengths = std::collections::BTreeMap::new();
+    let mut front = std::collections::BTreeSet::from([1i64]);
+    for len in 1..=3i64 {
+        front = ids
+            .iter()
+            .copied()
+            .filter(|b| front.iter().any(|a| knows(*a, *b).is_some()))
+            .collect();
+        for b in &front {
+            lengths.entry(*b).or_insert(len);
+        }
+    }
+    let messages = |p: i64| MESSAGES.iter().filter(move |m| m.creator == p);
+    let mut creators: Vec<(i64, i64, i64)> = ids
+        .iter()
+        .filter_map(|p| {
+            let last = messages(*p).map(|m| m.created).max()?;
+            let n = i64::try_from(messages(*p).count()).unwrap_or(i64::MAX);
+            Some((*p, n, last))
+        })
+        .collect();
+    creators.sort_by_key(|(p, n, _)| (std::cmp::Reverse(*n), *p));
+    let friends: Vec<Vec<Value>> = ids
+        .iter()
+        .filter_map(|p| {
+            let n = ids
+                .iter()
+                .filter(|f| knows(*p, **f).is_some() && messages(**f).any(|m| m.post))
+                .count();
+            (n > 0).then(|| vec![Value::Int(*p), int(n as u64)])
+        })
+        .collect();
+    let names = ids.iter().map(|p| {
+        let p = person(*p);
+        let full = format!("{} {}", p.first.to_uppercase(), p.last);
+        let cut: String = full.chars().take(10).collect();
+        vec![Value::Int(p.id), s(&cut), Value::Int(p.id % 2)]
+    });
+    let types = ids
+        .iter()
+        .map(|p| vec![Value::Int(*p), Value::Int(3 * p), s(person(*p).birthday)]);
+    let lets: String = (1..=16)
+        .map(|i| format!(" LET v{i} = v{} + {i}", i - 1))
+        .collect();
+    let any: Vec<String> = ids.iter().map(|p| format!("p.id = {p}")).collect();
+    vec![
+        (
+            "paths",
+            "MATCH p = ANY SHORTEST (a:Person {id: $personId})-[:KNOWS]->{1,3}(b:Person)\n\
+             RETURN b.id AS id, PATH_LENGTH(p) AS len ORDER BY id"
+                .to_owned(),
+            param(&[("personId", Value::Int(1))]),
+            lengths
+                .into_iter()
+                .map(|(b, len)| vec![Value::Int(b), Value::Int(len)])
+                .collect(),
+        ),
+        (
+            "aggregation",
+            "MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) LET id = p.id\n\
+             RETURN id, count(*) AS n, max(m.creationDate) AS last\n\
+             GROUP BY id ORDER BY count(*) DESC, id LIMIT 10"
+                .to_owned(),
+            Parameters::new(),
+            creators
+                .into_iter()
+                .take(10)
+                .map(|(p, n, last)| vec![Value::Int(p), Value::Int(n), Value::Int(last)])
+                .collect(),
+        ),
+        (
+            "composition",
+            "MATCH (p:Person)\n\
+             OPTIONAL MATCH (p)-[:KNOWS]->(f:Person)\n\
+             WHERE EXISTS { MATCH (f)<-[:HAS_CREATOR]-(:Post) }\n\
+             RETURN p, count(f) AS n\n\
+             NEXT FILTER WHERE n > 0 RETURN p.id AS id, n ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            friends,
+        ),
+        (
+            "expressions",
+            "MATCH (p:Person)\n\
+             LET full = UPPER(p.firstName) || ' ' || p.lastName\n\
+             RETURN p.id AS id, CASE WHEN CHAR_LENGTH(full) > 10 THEN LEFT(full, 10) \
+             ELSE full END AS name, MOD(p.id, 2) AS parity ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            names.collect(),
+        ),
+        (
+            "types",
+            "MATCH (p:Person) WHERE p.birthday IS TYPED DATE NOT NULL\n\
+             RETURN p.id AS id, CAST(CAST(p.id AS DECIMAL(20, 2)) * 3 AS INT64) AS triple, \
+             CAST(p.birthday AS STRING) AS born ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            types.collect(),
+        ),
+        (
+            "frontend",
+            format!(
+                "MATCH (p:Person) WHERE {} LET v0 = p.id{lets}\n\
+                 RETURN v16 AS v /* the last of the chain */ ORDER BY v",
+                any.join(" OR ")
+            ),
+            Parameters::new(),
+            // 1 + 2 + ... + 16.
+            ids.iter().map(|p| vec![Value::Int(p + 136)]).collect(),
+        ),
+        (
+            "catalog",
+            "CREATE PROPERTY GRAPH IF NOT EXISTS micro_typed {\n\
+             NODE TYPE P (:P {k :: INT64 NOT NULL, name :: STRING}),\n\
+             NODE TYPE Q (:Q {k :: INT64}),\n\
+             DIRECTED EDGE TYPE K (:P)-[:K {w :: FLOAT64}]->(:Q) }"
+                .to_owned(),
+            Parameters::new(),
+            Vec::new(),
+        ),
+    ]
+}
+
 /// A short read: id, GQL text, parameters, reference rows.
 pub(super) type ShortRead = (&'static str, &'static str, Parameters, Vec<Vec<Value>>);
 

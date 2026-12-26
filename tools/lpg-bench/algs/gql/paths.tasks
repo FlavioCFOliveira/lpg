@@ -1,0 +1,60 @@
+# gql/paths.tasks - path patterns, the statements of gql/paths.alg (rmp #598).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0).
+# Every category is `<feature code>_<name>`; tests/features/coverage.tsv
+# names them. `# same as:` gives a second statement of the same meaning,
+# whose rows must be equal; `# expected: computed` the rows that
+# src/workloads/gql.rs computes from the generated graph without lpg.
+# $id is sampled from the loaded graph. Edges of type U are undirected twins
+# of the T0 edges, written by paths.alg.
+
+# Path modes and match modes.
+G002_DifferentEdges: MATCH DIFFERENT EDGES (a:N {id: $id})-[:T0|T1]->(b:N)<-[:T0|T1]-(c:N) RETURN count(*) AS n # expected: computed
+G003_RepeatableElements: MATCH REPEATABLE ELEMENTS (a:N {id: $id})-[:T0|T1]->(b:N)<-[:T0|T1]-(c:N) RETURN count(*) AS n # expected: computed
+G006_KeepMode: MATCH p = (a:N {id: $id})-[:T0]-{1,4}(b:N) KEEP ACYCLIC RETURN PATH_LENGTH(p) AS len, count(*) AS n # expected: computed
+G007_KeepSearch: MATCH p = (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) KEEP ANY SHORTEST RETURN b.id AS id, PATH_LENGTH(p) AS len # expected: computed
+G010_Walk: MATCH WALK (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) RETURN b.id AS id, count(*) AS n # expected: computed
+G011_Trail: MATCH p = TRAIL (a:N {id: $id})-[:T0]-{1,4}(b:N) RETURN PATH_LENGTH(p) AS len, count(*) AS n # expected: computed
+G012_Simple: MATCH p = SIMPLE (a:N {id: $id})-[:T0]-{1,4}(b:N) RETURN PATH_LENGTH(p) AS len, count(*) AS n # expected: computed
+G013_Acyclic: MATCH p = ACYCLIC (a:N {id: $id})-[:T0]-{1,4}(b:N) RETURN PATH_LENGTH(p) AS len, count(*) AS n # expected: computed
+
+# Path search prefixes.
+G015_All: MATCH ALL PATHS (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN b.id AS id, count(*) AS n # expected: computed
+G016_Any: MATCH ANY (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) RETURN b.id AS id # expected: computed
+G016_AnyTwo: MATCH ANY 2 PATHS (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) RETURN b.id AS id, count(*) AS n # expected: computed
+G017_AllShortest: MATCH p = ALL SHORTEST (a:N {id: $id})-[:T0|T1|T2|T3]->+(b:N) RETURN b.id AS id, PATH_LENGTH(p) AS len, count(*) AS n # expected: computed
+G018_AnyShortest: MATCH p = ANY SHORTEST (a:N {id: $id})-[:T0|T1|T2|T3]->+(b:N) RETURN b.id AS id, PATH_LENGTH(p) AS len # expected: computed
+G019_ShortestThree: MATCH p = SHORTEST 3 PATHS (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) RETURN b.id AS id, PATH_LENGTH(p) AS len # expected: computed
+G020_ShortestGroups: MATCH p = SHORTEST 2 GROUPS (a:N {id: $id})-[:T0|T1]->{1,4}(b:N) RETURN b.id AS id, PATH_LENGTH(p) AS len # expected: computed
+
+# Alternation, union, quantifiers and parenthesized paths.
+G030_MultisetAlternation: MATCH (a:N)-[:T0]->(b:N) |+| (a:N)-[:T0|T1]->(b:N) RETURN count(*) AS n # same as: RETURN VALUE { MATCH ()-[:T0]->() RETURN count(*) } + VALUE { MATCH ()-[:T0|T1]->() RETURN count(*) } AS n
+G031_MultisetQuantified: MATCH (a:N {id: $id})-[:T0|T1]->{1,2}(b:N) |+| (a:N {id: $id})-[:T0|T1]->{2}(b:N) RETURN count(*) AS n # same as: RETURN VALUE { MATCH (:N {id: $id})-[:T0|T1]->() RETURN count(*) } + 2 * VALUE { MATCH (:N {id: $id})-[:T0|T1]->()-[:T0|T1]->() RETURN count(*) } AS n
+G032_PathUnion: MATCH (a:N)-[:T0]->(b:N) | (a:N)-[:T1]->(b:N) RETURN count(*) AS n # same as: MATCH ()-[:T0|T1]->() RETURN count(*) AS n
+G033_PathUnionQuantified: MATCH (a:N {id: $id})-[:T0|T1]->{1,2}(b:N) | (a:N {id: $id})-[:T0|T1]->{2,3}(b:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN count(*) AS n
+G035_QuantifiedPath: MATCH p = (a:N {id: $id})((x:N)-[:T0|T1]->(y:N) WHERE x.num < y.num){1,4}(b:N) RETURN b.id AS id, PATH_LENGTH(p) AS len # expected: computed
+G036_QuantifiedEdge: MATCH (a:N {id: $id})-[:T0|T1]->{2,3}(b:N) RETURN count(*) AS n # same as: RETURN VALUE { MATCH (:N {id: $id})-[:T0|T1]->()-[:T0|T1]->() RETURN count(*) } + VALUE { MATCH (:N {id: $id})-[:T0|T1]->()-[:T0|T1]->()-[:T0|T1]->() RETURN count(*) } AS n
+G037_QuestionedPath: MATCH (a:N)((x:N)-[:T0]->(y:N))?(b:N) RETURN count(*) AS n # same as: RETURN VALUE { MATCH (n:N) RETURN count(*) } + VALUE { MATCH ()-[:T0]->() RETURN count(*) } AS n
+G041_NonLocalPredicate: MATCH (a:N)-[:T0]->(b:N WHERE b.num > a.num) RETURN count(*) AS n # same as: MATCH (a:N)-[:T0]->(b:N) WHERE b.num > a.num RETURN count(*) AS n
+G048_SubpathVariable: MATCH (a:N)(p = (x:N)-[:T0]->(y:N)-[:T1]->(z:N))(b:N) RETURN sum(PATH_LENGTH(p)) AS n # same as: MATCH (x:N)-[:T0]->(y:N)-[:T1]->(z:N) RETURN 2 * count(*) AS n
+G049_InnerMode: MATCH (a:N {id: $id})(ACYCLIC (x:N)-[:T0]-(y:N)-[:T0]-(z:N))(b:N) RETURN count(*) AS n # same as: MATCH REPEATABLE ELEMENTS (x:N {id: $id})-[:T0]-(y:N)-[:T0]-(z:N) WHERE ALL_DIFFERENT(x, y, z) RETURN count(*) AS n
+G050_InnerPredicate: MATCH ((x:N)-[:T0]->(y:N) WHERE y.num > 500) RETURN count(*) AS n # same as: MATCH (x:N)-[:T0]->(y:N) WHERE y.num > 500 RETURN count(*) AS n
+G051_InnerNonLocal: MATCH (a:N)-[:T0]->(m:N)((x:N)-[:T1]->(y:N) WHERE y.num > a.num)(b:N) RETURN count(*) AS n # same as: MATCH (a:N)-[:T0]->(m:N)-[:T1]->(y:N) WHERE y.num > a.num RETURN count(*) AS n
+
+# Edge patterns, simplified patterns and undirected edges.
+G043_FullEdge: MATCH (a:N {id: $id})<-[:T0]->(b:N) RETURN b.id AS id # same as: MATCH (a:N {id: $id})-[:T0]->(b:N) RETURN b.id AS id UNION ALL MATCH (a:N {id: $id})<-[:T0]-(b:N) RETURN b.id AS id
+G044_AbbreviatedEdge: MATCH (a:N {id: $id})->(b:N)->(c:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})-[]->(b:N)-[]->(c:N) RETURN count(*) AS n
+G045_CompleteAbbreviated: MATCH (a:N {id: $id})<->(b:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})<-[]->(b:N) RETURN count(*) AS n
+G046_AdjacentNodes: MATCH (a:N)(b:N)-[:T0]->(c:N) RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
+G047_ConciseEdges: MATCH (a:N {id: $id})->->(c:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})-[]->(b)-[]->(c:N) RETURN count(*) AS n
+G039_SimplifiedDefault: MATCH (a:N {id: $id})<-/T0 T1/->(b:N) RETURN b.id AS id # same as: MATCH (a:N {id: $id})<-[:T0]->(m)<-[:T1]->(b:N) RETURN b.id AS id
+G080_Simplified: MATCH (a:N {id: $id})-/(T0|T1){1,3}/->(b:N) RETURN b.id AS id # same as: MATCH (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN b.id AS id
+G081_SimplifiedOverrides: MATCH (a:N {id: $id})-/<T0 T1>/-(b:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})<-[:T0]-(m)-[:T1]->(b:N) RETURN count(*) AS n
+GH02_UndirectedEdges: MATCH (a:N {id: $id})~[:U]~(b:N)~[:U]~(c:N) RETURN count(*) AS n # same as: MATCH (a:N {id: $id})-[:T0]-(b:N)-[:T0]-(c:N) RETURN count(*) AS n
+G074_WildcardLabel: MATCH (a:N)-[e:%]->(b:%) RETURN count(e) AS n # same as: MATCH ()-[:T0|T1|T2|T3]->() RETURN count(*) AS n
+
+# Paths and group variables as values.
+G004_PathVariable: MATCH p = (a:N)-[:T0]->(b:N), q = (b)-[:T1]->(c:N) RETURN sum(PATH_LENGTH(p || q)) AS n # same as: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) RETURN 2 * count(*) AS n
+GF04_PathElements: MATCH p = (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN sum(SIZE(ELEMENTS(p))) AS n # same as: MATCH p = (a:N {id: $id})-[:T0|T1]->{1,3}(b:N) RETURN sum(2 * PATH_LENGTH(p) + 1) AS n
+GE06_PathConstruction: MATCH p = (a:N)-[e:T0]->(b:N) WHERE PATH [a, e, b] = p RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
+GE09_HorizontalAggregation: MATCH (a:N {id: $id})((x:N)-[e:T0|T1]->(y:N)){1,3}(b:N) RETURN b.id AS id, SUM(e.weight) AS w # expected: computed
+GQ17_GroupVariable: MATCH (a:N {id: $id})((x:N)-[e:T0|T1]->(y:N)){2}(b:N) RETURN e.weight AS w # same as: MATCH (a:N {id: $id})-[e:T0|T1]->(m:N)-[f:T0|T1]->(b:N) RETURN [e.weight, f.weight] AS w

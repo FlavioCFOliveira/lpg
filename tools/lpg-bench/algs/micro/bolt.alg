@@ -31,6 +31,8 @@ warm.skip=0
 { "bolt.encode.node" Micro(bolt.encode kind:node batch:20000 warmup:5) } : 20
 { "bolt.encode.edge" Micro(bolt.encode kind:edge batch:20000 warmup:5) } : 20
 { "bolt.encode.path" Micro(bolt.encode kind:path batch:20000 warmup:5) } : 20
+{ "bolt.encode.graph" Micro(bolt.encode kind:graph batch:100000 warmup:5) } : 20
+{ "bolt.encode.int256" Micro(bolt.encode kind:int256 batch:100000 warmup:5) } : 20
 
 { "bolt.decode.null" Micro(bolt.decode kind:null batch:100000 warmup:5) } : 20
 { "bolt.decode.bool" Micro(bolt.decode kind:bool batch:100000 warmup:5) } : 20
@@ -50,6 +52,8 @@ warm.skip=0
 { "bolt.decode.node" Micro(bolt.decode kind:node batch:20000 warmup:5) } : 20
 { "bolt.decode.edge" Micro(bolt.decode kind:edge batch:20000 warmup:5) } : 20
 { "bolt.decode.path" Micro(bolt.decode kind:path batch:20000 warmup:5) } : 20
+{ "bolt.decode.graph" Micro(bolt.decode kind:graph batch:100000 warmup:5) } : 20
+{ "bolt.decode.int256" Micro(bolt.decode kind:int256 batch:100000 warmup:5) } : 20
 
 { "bolt.frame.100" Micro(bolt.frame bytes:100 batch:100000 warmup:5) } : 20
 { "bolt.dechunk.100" Micro(bolt.dechunk bytes:100 batch:100000 warmup:5) } : 20

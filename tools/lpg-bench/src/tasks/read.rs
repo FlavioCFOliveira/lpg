@@ -75,8 +75,10 @@ pub fn check_result(
     expected: Option<&str>,
 ) -> Result<(), TaskError> {
     crate::ext::record_text(ctx, "checksum", digest);
+    // The planted wrong result (`planted.wrong`) is wrong for the expected
+    // result too, not only for the other processes of a comparison.
     if let Some(e) = expected
-        && !matches_expected(digest, e)
+        && (crate::task::planted_wrong() || !matches_expected(digest, e))
     {
         return Err(TaskError::Fatal(format!(
             "result {key}: expected {e}, got {digest}"

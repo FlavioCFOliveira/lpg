@@ -1095,7 +1095,7 @@ lpg_test! {
 /// record's own fault.
 #[test]
 fn a_batch_of_new_names_keeps_the_order_of_its_records() {
-    let long = "n".repeat(1015);
+    let long = "n".repeat(MAX_NAME + 1);
     let text = format!(
         "{{\"type\":\"node\",\"id\":\"1\",\"labels\":[\"L2\",\"L1\"],\"properties\":{{\"b\":1,\"a\":1}}}}\n\
          nonsense\n\
@@ -1903,8 +1903,7 @@ fn a_dump_with_a_broken_catalog_is_refused_and_changes_nothing() {
         }),
         ("a name too long", |c, _| {
             let t = c.objects.iter_mut().find(|o| o.name == "og").unwrap();
-            // Each 0x00 counts twice.
-            t.name = "\0".repeat(MAX_NAME / 2 + 1);
+            t.name = "n".repeat(MAX_NAME + 1);
         }),
         ("no name", |c, _| {
             c.objects.iter_mut().find(|o| o.name == "og").unwrap().name = String::new();

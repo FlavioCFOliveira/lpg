@@ -1,7 +1,10 @@
 //! GQL front-end micro-benchmarks (rmp #122): parse, bind and plan as
 //! separate steps (`lpg::bench::gql`), on the SNB short reads of
 //! [`super::queries`] over its SNB-shaped graph (`query:IS1..IS7`,
-//! default IS7, the longest).
+//! default IS7, the longest), and on one statement for each area of
+//! `algs/gql/` (`query:paths`, `aggregation`, `composition`, `expressions`,
+//! `types`, `frontend`, `catalog`; rmp #599). A catalog statement is run by
+//! the executor as it is bound, so `gql.plan` refuses `query:catalog`.
 //!
 //! Binding and planning read the catalog in a transaction, so they run
 //! inside an application procedure, `CALL micro.gql($n)`, that repeats the
@@ -29,7 +32,7 @@ use lpg::bench::gql::{Parsed, bind, parse, parse_only, plan};
 use lpg::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
 use lpg::{Database, Error, Parameters, Session, Value};
 
-use super::queries::{open, rows, short_reads, snb_insert};
+use super::queries::{area_statements, open, rows, short_reads, snb_insert};
 use super::{Bench, Cx, Done, OrFail, Params, expect_eq, fnv, wrong};
 use crate::task::TaskError;
 
@@ -109,9 +112,27 @@ impl GqlBench {
     fn new(kind: Kind, p: &mut Params) -> Result<GqlBench, String> {
         let case = p.choice(
             "query",
-            &["IS1", "IS2", "IS3", "IS4", "IS5", "IS6", "IS7"],
+            &[
+                "IS1",
+                "IS2",
+                "IS3",
+                "IS4",
+                "IS5",
+                "IS6",
+                "IS7",
+                "paths",
+                "aggregation",
+                "composition",
+                "expressions",
+                "types",
+                "frontend",
+                "catalog",
+            ],
             "IS7",
         )?;
+        if kind == Kind::Plan && case == "catalog" {
+            return Err("a catalog statement has no plan: use gql.parse or gql.bind".to_owned());
+        }
         Ok(GqlBench {
             kind,
             case,
@@ -167,19 +188,15 @@ impl Bench for GqlBench {
         let (db, sess) = open(cx)?;
         let (text, params, rows_digest, nrows) = cx.run.block_on(async {
             rows(&sess, &snb_insert(), Parameters::new()).await?;
-            let reads = short_reads()?;
-            let (_, gql, params, want) = reads
+            let (_, gql, params, want) = short_reads()?
                 .into_iter()
+                .map(|(case, gql, params, want)| (case, gql.to_owned(), params, want))
+                .chain(area_statements())
                 .find(|r| r.0 == self.case)
-                .ok_or_else(|| wrong("an unknown short read"))?;
-            let (r, _) = rows(&sess, gql, params.clone()).await?;
+                .ok_or_else(|| wrong("an unknown statement"))?;
+            let (r, _) = rows(&sess, &gql, params.clone()).await?;
             expect_eq(self.case, &r, &want)?;
-            Ok::<_, TaskError>((
-                gql.to_owned(),
-                params,
-                fnv(format!("{r:?}").as_bytes()),
-                r.len(),
-            ))
+            Ok::<_, TaskError>((gql, params, fnv(format!("{r:?}").as_bytes()), r.len()))
         })?;
         self.text = text;
         let parsed = parse(&self.text).or_fail("parse")?;

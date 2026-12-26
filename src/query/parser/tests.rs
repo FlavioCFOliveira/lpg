@@ -776,3 +776,42 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "Case(Simple { operand: (Variable(\"w\"))",
     );
 }
+
+/// rmp #544: what the ISO BNF accepts and `GQL.g4` does not: `NO BINDINGS`,
+/// `TEMP` before an element variable and `GROUP` before a list type. The
+/// same words are still names where one is allowed. The texts are in a
+/// table, not in the calls, since the oracle of `GQL.g4` has no label for
+/// them.
+#[test]
+fn constructs_that_only_the_iso_bnf_accepts() {
+    for (text, expected) in [
+        ("MATCH (n) RETURN NO BINDINGS", "NoBindings"),
+        (
+            "MATCH (n) YIELD NO BINDINGS FINISH",
+            "yield_clause: Some(([]))",
+        ),
+        (
+            "MATCH (TEMP a)-[TEMP e]->(b) FINISH",
+            "temporary: [\"a\", \"e\"]",
+        ),
+        ("MATCH (temp) RETURN temp", "temporary: []"),
+        ("MATCH (temp:A) RETURN temp", "temporary: []"),
+        ("MATCH (TEMP temp) FINISH", "temporary: [\"temp\"]"),
+        (
+            "RETURN 1 IS TYPED GROUP LIST<INT>",
+            "List { element: Some((",
+        ),
+        ("RETURN 1 IS TYPED INT GROUP ARRAY", "name: Array"),
+    ] {
+        ast_contains(text, expected);
+    }
+    for text in [
+        "MATCH (n) RETURN NO BINDINGS, n",
+        "MATCH (n) RETURN DISTINCT NO BINDINGS",
+        "MATCH (TEMP TEMP a) FINISH",
+        "RETURN 1 IS TYPED GROUP INT",
+        "RETURN 1 AS a NEXT YIELD NO BINDINGS RETURN 1 AS b",
+    ] {
+        assert!(parse_program(text).is_err(), "{text}");
+    }
+}
