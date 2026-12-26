@@ -353,7 +353,7 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
 }
 
 /// The second column of `gql`, whose first is a `nodeId`, in its order.
-async fn by_node(s: &Session, gql: &str) -> Vec<String> {
+async fn by_node(s: &Session, gql: &str) -> Vec<f64> {
     let mut rows = rows(s, gql, Parameters::new())
         .await
         .unwrap_or_else(|e| panic!("{gql}: {e}"));
@@ -361,7 +361,13 @@ async fn by_node(s: &Session, gql: &str) -> Vec<String> {
         Value::Int(id) => id,
         ref v => panic!("{gql}: {v:?} is no nodeId"),
     });
-    rows.iter().map(|r| format!("{:?}", r[1])).collect()
+    rows.iter()
+        .map(|r| match r[1] {
+            Value::Int(i) => i as f64,
+            Value::Float(x) => x,
+            ref v => panic!("{gql}: {v:?} is no number"),
+        })
+        .collect()
 }
 
 /// rmp #580: the disk projection of a graph of directed and undirected edges,
@@ -447,8 +453,15 @@ fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
                         )
                     };
                     let (got, want) = (by_node(&s, &of("lpg")).await, by_node(&s, &of(like)).await);
-                    assert_eq!(got.len(), n);
-                    assert_eq!(got, want, "seed {seed}: {call} {o}: {edges:?}");
+                    assert_eq!((got.len(), want.len()), (n, n));
+                    // PageRank adds the shares of a node's edges in the order
+                    // of the adjacency, which the two graphs do not share, so
+                    // the last bits of its sums can differ.
+                    let near = |(a, b): (&f64, &f64)| (a - b).abs() <= 1e-12 * b.abs();
+                    assert!(
+                        got.iter().zip(&want).all(near),
+                        "seed {seed}: {call} {o}: {got:?}, {want:?}: {edges:?}"
+                    );
                 }
             }
         }

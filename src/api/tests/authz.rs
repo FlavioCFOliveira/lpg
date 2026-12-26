@@ -1638,7 +1638,7 @@ fn a_graph_that_a_procedure_creates_is_asked_about() {
         // drops another graph that the caller has open.
         auth.allow_all();
         let held = "USE /public/h MATCH (o) RETURN COUNT(*) AS c \
-             NEXT MATCH (n:Lone) CALL app.run('DROP GRAPH /public/h') \
+             NEXT MATCH (n:Lone) CALL app.run('DROP GRAPH /public/h') YIELD x \
              SET n.w = n.v + 1, n.one = SAME(n, n)";
         rows(&owner, held).await;
         assert_eq!(

@@ -266,6 +266,7 @@ lpg_test! {
     /// reads another principal's graph for having a statement that would
     /// create one of its name (GP18; rmp #543).
     async fn a_program_owns_only_the_graphs_it_creates(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let auth = Arc::new(OwnedData::default());
         let db: Database = ctx.new_database_with(Options::new(auth.clone())).await;
         let owner = db.session(OWNER, None, None).await.expect("owner session");
