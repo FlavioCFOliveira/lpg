@@ -50,7 +50,7 @@ mod tests;
 mod type_tests;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ast;
 use super::bound::{
@@ -248,6 +248,8 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The slots of values that hold no node and no edge in any row.
+    plain: HashSet<Slot>,
     /// The visible binding variable definitions, by name: the slot stands for
     /// the definition, and no row holds it.
     constants: Vec<(Box<str>, Slot)>,
@@ -386,6 +388,7 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            plain: HashSet::new(),
             constants: Vec::new(),
             many: false,
             top_constants: Vec::new(),
@@ -457,6 +460,7 @@ impl<'a> Binder<'a> {
                 let slot = self.next + i;
                 self.slots[slot] = new;
                 self.known_graphs.remove(&slot);
+                self.plain.remove(&slot);
                 self.groups.remove(&slot);
                 slot
             }

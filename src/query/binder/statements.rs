@@ -423,7 +423,7 @@ impl Binder<'_> {
             }
         };
         let slot = self.slot(name, kind, of, graph);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         Ok((name.clone(), slot, e))
     }
 
@@ -444,6 +444,9 @@ impl Binder<'_> {
             ));
         }
         let alias = self.slot(name, VarKind::Value, Ty::Any, None);
+        if self.holds_plain(&source) {
+            self.plain.insert(alias);
+        }
         self.scope.push((name.clone(), alias));
         let mut position = None;
         if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
@@ -461,6 +464,7 @@ impl Binder<'_> {
                 ));
             }
             let slot = self.slot(name, VarKind::Value, Ty::Any, None);
+            self.plain.insert(slot);
             self.scope.push((name.clone(), slot));
             position = Some((slot, first));
         }

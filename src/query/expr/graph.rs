@@ -30,6 +30,11 @@ pub(crate) enum GraphOp {
     Same,
     /// `PROPERTY_EXISTS(x, key)`.
     PropertyExists(Tok),
+    /// The operand where it is a node, or with `node` false an edge, of the
+    /// graph with that index, and NULL where it is not of that graph: the
+    /// variable that a graph pattern joins with (rmp #605). The binder writes
+    /// it.
+    Element { node: bool, graph: usize },
 }
 
 impl GraphOp {
@@ -52,6 +57,8 @@ impl GraphOp {
             GraphOp::AllDifferent => "ALL_DIFFERENT",
             GraphOp::Same => "SAME",
             GraphOp::PropertyExists(_) => "PROPERTY_EXISTS",
+            GraphOp::Element { node: true, .. } => "a node pattern",
+            GraphOp::Element { node: false, .. } => "an edge pattern",
         }
     }
 }
@@ -72,6 +79,8 @@ pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Va
             }
             (GraphOp::Endpoint(_), v) if i == 0 => matches!(v, Value::Node(_)),
             (GraphOp::Endpoint(_) | GraphOp::Directed, v) => matches!(v, Value::Edge(_)),
+            (GraphOp::Element { node: true, .. }, v) => matches!(v, Value::Node(_)),
+            (GraphOp::Element { node: false, .. }, v) => matches!(v, Value::Edge(_)),
             (_, v) => matches!(v, Value::Node(_) | Value::Edge(_)),
         };
         if !ok {
@@ -105,6 +114,13 @@ pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Va
             Some(k) => Value::Bool(!env.property(x, k)?.is_null()),
             None => Value::Bool(false),
         },
+        (GraphOp::Element { graph, .. }, [x]) => {
+            if env.is_in(x, *graph)? {
+                x.clone()
+            } else {
+                Value::Null
+            }
+        }
         _ => return Err(super::internal("a graph operator with wrong operands")),
     })
 }

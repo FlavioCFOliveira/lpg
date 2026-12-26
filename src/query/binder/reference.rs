@@ -175,12 +175,38 @@ impl Binder<'_> {
         }
     }
 
-    /// Notes that `slot` has the graph of `x` in every row, if it is so.
-    pub(super) fn note_graph(&mut self, slot: Slot, x: &Expr) {
+    /// Notes what is known of `slot`, whose value is `x`: that it has the same
+    /// graph in every row, or an element in none.
+    pub(super) fn note(&mut self, slot: Slot, x: &Expr) {
+        if self.is_plain(x) {
+            self.plain.insert(slot);
+        }
         if self.is_graph(x)
             && let Ok(Some(id)) = self.graph_of(x)
         {
             self.known_graphs.insert(slot, id);
+        }
+    }
+
+    /// Whether `x` is a node or an edge in no row, by its form.
+    fn is_plain(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Lit(v) => !matches!(v, Value::Null | Value::Node(_) | Value::Edge(_)),
+            Expr::Slot(s) | Expr::Const(s) => self.plain.contains(s),
+            // No function returns an element.
+            Expr::Call(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether no element of the list `x` is a node or an edge, by its form.
+    pub(super) fn holds_plain(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Lit(Value::List(l)) => l
+                .iter()
+                .all(|v| !matches!(v, Value::Node(_) | Value::Edge(_))),
+            Expr::Call(Func::List, xs) => xs.iter().all(|x| self.is_plain(x)),
+            _ => false,
         }
     }
 

@@ -8,6 +8,7 @@
 
 mod compare;
 mod definitions;
+mod elements;
 mod imports;
 mod literals;
 mod names;
