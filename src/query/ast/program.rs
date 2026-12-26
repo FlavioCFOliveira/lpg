@@ -25,6 +25,14 @@ impl Program {
     pub(crate) fn operation(&self) -> Operation {
         let of = |s: &Statement| match s {
             Statement::Query(_) => Operation::Query,
+            // `GQL.g4` puts a lone `CALL` among the catalog statements.
+            Statement::Catalog(list)
+                if list
+                    .iter()
+                    .all(|c| matches!(c.0, CatalogModifyingStatement::Call(_))) =>
+            {
+                Operation::Query
+            }
             Statement::Catalog(_) => Operation::Catalog,
             Statement::Data(_) => Operation::Data,
         };

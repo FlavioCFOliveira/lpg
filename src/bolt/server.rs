@@ -22,6 +22,8 @@
 mod link;
 mod output;
 #[cfg(test)]
+mod statuses;
+#[cfg(test)]
 mod tests;
 mod worker;
 

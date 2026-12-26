@@ -19,12 +19,14 @@ use std::path::PathBuf;
 mod agree;
 #[cfg(feature = "bolt")]
 mod bolt;
+mod copy;
 mod damage;
 mod fault;
 mod kill;
 mod ldbc_bi;
 mod ram_bound;
 mod read_faults;
+mod survival;
 mod values;
 
 /// The directories a suite runs in, each with the file system that holds

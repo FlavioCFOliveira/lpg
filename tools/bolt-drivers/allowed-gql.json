@@ -576,6 +576,19 @@
       ]
     },
     {
+      "id": "diagnostic-record",
+      "requirement": "ID017 (GA08; rmp #591)",
+      "reason": "lpg fills the three keys of the standard's diagnostic record, and Neo4j sends their defaults. They differ by scenario; src/bolt/server/statuses.rs checks their values against the Rust API.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/diagnostic_record/OPERATION",
+        "*/diagnostic_record/OPERATION_CODE",
+        "*/diagnostic_record/CURRENT_SCHEMA"
+      ]
+    },
+    {
       "id": "notifications",
       "requirement": "rmp #512 DECISION of 2026-12-24",
       "reason": "lpg has no query notifications; the status of the outcome is still sent and compared.",

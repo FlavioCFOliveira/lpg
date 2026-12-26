@@ -217,6 +217,54 @@ fn a_fractional_instant_before_1970_round_trips_through_the_record_encoding() {
 }
 
 lpg_test! {
+    /// rmp #560: an INT64 or FLOAT64 property has the bytes of format version
+    /// 4 (`src/types/record.rs` of crate 0.1.0): no label, the header, the
+    /// key token, then the integer in the fewest of 0, 1, 2, 4 or 8 bytes that
+    /// keep its sign, or the float in 4 bytes if they lose nothing, else in 8.
+    fn a_number_in_a_record_has_the_bytes_of_version_4(ctx) {
+        let bytes_of = |v: &Value| {
+            let mut b = Vec::new();
+            record::encode(&[], &[(1, v.clone())], &mut b).unwrap();
+            b
+        };
+        // Written out by hand.
+        for (i, want) in [
+            (0, &[0x10_u8, 1][..]),
+            (-1, &[0x11, 1, 0xFF]),
+            (127, &[0x11, 1, 0x7F]),
+            (128, &[0x12, 1, 0x80, 0]),
+            (-32_769, &[0x13, 1, 0xFF, 0x7F, 0xFF, 0xFF]),
+            (1 << 31, &[0x14, 1, 0, 0, 0, 0x80, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(bytes_of(&Value::Int(i)), [&[0], want].concat(), "{i}");
+        }
+        let mut rng = ctx.stream("version 4");
+        for _ in 0..20_000 {
+            let i = rng.random::<i64>() >> rng.random_range(0..64);
+            let full = i.to_le_bytes();
+            let class = [0, 1, 2, 4, 8].iter().position(|&n: &usize| {
+                let fill = if i < 0 { 0xFF } else { 0 };
+                full[n..].iter().all(|&b| b == fill)
+                    && if n == 0 { i == 0 } else { (full[n - 1] >= 0x80) == (i < 0) }
+            });
+            let class = class.unwrap();
+            let want = [&[0, 2 << 3 | class as u8, 1], &full[..[0, 1, 2, 4, 8][class]]].concat();
+            assert_eq!(bytes_of(&Value::Int(i)), want, "{i}");
+
+            let f = f64::from_bits(rng.random());
+            let f = if rng.random() { f } else { f64::from(f as f32) };
+            let narrow = (f as f32).to_le_bytes();
+            let want = if f64::from(f as f32).to_bits() == f.to_bits() {
+                [&[0, 3 << 3 | 3, 1], &narrow[..]].concat()
+            } else {
+                [&[0, 3 << 3 | 4, 1], &f.to_le_bytes()[..]].concat()
+            };
+            assert_eq!(bytes_of(&Value::Float(f)), want, "{f:?}");
+        }
+    }
+}
+
+lpg_test! {
     /// Seeded random values round-trip through the record encoding: decoding
     /// succeeds and re-encoding gives the same bytes (TS-21).
     fn random_values_round_trip_through_the_record_encoding(ctx) {

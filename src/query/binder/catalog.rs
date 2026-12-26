@@ -19,7 +19,7 @@ use crate::query::bound::{
     CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, Path, late_id, late_index,
 };
 use crate::query::features::gate;
-use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
+use crate::query::graph_type::{EdgeType, Element, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
 use crate::types::value_type::ValueType;
@@ -187,6 +187,11 @@ impl Binder<'_> {
                     p
                 }
             },
+            // A definition hides the graph of its name in the catalog.
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
             ast::GraphExpr::Name(n) => {
                 let mut p = self.path_of(self.current_schema)?;
                 p.push(n.clone());
@@ -346,9 +351,6 @@ impl Binder<'_> {
                     if g.nodes.iter().any(|o| o.key == t.key) {
                         gate("GG24")?;
                     }
-                    if g.nodes.iter().any(|o| o.same_content(&t)) {
-                        return Err(rule("two node types with the same labels and properties"));
-                    }
                     for Spanned(a, _) in n.name.iter().chain(&n.alias) {
                         names.add(a, Named::Node(g.nodes.len()))?;
                     }
@@ -364,11 +366,6 @@ impl Binder<'_> {
                     if g.edges.iter().any(|o| o.label == t.label) {
                         gate("GG25")?;
                     }
-                    if g.edges.iter().any(|o| o.same_content(&t)) {
-                        return Err(rule(
-                            "two edge types with the same label, end node types and properties",
-                        ));
-                    }
                     if let Some(Spanned(n, _)) = &e.name {
                         names.add(n, Named::Edge)?;
                     }
@@ -377,7 +374,22 @@ impl Binder<'_> {
                 })?;
             }
         }
-        Ok(g)
+        let Some((broken, why)) = g.broken_rule() else {
+            return Ok(g);
+        };
+        // The specification of the element type. A node type that an end
+        // declares comes after the written ones and repeats none.
+        let is_node =
+            |s: &&Spanned<ast::ElementTypeSpec>| matches!(s.0, ast::ElementTypeSpec::Node(_));
+        let at = match broken {
+            Element::Node(i) => spec.iter().filter(is_node).nth(i),
+            Element::Edge(i) => spec.iter().filter(|s| !is_node(s)).nth(i),
+        };
+        let e = rule(&why);
+        Err(match at {
+            Some(Spanned(_, span)) => self.locate(e, *span),
+            None => e,
+        })
     }
 }
 

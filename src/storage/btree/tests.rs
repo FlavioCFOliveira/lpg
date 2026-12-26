@@ -1175,7 +1175,7 @@ lpg_test! {
         let key = |rng: &mut ChaCha8Rng| {
             adj_key(Adj {
                 node: rng.random_range(0..40),
-                dir: rng.random_range(0..2),
+                dir: rng.random_range(0..3),
                 ty: rng.random_range(0..3),
                 nbr: rng.random_range(0..400),
                 edge: rng.random_range(0..100_000),

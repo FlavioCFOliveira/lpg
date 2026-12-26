@@ -197,9 +197,7 @@ pub(crate) fn bind(
                 if !start.0.is_empty() {
                     b.at(*span, |_| gate("GT02"))?;
                 }
-                let mode = access_mode(start).ok_or_else(|| {
-                    statements::rule("READ ONLY and READ WRITE in one START TRANSACTION")
-                });
+                let mode = access_mode(start);
                 out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
@@ -217,9 +215,12 @@ pub(crate) fn bind(
 }
 
 /// The access mode that `start` asks for: read write unless it says
-/// otherwise (ID006); `None` if it names both modes. An access mode of our
-/// own (IE002) does not exist.
-pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
+/// otherwise (ID006). An access mode of our own (IE002) does not exist.
+///
+/// # Errors
+///
+/// 42000 if it names both modes.
+pub(crate) fn access_mode(start: &ast::StartTransaction) -> Result<AccessMode, Error> {
     let mut mode = None;
     for Spanned(m, _) in &start.0 {
         let m = match m {
@@ -227,10 +228,12 @@ pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
             ast::TransactionMode::ReadWrite => AccessMode::ReadWrite,
         };
         if *mode.get_or_insert(m) != m {
-            return None;
+            return Err(statements::rule(
+                "READ ONLY and READ WRITE in one START TRANSACTION",
+            ));
         }
     }
-    Some(mode.unwrap_or_default())
+    Ok(mode.unwrap_or_default())
 }
 
 /// The names and the slots of a query's result columns.
@@ -259,7 +262,7 @@ pub(crate) struct Binder<'a> {
     top_constants: Vec<Slot>,
     /// The values that this program's `SESSION SET` commands give to
     /// parameters.
-    session_values: Vec<(Box<str>, Expr)>,
+    session_values: Vec<(Box<str>, Slot, Expr)>,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,

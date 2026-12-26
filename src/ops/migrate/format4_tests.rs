@@ -1,0 +1,231 @@
+//! A database and a dump that the released version 0.1.0 wrote, in format
+//! version 4 (rmp #556).
+
+use super::tests::{CAP, read_control, sink, write_sectors};
+use super::*;
+use crate::query::exec::tests::support::rows;
+use crate::storage::FsStorage;
+use crate::storage::engine::Engine;
+use crate::storage::fault::{Crash, FaultStorage};
+use crate::test_support::{no_flush, test_dirs};
+
+/// What the fixtures `format4.bin` and `format4.dump` hold, written through
+/// `e`: numbers at the ends of the types of 0.1.0 under a range index and a
+/// unique constraint, a value of every other type, edges with a self-loop and
+/// parallel ones, changed and deleted elements, and a graph of a closed type,
+/// one of whose edge types is written with its arrow to the left.
+fn fill_format_4(e: &Engine) {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+
+    let label = e.token(TokenKind::Label, "N").unwrap();
+    let key = |name| e.token(TokenKind::PropertyKey, name).unwrap();
+    e.create_constraint(
+        DEFAULT_GRAPH_ID,
+        SchemaKind::Unique,
+        Entity::Node,
+        label,
+        &[key("k")],
+    )
+    .unwrap();
+    let ix = e
+        .create_index(
+            DEFAULT_GRAPH_ID,
+            SchemaKind::Range,
+            Entity::Node,
+            label,
+            &[key("v")],
+        )
+        .unwrap();
+    e.wait_index(ix).unwrap();
+    let numbers = [
+        "0",
+        "-1",
+        "7",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9007199254740993",
+        "0E0",
+        "7E0",
+        "1.5E0",
+        "-0.1E0",
+        "9007199254740992E0",
+        "1.7976931348623157E308",
+        "5E-324",
+        "9223372036854775808E0",
+    ];
+    for (k, v) in numbers.iter().enumerate() {
+        rows(e, &format!("INSERT (:N {{k: {k}, v: {v}}})"));
+    }
+    rows(
+        e,
+        "INSERT (a:V {k: 1, b: TRUE, s: 'text', d: DATE '2026-12-25', t: TIME '01:02:03', \
+         z: DATETIME '2026-07-01T12:00:00+01:00', p: DURATION 'P1M2DT3S', l: [1, 2, 3], \
+         e: []}), (b:V&W {k: 2}), (c:V {k: 3}), (a)-[:R {k: 1}]->(b), (a)-[:R {k: 2}]->(b), \
+         (b)-[:R {k: 3}]->(a), (b)-[:S {k: 4}]->(b), (b)-[:R {k: 5}]->(c)",
+    );
+    rows(e, "MATCH (n:V {k: 1}) SET n.s = 'changed'");
+    rows(e, "MATCH (n:V {k: 3}) DETACH DELETE n");
+    rows(
+        e,
+        "CREATE GRAPH TYPE /public/t {(a:A {k INT, x FLOAT, b BOOL}), (b:B&C {k INT, s STRING}), \
+         (a)-[:K {k INT}]->(b), (b)<-[:L]-(a)}",
+    );
+    rows(e, "CREATE GRAPH /public/family TYPED /public/t");
+    rows(
+        e,
+        "USE /public/family INSERT (:A {k: 1, x: 2.5E0})-[:K {k: 2}]->(:B&C {k: 3, s: 's'})",
+    );
+}
+
+/// The answers a database of [`fill_format_4`] gives.
+fn ask_format_4(e: &Engine) -> Vec<Vec<Vec<crate::types::Value>>> {
+    use crate::query::exec::tests::support::rows;
+    [
+        "MATCH (n:N) RETURN n.k AS k, n.v AS v ORDER BY v, k",
+        "MATCH (n:N) WHERE n.v = 7 RETURN n.k AS k ORDER BY k",
+        "MATCH (n:N) WHERE n.v = 0 RETURN n.k AS k ORDER BY k",
+        "MATCH (n:N) WHERE n.v > 9007199254740992 RETURN n.k AS k ORDER BY k",
+        "MATCH (n:N) WHERE n.v < 0 RETURN n.k AS k ORDER BY k",
+        "MATCH (n:V) RETURN n.k AS k, n.b AS b, n.s AS s, n.d AS d, n.t AS t, n.z AS z, n.p AS p, \
+         n.l AS l, n.e AS e ORDER BY k",
+        "MATCH (a)-[r:R|S]->(b) RETURN r.k AS k, a.k AS a, b.k AS b ORDER BY k",
+        "MATCH (a)<-[r:R|S]-(b) RETURN r.k AS k, a.k AS a, b.k AS b ORDER BY k",
+        "MATCH (n:W) RETURN COUNT(*) AS c",
+        "USE /public/family MATCH (a:A)-[r:K]->(b:B&C) RETURN a.k AS a, a.x AS x, r.k AS r, \
+         b.k AS b, b.s AS s",
+    ]
+    .iter()
+    .map(|q| rows(e, q))
+    .collect()
+}
+
+/// `CONTROL` and `data-1` of a database that [`fill_format_4`] wrote and closed
+/// cleanly with the crate at tag `v0.1.0`, as `format3.bin` holds them.
+const FORMAT_4: &[u8] = include_bytes!("format4.bin");
+
+/// The dump of the same database by the same crate.
+const DUMP_4: &[u8] = include_bytes!("format4.dump");
+
+/// The answers of the same database written in the current format.
+fn wanted() -> Vec<Vec<Vec<crate::types::Value>>> {
+    let (_d, fresh) = crate::tx::tests::db();
+    fill_format_4(&fresh);
+    let want = ask_format_4(&fresh);
+    assert!(want.iter().all(|r| !r.is_empty()), "{want:?}");
+    want
+}
+
+fn check(e: &Engine, want: &[Vec<Vec<crate::types::Value>>], what: &str) {
+    assert_eq!(ask_format_4(e), want, "{what}");
+    let p = e.check_integrity().unwrap();
+    assert!(p.is_empty(), "{what}: {p:?}");
+}
+
+/// FR-OPS-011, rmp #556: a database of 0.1.0 is refused by open until it is
+/// migrated; then it answers as the same database written now, passes the
+/// integrity check, takes undirected edges and wide numbers beside its data,
+/// and is backed up and restored, though its data file still names version 4.
+#[test]
+fn a_database_of_0_1_0_migrates_and_grows() {
+    let want = wanted();
+    let dir = test_dirs().remove(0);
+    let d = dir.path().join("db");
+    std::fs::create_dir(&d).unwrap();
+    write_sectors(&d, FORMAT_4);
+    assert_eq!(read_control(&d).format_version, 4);
+    let r = Engine::open(&d, no_flush(), CAP, sink());
+    assert!(
+        matches!(r, Err(Error::MigrationRequired { found: 4, .. })),
+        "{:?}",
+        r.err()
+    );
+    let done = migrate(&d, &FsStorage).unwrap().unwrap();
+    assert_eq!((done.from, done.pages), (4, 0));
+    let e = Engine::open(&d, no_flush(), CAP, sink()).unwrap();
+    check(&e, &want, "migrated");
+    rows(
+        &e,
+        "MATCH (a:N {k: 0}), (b:N {k: 2}) INSERT (b)~[:U {w: 7.0M}]~(a), (:N {k: 99, v: 7.0M})",
+    );
+    let seven = rows(&e, "MATCH (n:N) WHERE n.v = 7 RETURN n.k AS k ORDER BY k");
+    let ints = |ks: &[i64]| -> Vec<Vec<crate::types::Value>> {
+        ks.iter()
+            .map(|k| vec![crate::types::Value::Int(*k)])
+            .collect()
+    };
+    assert_eq!(seven, ints(&[2, 7, 99]));
+    let backup = dir.path().join("backup");
+    let restored = dir.path().join("restored");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::create_dir(&restored).unwrap();
+    e.backup(&backup).unwrap();
+    e.close().unwrap();
+    crate::ops::restore::restore(&backup, &restored, no_flush(), CAP, sink())
+        .unwrap()
+        .close()
+        .unwrap();
+    for d in [&d, &restored] {
+        let e = Engine::open(d, no_flush(), CAP, sink()).unwrap();
+        let near = rows(&e, "MATCH (a:N {k: 0})~[:U]~(b) RETURN b.k AS k");
+        assert_eq!(near, ints(&[2]));
+        rows(&e, "MATCH ~[r:U]~ DELETE r");
+        rows(&e, "MATCH (n:N {k: 99}) DELETE n");
+        check(&e, &want, &d.display().to_string());
+        e.close().unwrap();
+    }
+}
+
+/// rmp #556, TS-28 Crash safety: a crash at any call of the migration leaves
+/// the database of 0.1.0, which migrates again, or the migrated one.
+#[test]
+fn a_crash_while_a_database_of_0_1_0_migrates_loses_nothing() {
+    let want = wanted();
+    for mode in [
+        Crash::DropAll,
+        Crash::KeepAll,
+        Crash::KeepRandom { seed: 556 },
+        Crash::Tear { seed: 556 },
+    ] {
+        for k in 0.. {
+            let dir = test_dirs().remove(0);
+            let d = dir.path();
+            write_sectors(d, FORMAT_4);
+            let fault = FaultStorage::new(Box::new(FsStorage));
+            fault.crash_after(k);
+            let done = migrate(d, &fault).is_ok();
+            fault.crash(mode).unwrap();
+            let what = format!("{mode:?}, {k}");
+            let again = migrate(d, &FsStorage).unwrap();
+            assert!(
+                !done || again.is_none(),
+                "{what}: the migration had returned"
+            );
+            let e = Engine::open(d, no_flush(), CAP, sink()).unwrap();
+            check(&e, &want, &what);
+            e.close().unwrap();
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+/// rmp #556: a dump that 0.1.0 wrote is read into a new database.
+#[test]
+fn a_dump_of_0_1_0_is_imported() {
+    let want = wanted();
+    let (d, e) = crate::tx::tests::db();
+    let files = d.path().join("x");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::write(files.join("d"), DUMP_4).unwrap();
+    let req = crate::ImportRequest::new(
+        crate::Format::Dump,
+        crate::ImportTarget::Database,
+        &files,
+        "d",
+        "r",
+    );
+    crate::ops::bulk::tests::import(&e, &req).unwrap();
+    check(&e, &want, "imported");
+}

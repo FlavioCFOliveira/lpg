@@ -210,7 +210,7 @@ struct Probe {
 
 impl ReadProcedure for Probe {
     fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
-        let g = cx.st.graph(cx.graph)?;
+        let g = cx.st.graphs[cx.graph];
         let frames = |mem: &Mem<'_>| {
             mem.tx.engine().core().pool.buffer_frames() * crate::storage::page::PAGE_SIZE as u64
         };
@@ -352,22 +352,27 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     p
 }
 
-/// The second column of `gql`, whose first is a `nodeId`, in its order.
-async fn by_node(s: &Session, gql: &str) -> Vec<f64> {
+/// The second column of `gql`, whose first is a node's identifier, in node
+/// order.
+async fn by_node(s: &Session, gql: &str) -> Vec<Value> {
     let mut rows = rows(s, gql, Parameters::new())
         .await
         .unwrap_or_else(|e| panic!("{gql}: {e}"));
     rows.sort_by_key(|r| match r[0] {
         Value::Int(id) => id,
-        ref v => panic!("{gql}: {v:?} is no nodeId"),
+        ref v => panic!("{gql}: {v:?} is no identifier"),
     });
-    rows.iter()
-        .map(|r| match r[1] {
-            Value::Int(i) => i as f64,
-            Value::Float(x) => x,
-            ref v => panic!("{gql}: {v:?} is no number"),
+    rows.into_iter().map(|mut r| r.swap_remove(1)).collect()
+}
+
+/// Whether two results are equal: integers exactly, floats up to the rounding
+/// of sums whose terms come in another order.
+fn close(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|v| match v {
+            (Value::Float(x), Value::Float(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+            (x, y) => crate::types::lexical::bit_eq(x, y),
         })
-        .collect()
 }
 
 /// rmp #580: the disk projection of a graph of directed and undirected edges,
@@ -441,6 +446,7 @@ fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
                 for (call, yields) in [
                     ("gds.pageRank.stream", "score"),
                     ("gds.degree.stream", "score"),
+                    ("gds.wcc.stream", "componentId"),
                     ("gds.triangleCount.stream", "triangleCount"),
                 ] {
                     if call == "gds.triangleCount.stream" && o != "UNDIRECTED" {
@@ -453,13 +459,9 @@ fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
                         )
                     };
                     let (got, want) = (by_node(&s, &of("lpg")).await, by_node(&s, &of(like)).await);
-                    assert_eq!((got.len(), want.len()), (n, n));
-                    // PageRank adds the shares of a node's edges in the order
-                    // of the adjacency, which the two graphs do not share, so
-                    // the last bits of its sums can differ.
-                    let near = |(a, b): (&f64, &f64)| (a - b).abs() <= 1e-12 * b.abs();
+                    assert_eq!(got.len(), n);
                     assert!(
-                        got.iter().zip(&want).all(near),
+                        close(&got, &want),
                         "seed {seed}: {call} {o}: {got:?}, {want:?}: {edges:?}"
                     );
                 }
