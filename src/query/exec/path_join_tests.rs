@@ -675,6 +675,12 @@ fn path_patterns_that_read_each_other_have_an_order() {
              ANY (c WHERE c.k > a.k)~[]~{1}(h) RETURN COUNT(*)",
             "4",
         ),
+        // The conditions read a variable of an earlier clause.
+        (
+            "MATCH (c:C) MATCH ANY (a)-[:Y]->(b WHERE b.k = c.k), \
+             ANY (d)-[:X]->(f WHERE f.k = c.k AND f.k = b.k) RETURN d.k",
+            "2",
+        ),
         // No order exists.
         (
             "MATCH ANY (a)-[:Y]->(b WHERE b.k = c.k), ANY (c WHERE c.k > a.k)~[]~{1}(d) \
@@ -712,8 +718,45 @@ fn a_selection_shares_only_its_end_nodes() {
         "MATCH (m) FILTER EXISTS {ANY (a)-[]->(m)-[]->(b)} RETURN m.k",
         "MATCH (m) RETURN VALUE {MATCH ANY (a)-[]->(m)-[]->(b) RETURN COUNT(*)}",
     ];
-    check(&refused.map(|t| (t, "!42000")));
+    let (_d, e) = db();
+    for text in refused {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let error = rows_in(&mut tx, text, &Params::new()).expect_err(text);
+        assert_eq!(error.code(), "42000", "{text}");
+        let name = ["'m' ", "'x' ", "'e' ", "'q' "];
+        let error = error.to_string();
+        assert!(name.iter().any(|n| error.contains(n)), "{text}: {error}");
+        assert!(
+            error.contains("only the variables of its end nodes"),
+            "{text}: {error}"
+        );
+    }
     check(&[
+        // Selected first, then joined: the shortest path is edge 3, and `x`
+        // is its first node.
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) MATCH (x:B) RETURN x.k",
+            "",
+        ),
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) MATCH (x:A) RETURN x.k",
+            "1",
+        ),
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}), (m:B) WHERE x = m \
+             RETURN m.k",
+            "",
+        ),
+        (
+            "MATCH (m:A) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
+             RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
+             RETURN m.k",
+            "",
+        ),
         // The end nodes, in both orders, under every name and from before.
         (
             "MATCH ALL SHORTEST (a {k: 1})-[e]->{1,2}(b), (b:C) RETURN SIZE(e)",

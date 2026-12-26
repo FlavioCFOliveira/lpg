@@ -488,16 +488,18 @@ impl Build<'_> {
 ///
 /// 42000 when the conditions of two read each other's variables.
 fn in_order(searches: &[Search<'_>], main: &BTreeSet<Slot>) -> Result<Vec<usize>, Error> {
-    let mut bound = main.clone();
     let mut order: Vec<usize> = Vec::with_capacity(searches.len());
     let slots: Vec<BTreeSet<Slot>> = searches
         .iter()
         .map(|s| s.build.slots().into_iter().collect())
         .collect();
+    // Those that no path pattern in `order` binds yet; a slot of the join plan
+    // or of an earlier statement is never one.
+    let mut unbound: BTreeSet<Slot> = slots.iter().flatten().copied().collect();
+    unbound.retain(|s| !main.contains(s));
     while order.len() < searches.len() {
         let ready = |i: &usize| {
-            let own = &slots[*i];
-            let has = |s: &Slot| own.contains(s) || bound.contains(s);
+            let has = |s: &Slot| slots[*i].contains(s) || !unbound.contains(s);
             !order.contains(i) && searches[*i].reads.iter().all(has)
         };
         let Some(next) = (0..searches.len()).find(ready) else {
@@ -505,7 +507,7 @@ fn in_order(searches: &[Search<'_>], main: &BTreeSet<Slot>) -> Result<Vec<usize>
                 "path patterns whose conditions read each other's variables",
             ));
         };
-        bound.extend(&slots[next]);
+        unbound.retain(|s| !slots[next].contains(s));
         order.push(next);
     }
     Ok(order)
@@ -1126,8 +1128,9 @@ impl Binder<'_> {
                 let name = &self.slots[*x].name;
                 return Err(self.locate(
                     rule(&format!(
-                        "the variable '{name}' is used outside a path pattern with a path \
-                         search prefix, which may share only its end nodes"
+                        "the variable '{name}' lies between the ends of a path pattern with a \
+                         path search prefix and is also bound outside it; such a path pattern \
+                         may share only the variables of its end nodes"
                     )),
                     s.span,
                 ));
