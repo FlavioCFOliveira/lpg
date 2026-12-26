@@ -44,7 +44,7 @@ fn neo4j_text(want: &str) -> String {
 }
 
 /// `x` with an exponent for each number that has a fraction: a GQL literal
-/// without one is a decimal, which lpg does not support (GL05).
+/// without one is a decimal, and these cases are about floats.
 fn float_literals(x: &str) -> String {
     let literals = |part: &str| {
         let mut out = String::new();

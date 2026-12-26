@@ -448,9 +448,8 @@ fn is_decimal(s: &str) -> bool {
 
 /// The integer cents of a decimal of at most two decimals, as decimal
 /// text; `None` for more decimals or out of `i64` range. Every
-/// `precoContratual` has two (rmp #109 FINDING), and GQL in lpg has no
-/// `FLOOR`, `ROUND` nor `CAST` (GF01, GA05), so the exact money sums of
-/// the suite add this integer.
+/// `precoContratual` has two (rmp #109 FINDING), so the exact money sums
+/// of the suite add this integer.
 fn cents(decimal: &str) -> Option<String> {
     let (neg, body) = match decimal.strip_prefix('-') {
         Some(b) => (true, b),

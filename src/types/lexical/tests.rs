@@ -199,7 +199,7 @@ fn the_text_of_a_zoned_datetime_tells_its_two_offsets_apart() {
         row(&v, "ZONED DATETIME", text);
     }
     let end: Timestamp = "2040-01-01T00:00:00Z".parse().unwrap();
-    let mut changes = 0;
+    let (mut changes, mut shared) = (0, 0);
     for name in jiff::tz::db().available() {
         let Some(tz) = temporal::zone(name.as_str()) else {
             continue;
@@ -216,10 +216,24 @@ fn the_text_of_a_zoned_datetime_tells_its_two_offsets_apart() {
                 let text = lexical(&v);
                 let back = parse(&TypeName::ZonedDateTime, &text);
                 assert!(back.is_some_and(|b| bit_eq(&b, &v)), "{text}");
+                // The text of version 0.1.0, with the offset rounded to the
+                // minute, reads as before: as this instant, unless the other
+                // one of a repeated local time has the same text.
+                let rounded = |v: &Value| match v {
+                    Value::ZonedDateTime(z) => z.zoned().to_string(),
+                    v => panic!("{v:?}"),
+                };
+                let old = rounded(&v);
+                let back = parse(&TypeName::ZonedDateTime, &old).unwrap_or_else(|| panic!("{old}"));
+                if !bit_eq(&back, &v) {
+                    assert_eq!(rounded(&back), old, "another instant than {text}");
+                    shared += 1;
+                }
             }
         }
     }
     assert!(changes > 1_000, "{changes} changes of offset");
+    assert!(shared > 0, "no text that two instants had");
 }
 
 #[test]

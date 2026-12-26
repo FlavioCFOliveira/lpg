@@ -184,6 +184,51 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// The rules that are the choice of the project ("Limits of this
+    /// statement" of `docs/gql-conformance.md`), one or more cases for each.
+    async fn rules_that_the_project_chose(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        let two = "INSERT (:P {g: 1}) ;; CREATE GRAPH g ANY ;; USE g INSERT (:P {g: 2}) ;; ";
+        let two = |text: &str| format!("{two}{text}");
+        let cases = [
+            // One set operator in a composite query, ALL and DISTINCT apart.
+            ("RETURN 1 AS x UNION RETURN 2 AS x EXCEPT RETURN 2 AS x".into(), "!42000"),
+            ("RETURN 1 AS x UNION RETURN 2 AS x UNION ALL RETURN 2 AS x".into(), "!42000"),
+            ("RETURN 1 AS x UNION RETURN 2 AS x OTHERWISE RETURN 2 AS x".into(), "!42000"),
+            ("{ RETURN 1 AS x UNION RETURN 2 AS x } EXCEPT RETURN 2 AS x".into(), "1"),
+            // USE ends with its statement.
+            (two("USE g MATCH (p) RETURN p.g AS a NEXT MATCH (p) RETURN a, p.g"), "2, 1"),
+            // The last graph of FROM.
+            (two("SELECT p.g FROM CURRENT_GRAPH MATCH (p), g MATCH (q) WHERE EXISTS { (r {g: 2}) }"), "1"),
+            // An element of another graph: no write, and no match.
+            (two("USE g MATCH (p) RETURN p NEXT SET p.g = 3"), "!22G03<22N27"),
+            (two("USE g MATCH (p) RETURN p NEXT MATCH (p) RETURN COUNT(*)"), "0"),
+            // A pattern joins with the elements that a variable holds.
+            ("INSERT (:P {i: 1}), (:P {i: 2}) ;; MATCH (p) RETURN COLLECT_LIST(p) AS l NEXT FOR x IN l MATCH (x {i: 2}) RETURN COUNT(*)".into(), "1"),
+            // A selection shares only its end nodes.
+            ("MATCH (m:B) MATCH ANY (a)-[]->(m)-[]->(b) RETURN 1 AS x".into(), "!42000"),
+            // A union gives equal matches once, and a multiset alternation
+            // once for each operand.
+            ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> | -[:R]->) (b) RETURN COUNT(*)".into(), "1"),
+            ("INSERT (:P)-[:R]->(:P) ;; MATCH (a) (-[:R]-> |+| -[:R]->) (b) RETURN COUNT(*)".into(), "2"),
+            // A statement sees the catalog that those before it left.
+            ("CREATE GRAPH n ANY NEXT USE n INSERT (:P) ;; USE n MATCH (p) RETURN COUNT(*)".into(), "1"),
+            // IF EXISTS: an object of another kind is not the one named.
+            ("CREATE GRAPH TYPE t {(:A)} ;; DROP GRAPH IF EXISTS t ;; CREATE GRAPH u t ;; USE u INSERT (:A) ;; USE u MATCH (n) RETURN COUNT(*)".into(), "1"),
+            // A copied graph type, and not a graph named TYPE.
+            ("CREATE GRAPH TYPE t {(:A)} ;; CREATE GRAPH TYPE v AS COPY OF t ;; CREATE GRAPH u v ;; USE u INSERT (:B)".into(), "!G2000"),
+            // Records with other fields.
+            ("RETURN {a: 1} = {b: 1} AS x".into(), "!22G0U"),
+            ("LET a = {a: 1}, b = {b: 1} RETURN a = b AS x".into(), "FALSE"),
+        ];
+        let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w): &(String, &str)| (t.as_str(), *w)).collect();
+        check(&s, &cases).await;
+    }
+}
+
+lpg_test! {
     /// Sessions, transactions and what a request returns.
     async fn sessions_and_outcomes(ctx) {
         ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);

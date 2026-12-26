@@ -232,7 +232,7 @@ fn clauses_repeated_any_number_of_times_return_their_rows_or_an_error() {
 /// pattern: each returns the right rows or a GQLSTATUS error.
 #[test]
 fn patterns_of_any_size_return_their_rows_or_an_error() {
-    let shapes: [Shape; 3] = [
+    let shapes: [Shape; 4] = [
         (
             // A chain of 121 nodes has 121 - n walks of n hops.
             "hops",
@@ -258,12 +258,23 @@ fn patterns_of_any_size_return_their_rows_or_an_error() {
             },
         ),
         (
+            // The only edge is in the path, whichever step takes it, or not.
+            "quantified steps between unnamed nodes",
+            |n| {
+                format!(
+                    "MATCH (:Step {{i: 0}}){} RETURN COUNT(*) AS c",
+                    "-[:L]->{0,2}()".repeat(n)
+                )
+            },
+            |_| vec![ints(&[2])],
+        ),
+        (
             // The only edge is taken by one of the steps, or by none.
             "quantified steps",
             |n| {
                 format!(
                     "MATCH (:Step {{i: 0}}){} RETURN COUNT(*) AS c",
-                    "-[:L]->{0,2}()".repeat(n)
+                    each(n, "", |i| format!("-[:L]->{{0,2}}(m{i})"))
                 )
             },
             |n| vec![ints(&[n + 1])],

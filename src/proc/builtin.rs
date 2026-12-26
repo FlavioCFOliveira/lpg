@@ -612,14 +612,17 @@ fn within(cx: &mut ReadContext<'_>, entity: Entity, args: &[Value]) -> Result<Ro
         Entity::Edge => TokenKind::EdgeType,
     };
     let engine = cx.tx.engine();
-    let (Some(token), Some(prop)) = (
+    let (token, prop) = (
         token.and_then(|t| engine.token_id(kind, t)),
         prop.and_then(|p| engine.token_id(TokenKind::PropertyKey, p)),
-    ) else {
+    );
+    let g = cx.st.graph(cx.graph)?;
+    let (Some(token), Some(prop)) = (token, prop) else {
+        cx.tx.read_nothing(tree_of(&g, entity), &[])?;
         return none();
     };
     let search = Search {
-        g: cx.st.graph(cx.graph)?,
+        g,
         entity,
         token,
         prop,

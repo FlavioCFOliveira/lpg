@@ -18,6 +18,7 @@ mod external;
 mod foreign_writes;
 mod graph_copy;
 mod graph_types;
+mod isolation;
 mod limits;
 mod nan_unique;
 mod obs;

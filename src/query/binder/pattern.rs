@@ -31,8 +31,9 @@
 //!   list slot of the same name outside it. A quantified edge is the
 //!   iteration `() edge ()`.
 //! * **Other path patterns** (unions, `?`, nested quantifiers, subpath
-//!   variables and modes, iterations that read outside them, and walks or
-//!   restrictive modes that a quantified step does not follow; rmp #570–#574)
+//!   variables and modes, iterations that read outside them, lists whose
+//!   equal matches must be merged, and walks or restrictive modes that a
+//!   quantified step does not follow; rmp #570–#574)
 //!   go to the path matcher ([`super::automaton`]), as a [`SearchPattern`]
 //!   each.
 //! * **Match and path modes** (G002, G003, G010–G013; rmp #573): DIFFERENT
@@ -567,6 +568,8 @@ struct Planned<'a> {
     expr: &'a ast::PathPatternExpr,
     selector: Option<Selector>,
     mode: Option<ast::PathMode>,
+    /// Whether equal matches are merged ([`super::automaton::ambiguous`]).
+    merges: bool,
     form: Form<'a>,
 }
 
@@ -579,40 +582,12 @@ struct Search<'a> {
     /// The expression, the sources of its conditions and the slots of
     /// unbounded length, for the path matcher.
     product: Option<(PathExpr, Vec<Source<'a>>, BTreeSet<Slot>)>,
+    /// Whether equal matches are merged.
+    merges: bool,
     /// The path mode of its prefix, and whether a walk may repeat edges.
     mode: Option<ast::PathMode>,
     /// The slots of the graph pattern its conditions read.
     reads: BTreeSet<Slot>,
-    /// Where it is written.
-    span: Span,
-}
-
-impl Search<'_> {
-    /// The slots it names, each once: those it binds, and those that a node
-    /// of two names must equal.
-    fn named(&self) -> BTreeSet<Slot> {
-        let equal = self.build.predicates.iter().flat_map(Expr::slots);
-        self.build.slots().into_iter().chain(equal).collect()
-    }
-
-    /// The slots of its two end nodes, under every name that they have.
-    fn end_names(&self) -> BTreeSet<Slot> {
-        let mut ends = BTreeSet::from([self.ends.0, self.ends.1]);
-        if let Some((e, ..)) = &self.product {
-            for first in [true, false] {
-                ends.extend(super::automaton::end_nodes(e, first).0);
-            }
-        }
-        for e in &self.build.predicates {
-            if let Expr::Cmp(CmpOp::Eq, a, b) = e
-                && let (Expr::Slot(a), Expr::Slot(b)) = (&**a, &**b)
-                && ends.contains(a)
-            {
-                ends.insert(*b);
-            }
-        }
-        ends
-    }
 }
 
 /// Whether a breadth-first search over nodes finds the paths of `items` that
@@ -694,6 +669,8 @@ impl Binder<'_> {
         gp: &ast::GraphPattern,
         graph: usize,
     ) -> Result<Pattern, Error> {
+        // Not for the patterns of the subqueries in its conditions.
+        let tested = std::mem::take(&mut self.tested);
         // DIFFERENT EDGES is the default (ID086).
         let different = match &gp.match_mode {
             None => true,
@@ -769,11 +746,12 @@ impl Binder<'_> {
             .collect();
         let start_slot = self.next;
         let mut plans = Vec::with_capacity(gp.patterns.len());
-        for (Spanned(p, span), expr) in gp.patterns.iter().zip(&exprs) {
-            plans.push(self.at(*span, |b| {
-                b.planned(p, *span, expr, gp.keep.as_ref(), different, &names)
+        for (p, expr) in gp.patterns.iter().zip(&exprs) {
+            plans.push(self.at(p.1, |b| {
+                b.planned(p, expr, gp.keep.as_ref(), different, tested, &names)
             })?);
         }
+        self.isolated(&plans, &per_path)?;
         // Variables: first every element of every path pattern, so that
         // element predicates can name their own element.
         let mut n = Names {
@@ -855,9 +833,9 @@ impl Binder<'_> {
                 ends,
                 path: s,
                 product,
+                merges: p.merges,
                 mode: p.mode,
                 reads: BTreeSet::new(),
-                span,
             });
         }
         if different {
@@ -883,7 +861,6 @@ impl Binder<'_> {
                 }
             }
         }
-        self.isolated(&main, &searches, start_slot)?;
         for (name, slot) in &n.local {
             self.scope.push((name.clone(), *slot));
         }
@@ -919,7 +896,7 @@ impl Binder<'_> {
                 .partition(|e| e.slots().iter().all(here));
             s.build.predicates = now;
             post.extend(later);
-            let plain = self.finish_search(&mut s, start_slot, different)?;
+            let plain = self.finish_search(&mut s, start_slot, different, &after, &mut post)?;
             bound.push(s);
             done.push(plain);
         }
@@ -1090,9 +1067,12 @@ impl Binder<'_> {
     /// Refuses a path pattern with a path search prefix that chooses among
     /// paths (any but `ALL`) and that shares a variable other than those of
     /// its end nodes, with another path pattern of the graph pattern or with
-    /// an earlier statement, whose slots are below `start`. Such a prefix
-    /// chooses among all the paths between two nodes; a shared element between
-    /// them would leave it only those that pass there (rmp #614).
+    /// an earlier statement. Such a prefix chooses among all the paths between
+    /// two nodes; a shared element between them would leave it only those that
+    /// pass there (rmp #614). `declared`: the variables of each path pattern.
+    ///
+    /// The names count, not the slots: under `(a) (b)` in one path pattern the
+    /// two have one slot, and `b` is no end node of `(a)-[]->(b)-[]->()`.
     ///
     /// Neo4j refuses it between path patterns
     /// (`Clause.checkStrictInteriorVariableOverlap`), not for a variable of an
@@ -1102,37 +1082,29 @@ impl Binder<'_> {
     /// # Errors
     ///
     /// 42000 for such a variable.
-    fn isolated(
-        &self,
-        main: &Build<'_>,
-        searches: &[Search<'_>],
-        start: Slot,
-    ) -> Result<(), Error> {
-        if searches.iter().all(|s| s.selector == Selector::All) {
+    fn isolated(&self, plans: &[Planned<'_>], declared: &[Decls]) -> Result<(), Error> {
+        let chooses = |p: &Planned<'_>| p.selector.as_ref().is_some_and(|s| *s != Selector::All);
+        if !plans.iter().any(chooses) {
             return Ok(());
         }
-        let names: Vec<BTreeSet<Slot>> = searches.iter().map(Search::named).collect();
-        let equal = main.predicates.iter().flat_map(Expr::slots);
-        let joined: BTreeSet<Slot> = main.slots().into_iter().chain(equal).collect();
-        let mut uses: BTreeMap<Slot, usize> = BTreeMap::new();
-        for s in names.iter().chain([&joined]).flatten() {
-            *uses.entry(*s).or_default() += 1;
+        let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+        for name in declared.iter().flat_map(|d| d.keys()) {
+            *uses.entry(name).or_default() += 1;
         }
-        for (s, names) in searches.iter().zip(&names) {
-            if s.selector == Selector::All {
+        for (p, names) in plans.iter().zip(declared) {
+            if !chooses(p) {
                 continue;
             }
-            let ends = s.end_names();
-            let shared = |x: &&Slot| !ends.contains(x) && (**x < start || uses[*x] > 1);
-            if let Some(x) = names.iter().find(shared) {
-                let name = &self.slots[*x].name;
+            let ends = super::automaton::end_names(p.expr);
+            let shared = |n: &&str| !ends.contains(n) && (uses.get(n) > Some(&1) || self.taken(n));
+            if let Some(name) = names.keys().map(|n| &**n).find(shared) {
                 return Err(self.locate(
                     rule(&format!(
                         "the variable '{name}' lies between the ends of a path pattern with a \
                          path search prefix and is also bound outside it; such a path pattern \
                          may share only the variables of its end nodes"
                     )),
-                    s.span,
+                    p.span,
                 ));
             }
         }
@@ -1153,7 +1125,8 @@ impl Binder<'_> {
 
     /// The prefix and the form of path pattern `p`, whose expression without
     /// simplified patterns is `expr`; `all` holds the variables of the graph
-    /// pattern.
+    /// pattern. `tested`: only whether there is a match counts, so equal ones
+    /// are merged only where a selector counts them.
     ///
     /// # Errors
     ///
@@ -1161,11 +1134,11 @@ impl Binder<'_> {
     /// without a bound on their length and without a selector.
     fn planned<'a>(
         &mut self,
-        p: &'a ast::PathPattern,
-        span: Span,
+        Spanned(p, span): &'a Spanned<ast::PathPattern>,
         expr: &'a ast::PathPatternExpr,
         keep: Option<&Spanned<ast::PathPatternPrefix>>,
         different: bool,
+        tested: bool,
         all: &[&str],
     ) -> Result<Planned<'a>, Error> {
         use ast::PathMode::{Acyclic, Simple, Trail, Walk};
@@ -1189,7 +1162,8 @@ impl Binder<'_> {
                  selector or a restrictive path mode",
             ));
         }
-        let form = if super::automaton::listed(self, expr, all) {
+        let merges = (selector.is_some() || !tested) && super::automaton::ambiguous(expr);
+        let form = if !merges && super::automaton::listed(self, expr, all) {
             let (mut items, mut wheres) = (Vec::new(), Vec::new());
             flatten(expr, false, &mut items, &mut wheres)?;
             let steps = items.iter().any(|i| matches!(i, Item::Rep { .. }));
@@ -1213,10 +1187,11 @@ impl Binder<'_> {
         };
         Ok(Planned {
             pattern: p,
-            span,
+            span: *span,
             expr,
             selector,
             mode,
+            merges,
             form,
         })
     }
@@ -1285,6 +1260,8 @@ impl Binder<'_> {
         s: &mut Search<'_>,
         start_slot: Slot,
         different: bool,
+        after: &BTreeSet<Slot>,
+        post: &mut Vec<Expr>,
     ) -> Result<SearchPattern, Error> {
         let mut plain = true;
         let mut product = None;
@@ -1308,6 +1285,12 @@ impl Binder<'_> {
                 },
             };
             self.conditions(expr, &mut c)?;
+            if !selective {
+                // Nothing is chosen among its paths, so a condition that reads
+                // what another path pattern binds can wait for that one.
+                let own: BTreeSet<Slot> = s.build.slots().into_iter().collect();
+                super::automaton::wait(expr, &|x| after.contains(x) && !own.contains(x), post);
+            }
             expr.walk(&mut |e| {
                 s.reads
                     .extend(e.checks().iter().flat_map(|c| c.reads.iter().copied()));
@@ -1320,6 +1303,7 @@ impl Binder<'_> {
             }
             let named = |s: &Slot| !self.slots[*s].name.starts_with('$');
             product = Some(Box::new(Product {
+                merges: s.merges,
                 named: expr.slots().into_iter().filter(named).collect(),
                 fresh: {
                     let mut all: BTreeSet<Slot> = BTreeSet::new();

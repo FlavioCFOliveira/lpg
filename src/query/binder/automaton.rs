@@ -5,7 +5,8 @@
 //! * **Which ones** ([`listed`]): a union or alternation (G030–G033), a
 //!   questioned path (G037), a quantifier inside another, a parenthesized
 //!   path pattern with a path mode (G049) or a subpath variable (G048), and
-//!   an iteration that reads an element outside it (G041, G051).
+//!   an iteration that reads an element outside it (G041, G051). Also a list
+//!   whose equal matches must be merged ([`ambiguous`]).
 //! * **Two passes.** The first ([`Binder::draft`]) gives every variable its
 //!   slot and degree. The second ([`Binder::conditions`]) binds the
 //!   conditions, when every variable of the graph pattern has its slot; it
@@ -22,7 +23,7 @@
 //!   path pattern, or inside a restrictive path mode, the variable must be
 //!   bound in every match in which the condition is tested ([GPML] §5.3).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Binder;
 use super::pattern::{Decls, Names, bounds, direction, mode_code};
@@ -161,6 +162,49 @@ pub(super) fn listed(b: &Binder<'_>, e: &PathPatternExpr, all: &[&str]) -> bool 
     shape(e, false) && closed(b, e, all)
 }
 
+/// Whether `e` can match one path in several ways that bind the same variables
+/// at the same places, of which one match is kept ([GPML] §6.5): with a union,
+/// `?` or a quantifier inside another, and with two quantifiers of no fixed
+/// count that can take each other's edges unseen, as in `->*->*`.
+///
+/// `free` counts those since the last variable outside a quantifier: its place
+/// fixes how many edges came before it. A quantifier that declares a variable
+/// is not one of them, since the variable's places give its count, and the
+/// length of the path gives the count of a single one.
+fn splits(e: &PathPatternExpr, inside: bool, free: &mut usize) -> bool {
+    match e {
+        PathPatternExpr::Union(_)
+        | PathPatternExpr::Alternation(_)
+        | PathPatternExpr::Questioned(_) => true,
+        PathPatternExpr::Concat(xs) => xs.iter().any(|x| splits(&x.0, inside, free)),
+        PathPatternExpr::Grouped(g) => splits(&g.expr.0, inside, free),
+        PathPatternExpr::Quantified { path, quantifier } => {
+            if inside || splits(&path.0, true, free) {
+                return true;
+            }
+            let mut own = Decls::new();
+            super::pattern::degrees(&path.0, false, false, &mut own);
+            let fixed = matches!(bounds(&quantifier.0), Ok((min, Some(max))) if min == max);
+            *free += usize::from(!fixed && own.is_empty());
+            *free > 1
+        }
+        PathPatternExpr::Element(
+            ast::ElementPattern::Node(f) | ast::ElementPattern::Edge { filler: f, .. },
+        ) => {
+            if !inside && f.variable.is_some() {
+                *free = 0;
+            }
+            false
+        }
+        PathPatternExpr::Simplified(_) => false,
+    }
+}
+
+/// Whether equal matches of `e` must be merged ([`splits`]).
+pub(super) fn ambiguous(e: &PathPatternExpr) -> bool {
+    splits(e, false, &mut 0)
+}
+
 /// Whether a condition in `e` may name one of `names`, by its text.
 pub(super) fn reads(b: &Binder<'_>, e: &PathPatternExpr, names: &[&str]) -> bool {
     let named = |e: &Spanned<ast::Expr>| mentions(b.text_of(e.1), names);
@@ -289,40 +333,101 @@ pub(super) fn end_node(e: &PathExpr, first: bool) -> Option<(Slot, Vec<Expr>)> {
     }
 }
 
-/// Every variable of the node at the start (`first`) or at the end of every
-/// match of `e`, and whether every match of `e` is that one node.
-pub(super) fn end_nodes(e: &PathExpr, first: bool) -> (BTreeSet<Slot>, bool) {
-    match e {
-        PathExpr::Node { slot, .. } => (slot.iter().copied().collect(), true),
+/// Moves to `out` the conditions of `e` that read a slot which is `foreign`,
+/// except those inside a union, `?` or a quantifier, which only some matches
+/// or each iteration must meet.
+pub(super) fn wait(e: &mut PathExpr, foreign: &impl Fn(&Slot) -> bool, out: &mut Vec<Expr>) {
+    let checks = match e {
+        PathExpr::Node { checks, .. } | PathExpr::Edge { checks, .. } => checks,
+        PathExpr::Group { body, checks, .. } => {
+            wait(body, foreign, out);
+            checks
+        }
         PathExpr::Concat(xs) => {
-            let mut parts: Vec<&PathExpr> = xs.iter().collect();
-            if !first {
-                parts.reverse();
+            xs.iter_mut().for_each(|x| wait(x, foreign, out));
+            return;
+        }
+        PathExpr::Union { .. } | PathExpr::Optional(_) | PathExpr::Quant { .. } => return,
+    };
+    let (later, now) = std::mem::take(checks)
+        .into_iter()
+        .partition(|c: &Check| c.reads.iter().any(foreign));
+    *checks = now;
+    out.extend(later.into_iter().map(|c: Check| c.expr));
+}
+
+/// The nodes that every match of `e` passes, from the first to the last, each
+/// with its names: adjacent node patterns are one node. What a quantifier or
+/// `?` passes is left out, and of a union only what all its operands say of
+/// their end nodes is in.
+fn places(e: &PathPatternExpr) -> Vec<BTreeSet<&str>> {
+    let between = || vec![BTreeSet::new(), BTreeSet::new()];
+    match e {
+        PathPatternExpr::Element(ast::ElementPattern::Node(f)) => {
+            vec![f.variable.iter().map(|v| &*v.0).collect()]
+        }
+        PathPatternExpr::Element(ast::ElementPattern::Edge { .. })
+        | PathPatternExpr::Quantified { .. }
+        | PathPatternExpr::Questioned(_)
+        | PathPatternExpr::Simplified(_) => between(),
+        PathPatternExpr::Grouped(g) => places(&g.expr.0),
+        PathPatternExpr::Concat(xs) => {
+            let mut all: Vec<BTreeSet<&str>> = vec![BTreeSet::new()];
+            for x in xs {
+                let mut own = places(&x.0).into_iter();
+                if let (Some(last), Some(first)) = (all.last_mut(), own.next()) {
+                    last.extend(first);
+                }
+                all.extend(own);
             }
-            let mut all = BTreeSet::new();
-            for x in parts {
-                let (slots, node) = end_nodes(x, first);
-                all.extend(slots);
-                if !node {
-                    return (all, false);
+            all
+        }
+        PathPatternExpr::Union(xs) | PathPatternExpr::Alternation(xs) => {
+            let mut ends: Option<Vec<BTreeSet<&str>>> = None;
+            let mut node = true;
+            for x in xs {
+                let own = places(&x.0);
+                node &= own.len() == 1;
+                let (Some(a), Some(z)) = (own.first(), own.last()) else {
+                    return between();
+                };
+                match &mut ends {
+                    None => ends = Some(vec![a.clone(), z.clone()]),
+                    Some(ends) => {
+                        ends[0].retain(|n| a.contains(n));
+                        ends[1].retain(|n| z.contains(n));
+                    }
                 }
             }
-            (all, true)
-        }
-        PathExpr::Union { branches, .. } => {
-            let mut ends = branches.iter().map(|b| end_nodes(b, first));
-            let (mut all, mut node) = ends.next().unwrap_or_default();
-            for (slots, n) in ends {
-                all.retain(|s| slots.contains(s));
-                node &= n;
+            let mut ends = ends.unwrap_or_else(between);
+            if node {
+                ends.truncate(1);
             }
-            (all, node)
-        }
-        PathExpr::Group { body, .. } => end_nodes(body, first),
-        PathExpr::Edge { .. } | PathExpr::Optional(_) | PathExpr::Quant { .. } => {
-            (BTreeSet::new(), false)
+            ends
         }
     }
+}
+
+/// The names in `e` that are its first or its last node in every match: those
+/// at an end, and those of any node that has one of them.
+pub(super) fn end_names(e: &PathPatternExpr) -> BTreeSet<&str> {
+    let places = places(e);
+    let mut at: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, names) in places.iter().enumerate() {
+        for n in names {
+            at.entry(n).or_default().push(i);
+        }
+    }
+    let mut ends = BTreeSet::new();
+    let mut next = vec![0, places.len().saturating_sub(1)];
+    while let Some(i) = next.pop() {
+        for n in places.get(i).into_iter().flatten() {
+            if ends.insert(*n) {
+                next.extend(at.remove(n).unwrap_or_default());
+            }
+        }
+    }
+    ends
 }
 
 impl Binder<'_> {

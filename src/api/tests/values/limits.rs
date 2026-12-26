@@ -296,8 +296,8 @@ lpg_test! {
                 (format!("FOR x IN [{}] RETURN SUM(x)", join(n, ", ", &|i| i.to_string())), format!("{t}")),
                 (format!("RETURN 1 AS x {} NEXT RETURN COUNT(*)", join(n, " ", &|_| "UNION ALL RETURN 1 AS x".into())), format!("{}", n + 1)),
                 // `<` opens the brackets of the type first, and is then taken
-                // back to be a comparison. More than 256 fail (rmp #620).
-                (format!("FOR x IN [{}] RETURN COUNT(*)", join(n.min(256), ", ", &|_| "1 IS TYPED ANY < TRUE".into())), format!("{}", n.min(256))),
+                // back to be a comparison (rmp #620).
+                (format!("FOR x IN [{}] RETURN COUNT(*)", join(n, ", ", &|_| "1 IS TYPED ANY < TRUE".into())), format!("{n}")),
                 (format!("LET graph = 1 FOR x IN [{}] RETURN SUM(x)", join(n, ", ", &|_| "graph".into())), format!("{n}")),
                 (format!("LET table = 1 FOR x IN [{}] RETURN SUM(x)", join(n, ", ", &|_| "table".into())), format!("{n}")),
                 (format!("CREATE GRAPH g {{{}}} ;; USE g INSERT (:T{n}) ;; USE g MATCH (n) RETURN COUNT(*)", join(n, ", ", &|i| format!("NODE TYPE N{i} LABEL T{i}"))), "1".into()),

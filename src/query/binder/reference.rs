@@ -13,7 +13,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Kind as ParameterKind, Parameter};
 use crate::query::ast;
-use crate::query::bound::{Part, late_index};
+use crate::query::bound::{Part, VarKind, late_index};
 use crate::query::expr::graph::GraphOp;
 use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot, invalid_type, type_name};
@@ -203,8 +203,27 @@ impl Binder<'_> {
         match x {
             Expr::Lit(v) => !matches!(v, Value::Null | Value::Node(_) | Value::Edge(_)),
             Expr::Slot(s) | Expr::Const(s) => self.plain.contains(s),
-            // No function returns an element.
-            Expr::Call(..) => true,
+            // No property holds an element, unlike the field of a record.
+            Expr::Prop(x, _) => matches!(
+                **x,
+                Expr::Slot(s) if matches!(self.slots[s].kind, VarKind::Node | VarKind::Edge)
+            ),
+            // No function and no operator returns an element.
+            Expr::Call(..)
+            | Expr::Not(_)
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Xor(..)
+            | Expr::Labels(..)
+            | Expr::IsTruth(..)
+            | Expr::IsNull(..)
+            | Expr::IsNormalized(..)
+            | Expr::IsTyped(..)
+            | Expr::Cmp(..)
+            | Expr::Arith(..)
+            | Expr::Neg(_)
+            | Expr::Pos(_)
+            | Expr::Concat(..) => true,
             _ => false,
         }
     }
