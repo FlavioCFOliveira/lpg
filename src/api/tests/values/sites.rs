@@ -5,7 +5,7 @@ use crate::test_support::lpg_test;
 use crate::{ExportScope, Format, ImportRequest, ImportTarget};
 
 /// A type, a value and what a site of the type holds of it.
-const VALUES: [(&str, &str, &str); 20] = [
+const VALUES: [(&str, &str, &str); 21] = [
     ("STRING(1)", "'a  '", "'a'"),
     ("STRING(1)", "'ab'", "!22001"),
     ("STRING(2, 3)", "'abc '", "'abc'"),
@@ -18,6 +18,8 @@ const VALUES: [(&str, &str, &str); 20] = [
     ("DECIMAL(3, 1)", "7", "7.0"),
     ("DECIMAL(3, 1)", "100", "!22003"),
     ("FLOAT32", "0.1E0", "0.10000000149011612"),
+    // The binary16 number nearest to 0.1 is 1638 x 2^-14.
+    ("FLOAT16", "0.1E0", "0.0999755859375"),
     ("INT8", "127", "127"),
     ("INT8", "128", "!22G03"),
     ("INT", "'1'", "!22G03"),

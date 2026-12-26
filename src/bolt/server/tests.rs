@@ -747,9 +747,10 @@ lpg_test! {
         s.direct("INSERT (:A&B {k: 1, s: 'x'})-[:R {w: 25e-1}]->(:C)").await;
         for version in [V50, V58, V61] {
             let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
-            let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k";
+            let gql = "MATCH q = (n:A)-[r:R]->(m:C) RETURN n, r, q, [n, m] AS l, n.k AS k, \
+                       ELEMENT_ID(n) AS i, ELEMENT_ID(r) AS j";
             let rows = p.rows(gql).await;
-            let [Data::Node(n), Data::Edge(r), Data::Path(_), Data::List(l), k] = &rows[0][..]
+            let [Data::Node(n), Data::Edge(r), Data::Path(_), Data::List(l), k, i, j] = &rows[0][..]
             else {
                 panic!("{rows:?}")
             };
@@ -765,6 +766,9 @@ lpg_test! {
                 (Arc::from("s"), value(text("x"))),
             ]);
             assert_eq!(*n.element_id, *n.id.to_string());
+            // ELEMENT_ID (G100) names an element as the protocol does.
+            assert_eq!(*i, value(text(&n.element_id)));
+            assert_eq!(*j, value(text(&r.element_id)));
             assert_eq!(&*r.kind, "R");
             assert_eq!(r.properties, [(Arc::from("w"), value(Value::Float(2.5)))]);
             assert_eq!(l[0], rows[0][0]);
