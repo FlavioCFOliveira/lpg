@@ -14,7 +14,7 @@ use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::tx::tests::{db, reopen};
 
 /// For each feature, a graph type that needs it and elements of the type.
-const TYPES: [(&str, &str, &str); 10] = [
+pub(crate) const TYPES: [(&str, &str, &str); 10] = [
     (
         "GG20",
         "NODE TYPE P (:A {uid INT}), NODE TYPE Q (:B {uid INT}), \

@@ -1,0 +1,3 @@
+DROP GRAPH /public/g
+NEXT
+USE /public/g MATCH (n) RETURN COUNT(*) AS n

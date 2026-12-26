@@ -247,6 +247,12 @@ def _(s):
     return {k: s.run(k) for k in ("path", "path_reversed", "path_zero")}
 
 
+@scenario("value.path_undirected")
+def _(s):
+    s.run("insert_undirected")
+    return {k: s.run(k) for k in ("path_undirected", "path_undirected_reversed", "path_undirected_loop")}
+
+
 @scenario("value.elements_nested")
 def _(s):
     s.run("insert_element_values")

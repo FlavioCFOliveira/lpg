@@ -537,7 +537,7 @@ impl Match {
             }
             c.dropped = false;
             c.adj.clear();
-            let g = cx.st.graphs[self.spec.graph];
+            let g = cx.st.graph(self.spec.graph)?;
             c.resume = cx.tx.expand_chunk(
                 &g,
                 c.node,

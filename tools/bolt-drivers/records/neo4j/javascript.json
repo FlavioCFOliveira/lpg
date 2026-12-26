@@ -2794,6 +2794,9 @@
    ]
   ]
  },
+ "value.path_undirected": {
+  "not_in_dialect": "Neither Cypher nor Neo4j nor Memgraph has undirected relationships: `~[ ]~` is GQL (GH02)."
+ },
  "value.scalar_literals": [
   [
    null,

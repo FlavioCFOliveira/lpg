@@ -167,7 +167,7 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
     };
     let stack_base = stack_address();
     let mut p = Parser::new(text, &tokens, stack_base);
-    let error = match rule(&mut p) {
+    let mut error = match rule(&mut p) {
         Ok(program) => return Ok(program),
         Err(Fail) => p.error(),
     };
@@ -177,7 +177,8 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
     // A decision taken on local evidence may have closed the only path
     // to a parse. Retry with one logged decision changed to another of
     // its alternatives, latest decision first; keep the change that lets
-    // the parse reach furthest and repeat, within a budget of parses.
+    // the parse reach furthest and repeat, within a budget of parses. The
+    // error is that of the parse that reached furthest.
     let mut forced: Vec<Forced> = Vec::new();
     let mut last = (p.furthest, std::mem::take(&mut p.decisions));
     let mut budget = MAX_RETRY_PARSES;
@@ -201,6 +202,9 @@ fn parse_text<T>(text: &str, rule: impl Fn(&mut Parser<'_>) -> PResult<T>) -> Re
                 match rule(&mut q) {
                     Ok(program) => return Ok(program),
                     Err(Fail) if q.furthest > best.as_ref().map_or(furthest, |b| b.1) => {
+                        if q.too_deep.is_none() {
+                            error = q.error();
+                        }
                         best = Some(((d.pos, d.site, alternative), q.furthest, q.decisions));
                     }
                     Err(Fail) => {}

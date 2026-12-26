@@ -2,6 +2,7 @@
 //! memory cap, on the suite's file systems ([`suite_dirs`]).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::{each_dir, suite_dirs};
@@ -38,6 +39,19 @@ fn open(dir: &Path, storage: Arc<dyn Storage>) -> Engine {
     Engine::open_tuned(dir, storage, CAP, sink, tuning()).unwrap()
 }
 
+/// Runs `f` with the quotas of the write set and of the operators' memory set
+/// to `quota` bytes: a small one makes a small copy spill.
+fn with_quota<T>(e: &Engine, quota: Option<u64>, f: impl FnOnce() -> T) -> T {
+    let set = |q| {
+        crate::tx::FORCED_WS_QUOTA.with(|c| c.set(q));
+        *e.core().spill_quota_override.lock().expect("a lock") = q;
+    };
+    set(quota);
+    let r = f();
+    set(None);
+    r
+}
+
 /// Runs the statement `gql` in a transaction of its own.
 fn run(e: &Engine, gql: &str) -> Result<(), crate::Error> {
     let mut tx = e.begin(Isolation::Serializable)?;
@@ -71,7 +85,14 @@ enum Arm {
 /// its graph with `arm`, and checks the database after a reopen. Returns the
 /// calls the copy made, its crash points and those of each of `KINDS`, and
 /// whether the copy was there after the reopen.
-fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, Vec<u64>, bool) {
+fn once(
+    base: &Path,
+    made: &Path,
+    source: &ByValue,
+    arm: Arm,
+    q: &str,
+    quota: Option<u64>,
+) -> (u64, Vec<u64>, bool) {
     let dir = tempfile::tempdir_in(base).unwrap();
     crate::test_support::copy_dir(made, dir.path());
     let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
@@ -84,7 +105,7 @@ fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, 
         Arm::Crash(k, _) => fault.crash_after(k),
         Arm::Fail(kind, n, f) => fault.fail_nth(kind, fault.count(kind) + n, f),
     }
-    let done = run(&e, q);
+    let done = with_quota(&e, quota, || run(&e, q));
     let points = fault.points() - before.0;
     let calls = KINDS.iter().zip(before.1).map(|(k, b)| fault.count(*k) - b);
     let calls = calls.collect();
@@ -132,15 +153,32 @@ fn spread(n: u64, most: u64) -> Vec<u64> {
     (0..most).map(|i| 1 + i * (n - 1) / (most - 1)).collect()
 }
 
-/// Cuts the copy of a graph short in every way and checks each outcome. With
-/// `text` bytes in each node, the write set of the copy spills, and the
-/// crash points, `most` of them, are spread over the whole copy.
-fn cut_short(run_seed: u64, fs: &str, base: &Path, text: usize, most: u64) {
+/// The copy that a run cuts short.
+struct Copy {
+    nodes: usize,
+    edges: usize,
+    /// Bytes of text in each node.
+    text: usize,
+    /// The quota of [`with_quota`].
+    quota: Option<u64>,
+    /// The crash points, spread over the whole copy.
+    most: u64,
+}
+
+/// Cuts the copy of a graph short in every way and checks each outcome.
+fn cut_short(run_seed: u64, fs: &str, base: &Path, copy: &Copy) {
+    let &Copy {
+        nodes,
+        edges,
+        text,
+        quota,
+        most,
+    } = copy;
     let mut rng =
         <rand::rngs::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(stream_seed(run_seed, "copy"));
     let spec = GraphSpec {
-        nodes: 300,
-        edges: 900,
+        nodes,
+        edges,
         degree: Degree::Zipf,
         mixed: true,
         names: 2,
@@ -161,7 +199,8 @@ fn cut_short(run_seed: u64, fs: &str, base: &Path, text: usize, most: u64) {
     let source = graphs::read(&e, HOME).unwrap().unwrap();
     e.close().unwrap();
     let q = "CREATE GRAPH c ANY AS COPY OF lpg";
-    let (points, calls, there) = once(base, made.path(), &source, Arm::Nothing, q);
+    let whole = |arm| once(base, made.path(), &source, arm, q, quota);
+    let (points, calls, there) = whole(Arm::Nothing);
     assert!(there && points > 0, "{points} crash points");
     if text > 0 {
         assert!(
@@ -169,12 +208,15 @@ fn cut_short(run_seed: u64, fs: &str, base: &Path, text: usize, most: u64) {
             "the copy does not spill: {points} crash points"
         );
     }
-    // Runs that left no copy, and runs that left all of it.
-    let mut ends = [0u32; 2];
-    let mut run = |arm| {
-        let (.., there) = once(base, made.path(), &source, arm, q);
-        ends[usize::from(there)] += 1;
-    };
+    if quota.is_some() {
+        // The same copy in memory writes to fewer places.
+        let (fewer, ..) = once(base, made.path(), &source, Arm::Nothing, q, None);
+        assert!(
+            points > fewer,
+            "the copy does not spill: {points} crash points, {fewer} in memory"
+        );
+    }
+    let mut arms = Vec::new();
     for k in spread(points, most) {
         let seed = stream_seed(run_seed, &format!("crash {k}"));
         for mode in [
@@ -183,19 +225,33 @@ fn cut_short(run_seed: u64, fs: &str, base: &Path, text: usize, most: u64) {
             Crash::KeepRandom { seed },
             Crash::Tear { seed },
         ] {
-            run(Arm::Crash(k, mode));
+            arms.push(Arm::Crash(k, mode));
         }
     }
     for (kind, n) in KINDS.into_iter().zip(&calls) {
         for i in spread(*n, most) {
-            run(Arm::Fail(kind, i, Fault::Eio));
+            arms.push(Arm::Fail(kind, i, Fault::Eio));
             if kind != Kind::SyncData {
-                run(Arm::Fail(kind, i, Fault::NoSpace));
+                arms.push(Arm::Fail(kind, i, Fault::NoSpace));
             }
         }
     }
+    // Runs that left no copy, and runs that left all of it.
+    let ends = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, usize::from) {
+            scope.spawn(|| {
+                while let Some(arm) = arms.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (.., there) = whole(*arm);
+                    ends[usize::from(there)].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let ends = ends.map(AtomicUsize::into_inner);
     println!(
-        "SUITE copy fs={fs} text={text} crash_points={points} calls={calls:?} absent={} whole={}",
+        "SUITE copy fs={fs} nodes={nodes} text={text} quota={quota:?} crash_points={points} calls={calls:?} absent={} whole={}",
         ends[0], ends[1]
     );
     assert!(ends.iter().all(|n| *n > 0), "absent and whole: {ends:?}");
@@ -208,7 +264,8 @@ lpg_test! {
     fn a_copy_cut_short_is_whole_or_absent(ctx) {
         let run_seed = ctx.run_seed;
         let (dirs, _) = suite_dirs();
-        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, 0, u64::MAX));
+        let copy = Copy { nodes: 300, edges: 900, text: 0, quota: None, most: u64::MAX };
+        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, &copy));
     }
 }
 
@@ -218,7 +275,20 @@ lpg_test! {
     fn a_spilling_copy_cut_short_is_whole_or_absent(ctx) {
         let run_seed = ctx.run_seed;
         let (dirs, _) = suite_dirs();
-        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, 40 << 10, 6));
+        let copy = Copy { nodes: 300, edges: 900, text: 40 << 10, quota: None, most: 6 };
+        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, &copy));
+    }
+}
+
+lpg_test! {
+    /// A crash after every I/O call of a copy that spills, and a failure of
+    /// every one of them, of a graph of a few elements under a quota of 512
+    /// bytes. A run without the lab directories takes a sample of them.
+    fn every_call_of_a_spilling_copy_leaves_it_whole_or_absent(ctx) {
+        let run_seed = ctx.run_seed;
+        let (dirs, full) = suite_dirs();
+        let copy = Copy { nodes: 4, edges: 6, text: 0, quota: Some(512), most: if full { u64::MAX } else { 8 } };
+        each_dir(&dirs, |fs, base| cut_short(run_seed, fs, base, &copy));
     }
 }
 

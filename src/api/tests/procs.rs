@@ -386,7 +386,7 @@ fn the_show_procedures_list_their_objects_with_the_specified_columns() {
         };
         // show_catalog.
         let (cols, cat) = columns("CALL show_catalog()").await;
-        assert_eq!(cols, ["name", "type", "default", "home"]);
+        assert_eq!(cols, ["name", "type", "default", "home", "definition"]);
         let want = [
             ("/dir", "directory", false, false),
             ("/dir/s", "schema", false, false),
@@ -399,12 +399,9 @@ fn the_show_procedures_list_their_objects_with_the_specified_columns() {
         let got: Vec<Vec<Value>> = cat;
         for (n, t, def, home) in want {
             assert!(
-                got.contains(&vec![
-                    string(n),
-                    string(t),
-                    Value::Bool(def),
-                    Value::Bool(home)
-                ]),
+                got.iter().any(|r| r[..4]
+                    == [string(n), string(t), Value::Bool(def), Value::Bool(home)]
+                    && (r[4] == Value::Null) == (t != "graph type")),
                 "{n}: {got:?}"
             );
         }

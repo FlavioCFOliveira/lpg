@@ -7,6 +7,8 @@
 //! another one.
 
 mod compare;
+mod conversions;
+mod criteria;
 mod definitions;
 mod imports;
 mod literals;

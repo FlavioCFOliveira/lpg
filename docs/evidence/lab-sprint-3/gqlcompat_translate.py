@@ -94,6 +94,23 @@ ISO_BNF = {
     "optional/gq19/graph-pattern-yield-no-bindings": "<graph pattern yield item list>",
 }
 
+# The rule of GQL.g4 that refuses a case (rmp #583, #593), written in the last column of
+# `selection.tsv`; `src/tck/mod.rs` asks one of each condition case that is `not-gql`.
+_FIELD = "fieldName: YEAR, MONTH and DAY are reserved words, so a field of these names is delimited"
+_INTEGER = "nonNegativeIntegerSpecification: an unsigned integer or a parameter, without a sign"
+_REFERENCE = "valueExpression: `$$name` is a referenceParameterSpecification, which is no value"
+NOT_GQL_RULE = {
+    "optional/gs02/session-set-binding-table-from-a-subquery": _REFERENCE,
+    "optional/gs11/session-set-value-from-a-subquery":
+        "valueInitializer: a value; a subquery is one as `VALUE {...}`",
+    "optional/gs13/session-set-binding-table-from-a-reference": _REFERENCE,
+    "condition/42002/unbound-variable": "bindingVariable: NOTHING is a reserved word",
+    "condition/22g02/negative-limit": _INTEGER,
+    "condition/22g02/negative-offset": _INTEGER,
+    "condition/22g05/datetime-field-that-is-not-a-field": _FIELD,
+    "condition/22g06/datetime-field-out-of-range": _FIELD,
+}
+
 
 def gql_value(v):
     """A property value of a fixture, written in GQL."""
