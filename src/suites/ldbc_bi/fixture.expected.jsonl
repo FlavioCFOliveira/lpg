@@ -18,7 +18,7 @@
 {"phase": "initial", "variant": "14a", "row": 0, "params": ["Alpha", "Beta"], "rows": [[1, 4, "Arden", 15], [3, 4, "Avon", 2]]}
 {"phase": "initial", "variant": "14a", "row": 1, "params": ["Beta", "Alpha"], "rows": [[4, 3, "Bree", 14]]}
 {"phase": "initial", "variant": "15a", "row": 0, "params": ["1", "5", "2010-01-01", "2012-12-31"], "rows": [[1.0]]}
-{"phase": "initial", "variant": "15a", "row": 1, "params": ["2", "5", "2010-01-01", "2010-02-15"], "rows": [[2.3333333333333335]]}
+{"phase": "initial", "variant": "15a", "row": 1, "params": ["2", "5", "2010-01-01", "2010-02-15"], "rows": [[2.333333333333333]]}
 {"phase": "initial", "variant": "15a", "row": 2, "params": ["3", "6", "2010-01-01", "2012-12-31"], "rows": [[-1.0]]}
 {"phase": "initial", "variant": "16a", "row": 0, "params": ["Jazz", "2011-01-01", "Rock", "2011-01-10", "4"], "rows": [[1, 1, 1]]}
 {"phase": "initial", "variant": "16a", "row": 1, "params": ["Jazz", "2011-01-05", "Rock", "2011-01-05", "0"], "rows": [[3, 1, 1]]}

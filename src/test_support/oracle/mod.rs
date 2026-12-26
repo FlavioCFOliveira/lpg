@@ -9,6 +9,7 @@
 //!   form of a failing one.
 //! * [`path`], [`path_gen`], [`path_eval`]: path patterns of every form of
 //!   the grammar, and all their matches by brute force (rmp #594).
+//! * [`typed`]: declared types, for `CAST` and `IS TYPED`.
 //! * [`relations`], [`settings`], [`laws`]: metamorphic relations, one
 //!   statement under many settings, laws of the comparisons of values.
 //! * [`differential`], [`neo4j`]: the same statements on Neo4j.
@@ -31,4 +32,5 @@ mod run;
 mod settings;
 mod shrink;
 mod tests;
+mod typed;
 mod value;

@@ -528,7 +528,7 @@ fn written_elements_are_charged_and_checked_in_write_order() {
     for quota in [INF, 64 << 10, 0] {
         install(&e, Some(quota));
         let mut st = super::spill_tests::state(None);
-        st.graphs = vec![g];
+        st.graphs = vec![Some(g)];
         // A closed type with no node type: every existing node violates.
         st.graph_types = vec![Some(GraphType::default())];
         let mut cx = Cx {

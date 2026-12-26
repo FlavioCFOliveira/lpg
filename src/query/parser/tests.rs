@@ -777,11 +777,6 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "Relative { up: 1, path: SchemaPath { directories: [(\"d\")], name: (\"e\") } \
              })), objects: [] })), name: (\"f\")",
     );
-    ast_contains(
-        "VALUE v = TABLE / d / e FINISH",
-        "Binary { op: (Div), left: (BindingTable((Reference(Object(CatalogObjectRef { \
-             parent: Some((ParentRef { schema: Some((Root)), objects: [] })), name: (\"d\")",
-    );
     // valueType: inside ANY < >, a union member may itself be a
     // union; a list's NOT NULL belongs to the list.
     ast_contains(
@@ -809,6 +804,40 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "RETURN CASE w WHEN 1 THEN 2 END",
         "Case(Simple { operand: (Variable(\"w\"))",
     );
+}
+
+/// A path takes as many names as it can where a `/` could also start
+/// something else (rmp #543), and the error of a text with such a path is
+/// at the token that is wrong.
+#[test]
+fn the_longest_path_is_a_name() {
+    for text in [
+        "RETURN GRAPH /public/g AS g",
+        "RETURN GRAPH /a/b/s/g AS g",
+        "CREATE GRAPH /public/g ANY",
+    ] {
+        let tree = format!("{:?}", parse(text));
+        assert!(
+            !tree.contains("Root") && !tree.contains("Div"),
+            "{text}: {tree}"
+        );
+    }
+    // Not the lowest alternative, table `d` of the root divided by `e`.
+    ast_contains(
+        "VALUE v = TABLE / d / e FINISH",
+        "init: (BindingTable((Reference(Object(CatalogObjectRef { parent: Some((ParentRef { \
+             schema: Some((Absolute(SchemaPath { directories: [], name: (\"d\") }))), \
+             objects: [] })), name: (\"e\")",
+    );
+    // Shorter ones where only they parse.
+    for text in ["CREATE GRAPH /s/g /s/t", "RETURN GRAPH /s/g / 2 AS x"] {
+        let _ = parse(text);
+    }
+    // SAME is a reserved word.
+    let text = "CREATE GRAPH /public/g ANY NEXT RETURN 1 AS same";
+    let e = syntax_error(text);
+    let at = e.position().expect("a position");
+    assert_eq!(at.offset, text.find("same").unwrap(), "{e}");
 }
 
 /// rmp #544: what the ISO BNF accepts and `GQL.g4` does not: `NO BINDINGS`,

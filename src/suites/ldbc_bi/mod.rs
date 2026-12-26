@@ -19,10 +19,9 @@
 //! - **Fixture** (every run): a hand-made network of 6 persons in the layout
 //!   of the archive (`fixture.txt`), with one batch of inserts and deletes.
 //!   Every query runs before and after the batch, and its rows
-//!   equal `fixture.expected.jsonl`. That file was computed from the
-//!   reference's Cypher by a separate program that shares no code with lpg;
-//!   `tools/lpg-bench/algs/ldbc-bi/expected.py --fixture` computes it on
-//!   Neo4j.
+//!   equal `fixture.expected.jsonl`: the values that the reference's Cypher
+//!   gives on Neo4j 2026.09.0
+//!   (`tools/lpg-bench/algs/ldbc-bi/expected.py --fixture`).
 //! - **SF1** (`LPG_TEST_DATASETS=full` and `LPG_TEST_MONSTER=1`, database
 //!   under `persistent_dir()`): the official data set and parameters. The
 //!   expected rows come from the reference's Cypher on Neo4j, written into

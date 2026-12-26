@@ -266,6 +266,8 @@ pub(crate) struct Plan {
     /// Its levels, at most [`MAX_PLAN_DEPTH`], each subplan counted under
     /// the operator that evaluates it.
     pub(crate) levels: usize,
+    /// The paths of the late graphs ([`Query::late`]).
+    pub(crate) late: Vec<crate::query::bound::Path>,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -1803,6 +1805,7 @@ pub(crate) fn plan_with_deps(
                 .map(|i| uncorrelated(q, i))
                 .collect(),
             levels,
+            late: q.late.clone(),
         },
         deps,
     ))
@@ -2126,6 +2129,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         width: 0,
         names: Vec::new(),
         once: Vec::new(),
+        late: Vec::new(),
     }
 }
 

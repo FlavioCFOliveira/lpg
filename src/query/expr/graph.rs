@@ -35,6 +35,10 @@ pub(crate) enum GraphOp {
     /// variable that a graph pattern joins with (rmp #605). The binder writes
     /// it.
     Element { node: bool, graph: usize },
+    /// `GRAPH <name>`, without an operand, of a graph that an earlier
+    /// statement of the program creates: the graph at the path when it is
+    /// evaluated.
+    Named(Vec<Box<str>>),
 }
 
 impl GraphOp {
@@ -59,6 +63,7 @@ impl GraphOp {
             GraphOp::PropertyExists(_) => "PROPERTY_EXISTS",
             GraphOp::Element { node: true, .. } => "a node pattern",
             GraphOp::Element { node: false, .. } => "an edge pattern",
+            GraphOp::Named(_) => "GRAPH",
         }
     }
 }
@@ -68,8 +73,11 @@ impl GraphOp {
 /// # Errors
 ///
 /// 22G03 for an operand of the wrong kind; 22G11 for a deleted element;
-/// errors of `env`.
+/// 42002 for a graph that is not in the catalog; errors of `env`.
 pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Value, Error> {
+    if let GraphOp::Named(path) = op {
+        return env.named_graph(path).map(Value::Graph);
+    }
     let mut null = false;
     for (i, v) in args.iter().enumerate() {
         let ok = match (op, v) {

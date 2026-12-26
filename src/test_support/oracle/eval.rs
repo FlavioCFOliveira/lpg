@@ -50,6 +50,17 @@ pub(crate) struct Graph {
     pub(crate) edges: BTreeMap<u64, Edge>,
 }
 
+impl Graph {
+    /// The graph without the property `key`.
+    pub(crate) fn without(mut self, key: &str) -> Graph {
+        let nodes = self.nodes.values_mut().map(|n| &mut n.props);
+        for p in nodes.chain(self.edges.values_mut().map(|e| &mut e.props)) {
+            p.remove(key);
+        }
+        self
+    }
+}
+
 /// The variables in scope.
 pub(crate) type Env = BTreeMap<String, Value>;
 
@@ -67,9 +78,10 @@ pub(super) type Row<T> = Result<T, Codes>;
 const TAINT: &str = "\u{0}";
 
 /// Every code the reference gives.
-const CODES: [&str; 15] = [
-    "22000", "22003", "22008", "22011", "22012", "22015", "22G03", "22G05", "22G07", "22G0C",
-    "22G0M", "22G0Z", "22G11", "22G14", "G1001",
+const CODES: [&str; 23] = [
+    "22001", "22004", "22018", "22G0B", "22G0V", "22G0X", "22G0Y", "22G0W", "22000", "22003",
+    "22008", "22011", "22012", "22015", "22G03", "22G05", "22G07", "22G0C", "22G0M", "22G0Z",
+    "22G11", "22G14", "G1001",
 ];
 
 /// Marks the match `env` with the codes of a predicate that failed.
@@ -697,7 +709,8 @@ pub(crate) struct Reference {
     /// `OR` that is TRUE by its right one (the standard's order of evaluation
     /// is open, and lpg goes from left to right); a failing row of an
     /// `EXISTS` whose rows have no order; an aggregate of a group that
-    /// `HAVING` drops (an engine computes the aggregates of a group first).
+    /// `HAVING` drops (an engine computes the aggregates of a group first); a
+    /// row that the page of an operand of a set operator leaves out.
     pub(crate) hidden: Codes,
     /// More codes of the error that is being returned.
     met: Codes,
@@ -763,7 +776,11 @@ impl Reference {
         let mut codes = Codes::new();
         let mut left: Vec<&Expr> = parts.to_vec();
         while let Some(e) = left.pop() {
-            left.extend(e.children());
+            match e {
+                // Its last operand reads variables that `env` lacks.
+                Expr::Let(defs, _) => left.extend(defs.iter().map(|(_, e)| e)),
+                e => left.extend(e.children()),
+            }
             if e.aggregates() && self.group.is_none() {
                 continue;
             }
@@ -1125,6 +1142,12 @@ impl Reference {
         };
         let (l, r) = (cells(&left)?, cells(&right)?);
         let (failing, other) = (all_codes(&l), all_codes(&r));
+        // A page of an operand may leave a failing row out, which an engine
+        // meets when it keeps the table that both operands read.
+        for bad in left.faults.iter().chain(&right.faults) {
+            let codes = bad.codes.iter();
+            (self.hidden).extend(codes.filter(|c| !failing.contains(*c) && !other.contains(*c)));
+        }
         match op {
             SetOp::Union(true) => Ok(answer(l.into_iter().chain(r).collect())),
             SetOp::Otherwise if l.is_empty() => Ok(answer(r)),
@@ -1508,6 +1531,11 @@ impl Reference {
         let (node, id) = match v {
             Value::Node(id) => (true, *id),
             Value::Edge(id) => (false, *id),
+            // A field that a record lacks is NULL.
+            Value::Record(r) => {
+                let field = r.iter().find(|(n, _)| **n == *k);
+                return Ok(field.map_or(Value::Null, |(_, v)| v.clone()));
+            }
             other => return component(other, k),
         };
         if self.dead.contains(&(node, id)) {
@@ -1529,6 +1557,19 @@ impl Reference {
         Ok(match e {
             Expr::Lit(v, _) => v.clone(),
             Expr::Var(v) => get(env, v)?,
+            Expr::Each(v, x) => {
+                if !self.groups.contains(v) {
+                    return Err(Fault::Skip("a list that is not of a group"));
+                }
+                let l = get(env, v)?;
+                self.each(v, &l, x, env)?
+            }
+            Expr::Prop(x, _)
+                if matches!(&**x, Expr::Var(v) if self.groups.contains(v)
+                    && matches!(env.get(v), Some(Value::List(_)))) =>
+            {
+                return Err(Fault::Skip("a property of a group"));
+            }
             Expr::Prop(x, k) => {
                 let x = self.expr(x, env)?;
                 self.property(&x, k)?
@@ -1699,6 +1740,22 @@ impl Reference {
                 }
                 Value::Path(walk.into())
             }
+            Expr::Let(defs, x) => {
+                let mut inside = env.clone();
+                for (v, e) in defs {
+                    inside.insert(v.clone(), self.expr(e, env)?);
+                }
+                self.expr(x, &inside)?
+            }
+            Expr::Cast(x, t) => t.cast(&self.expr(x, env)?)?,
+            Expr::IsTyped(x, not, t) => Value::Bool(t.holds(&self.expr(x, env)?) != *not),
+            Expr::Record(fs) => {
+                let mut out = Vec::new();
+                for (n, x) in fs {
+                    out.push((n.as_str().into(), self.expr(x, env)?));
+                }
+                Value::Record(out.into())
+            }
             Expr::Agg(..) | Expr::Fold(..) => match self.cell(e, env)? {
                 Cell::Exact(v) => v,
                 _ => return Err(Fault::Skip("an open aggregate inside an expression")),
@@ -1801,6 +1858,23 @@ impl Reference {
             Value::Bool(b) => Ok(Some(b)),
             Value::Null => Ok(None),
             _ => Err(TYPE),
+        }
+    }
+
+    /// `x` over each element of the group `l` of the variable `v`: a list
+    /// for each iteration of an outer quantifier, and NULL for no group.
+    fn each(&mut self, v: &str, l: &Value, x: &Expr, env: &Env) -> Eval<Value> {
+        match l {
+            Value::Null => Ok(Value::Null),
+            Value::List(l) => {
+                let all: Eval<Vec<Value>> = l.iter().map(|l| self.each(v, l, x, env)).collect();
+                Ok(list(all?))
+            }
+            one => {
+                let mut inside = env.clone();
+                inside.insert(v.to_owned(), one.clone());
+                self.expr(x, &inside)
+            }
         }
     }
 
@@ -3029,6 +3103,9 @@ fn risks(e: &Expr, out: &mut Codes) {
                 &["22G14", "22008"]
             }
             Expr::Scalar(_) => &["22000"],
+            Expr::Cast(..) => &[
+                "22003", "22018", "22G03", "22001", "22004", "22G0B", "22G0C", "22G0X", "22G0Y",
+            ],
             Expr::Concat(..) => &["22G0Z"],
             _ => &[],
         };
