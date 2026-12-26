@@ -1302,7 +1302,7 @@ impl Env for Cx<'_> {
         if self.st.graphs.len() == 1 {
             return self.with_record(element, |r| !matches!(r, ElementRecord::Missing));
         }
-        let g = self.st.graphs[graph];
+        let g = self.st.graph(graph)?;
         Ok(match *element {
             Value::Node(id) => self.tx.node_bytes(&g, id)?.is_some(),
             Value::Edge(id) => self.tx.edge(&g, id)?.is_some(),

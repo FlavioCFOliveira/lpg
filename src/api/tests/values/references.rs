@@ -30,7 +30,7 @@ lpg_test! {
     /// rmp #582: graph and table parameters, and the same text with another
     /// graph, whose first plan is cached.
     async fn graph_and_table_parameters(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;
         let q = "USE $g MATCH (n:P) RETURN SUM(n.x) AS s";
@@ -80,7 +80,7 @@ lpg_test! {
     /// rmp #582: `$$name` in every reference position, and a value that is no
     /// reference, which changes nothing.
     async fn reference_parameters(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;
         rows(&s, "CREATE SCHEMA /other").await;
@@ -137,7 +137,7 @@ lpg_test! {
     /// ended, in memory and in a file, and is a parameter again; a reference
     /// to a dropped graph fails with 22G11.
     async fn references_outlive_their_statement(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;
         let q = "RETURN TABLE { FOR x IN $l RETURN x, [x, 'a'] AS y, TABLE { RETURN x AS z } AS t } AS t";

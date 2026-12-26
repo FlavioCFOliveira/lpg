@@ -99,7 +99,7 @@ fn expected<'a>(site: &str, t: &str, held: &'a str) -> &'a str {
 lpg_test! {
     /// Each value at each kind of site.
     async fn every_site_takes_a_value_by_one_rule(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let dir = ctx.temp_dir().join("files");
         std::fs::create_dir(&dir).unwrap();
         let mut wrong = Vec::new();

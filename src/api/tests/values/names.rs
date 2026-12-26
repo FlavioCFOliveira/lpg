@@ -9,7 +9,7 @@ lpg_test! {
     /// type, a property, a graph, a graph type and a schema, and names that
     /// share a long prefix stay apart, also after a reopen and in an export.
     async fn names_of_every_length(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         let lengths = [128, 129, 988, 989, 990, 1_014, 1_015, 1_024, 4_096, 16_383];
         let name = |n: usize, last: char| format!("{}{last}", "n".repeat(n - 1));
@@ -62,7 +62,7 @@ lpg_test! {
 lpg_test! {
     /// A label of 16 383 characters leaves in an export.
     async fn a_long_name_is_exported(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         let label = "é".repeat(16_383);
         rows(&s, &format!("INSERT (:`{label}` {{`{label}`: 1}})")).await;

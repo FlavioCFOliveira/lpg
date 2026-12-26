@@ -6,7 +6,7 @@ use crate::test_support::lpg_test;
 lpg_test! {
     /// rmp #545: radix integers, strings without escapes and comments.
     async fn radix_integers_raw_strings_and_comments(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:R {x: 1})-[:L]->(:R {x: 2})-[:L]->(:R {x: 3})-[:L]->(:R {x: 4})").await;
         check(&s, &[
@@ -53,7 +53,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #557: byte strings, and types with a length.
     async fn byte_strings_and_lengths(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         check(&s, &[
             ("RETURN X'0a FF' = X'0AFF', OCTET_LENGTH('é'), BYTE_LENGTH(X'0AFF')", "TRUE, 2, 2"),
@@ -100,7 +100,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #558: every form of TRIM.
     async fn trim_functions(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         check(&s, &[
             ("RETURN TRIM(LEADING 'x' FROM 'xxaxx'), TRIM(TRAILING 'x' FROM 'xxaxx'), TRIM(BOTH 'x' FROM 'xxaxx'), TRIM('x' FROM 'xxaxx')", "'axx', 'xxa', 'a', 'a'"),
@@ -127,7 +127,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #590: the SQL forms of a datetime and of a duration.
     async fn sql_datetime_and_interval_literals(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         check(&s, &[
             ("RETURN TIMESTAMP '2024-01-31 10:30:00' = TIMESTAMP '2024-01-31T10:30:00'", "TRUE"),

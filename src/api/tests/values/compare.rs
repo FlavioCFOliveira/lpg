@@ -71,7 +71,7 @@ lpg_test! {
     /// `=`, `<>`, `<`, `<=`, `>` and `>=` for each pair of type groups, inside
     /// a list too, with the order of `ORDER BY` and the groups of `DISTINCT`.
     async fn every_pair_of_types(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (a:N {i: 0})-[:E {i: 0}]->(b:N {i: 1})-[:E {i: 1}]->(a)").await;
         rows(&s, "CREATE GRAPH g2 ANY").await;
@@ -152,7 +152,7 @@ lpg_test! {
     /// GA09: `<` on paths is a total order, that of `ORDER BY`; a proper
     /// prefix is less, and equal paths have one group.
     async fn paths_have_a_total_order(ctx) {
-        let db = ctx.new_database().await;
+        let db = new_database(ctx).await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (a:S {i: 0})-[:L]->(b:S {i: 1})-[:L]->(c:S {i: 2})-[:L]->(a), (a)-[:L]->(c), (b)-[:M]->(b)").await;
         let paths = rows(&s, "MATCH p = (:S)-[]->{0,3}(:S) RETURN p ORDER BY p").await;
