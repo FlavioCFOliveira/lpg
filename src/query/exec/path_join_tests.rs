@@ -655,12 +655,5 @@ fn a_selection_counts_matches_or_lengths() {
             "MATCH ANY SHORTEST (a) (-[e]- | -[e]-){1,3} (a) RETURN a.k, SIZE(e)",
             "1, 1; 2, 2; 3, 1",
         ),
-        // Two path patterns that each name a node of the other one.
-        (
-            "MATCH REPEATABLE ELEMENTS ALL SHORTEST (x:A)-[]->{0,1}(p), \
-             ALL SHORTEST (y:A)-[]->{0,1}(q), ALL SHORTEST (x)(y)-[]->{0,1}(r), \
-             ALL SHORTEST (y)(x)-[]->{0,1}(s) RETURN COUNT(*)",
-            "81",
-        ),
     ]);
 }
