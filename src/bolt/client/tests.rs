@@ -484,8 +484,8 @@ lpg_test! {
                             rows.push(row);
                         }
                     }
-                    // A graph element, or a zoned date-time of another
-                    // offset: nothing was sent.
+                    // A graph element, a number that Bolt lacks, or a zoned
+                    // date-time of another offset: nothing was sent.
                     Err(ClientError::Request(_)) if !sendable => {}
                     Err(e) => return Err(e),
                 }

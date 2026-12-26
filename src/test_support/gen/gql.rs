@@ -44,6 +44,9 @@ pub(crate) struct GqlSchema {
     pub(crate) next_uid: i64,
     /// The number of graphs created so far, for fresh graph names.
     pub(crate) created: u64,
+    /// Whether a value may be a number outside INT64 and FLOAT64, which Bolt
+    /// does not carry.
+    pub(crate) wide: bool,
 }
 
 impl GqlSchema {
@@ -73,6 +76,7 @@ impl GqlSchema {
             graphs: Vec::new(),
             next_uid: 0,
             created: 0,
+            wide: true,
         }
     }
 
@@ -102,6 +106,9 @@ pub(crate) enum Read {
     CountNodes { label: String },
     /// One row, column `c`: the number of edges of type `ty`.
     CountEdges { ty: String },
+    /// One row per edge of type `ty`, column `c`: 1, the length of its group
+    /// (GE09).
+    EachEdge { ty: String },
     /// One row per node with `label` and `uid`, column `v`: its
     /// property `key` (null when absent).
     Property {
@@ -182,6 +189,7 @@ impl Effect {
         match self {
             Effect::Read(Read::CountNodes { .. }) => "read: count nodes",
             Effect::Read(Read::CountEdges { .. }) => "read: count edges",
+            Effect::Read(Read::EachEdge { .. }) => "read: count of each group",
             Effect::Read(Read::Property { .. }) => "read: property",
             Effect::Read(Read::Uids { .. }) => "read: ordered uids",
             Effect::InsertNodes(_) => "insert nodes",
@@ -203,9 +211,10 @@ impl Effect {
 }
 
 /// Every variant [`Effect::variant`] reports.
-pub(crate) const VARIANTS: [&str; 18] = [
+pub(crate) const VARIANTS: [&str; 19] = [
     "read: count nodes",
     "read: count edges",
+    "read: count of each group",
     "read: property",
     "read: ordered uids",
     "insert nodes",
@@ -263,9 +272,10 @@ fn pick<'a>(rng: &mut ChaCha8Rng, xs: &'a [String]) -> &'a String {
     &xs[rng.random_range(0..xs.len())]
 }
 
-/// A property value of a kind drawn uniformly ([`property_value`]).
-fn value(rng: &mut ChaCha8Rng) -> Value {
-    let k = rng.random_range(0..PROPERTY_KINDS);
+/// A property value of a kind drawn uniformly ([`property_value`]); without
+/// `wide`, none that Bolt lacks.
+fn value(rng: &mut ChaCha8Rng, wide: bool) -> Value {
+    let k = rng.random_range(0..PROPERTY_KINDS - usize::from(!wide));
     property_value(rng, k)
 }
 
@@ -280,7 +290,7 @@ fn new_node(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> NewNode {
     for _ in 0..rng.random_range(0..=3) {
         let k = pick(rng, &s.keys).clone();
         if !props.iter().any(|(n, _)| *n == k) {
-            props.push((k, value(rng)));
+            props.push((k, value(rng, s.wide)));
         }
     }
     NewNode { labels, props }
@@ -307,7 +317,7 @@ fn edge_props(
     for _ in 0..rng.random_range(0..=2) {
         let k = pick(rng, &s.keys).clone();
         if !props.iter().any(|(n, _)| *n == k) {
-            props.push((k, value(rng)));
+            props.push((k, value(rng, s.wide)));
         }
     }
     if props.is_empty() {
@@ -361,10 +371,12 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
             // path pattern forms that match each edge once (rmp #199–#201):
             // an edge pointing left (G043), a path variable (G004), a
             // quantified edge or path of one iteration (G036, G035, G038,
-            // G060), `ALL` (G015), and `ALL SHORTEST` over one iteration
+            // G060; over the group variable of the edge, the count is one
+            // of each row, GE09, rmp #569), `ALL` (G015), and `ALL SHORTEST` over one iteration
             // (G017), whose search keeps every edge between two nodes and
             // finds a self-loop as a closed path of one iteration.
-            let text = match rng.random_range(0..7) {
+            let form = rng.random_range(0..7);
+            let text = match form {
                 0 => format!("MATCH ()-[e:{t}]->() RETURN count(e) AS c"),
                 1 => format!("MATCH ()<-[e:{t}]-() RETURN count(e) AS c"),
                 2 => format!("MATCH p = ()-[:{t}]->() RETURN count(p) AS c"),
@@ -373,7 +385,12 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
                 5 => format!("MATCH ALL ()-[e:{t}]->() RETURN count(e) AS c"),
                 _ => format!("MATCH ALL SHORTEST ()-[:{t}]->{{1,1}}() RETURN count(*) AS c"),
             };
-            (text, Effect::Read(Read::CountEdges { ty }))
+            let read = if form == 3 {
+                Read::EachEdge { ty }
+            } else {
+                Read::CountEdges { ty }
+            };
+            (text, Effect::Read(read))
         }
         2 => {
             let (m, label, uid) = match_node(rng, s, &mut p);
@@ -441,7 +458,7 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
         6 => {
             let (m, label, uid) = match_node(rng, s, &mut p);
             let key = pick(rng, &s.keys).clone();
-            let value = value(rng);
+            let value = value(rng, s.wide);
             (
                 format!("{m} SET n.{} = {}", quote(&key), p.add(value.clone())),
                 Effect::SetProperty {

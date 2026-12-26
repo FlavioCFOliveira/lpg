@@ -71,7 +71,8 @@ pub(crate) struct EdgeContent<'a> {
 
 /// Appends `v` for a connection of `version`, with the elements it names
 /// read from `contents`. A parameter has none: a graph element in it is an
-/// error, since it cannot be a parameter.
+/// error, since it cannot be a parameter, and so is a value that only an
+/// `UnsupportedType` could stand for.
 ///
 /// `max` is the most bytes that `v` may append. A value holds an element by
 /// its identifier and a shared part once, and the message holds the content
@@ -219,9 +220,10 @@ impl<'a> Encoder<'a> {
     }
 
     /// A value `what` of type `name`, which no version of Bolt carries: the
-    /// structure that says so, or an error where the version has none.
+    /// structure that says so, or an error where the version has none and in a
+    /// parameter, since a server takes that structure for no value.
     fn unsupported(&mut self, name: &str, what: &'static str) -> Result<(), WireError> {
-        if !self.version.has_vector() {
+        if !self.version.has_vector() || self.contents.is_none() {
             return Err(WireError::Unsendable(what));
         }
         ps::structure(self.out, UNSUPPORTED, 4);

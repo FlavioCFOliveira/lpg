@@ -59,6 +59,8 @@ mod duration_tests;
 #[cfg(test)]
 mod element_cache_tests;
 #[cfg(test)]
+mod feature_tests;
+#[cfg(test)]
 mod flight_tests;
 #[cfg(test)]
 mod for_tests;
@@ -462,9 +464,9 @@ impl ElementCache {
 
     /// The bytes charged for one entry besides its record: its share of
     /// the map's buckets (at most 16/7 slots of key, record and control
-    /// byte: 81 bytes each on x86-64) and of the queue (at most two keys
+    /// byte: 89 bytes each on x86-64) and of the queue (at most two keys
     /// of 16 bytes); checked by `the_cache_is_bounded_and_charged`.
-    const ENTRY_BYTES: usize = 224;
+    const ENTRY_BYTES: usize = 240;
 
     /// The bytes `rec` holds.
     fn record_bytes(rec: &ElementRecord) -> usize {
@@ -1214,7 +1216,7 @@ impl Env for Cx<'_> {
         self.st.now
     }
 
-    fn zone(&self) -> Option<&jiff::tz::TimeZone> {
+    fn zone(&self) -> Option<&crate::types::temporal::Zone> {
         Some(&self.st.session.zone)
     }
 

@@ -330,21 +330,34 @@ mod graph {
         }
     }
 
-    type Edges = BTreeMap<u64, (u64, u64, u64)>;
+    /// The live edges: their ends, their type and whether they are directed.
+    type Edges = BTreeMap<u64, (u64, u64, u64, bool)>;
+
+    /// Every direction of an adjacency entry.
+    const DIRS: [u8; 3] = [OUT, IN, UND];
 
     /// The adjacency entries the model `m` gives `node` in `dir`, of type
     /// `ty` or every type, in key order.
     fn model_expand(m: &Edges, node: u64, dir: u8, ty: Option<u64>) -> Vec<Adj> {
         let mut v: Vec<Adj> = m
             .iter()
-            .filter_map(|(&edge, &(src, dst, t))| {
-                let (at, nbr) = if dir == OUT { (src, dst) } else { (dst, src) };
-                (at == node && ty.is_none_or(|x| x == t)).then_some(Adj {
-                    node,
-                    dir,
-                    ty: t,
-                    nbr,
-                    edge,
+            .flat_map(|(&edge, &(src, dst, t, directed))| {
+                let ends = match (dir, directed) {
+                    (OUT, true) => vec![(src, dst)],
+                    (IN, true) => vec![(dst, src)],
+                    // One entry of a self-loop, one at each end of another.
+                    (UND, false) if src == dst => vec![(src, dst)],
+                    (UND, false) => vec![(src, dst), (dst, src)],
+                    _ => vec![],
+                };
+                ends.into_iter().filter_map(move |(at, nbr)| {
+                    (at == node && ty.is_none_or(|x| x == t)).then_some(Adj {
+                        node,
+                        dir,
+                        ty: t,
+                        nbr,
+                        edge,
+                    })
                 })
             })
             .collect();
@@ -352,9 +365,27 @@ mod graph {
         v
     }
 
+    /// Creates the edge `(a, b, ty, directed)`.
+    fn try_add(
+        tx: &mut Transaction,
+        g: &Graph,
+        (a, b, ty, directed): (u64, u64, u64, bool),
+    ) -> Result<u64> {
+        if directed {
+            tx.create_edge(g, a, b, ty, &[])
+        } else {
+            tx.create_undirected_edge(g, a, b, ty, &[])
+        }
+    }
+
+    /// [`try_add`], which succeeds.
+    fn add(tx: &mut Transaction, g: &Graph, edge: (u64, u64, u64, bool)) -> u64 {
+        try_add(tx, g, edge).unwrap()
+    }
+
     /// Commits `rounds` random transactions on the nodes `nodes`: each
-    /// creates edges of the types `t` (self-loops included) and deletes
-    /// live ones, as the model `m` follows.
+    /// creates edges of the types `t` (self-loops included, two of five
+    /// undirected) and deletes live ones, as the model `m` follows.
     fn churn(
         e: &Engine,
         rng: &mut ChaCha8Rng,
@@ -377,8 +408,9 @@ mod graph {
                         nodes[rng.random_range(0..nodes.len())],
                     );
                     let ty = t[rng.random_range(0..t.len())];
-                    let id = tx.create_edge(&g, a, b, ty, &[]).unwrap();
-                    m.insert(id, (a, b, ty));
+                    let directed = rng.random_range(0..5) > 1;
+                    let id = add(&mut tx, &g, (a, b, ty, directed));
+                    m.insert(id, (a, b, ty, directed));
                 }
             }
             tx.commit().unwrap();
@@ -409,7 +441,7 @@ mod graph {
             let nonempty_of = |m: &Edges| {
                 let mut n = 0;
                 for &node in &nodes {
-                    for dir in [OUT, IN] {
+                    for dir in DIRS {
                         for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
                             n += usize::from(!model_expand(m, node, dir, ty).is_empty());
                         }
@@ -434,7 +466,7 @@ mod graph {
                 let g = graph(&mut s);
                 let mut nonempty = 0;
                 for &n in &nodes {
-                    for dir in [OUT, IN] {
+                    for dir in DIRS {
                         for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
                             let got = s.expand(&g, n, dir, ty).unwrap();
                             assert_eq!(got, model_expand(&at_s, n, dir, ty), "seed {seed}");
@@ -445,14 +477,16 @@ mod graph {
                 assert!(nonempty > 50, "{nonempty} non-empty expansions");
                 // Its own changes.
                 let mut own = at_s.clone();
-                let x = s.create_edge(&g, nodes[0], nodes[1], t[0], &[]).unwrap();
-                own.insert(x, (nodes[0], nodes[1], t[0]));
+                for directed in [true, false] {
+                    let e = (nodes[0], nodes[1], t[0], directed);
+                    own.insert(add(&mut s, &g, e), e);
+                }
                 // `y` is live at the snapshot and still live now: deleting it
                 // meets no later change.
                 assert!(s.delete_edge(&g, y).unwrap());
                 own.remove(&y);
                 for &n in &nodes[..4] {
-                    for dir in [OUT, IN] {
+                    for dir in DIRS {
                         assert_eq!(
                             s.expand(&g, n, dir, None).unwrap(),
                             model_expand(&own, n, dir, None)
@@ -463,7 +497,7 @@ mod graph {
                 let mut now = e.begin(Isolation::Snapshot).unwrap();
                 let g = graph(&mut now);
                 for &n in &nodes {
-                    for dir in [OUT, IN] {
+                    for dir in DIRS {
                         assert_eq!(
                             now.expand(&g, n, dir, None).unwrap(),
                             model_expand(&m, n, dir, None)
@@ -531,14 +565,14 @@ mod graph {
             for i in 0..heavy + 30 {
                 let ty = if i < heavy { t[1] } else { t[rng.random_range(0..t.len())] };
                 let id = tx.create_edge(&g, nodes[0], nodes[1], ty, &[]).unwrap();
-                m.insert(id, (nodes[0], nodes[1], ty));
+                m.insert(id, (nodes[0], nodes[1], ty, true));
             }
             for _ in 0..rng.random_range(100..200) {
                 let a = nodes[rng.random_range(0..nodes.len())];
                 let b = nodes[rng.random_range(0..nodes.len())];
                 let ty = t[rng.random_range(0..t.len())];
-                let id = tx.create_edge(&g, a, b, ty, &[]).unwrap();
-                m.insert(id, (a, b, ty));
+                let e = (a, b, ty, rng.random());
+                m.insert(add(&mut tx, &g, e), e);
             }
             tx.commit().unwrap();
             let check = |tx: &mut Transaction, m: &Edges, rng: &mut ChaCha8Rng, count: bool| {
@@ -548,7 +582,7 @@ mod graph {
                 into_any(tx, &g, nodes[0], OUT, nodes[0], ADJ_CHUNK);
                 let mut nonempty = 0;
                 for &n in &nodes {
-                    for dir in [OUT, IN] {
+                    for dir in DIRS {
                         let all = model_expand(m, n, dir, None);
                         let types_here: BTreeSet<u64> = all.iter().map(|a| a.ty).collect();
                         for &nbr in &nodes {
@@ -597,8 +631,8 @@ mod graph {
                 let a = nodes[rng.random_range(0..nodes.len())];
                 let b = nodes[rng.random_range(0..nodes.len())];
                 let ty = t[rng.random_range(0..t.len())];
-                let id = s.create_edge(&g, a, b, ty, &[]).unwrap();
-                own.insert(id, (a, b, ty));
+                let e = (a, b, ty, rng.random());
+                own.insert(add(&mut s, &g, e), e);
             }
             let y = *own.keys().next().unwrap();
             assert!(s.delete_edge(&g, y).unwrap());
@@ -607,6 +641,121 @@ mod graph {
             s.abort();
             assert_intact(&e);
         }
+    }
+
+    /// rmp #577: the bytes of an edge record and of an adjacency key. Those of a
+    /// directed edge are of format version 4; an undirected one differs by bit
+    /// 63 of the type, the order of its ends and the direction 2.
+    #[test]
+    fn the_bytes_of_edges_are_pinned() {
+        let be = |xs: [u64; 3]| xs.map(u64::to_be_bytes).concat();
+        // No label, no property.
+        let record = |ends: [u64; 3]| [be(ends), vec![0]].concat();
+        let of = |e: EdgeEnds| encode_edge_of(&e, &[]).unwrap();
+        assert_eq!(of(EdgeEnds::directed(9, 4, 7)), record([9, 4, 7]));
+        assert_eq!(
+            of(EdgeEnds::undirected(9, 4, 7)),
+            record([4, 9, 7 | 1 << 63])
+        );
+        let key = |node: u64, dir: u8, nbr: u64| {
+            [&node.to_be_bytes()[..], &[dir], &be([7, nbr, 5])].concat()
+        };
+        let keys =
+            |e: EdgeEnds| -> Vec<Vec<u8>> { e.entries(5).map(|a| adj_key(a).to_vec()).collect() };
+        assert_eq!(
+            keys(EdgeEnds::directed(9, 4, 7)),
+            [key(9, 0, 4), key(4, 1, 9)]
+        );
+        assert_eq!(
+            keys(EdgeEnds::undirected(9, 4, 7)),
+            [key(4, 2, 9), key(9, 2, 4)]
+        );
+        assert_eq!(
+            keys(EdgeEnds::directed(4, 4, 7)),
+            [key(4, 0, 4), key(4, 1, 4)]
+        );
+        assert_eq!(keys(EdgeEnds::undirected(4, 4, 7)), [key(4, 2, 4)]);
+    }
+
+    /// rmp #577: an undirected edge keeps its ends in ascending order, whatever
+    /// the order it is written in, its mark after a property change, and is
+    /// found from each end by one entry of direction `UND` and by no other; a
+    /// self-loop has one entry. A crash and a clean reopen change nothing, and
+    /// a detached delete of either end removes the edge from the other.
+    #[test]
+    fn an_undirected_edge_has_one_entry_at_each_end_across_a_crash() {
+        let (d, e) = db();
+        let l = labels(&e, 1);
+        let t = types(&e, 1);
+        let key = e.token(TokenKind::PropertyKey, "p").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        let [a, b, c] = [(); 3].map(|()| tx.create_node(&g, &[l[0]], &[]).unwrap());
+        let ab = tx.create_undirected_edge(&g, b, a, t[0], &[]).unwrap();
+        let bc = tx.create_undirected_edge(&g, b, c, t[0], &[]).unwrap();
+        let bb = tx.create_undirected_edge(&g, b, b, t[0], &[]).unwrap();
+        let directed = tx.create_edge(&g, b, a, t[0], &[]).unwrap();
+        tx.commit().unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        for id in [ab, directed] {
+            tx.set_edge(&g, id, &[(key, Value::Int(1))]).unwrap();
+        }
+        tx.commit().unwrap();
+        let check = |e: &Engine| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let g = graph(&mut tx);
+            for (id, ends) in [
+                (ab, EdgeEnds::undirected(a, b, t[0])),
+                (bc, EdgeEnds::undirected(b, c, t[0])),
+                (bb, EdgeEnds::undirected(b, b, t[0])),
+                (directed, EdgeEnds::directed(b, a, t[0])),
+            ] {
+                let r = tx.edge(&g, id).unwrap().unwrap();
+                assert_eq!((r.src, r.dst), (ends.src, ends.dst));
+                assert_eq!(r.directed, id == directed);
+                assert_eq!(r.props.is_empty(), id == bc || id == bb);
+            }
+            let mut of = |n: u64, dir: u8| -> Vec<(u64, u64)> {
+                let found = tx.expand(&g, n, dir, None).unwrap();
+                found.iter().map(|x| (x.nbr, x.edge)).collect()
+            };
+            assert_eq!(of(a, UND), [(b, ab)]);
+            assert_eq!(of(b, UND), [(a, ab), (b, bb), (c, bc)]);
+            assert_eq!(of(c, UND), [(b, bc)]);
+            assert_eq!(
+                (of(b, OUT), of(a, IN)),
+                (vec![(a, directed)], vec![(b, directed)])
+            );
+            assert!(of(a, OUT).is_empty() && of(b, IN).is_empty() && of(c, IN).is_empty());
+            tx.abort();
+            assert_stats_exact(e, "undirected edges");
+            assert_intact(e);
+        };
+        check(&e);
+        drop(e);
+        let e = reopen(d.path());
+        assert!(e.recovered().stats_records > 0, "precondition: replayed");
+        check(&e);
+        e.close().unwrap();
+        let e = reopen(d.path());
+        check(&e);
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        // Its only edge is undirected.
+        assert!(matches!(
+            tx.delete_node(&g, c, false),
+            Err(Error::EdgesStillExist)
+        ));
+        tx.abort();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        assert!(tx.delete_node(&g, b, true).unwrap());
+        assert!(tx.expand(&g, a, UND, None).unwrap().is_empty());
+        assert!(tx.expand(&g, c, UND, None).unwrap().is_empty());
+        tx.commit().unwrap();
+        assert_stats_exact(&e, "after the detached delete");
+        assert_intact(&e);
     }
 
     /// TS-15 node existence, rmp #32: an edge created towards a node that a
@@ -618,10 +767,18 @@ mod graph {
     /// detach (G1001 otherwise).
     #[test]
     fn an_edge_to_a_node_deleted_concurrently_fails_or_waits_and_leaves_no_dangling_entry() {
-        for iso in [Isolation::Serializable, Isolation::Snapshot] {
+        for (iso, directed) in [
+            (Isolation::Serializable, true),
+            (Isolation::Snapshot, true),
+            (Isolation::Serializable, false),
+            (Isolation::Snapshot, false),
+        ] {
+            let dir = if directed { OUT } else { UND };
             for deleter_first in [true, false] {
                 for detach in [false, true] {
-                    let what = format!("{iso:?} deleter first {deleter_first} detach {detach}");
+                    let what = format!(
+                        "{iso:?} directed {directed} deleter first {deleter_first} detach {detach}"
+                    );
                     let (_d, e) = db();
                     let t = types(&e, 1)[0];
                     let mut tx = e.begin(Isolation::Serializable).unwrap();
@@ -637,8 +794,7 @@ mod graph {
                             assert!(deleter.delete_node(&g, b, detach).unwrap());
                             let h = s.spawn(move || {
                                 let g = graph(&mut creator);
-                                creator
-                                    .create_edge(&g, a, b, t, &[])
+                                try_add(&mut creator, &g, (a, b, t, directed))
                                     .and_then(|_| creator.commit().map(drop))
                             });
                             until_waiting(&e, 1);
@@ -646,7 +802,7 @@ mod graph {
                             h.join().unwrap()
                         } else {
                             let g = graph(&mut creator);
-                            creator.create_edge(&g, a, b, t, &[]).unwrap();
+                            add(&mut creator, &g, (a, b, t, directed));
                             let h = s.spawn(move || {
                                 let g = graph(&mut deleter);
                                 deleter
@@ -662,7 +818,7 @@ mod graph {
                     let mut tx = e.begin(Isolation::Snapshot).unwrap();
                     let g = graph(&mut tx);
                     let node = tx.node(&g, b).unwrap();
-                    let edges = tx.expand(&g, a, OUT, None).unwrap();
+                    let edges = tx.expand(&g, a, dir, None).unwrap();
                     assert_eq!(node.is_some(), !deleter_first, "{what}");
                     assert_eq!(edges.len(), usize::from(!deleter_first), "{what}");
                     tx.abort();
@@ -679,7 +835,7 @@ mod graph {
                         tx.commit().unwrap();
                         let mut tx = e.begin(Isolation::Snapshot).unwrap();
                         let g = graph(&mut tx);
-                        assert!(tx.expand(&g, a, OUT, None).unwrap().is_empty());
+                        assert!(tx.expand(&g, a, dir, None).unwrap().is_empty());
                         tx.abort();
                         assert_intact(&e);
                     }
@@ -695,7 +851,12 @@ mod graph {
     /// statistics count the edge with the node's label exactly once.
     #[test]
     fn a_label_change_and_a_concurrent_edge_at_its_node_both_commit_with_exact_statistics() {
-        for iso in [Isolation::Serializable, Isolation::Snapshot] {
+        for (iso, directed) in [
+            (Isolation::Serializable, true),
+            (Isolation::Snapshot, true),
+            (Isolation::Serializable, false),
+            (Isolation::Snapshot, false),
+        ] {
             for labeller_first in [true, false] {
                 let (_d, e) = db();
                 let l = labels(&e, 1);
@@ -704,14 +865,14 @@ mod graph {
                 let g = graph(&mut tx);
                 let a = tx.create_node(&g, &[], &[]).unwrap();
                 let hub = tx.create_node(&g, &[], &[]).unwrap();
-                tx.create_edge(&g, a, hub, t[0], &[]).unwrap();
+                add(&mut tx, &g, (a, hub, t[0], directed));
                 tx.commit().unwrap();
                 let mut labeller = e.begin(iso).unwrap();
                 let mut creator = e.begin(iso).unwrap();
                 let g1 = graph(&mut labeller);
                 labeller.add_label(&g1, hub, l[0]).unwrap();
                 let g2 = graph(&mut creator);
-                creator.create_edge(&g2, a, hub, t[0], &[]).unwrap();
+                add(&mut creator, &g2, (a, hub, t[0], directed));
                 if labeller_first {
                     labeller.commit().unwrap();
                     creator.commit().unwrap();
@@ -723,11 +884,56 @@ mod graph {
                     graph: DEFAULT_GRAPH_ID,
                     label: l[0],
                     ty: t[0],
-                    dir: IN,
+                    dir: if directed { IN } else { UND },
                 };
                 assert_eq!(e.core().catalog.stats().counts().get(&key), Some(&2));
                 assert_stats_exact(&e, &format!("{iso:?} labeller first {labeller_first}"));
                 assert_intact(&e);
+            }
+        }
+    }
+
+    /// rmp #577: two serializable transactions that each find no undirected edge
+    /// at their node and then make the one between the two nodes: whichever end
+    /// each of them reads and writes from, the later to commit fails, so there
+    /// is never a second edge. Snapshot isolation lets both commit.
+    #[test]
+    fn undirected_edges_made_from_both_ends_are_serializable() {
+        for iso in [Isolation::Serializable, Isolation::Snapshot] {
+            for same_end in [false, true] {
+                let (_d, e) = db();
+                let t = types(&e, 1)[0];
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                let g = graph(&mut tx);
+                let [a, b] = [(); 2].map(|()| tx.create_node(&g, &[], &[]).unwrap());
+                tx.commit().unwrap();
+                let both = [(a, b), if same_end { (a, b) } else { (b, a) }].map(|(from, to)| {
+                    let mut tx = e.begin(iso).unwrap();
+                    let g = graph(&mut tx);
+                    assert!(tx.expand(&g, from, UND, None).unwrap().is_empty());
+                    (tx, from, to)
+                });
+                let done = both.map(|(mut tx, from, to)| {
+                    let g = graph(&mut tx);
+                    try_add(&mut tx, &g, (from, to, t, false)).and_then(|_| tx.commit().map(drop))
+                });
+                let what = format!("{iso:?} same end {same_end}: {done:?}");
+                assert!(done[0].is_ok(), "{what}");
+                let alone = iso == Isolation::Serializable;
+                assert_eq!(
+                    matches!(done[1], Err(Error::Serialization)),
+                    alone,
+                    "{what}"
+                );
+                let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                let g = graph(&mut tx);
+                for n in [a, b] {
+                    let found = tx.expand(&g, n, UND, None).unwrap().len();
+                    assert_eq!(found, if alone { 1 } else { 2 }, "{what}");
+                }
+                tx.abort();
+                assert_intact(&e);
+                assert_stats_exact(&e, &what);
             }
         }
     }
@@ -815,13 +1021,14 @@ mod graph {
                 }
                 3..=5 if !nodes.is_empty() => {
                     let (a, b) = (pick(rng, &nodes), pick(rng, &nodes));
-                    tx.create_edge(&g, a, b, t[rng.random_range(0..t.len())], &[])
-                        .unwrap();
+                    let ty = t[rng.random_range(0..t.len())];
+                    add(&mut tx, &g, (a, b, ty, rng.random()));
                 }
                 6 if !nodes.is_empty() => {
                     let n = pick(rng, &nodes);
-                    if !tx.expand(&g, n, OUT, None).unwrap().is_empty()
-                        || !tx.expand(&g, n, IN, None).unwrap().is_empty()
+                    if DIRS
+                        .iter()
+                        .any(|&d| !tx.expand(&g, n, d, None).unwrap().is_empty())
                     {
                         label_changes += 1;
                     }
@@ -834,7 +1041,8 @@ mod graph {
                 }
                 7 if !nodes.is_empty() => {
                     let n = pick(rng, &nodes);
-                    if let Some(a) = tx.expand(&g, n, OUT, None).unwrap().first() {
+                    let dir = DIRS[rng.random_range(0..3)];
+                    if let Some(a) = tx.expand(&g, n, dir, None).unwrap().first() {
                         assert!(tx.delete_edge(&g, a.edge).unwrap());
                     }
                 }
@@ -890,12 +1098,14 @@ mod graph {
                 "{label_changes} label changes at nodes with edges"
             );
             let counts = e.core().catalog.stats().counts().clone();
-            assert!(
-                counts
-                    .keys()
-                    .any(|k| matches!(k, crate::catalog::stats::StatKey::Edges { .. })),
-                "precondition: edge statistics"
-            );
+            for d in DIRS {
+                assert!(
+                    counts.keys().any(
+                        |k| matches!(k, crate::catalog::stats::StatKey::Edges { dir, .. } if *dir == d)
+                    ),
+                    "precondition: edge statistics of direction {d}"
+                );
+            }
             assert!(counts.keys().any(|k| k.graph() == other));
             assert_stats_exact(&e, &format!("seed {seed}: workload"));
             let mut tx = e.begin(Isolation::Serializable).unwrap();

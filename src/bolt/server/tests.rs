@@ -438,18 +438,32 @@ lpg_test! {
                 ("labels-added", int(2)),
             ]);
             assert_eq!(at(&m, "stats"), Some(&stats));
-            let note = |code, description| {
+            // From 5.6, with the diagnostic record of GA08 (rmp #591).
+            let note = |code, description, operation, number| {
                 since(6).then(|| {
                     Value::List(
                         [map(&[
                             ("gql_status", text(code)),
                             ("status_description", text(description)),
+                            (
+                                "diagnostic_record",
+                                map(&[
+                                    ("OPERATION", text(operation)),
+                                    ("OPERATION_CODE", text(number)),
+                                    ("CURRENT_SCHEMA", text("/public")),
+                                ]),
+                            ),
                         ])]
                         .into(),
                     )
                 })
             };
-            let omitted = note("00001", "note: successful completion - omitted result");
+            let omitted = note(
+                "00001",
+                "note: successful completion - omitted result",
+                "DATA-MODIFYING STATEMENT",
+                "4",
+            );
             assert_eq!(at(&m, "statuses"), omitted.as_ref());
 
             // A catalog statement.
@@ -479,11 +493,11 @@ lpg_test! {
             assert_eq!(at(&m, "type"), Some(&text("r")));
             assert_eq!(
                 at(&m, "statuses"),
-                note("00000", "note: successful completion").as_ref()
+                note("00000", "note: successful completion", "QUERY STATEMENT", "5").as_ref()
             );
             p.run("MATCH (n:None) RETURN n", &params, none()).await.success();
             let m = p.pull(tag::PULL, -1).await.1.success();
-            assert_eq!(at(&m, "statuses"), note("02000", "note: no data").as_ref());
+            assert_eq!(at(&m, "statuses"), note("02000", "note: no data", "QUERY STATEMENT", "5").as_ref());
             let m = p.ask(tag::COMMIT, &[]).await.success();
             assert_eq!(keys(&m), ["bookmark"]);
             p.ask(tag::BEGIN, &[none()]).await.success();
@@ -790,6 +804,42 @@ lpg_test! {
         assert_eq!(p.pull(tag::DISCARD, -1).await.0.len(), 0);
         p.leave().await;
         assert_eq!(s.nodes().await, 3);
+        s.close().await;
+    }
+}
+
+// rmp #580: a path passes an undirected edge from either of its ends, and an
+// undirected self-loop: each step leads to the node that follows, whichever
+// end is the start of the relationship that Bolt makes of the edge.
+lpg_test! {
+    async fn bolt_paths_pass_undirected_edges_from_each_end(ctx) {
+        let s = serve(ctx, Accounts::default()).await;
+        s.direct("INSERT (a:A {k: 0})~[:R {k: 10}]~(b:B {k: 1}), (b)~[:R {k: 11}]~(b), \
+                  (b)~[:R {k: 12}]~(:C {k: 2})").await;
+        let k = |props: &[(Arc<str>, Data)]| match &props[0].1 {
+            Data::Value(Value::Int(k)) => *k,
+            other => panic!("{other:?}"),
+        };
+        for version in [V50, V58, V61] {
+            let mut p = Peer::connect(&s.server, version, OWNER, ctx.rng()).await;
+            for (from, to, want) in [("A", "C", [0, 10, 1, 11, 1, 12, 2]), ("C", "A", [2, 12, 1, 11, 1, 10, 0])] {
+                let gql = format!("MATCH q = (:{from})~[]~(:B)~[]~(:B)~[]~(:{to}) RETURN q");
+                let rows = p.rows(&gql).await;
+                let [Data::Path(q)] = &rows[0][..] else { panic!("{rows:?}") };
+                let mut at = 0;
+                let mut passed = vec![k(&q.nodes[0].properties)];
+                for step in &q.steps {
+                    let edge = &q.edges[step.edge];
+                    let ends = [q.nodes[at].id, q.nodes[step.node].id];
+                    let (start, end) = if step.forward { (0, 1) } else { (1, 0) };
+                    assert_eq!([edge.start.0, edge.end.0], [ends[start], ends[end]], "{q:?}");
+                    at = step.node;
+                    passed.extend([k(&edge.properties), k(&q.nodes[at].properties)]);
+                }
+                assert_eq!((rows.len(), passed), (1, want.to_vec()));
+            }
+            p.leave().await;
+        }
         s.close().await;
     }
 }
