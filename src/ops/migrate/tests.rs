@@ -12,7 +12,7 @@ use crate::storage::{FsStorage, Storage};
 use crate::test_support::{no_flush, snapshot, test_dirs};
 use crate::tx::commit::Ids;
 
-const CAP: u64 = 32 << 20;
+pub(super) const CAP: u64 = 32 << 20;
 
 pub(crate) use super::format0::{TEST_FORMATS, convert0};
 
@@ -22,7 +22,7 @@ pub(crate) fn downgrade_to_format_0(dir: &Path) {
     super::format0::downgrade(dir, &FsStorage).unwrap();
 }
 
-fn sink() -> Arc<RecordingSink> {
+pub(super) fn sink() -> Arc<RecordingSink> {
     Arc::new(RecordingSink::default())
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn closed_database(
     (tree, m, c)
 }
 
-fn read_control(dir: &Path) -> Control {
+pub(super) fn read_control(dir: &Path) -> Control {
     let f = FsStorage.open(&dir.join(CONTROL)).unwrap();
     *ControlSlots::open(f, Arc::default(), &NullSink)
         .unwrap()
@@ -598,6 +598,12 @@ const FORMAT_3: &[u8] = include_bytes!("format3.bin");
 
 /// Writes the database of [`FORMAT_3`] to `dir`.
 fn write_format_3(dir: &Path) {
+    write_sectors(dir, FORMAT_3);
+}
+
+/// Writes the files of the database whose sectors `fixture` holds, in the form
+/// of [`FORMAT_3`], to `dir`.
+pub(super) fn write_sectors(dir: &Path, fixture: &[u8]) {
     let files = [
         (CONTROL.to_owned(), 8_192),
         (data_name(1), 64 << 20),
@@ -608,7 +614,7 @@ fn write_format_3(dir: &Path) {
         f.set_len(len).unwrap();
         f
     });
-    let (sectors, rest) = FORMAT_3.as_chunks::<517>();
+    let (sectors, rest) = fixture.as_chunks::<517>();
     assert!(rest.is_empty());
     for s in sectors {
         let n = u32::from_le_bytes(s[1..5].try_into().unwrap());
