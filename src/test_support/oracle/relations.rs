@@ -25,7 +25,7 @@ use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
 use super::path::Rules;
 use super::path_eval::group_variables;
-use super::run::{Lpg, Rows, UNFINISHED, Verdict, class_of, unfinished};
+use super::run::{Lpg, Rows, UNFINISHED, Verdict, class_of, refused, unfinished};
 use super::value::{group, total};
 use crate::types::Value;
 
@@ -686,6 +686,10 @@ pub(crate) fn holds(
     // The evaluator gives up on a statement that is too large, also for lpg.
     if let Err(Fault::Skip(why)) = Reference::new(g.clone()).run(&s.query) {
         return Verdict::Skipped(why);
+    }
+    // Every variant keeps the pattern, so GQL refuses it too.
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
     }
     let case = Case {
         rt,

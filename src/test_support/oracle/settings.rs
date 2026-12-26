@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Expr};
 use super::eval::{Fault, Graph};
 use super::r#gen::{LABELS, PROPS, Statement, TYPES};
-use super::run::{Lpg, Verdict, expected, judge, writes, written};
+use super::run::{Lpg, Verdict, expected, judge, refused, writes, written};
 use crate::api::{ConstraintKind, Database, Entity, IndexKind, TransactionOptions};
 use crate::storage::sort::MIN_MEMORY;
 use crate::tx::Isolation;
@@ -97,7 +97,9 @@ pub(crate) fn check_with(
         got = lpg.run(rt, &s.query);
     }
     quota(None);
-    let verdict = if writes(s) {
+    let verdict = if let Some(v) = refused(s, || got.clone()) {
+        v
+    } else if writes(s) {
         written(rt, lpg, s, (&want, &after), &got)
     } else {
         judge(s, &want, &got)
