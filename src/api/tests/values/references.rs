@@ -181,10 +181,11 @@ lpg_test! {
 }
 
 lpg_test! {
-    /// rmp #619: a small table takes no file, and so no descriptor, however
-    /// little memory its operator may use. The storage under test refuses the
-    /// 2 049th open handle.
-    async fn many_small_tables_take_no_files(ctx) {
+    /// rmp #619: the tables that a statement holds take no descriptors,
+    /// however little memory its operator may use: small ones are in memory,
+    /// and the file of a larger one is open only while it is used. The
+    /// storage under test refuses the 2 049th open handle.
+    async fn many_tables_take_few_descriptors(ctx) {
         ctx.env()
             .suppress(Suppress::Cranky)
             .suppress(Suppress::CapBelow(16 << 20))
@@ -192,12 +193,46 @@ lpg_test! {
         let db = ctx.new_database().await;
         *db.engine_handle().core().spill_quota_override.lock().expect("a lock") = Some(0);
         let s = session(&db, OWNER).await;
-        let q = "RETURN TABLE { FOR x IN $l RETURN x, TABLE { RETURN x AS z } AS t } AS t";
-        let l = Value::List((0..5_000).map(Value::Int).collect());
-        let r = rows_with(&s, q, param("l", l)).await.unwrap();
-        let sum = "FOR r IN $t FOR q IN r.t RETURN COUNT(*) AS c, SUM(q.z) AS s";
-        let r = rows_with(&s, sum, param("t", r[0][0].clone())).await.unwrap();
-        assert_eq!(r, [[Value::Int(5_000), Value::Int(4_999 * 5_000 / 2)]]);
+        let q = "RETURN TABLE { \
+            FOR x IN $l RETURN x, TABLE { RETURN x AS z, $s AS s } AS t } AS t";
+        for (n, bytes) in [(5_000i64, 1), (2_100, 5_000)] {
+            let mut p = param("l", Value::List((0..n).map(Value::Int).collect()));
+            p.insert("s".into(), string(&"s".repeat(bytes)));
+            let r = rows_with(&s, q, p).await.unwrap();
+            let sum = "FOR r IN $t FOR q IN r.t \
+                RETURN COUNT(*) AS c, SUM(q.z) AS s, SUM(CHAR_LENGTH(q.s)) AS b";
+            let r = rows_with(&s, sum, param("t", r[0][0].clone())).await.unwrap();
+            let want = [n, n * (n - 1) / 2, n * bytes as i64].map(Value::Int);
+            assert_eq!(r, [want]);
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #619: a table keeps its rows after the database is closed and its
+    /// files are removed, those of the tables that its rows hold included.
+    async fn a_table_in_a_file_outlives_its_database(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::CapBelow(16 << 20))
+            .suppress(Suppress::SpillQuota);
+        let db = ctx.new_database().await;
+        *db.engine_handle().core().spill_quota_override.lock().expect("a lock") = Some(0);
+        let s = session(&db, OWNER).await;
+        let q = "RETURN TABLE { FOR x IN $l RETURN TABLE { RETURN x AS z, $s AS s } AS t } AS t";
+        let mut p = param("l", Value::List((0..300).map(Value::Int).collect()));
+        let text = string(&"s".repeat(5_000));
+        p.insert("s".into(), text.clone());
+        let r = rows_with(&s, q, p).await.unwrap();
+        let Value::Table(t) = r[0][0].clone() else { panic!("{r:?}") };
+        drop((r, s));
+        db.close().await.unwrap();
+        for (x, row) in t.rows().enumerate() {
+            let Value::Table(inner) = &row.unwrap()[0] else { panic!("no table") };
+            assert!(inner.in_file());
+            let row = inner.rows().next().unwrap().unwrap();
+            assert_eq!(row, [Value::Int(x as i64), text.clone()]);
+        }
     }
 }
 
