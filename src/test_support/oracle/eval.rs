@@ -1219,65 +1219,17 @@ impl Reference {
                 if !read {
                     return Err(Fault::Skip("a failing operand that may not be read"));
                 }
-                Ok(answer(vec![Err(&failing | &other)]))
-            }
-            SetOp::Except(all) | SetOp::Intersect(all) => {
-                // The rows of each class of equal rows: those of the left
-                // operand, and the number on the right.
-                let mut classes: Vec<(Vec<Vec<Cell>>, usize)> = Vec::new();
-                let sides = [(l, true), (r, false)];
-                for (rows, is_left) in sides {
-                    for row in rows.into_iter().flatten() {
-                        if !row
-                            .iter()
-                            .all(|c| matches!(c, Cell::Exact(_) | Cell::OneOf(_)))
-                        {
-                            return Err(Fault::Skip("a set operator over an open aggregate"));
-                        }
-                        let keys =
-                            |r: &[Cell]| r.iter().map(|c| c.key().clone()).collect::<Vec<_>>();
-                        let own = keys(&row);
-                        let at = classes
-                            .iter()
-                            .position(|(c, _)| not_distinct(keys(&c[0]).iter().zip(&own)));
-                        match (at, is_left) {
-                            (Some(at), true) => classes[at].0.push(row),
-                            (Some(at), false) => classes[at].1 += 1,
-                            (None, true) => classes.push((vec![row], 0)),
-                            (None, false) => {}
-                        }
-                    }
+                if !other.is_empty() {
+                    return Ok(answer(vec![Err(&failing | &other)]));
                 }
-                let mut out = Vec::new();
-                for (rows, right) in classes {
-                    let n = match op {
-                        SetOp::Except(true) => rows.len().saturating_sub(right),
-                        SetOp::Except(_) => usize::from(right == 0),
-                        _ if all => rows.len().min(right),
-                        _ => usize::from(right > 0),
-                    };
-                    // Which of the equal rows stay is open.
-                    let mut one: Vec<Vec<Value>> = vec![Vec::new(); rows[0].len()];
-                    for (at, c) in rows.iter().flat_map(|r| r.iter().enumerate()) {
-                        let more = match c {
-                            Cell::OneOf(v) => v.clone(),
-                            c => vec![c.key().clone()],
-                        };
-                        for v in more {
-                            if !one[at].iter().any(|x| same(x, &v)) {
-                                one[at].push(v);
-                            }
-                        }
-                    }
-                    let row = |v: Vec<Value>| match v.len() {
-                        1 => Cell::Exact(v[0].clone()),
-                        _ => Cell::OneOf(v),
-                    };
-                    let one: Vec<Cell> = one.into_iter().map(row).collect();
-                    out.extend((0..n).map(|_| Ok(one.clone())));
-                }
-                Ok(answer(out))
+                // The right operand is read whole first; a row of the left
+                // one may be given before the row that fails.
+                let good = l.into_iter().filter(Result::is_ok).collect();
+                let mut rows = kept(op, good, r)?;
+                rows.push(Err(failing));
+                Ok(answer(rows))
             }
+            SetOp::Except(_) | SetOp::Intersect(_) => Ok(answer(kept(op, l, r)?)),
         }
     }
 
@@ -3203,6 +3155,64 @@ fn distinct<E>(rows: Vec<Result<Vec<Cell>, E>>) -> Eval<Vec<Result<Vec<Cell>, E>
 }
 
 /// `SUM`, `AVG` and the standard deviations of non-null values.
+/// The rows of `l EXCEPT r` or `l INTERSECT r`, no row of which fails.
+fn kept(op: SetOp, l: Vec<Row<Vec<Cell>>>, r: Vec<Row<Vec<Cell>>>) -> Eval<Vec<Row<Vec<Cell>>>> {
+    // The rows of each class of equal rows: those of the left
+    // operand, and the number on the right.
+    let mut classes: Vec<(Vec<Vec<Cell>>, usize)> = Vec::new();
+    let sides = [(l, true), (r, false)];
+    for (rows, is_left) in sides {
+        for row in rows.into_iter().flatten() {
+            if !row
+                .iter()
+                .all(|c| matches!(c, Cell::Exact(_) | Cell::OneOf(_)))
+            {
+                return Err(Fault::Skip("a set operator over an open aggregate"));
+            }
+            let keys = |r: &[Cell]| r.iter().map(|c| c.key().clone()).collect::<Vec<_>>();
+            let own = keys(&row);
+            let at = classes
+                .iter()
+                .position(|(c, _)| not_distinct(keys(&c[0]).iter().zip(&own)));
+            match (at, is_left) {
+                (Some(at), true) => classes[at].0.push(row),
+                (Some(at), false) => classes[at].1 += 1,
+                (None, true) => classes.push((vec![row], 0)),
+                (None, false) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (rows, right) in classes {
+        let n = match op {
+            SetOp::Except(true) => rows.len().saturating_sub(right),
+            SetOp::Except(_) => usize::from(right == 0),
+            SetOp::Intersect(true) => rows.len().min(right),
+            _ => usize::from(right > 0),
+        };
+        // Which of the equal rows stay is open.
+        let mut one: Vec<Vec<Value>> = vec![Vec::new(); rows[0].len()];
+        for (at, c) in rows.iter().flat_map(|r| r.iter().enumerate()) {
+            let more = match c {
+                Cell::OneOf(v) => v.clone(),
+                c => vec![c.key().clone()],
+            };
+            for v in more {
+                if !one[at].iter().any(|x| same(x, &v)) {
+                    one[at].push(v);
+                }
+            }
+        }
+        let row = |v: Vec<Value>| match v.len() {
+            1 => Cell::Exact(v[0].clone()),
+            _ => Cell::OneOf(v),
+        };
+        let one: Vec<Cell> = one.into_iter().map(row).collect();
+        out.extend((0..n).map(|_| Ok(one.clone())));
+    }
+    Ok(out)
+}
+
 /// The percentile `p`, in hundredths, of numbers, the equal ones of a
 /// `DISTINCT` together. ISO/IEC 9075-2 defines the two functions: the first
 /// value whose share of the values up to it is at least `p`, and the number at
