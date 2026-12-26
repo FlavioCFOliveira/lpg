@@ -1327,7 +1327,25 @@ impl Reference {
         cond: Option<&Expr>,
         env: &Env,
     ) -> Eval<Vec<Row<Env>>> {
-        if self.brute || *rules != Rules::default() || paths.iter().any(|p| p.rich.is_some()) {
+        // Several quantified parts may match one path in several ways, which
+        // are one match except in Neo4j.
+        let ways = |p: &Path| {
+            let parts = (p.steps.iter())
+                .filter(|s| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..)));
+            parts.count() > 1 && !neo4j()
+        };
+        // A condition of a quantified part that reads another path pattern may
+        // be refused (TS-20, `in_order`): `graph_pattern` finds out.
+        let reads = |p: &Path| {
+            let part = |s: &Step| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..));
+            paths.len() > 1 && p.steps.iter().any(part) && !p.clone().exprs_mut().is_empty()
+        };
+        if self.brute
+            || *rules != Rules::default()
+            || paths
+                .iter()
+                .any(|p| p.rich.is_some() || ways(p) || reads(p))
+        {
             return self.graph_pattern(rules, paths, cond, env);
         }
         let mut found: Vec<(Env, Used)> = vec![(env.clone(), Used::new())];

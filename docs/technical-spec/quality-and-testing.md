@@ -719,6 +719,7 @@ related:
         | `NOT (d < d)` of two equal durations or points: TRUE in Neo4j, NULL in lpg | `d < d` is NULL in both, and the negation of NULL is NULL (three-valued logic). Neo4j gives NULL too when `d < d` has a name first |
         | Neo4j refuses `UNWIND ([n.w] \|\| [n.w]) AS x RETURN x + 1 AS y`, a list of integers | Its type check takes an element of the concatenation for a Boolean. Not compared |
         | Items of a `SET` on several variables: Neo4j carries out the first for every row, then the second; lpg computes every value of every row before it writes | Values of a `SET`, [TS-20](query-engine.md). Neo4j's result then depends on the order of its rows: 40 runs of `MATCH ()-[e]->(n)<-[]-() SET n.du = e.du, e = {du: NULL}` gave two results, under each runtime and with `updateStrategy=eager` |
+        | A path whose edges several quantified parts can share out: Neo4j gives one row for each way, lpg one for each path, unless a variable or an operand of `\|+\|` tells them apart | Duplicates of path patterns, [TS-20](query-engine.md) (rmp #572) |
         | Dates outside the years -9999 to 9999 | Range of lpg's temporal types, [TS-21](values-and-types.md) |
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |
         | `=`, `DISTINCT` and grouping of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater; they are an hour apart |
