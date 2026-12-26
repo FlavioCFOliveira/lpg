@@ -1,0 +1,15 @@
+diff --git a/tools/lpg-bench/src/digest.rs b/tools/lpg-bench/src/digest.rs
+index c22cd5d..4224cb2 100644
+--- a/tools/lpg-bench/src/digest.rs
++++ b/tools/lpg-bench/src/digest.rs
+@@ -161,6 +161,10 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
+                 out.extend_from_slice(&c.to_bits().to_le_bytes());
+             }
+         }
++        // A later lpg has kinds of value that no statement of this harness
++        // returns (rmp #601); the arm is unreachable where lpg has none.
++        #[allow(unreachable_patterns)]
++        other => panic!("a value this harness does not know: {other:?}"),
+     }
+ }
+ 
