@@ -20,7 +20,9 @@ use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
 use super::path_eval::{Refusal, refusals};
 use super::relations::{RELATIONS, holds, pick, subject};
-use super::run::{Failure, Lpg, Outcome, Verdict, check, describe, expected, judge};
+use super::run::{
+    Failure, Lpg, Outcome, SLOW, Verdict, check, describe, expected, judge, rows_after_matches,
+};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
 use super::tally::{self, Tally};
@@ -158,6 +160,17 @@ pub(super) fn against(
                 v => format!("{v:?}"),
             };
             *counts.entry(key).or_default() += 1;
+            if let Verdict::Wrong(class, text) = &v
+                && class == SLOW
+            {
+                // Each smaller statement would take the 20 s again.
+                tally.add(&s, [&Verdict::Skipped(SLOW)]);
+                let rows = rows_after_matches(&g, &s);
+                let text = format!("{text}\n  {rows}\n{}", describe(&g, &s));
+                println!("--- {}: {text}", wrong.len() + 1);
+                wrong.push(text);
+                continue;
+            }
             tally.add(&s, [&v]);
             if let Verdict::Wrong(class, _) = v {
                 if keep_going() > 1 {

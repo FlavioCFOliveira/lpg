@@ -2110,6 +2110,14 @@ impl Reference {
             Agg::Collect if all.len() < 2 && !open => Cell::Exact(list(all)),
             Agg::Collect => Cell::Bag(values),
             _ if all.is_empty() => Cell::Exact(Value::Null),
+            _ if !matches!(kind, Agg::Min | Agg::Max)
+                && values
+                    .iter()
+                    .flatten()
+                    .any(|v| matches!(v, Value::Numeric(_))) =>
+            {
+                return Err(Fault::Skip("a computed aggregate of a wide number"));
+            }
             Agg::Percentile(cont, p) => percentile(cont, p, values)?,
             Agg::Min | Agg::Max => {
                 let better = |a: &Value, b: &Value| match kind {

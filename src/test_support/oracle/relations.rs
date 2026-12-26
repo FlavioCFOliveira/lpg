@@ -25,7 +25,7 @@ use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
 use super::path::Rules;
 use super::path_eval::group_variables;
-use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict, class_of};
+use super::run::{Lpg, Rows, UNFINISHED, Verdict, class_of, unfinished};
 use super::value::{group, total};
 use crate::types::Value;
 
@@ -220,7 +220,7 @@ impl Case<'_> {
         let q = Query { clauses };
         self.lpg.run(self.rt, &q).map_err(|e| {
             if e.code == UNFINISHED {
-                return Verdict::Skipped(TOO_MANY_WALKS);
+                return unfinished(&e);
             }
             wrong(
                 &format!("error {}", class_of(&e.text)),

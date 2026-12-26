@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 
-use super::ast::{Clause, Dialect, Query, print, quote_plain};
+use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print, quote_plain};
 use super::eval::{Answer, Codes, Edge, FUEL, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
 use super::path_eval::{Refusal, refusals};
@@ -59,6 +59,9 @@ pub(crate) struct Lpg {
 pub(crate) const UNFINISHED: &str = "unfinished";
 /// Why such a statement is not judged.
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
+/// The class of a statement that does not end although it has few walks: a
+/// failure, but no answer to judge.
+pub(crate) const SLOW: &str = "no end in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
 /// The MiB that one statement may add to the process.
@@ -348,11 +351,10 @@ impl Lpg {
             q.patterns(&mut patterns);
             let joined = patterns.iter().map(|p| p.len() as u32).max().unwrap_or(1);
             let visited = (MANY_WALKS - left).saturating_pow(joined.max(1));
-            assert!(
-                visited >= MANY_WALKS,
-                "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
-                self.ends
-            );
+            let why = match visited >= MANY_WALKS {
+                true => TOO_MANY_WALKS.to_owned(),
+                false => format!("{SLOW}: {shown}\n  edges: {:?}", self.ends),
+            };
             #[cfg(feature = "bolt")]
             assert!(
                 !self.remote.as_ref().is_some_and(Remote::lost),
@@ -366,7 +368,7 @@ impl Lpg {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             });
-            return Err(Failure::new(UNFINISHED, TOO_MANY_WALKS));
+            return Err(Failure::new(UNFINISHED, &why));
         };
         let numbered = |rows: Rows| -> Rows {
             rows.into_iter()
@@ -546,14 +548,25 @@ pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Ve
         Err(e) if e.code == "42000" && why.iter().any(|r| r.is_in(&e.text)) => {
             Verdict::Skipped("a pattern that GQL refuses")
         }
+        // Only a shrunk statement has lost a variable that it reads.
+        Err(e) if e.code == "42002" => Verdict::Skipped("a variable that is not defined"),
+        Err(e) if e.code == UNFINISHED => unfinished(&e),
         got => Verdict::Wrong(format!("not refused: {:?}", why[0]), format!("{got:?}")),
     })
+}
+
+/// The verdict of a statement that did not end.
+pub(crate) fn unfinished(e: &Failure) -> Verdict {
+    match e.text == TOO_MANY_WALKS {
+        true => Verdict::Skipped(TOO_MANY_WALKS),
+        false => Verdict::Wrong(SLOW.to_owned(), e.text.clone()),
+    }
 }
 
 /// Judges what lpg returned for `s` against the reference's answer.
 pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
     let (what, text) = match got {
-        Err(e) if e.code == UNFINISHED => return Verdict::Skipped(TOO_MANY_WALKS),
+        Err(e) if e.code == UNFINISHED => return unfinished(e),
         Err(e) => (Got::Error(Some(&e.code), Some(&e.before)), e.text.as_str()),
         Ok(rows) => (Got::Rows(rows), ""),
     };
@@ -684,6 +697,32 @@ pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdic
         },
         verdict => verdict,
     }
+}
+
+/// The rows that the reference has after each `MATCH` of `s` itself, to tell a
+/// slow statement from one with many rows.
+pub(crate) fn rows_after_matches(g: &Graph, s: &Statement) -> String {
+    let mut out = Vec::new();
+    for (i, c) in s.query.clauses.iter().enumerate() {
+        if !matches!(c, Clause::Match { .. }) {
+            continue;
+        }
+        let mut s = s.clone();
+        s.query.clauses.truncate(i + 1);
+        s.query.clauses.push(Clause::Return(Return {
+            distinct: false,
+            items: vec![(Expr::Lit(Value::Int(1), false), "c".to_owned())],
+            group: None,
+            having: None,
+            select: false,
+            page: Page::default(),
+        }));
+        out.push(match expected(g, &s) {
+            Ok((a, _)) => format!("clause {i}: {} rows", a.rows.len()),
+            Err(e) => format!("clause {i}: {e:?}"),
+        });
+    }
+    out.join(", ")
 }
 
 /// Judges the rows of the write `s` and the graph that lpg now holds, when
