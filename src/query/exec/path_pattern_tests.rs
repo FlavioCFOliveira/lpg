@@ -178,6 +178,54 @@ fn a_union_of_path_patterns_merges_equal_matches() {
     refused(&e, &format!("{either}, (c)-[e]->(d) RETURN a"), "42000");
 }
 
+/// `MATCH (a) (-[:X]->{1,3} | -[:Y]->) (b)` has the matches that the walks of
+/// the graph give: one for each trail of one to three edges `X` and one for
+/// each edge `Y`. No walk is in both operands, so `|+|` gives the same.
+#[test]
+fn a_union_takes_an_operand_of_variable_length() {
+    let (_d, e) = db();
+    // X: 1→2→3→1, 1→3, 2→2. Y: 1→2, 3→3.
+    let x = [(1, 2), (2, 3), (3, 1), (1, 3), (2, 2)];
+    let y = [(1, 2), (3, 3)];
+    rows(&e, "INSERT (:N {k: 1}), (:N {k: 2}), (:N {k: 3})");
+    for (label, edges) in [("X", &x[..]), ("Y", &y[..])] {
+        for (a, b) in edges {
+            rows(
+                &e,
+                &format!("MATCH (a {{k: {a}}}), (b {{k: {b}}}) INSERT (a)-[:{label}]->(b)"),
+            );
+        }
+    }
+    let mut want: Vec<Vec<i64>> = y.iter().map(|(a, b)| vec![*a, *b, 1]).collect();
+    let mut trails: Vec<Vec<usize>> = (0..x.len()).map(|i| vec![i]).collect();
+    for n in 1..=3 {
+        want.extend(
+            trails
+                .iter()
+                .map(|t| vec![x[t[0]].0, x[t[n - 1]].1, n as i64]),
+        );
+        trails = (trails.iter())
+            .flat_map(|t| {
+                (0..x.len())
+                    .filter(|i| x[*i].0 == x[t[n - 1]].1 && !t.contains(i))
+                    .map(|i| [&t[..], &[i]].concat())
+            })
+            .collect();
+    }
+    want.sort_unstable();
+    let got = |op: &str| {
+        let text = format!(
+            "MATCH p = (a) (-[:X]->{{1,3}} {op} -[:Y]->) (b) \
+             RETURN a.k AS a, b.k AS b, PATH_LENGTH(p) AS n"
+        );
+        let mut rows = ints(&e, &text);
+        rows.sort_unstable();
+        rows
+    };
+    assert_eq!(got("|"), want);
+    assert_eq!(got("|+|"), want);
+}
+
 #[test]
 fn a_condition_inside_a_path_pattern_chooses_its_matches() {
     let (_d, e) = db();
@@ -197,6 +245,14 @@ fn a_condition_inside_a_path_pattern_chooses_its_matches() {
     };
     assert_eq!(q.len(), 2);
     assert!(q.iter().all(|p| matches!(p, Value::Path(_))), "{q:?}");
+    // Two matches, 1-2-3 and 2-3-2, of two paths each.
+    assert_eq!(
+        ints(
+            &e,
+            "MATCH (s) (q = (x)-[e]->(y)){2} (t) FOR p IN q RETURN PATH_LENGTH(p) AS n"
+        ),
+        [[1], [1], [1], [1]]
+    );
     assert_eq!(
         bag(
             &e,
