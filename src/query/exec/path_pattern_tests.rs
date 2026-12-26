@@ -316,3 +316,32 @@ fn the_cardinality_of_a_path_counts_its_nodes_and_edges() {
     assert_eq!(ints(&e, q), [[-1]]);
     refused(&e, "MATCH p = (a)-[]->(b) RETURN SIZE(p) AS n", "22G03");
 }
+
+#[test]
+fn a_trail_of_three_edges_needs_three_edges() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (n0 {uid: 0}), (n1 {uid: 1}), (n1)-[:R {uid: 100}]->(n0), (n0)~[:R {uid: 102}]~(n0)",
+    );
+    let mut wrong = Vec::new();
+    let mut check = |m: String, n: usize| {
+        let got = rows(&e, &format!("{m} RETURN e1")).len();
+        if got != n {
+            wrong.push(format!("{m}: {got} instead of {n}"));
+        }
+    };
+    for last in ["-[]-", "-[]->", "<-[]-"] {
+        let path = format!("~[e1]~>{{2}} {last}");
+        check(format!("MATCH {path}"), 0);
+        for mode in ["TRAIL", "ACYCLIC", "SIMPLE"] {
+            check(format!("MATCH REPEATABLE ELEMENTS {path} KEEP {mode}"), 0);
+            check(format!("MATCH REPEATABLE ELEMENTS {mode} {path}"), 0);
+        }
+    }
+    // Walks do repeat an edge, and two edges make a trail of two.
+    check("MATCH REPEATABLE ELEMENTS ~[e1]~>{2} -[]-".into(), 4);
+    check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{2}".into(), 1);
+    check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{1} -[]-".into(), 2);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
