@@ -134,6 +134,104 @@ fn a_variable_tells_the_ways_apart() {
     );
 }
 
+/// An operand of `|+|` counts with its place in the path, as a variable does,
+/// whether or not the pattern names one (DECISION 5072).
+#[test]
+fn an_operand_of_an_alternation_counts_where_it_is_taken() {
+    const CHAIN: &str = "INSERT (a {k: 1})-[:R]->(b {k: 2})-[:R]->(c {k: 3})";
+    // An edge is taken by the operand (T) or without it (P).
+    const STEP: &str = "((-[:R]-> |+| -[:S]->) | -[:R]->)";
+    let cases = [
+        // TT, TP, PT, PP.
+        (format!("MATCH {STEP}{{2}} RETURN COUNT(*)"), "4"),
+        // Two paths of one edge, T or P, and one of two edges.
+        (format!("MATCH {STEP}{{1,2}} RETURN COUNT(*)"), "8"),
+        // The ways to nest the iterations are not told apart.
+        (format!("MATCH ({STEP}{{1,2}}){{1,2}} RETURN COUNT(*)"), "8"),
+        // Two paths of one edge with two operands each; on the path of two
+        // edges, two operands at two places.
+        (
+            "MATCH ()-[]->*() (-[]-> |+| -[]->) ()-[]->*() RETURN COUNT(*)".to_string(),
+            "8",
+        ),
+        // Two operands of one alternation at one place.
+        (
+            "MATCH (a {k: 1})(() |+| ())->*->*(b) RETURN COUNT(*)".to_string(),
+            "6",
+        ),
+        // A selector counts them.
+        (
+            format!("MATCH ANY 5 PATHS (a {{k: 1}}){STEP}{{2}}(b {{k: 3}}) RETURN COUNT(*)"),
+            "4",
+        ),
+        (
+            format!("MATCH SHORTEST 3 PATHS (a {{k: 1}}){STEP}{{1,2}}(b {{k: 3}}) RETURN COUNT(*)"),
+            "3",
+        ),
+        (
+            format!("MATCH ALL SHORTEST (a {{k: 1}}){STEP}{{1,2}}(b {{k: 3}}) RETURN COUNT(*)"),
+            "4",
+        ),
+        (
+            format!("MATCH (a) WHERE EXISTS {{ (a){STEP}{{2}}() }} RETURN a.k"),
+            "1",
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+    check_on(CHAIN, &cases);
+
+    // `LPG_TEST_SEED=B135D2988377C64B`, on a loop. An iteration is one edge by
+    // the operand, or one or two without it. `n2` tells where each ends:
+    // 3 + 9 and 3 + 9 + 27. Without it, a match is its length and the edges
+    // taken by the operand. Up to two iterations: 2 + 4 + 3 + 1 for the lengths
+    // 1 to 4; up to three: 2 + 4 + 8 + 8 + 4 + 1 for 1 to 6.
+    let either = "<-/(S |+| R) | (R){1,2}/-";
+    let cases: Vec<(String, &str)> = [
+        (" (n2)", 2, "12"),
+        (" (n2)", 3, "39"),
+        ("", 2, "10"),
+        ("", 3, "27"),
+    ]
+    .iter()
+    .map(|(name, max, want)| {
+        let text = format!("MATCH REPEATABLE ELEMENTS ({either}{name}){{1,{max}}} RETURN COUNT(*)");
+        (text, *want)
+    })
+    .collect();
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+    check_on("INSERT (n)-[:R]->(n)", &cases);
+}
+
+/// The places are those of the pattern, from whichever end the search comes.
+#[test]
+fn a_place_does_not_depend_on_the_direction_of_the_search() {
+    let mut cases: Vec<(String, &str)> = Vec::new();
+    for (from, steps, to, want) in [
+        // The operand starts at node 1, with one edge or with two.
+        (1, "(->{1,2} |+| -[:S]->)->{0,1}", 3, "1"),
+        // It starts at node 1 or at node 2.
+        (1, "->{0,1}(->{1,2} |+| -[:S]->)", 3, "2"),
+        // `p` counts at its last node, after `x` and `y` in both operands.
+        (1, "((p = (x)->(y)) | (x)(p = ()->(y)))", 2, "1"),
+        // Here `y` comes before `p`, or after it.
+        (1, "((p = (x)->(y)) | (p = (x)->())(y))", 2, "2"),
+        // The same where it starts: the last node is one.
+        (1, "((x)(p = ()->(y)) | (p = (x)->(y)))", 2, "1"),
+    ] {
+        for text in [
+            format!("MATCH (a {{k: {from}}}) MATCH (a){steps}(b {{k: {to}}}) RETURN COUNT(*)"),
+            format!("MATCH (b {{k: {to}}}) MATCH (a {{k: {from}}}){steps}(b) RETURN COUNT(*)"),
+        ] {
+            cases.push((text, want));
+        }
+    }
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(t, w)| (t.as_str(), *w)).collect();
+    check_on(
+        "INSERT (a {k: 1})-[:R]->(b {k: 2})-[:R]->(c {k: 3})",
+        &cases,
+    );
+}
+
 /// Such path patterns still read each other's variables, as the lists that the
 /// join plan matches do.
 #[test]

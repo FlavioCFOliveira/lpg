@@ -443,7 +443,7 @@ The standard leaves 20 more items to the implementation without asking it to doc
   - `SET`, `REMOVE` and `DELETE` of an element of another graph than the one in use fail with 22G03.
   - A pattern that names a variable to which `FOR`, `LET` or an earlier statement gave an element joins with that element. One of another graph matches nothing.
   - A path pattern with `ANY` or `SHORTEST` shares only the variables of its end nodes with other patterns and earlier statements. Any other shared variable fails with 42000.
-  - Two operands of `|` that give the same path with the same variables give one row; those of `|+|` give a row each. The source is the paper of the designers of the pattern language, not the standard.
+  - Two operands of `|` that give the same path with the same variables give one row; those of `|+|` give a row each, and so does one operand of `|+|` taken at different places of the path. The source is the paper of the designers of the pattern language, not the standard.
   - Two record constructors with different fields fail with 22G0U when they are compared directly. Records that variables or parameters hold are compared by field: the answer is FALSE.
   - The test `api::tests::values::items::rules_that_the_project_chose` has a case for each of these rules. [TS-19 and TS-20](technical-spec/query-engine.md) give their sources.
 - **No organisation certifies GQL implementations** as far as the project knows, and nobody outside the project has checked this statement.
