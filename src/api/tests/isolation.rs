@@ -8,9 +8,13 @@
 
 use super::*;
 use crate::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::types::{Point, Srid};
-use crate::{ConstraintKind, Entity, IndexKind, Isolation, Transaction, TransactionOptions};
+use crate::{
+    ConstraintKind, Entity, IndexKind, Isolation, PropertyType, Transaction, TransactionOptions,
+    TypeSpec,
+};
 
 const HOME: &str = "/public/lpg";
 
@@ -813,5 +817,480 @@ lpg_test! {
         let report = db.check_integrity().await.unwrap();
         assert!(report.is_ok(), "{:?}", report.problems);
         db.close().await.unwrap();
+    }
+}
+
+/// A constraint, and writes that break it on the data of [`START`].
+struct Rule {
+    kind: fn() -> ConstraintKind,
+    entity: Entity,
+    properties: &'static [&'static str],
+    /// Counts what breaks the rule.
+    broken: &'static str,
+    writes: &'static [&'static str],
+    /// Two writes that break the rule only together.
+    pairs: &'static [(&'static str, &'static str)],
+}
+
+/// It satisfies every constraint of [`RULES`].
+const START: &str = "INSERT (a:L {p: 1, q: 1}), (b:L {p: 2, q: 2}), (:M {p: 1, q: 1}), (:N), (:S {p: 's', q: 1}), (:T {p: 3, q: 3}), (a)-[:K {p: 1, q: 1}]->(b), (a)-[:K {p: 2, q: 2}]->(b)";
+
+const RULES: &[Rule] = &[
+    Rule {
+        kind: || ConstraintKind::Unique,
+        entity: Entity::Node,
+        properties: &["p"],
+        broken: "MATCH (x:L), (y:L) WHERE x.p = y.p AND NOT SAME(x, y) RETURN COUNT(*) AS n",
+        writes: &[
+            "INSERT (:L {p: 1})",
+            "MATCH (x:L {p: 2}) SET x.p = 1",
+            "MATCH (x:M) SET x:L",
+        ],
+        pairs: &[
+            ("MATCH (x:T) SET x:L", "INSERT (:L {p: 3})"),
+            ("MATCH (x:T) SET x:L", "MATCH (x:T) SET x.p = 1"),
+        ],
+    },
+    Rule {
+        kind: || ConstraintKind::Unique,
+        entity: Entity::Node,
+        properties: &["p", "q"],
+        broken: "MATCH (x:L), (y:L) WHERE x.p = y.p AND x.q = y.q AND NOT SAME(x, y) RETURN COUNT(*) AS n",
+        writes: &[
+            "INSERT (:L {p: 1, q: 1})",
+            "MATCH (x:L {p: 2}) SET x.p = 1, x.q = 1",
+        ],
+        pairs: &[(
+            "MATCH (x:L {p: 1}) SET x.q = 2",
+            "MATCH (x:L {p: 2}) SET x.p = 1",
+        )],
+    },
+    Rule {
+        kind: || ConstraintKind::NodeKey,
+        entity: Entity::Node,
+        properties: &["p", "q"],
+        broken: "MATCH (x:L), (y:L) WHERE x.p IS NULL OR x.q IS NULL OR (x.p = y.p AND x.q = y.q AND NOT SAME(x, y)) RETURN COUNT(*) AS n",
+        writes: &[
+            "INSERT (:L {p: 5})",
+            "INSERT (:L {p: 1, q: 1})",
+            "MATCH (x:L {p: 2}) REMOVE x.q",
+            "MATCH (x:N) SET x:L",
+        ],
+        pairs: &[
+            (
+                "MATCH (x:L {p: 1}) SET x.q = 2",
+                "MATCH (x:L {p: 2}) SET x.p = 1",
+            ),
+            ("MATCH (x:T) SET x:L", "MATCH (x:T) REMOVE x.q"),
+        ],
+    },
+    Rule {
+        kind: || ConstraintKind::Exists,
+        entity: Entity::Node,
+        properties: &["p"],
+        broken: "MATCH (x:L) WHERE x.p IS NULL RETURN COUNT(*) AS n",
+        writes: &[
+            "INSERT (:L)",
+            "MATCH (x:L {p: 2}) REMOVE x.p",
+            "MATCH (x:L {p: 2}) SET x.p = NULL",
+            "MATCH (x:N) SET x:L",
+        ],
+        pairs: &[("MATCH (x:T) SET x:L", "MATCH (x:T) REMOVE x.p")],
+    },
+    Rule {
+        kind: || ConstraintKind::PropertyType(vec![TypeSpec::Of(PropertyType::Integer)]),
+        entity: Entity::Node,
+        properties: &["p"],
+        broken: "MATCH (x:L) WHERE x.p IS NOT NULL AND x.p IS NOT TYPED INTEGER RETURN COUNT(*) AS n",
+        writes: &[
+            "INSERT (:L {p: 's'})",
+            "MATCH (x:L {p: 2}) SET x.p = 's'",
+            "MATCH (x:S) SET x:L",
+        ],
+        pairs: &[("MATCH (x:T) SET x:L", "MATCH (x:T) SET x.p = 's'")],
+    },
+    Rule {
+        kind: || ConstraintKind::Unique,
+        entity: Entity::Relationship,
+        properties: &["p", "q"],
+        broken: "MATCH ()-[x:K]->(), ()-[y:K]->() WHERE x.p = y.p AND x.q = y.q AND NOT SAME(x, y) RETURN COUNT(*) AS n",
+        writes: &[
+            "MATCH (m:N) INSERT (m)-[:K {p: 1, q: 1}]->(m)",
+            "MATCH ()-[x:K {p: 2}]->() SET x.p = 1, x.q = 1",
+        ],
+        pairs: &[(
+            "MATCH ()-[x:K {p: 1}]->() SET x.q = 2",
+            "MATCH ()-[x:K {p: 2}]->() SET x.p = 1",
+        )],
+    },
+    Rule {
+        kind: || ConstraintKind::Exists,
+        entity: Entity::Relationship,
+        properties: &["p"],
+        broken: "MATCH ()-[x:K]->() WHERE x.p IS NULL RETURN COUNT(*) AS n",
+        writes: &[
+            "MATCH (m:N) INSERT (m)-[:K]->(m)",
+            "MATCH ()-[x:K {p: 2}]->() REMOVE x.p",
+        ],
+        pairs: &[],
+    },
+    Rule {
+        kind: || ConstraintKind::PropertyType(vec![TypeSpec::Of(PropertyType::Integer)]),
+        entity: Entity::Relationship,
+        properties: &["p"],
+        broken: "MATCH ()-[x:K]->() WHERE x.p IS NOT NULL AND x.p IS NOT TYPED INTEGER RETURN COUNT(*) AS n",
+        writes: &[
+            "MATCH (m:N) INSERT (m)-[:K {p: 's'}]->(m)",
+            "MATCH ()-[x:K {p: 2}]->() SET x.p = 's'",
+        ],
+        pairs: &[],
+    },
+];
+
+/// The codes that a write or a creation against a constraint fails with.
+const REFUSED: [&str; 4] = ["22N79", "22N77", "22N78", "25N11"];
+
+/// Long enough for a request to reach the lock that it waits for.
+const SOON: std::time::Duration = std::time::Duration::from_millis(20);
+
+impl Rule {
+    fn name(&self) -> &'static str {
+        match self.entity {
+            Entity::Node => "L",
+            Entity::Relationship => "K",
+        }
+    }
+
+    async fn create(&self, s: &Session, graph: &str) -> Result<u64, Error> {
+        s.create_constraint(
+            graph,
+            (self.kind)(),
+            self.entity,
+            self.name(),
+            self.properties,
+        )
+        .await
+    }
+
+    /// A graph with the data of [`START`]: its path.
+    async fn graph(&self, s: &Session) -> String {
+        static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = format!("/public/c{}", RUN.fetch_add(1, Ordering::Relaxed));
+        rows(s, &format!("CREATE GRAPH {path} ANY")).await;
+        rows(s, &format!("USE {path} {START}")).await;
+        path
+    }
+
+    async fn is_broken(&self, s: &Session, graph: &str) -> bool {
+        rows(s, &format!("USE {graph} {}", self.broken)).await != [[Value::Int(0)]]
+    }
+}
+
+/// A transaction of `s` whose snapshot is taken.
+async fn begun(s: &Session, isolation: Isolation) -> Transaction {
+    let options = TransactionOptions {
+        isolation,
+        ..TransactionOptions::default()
+    };
+    let t = s.begin(options).await.unwrap();
+    all(&t, "MATCH (m:Mark) RETURN COUNT(*)", &Parameters::new())
+        .await
+        .unwrap();
+    t
+}
+
+/// When a transaction writes, against the creation of the constraint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum When {
+    /// It breaks the rule before the creation, and commits.
+    Before,
+    /// As `Before`, and rolls back.
+    BeforeAndBack,
+    /// It repairs a graph that breaks the rule, and commits.
+    Repair,
+    /// As `Repair`, and rolls back.
+    RepairAndBack,
+    /// It has written what the rule allows when the creation begins to wait,
+    /// then breaks the rule and commits.
+    During,
+    /// It began before the creation, and breaks the rule after it.
+    After,
+}
+
+lpg_test! {
+    /// FR-IDX-002, FR-IDX-004, FR-IDX-006: a constraint that is created while
+    /// a transaction writes. When both have ended, the graph satisfies the
+    /// constraint, or there is none.
+    async fn a_constraint_holds_for_the_transactions_of_its_creation(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let (s, admin, writer) =
+            (session(&db, OWNER).await, session(&db, OWNER).await, session(&db, OWNER).await);
+        let p = Parameters::new();
+        let mut found = Vec::new();
+        for rule in RULES {
+            let (ok, repair) = match rule.entity {
+                Entity::Node => ("INSERT (:L {p: 7, q: 7})", "MATCH (x:L) DETACH DELETE x"),
+                Entity::Relationship => (
+                    "MATCH (m:N) INSERT (m)-[:K {p: 7, q: 7}]->(m)",
+                    "MATCH ()-[x:K]->() DELETE x",
+                ),
+            };
+            for write in rule.writes {
+                for (when, isolation) in [
+                    When::Before,
+                    When::BeforeAndBack,
+                    When::Repair,
+                    When::RepairAndBack,
+                    When::During,
+                    When::After,
+                ].into_iter().flat_map(|w| {
+                    [Isolation::Serializable, Isolation::Snapshot].map(|i| (w, i))
+                }) {
+                    let graph = rule.graph(&s).await;
+                    let on = |text: &str| format!("USE {graph} {text}");
+                    let repairs = matches!(when, When::Repair | When::RepairAndBack);
+                    if repairs {
+                        rows(&s, &on(write)).await;
+                    }
+                    let t = begun(&writer, isolation).await;
+                    let first = match when {
+                        When::Before | When::BeforeAndBack => Some(*write),
+                        When::Repair | When::RepairAndBack => Some(repair),
+                        When::During => Some(ok),
+                        When::After => None,
+                    };
+                    if let Some(first) = first {
+                        all(&t, &on(first), &p).await.unwrap();
+                    }
+                    let mut creating = Box::pin(rule.create(&admin, &graph));
+                    let early = if when == When::After {
+                        Some((&mut creating).await)
+                    } else {
+                        tokio::time::timeout(SOON, &mut creating).await.ok()
+                    };
+                    let mut end = None;
+                    if matches!(when, When::During | When::After) {
+                        end = code(all(&t, &on(write), &p).await);
+                    }
+                    if end.is_none() {
+                        end = match when {
+                            When::BeforeAndBack | When::RepairAndBack => code(t.rollback().await),
+                            _ => code(t.commit().await),
+                        };
+                    } else {
+t.rollback().await.unwrap();
+}
+                    let waited = early.is_none();
+                    let created = match early {
+                        Some(r) => r,
+                        None => creating.await,
+                    };
+                    let created = code(created);
+                    let broken = rule.is_broken(&s, &graph).await;
+                    // Whether the constraint is there, the graph breaks it,
+                    // and the transaction fails.
+                    let want = match when {
+                        When::Before | When::During | When::RepairAndBack => (false, true, false),
+                        When::BeforeAndBack | When::Repair => (true, false, false),
+                        When::After => (true, false, true),
+                    };
+                    let refused = |c: &Option<String>| c.as_deref().is_none_or(|c| REFUSED.contains(&c));
+                    if (created.is_none(), broken, end.is_some()) != want
+                        || waited == (when == When::After)
+                        || !refused(&created)
+                        || !refused(&end)
+                    {
+                        found.push(format!(
+                            "{when:?} {isolation:?}: {:?} {:?} {write}: created {created:?} waited {waited}, transaction {end:?}, broken {broken}",
+                            rule.entity, (rule.kind)(),
+                        ));
+                    }
+                }
+            }
+        }
+        none(&found);
+        let report = db.check_integrity().await.unwrap();
+        assert!(report.is_ok(), "{:?}", report.problems);
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// FR-IDX-002: two transactions that break a constraint only together:
+    /// one of them fails, whichever is the first. The same for a write while
+    /// another transaction drops the constraint and rolls back.
+    async fn a_constraint_holds_for_two_writers(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let (s, a, b) =
+            (session(&db, OWNER).await, session(&db, OWNER).await, session(&db, OWNER).await);
+        let p = Parameters::new();
+        let mut found = Vec::new();
+        for rule in RULES {
+            let mut cases: Vec<(Option<&str>, &str)> = Vec::new();
+            for (x, y) in rule.pairs {
+                cases.extend([(Some(*x), *y), (Some(*y), *x)]);
+            }
+            cases.extend(rule.writes.iter().map(|w| (None, *w)));
+            for ((first, second), isolation) in cases.into_iter().flat_map(|c| {
+                [Isolation::Serializable, Isolation::Snapshot].map(|i| (c, i))
+            }) {
+                let graph = rule.graph(&s).await;
+                let on = |text: &str| format!("USE {graph} {text}");
+                let id = rule.create(&s, &graph).await.unwrap();
+                let (t, o) = (begun(&a, isolation).await, begun(&b, isolation).await);
+                match first {
+                    Some(first) => {
+                        all(&t, &on(first), &p).await.unwrap();
+                    }
+                    None => a.drop_constraint(&graph, id).await.unwrap(),
+                }
+                let text = on(second);
+                let mut writing = Box::pin(async {
+                    let r = all(&o, &text, &p).await;
+                    (o, r)
+                });
+                let early = tokio::time::timeout(SOON, &mut writing).await.ok();
+                // Without a first write, the other commits while the drop is
+                // not decided, if it did not have to wait for it.
+                let finish = |(o, r): (Transaction, Result<_, Error>)| async move {
+                    match r {
+                        Err(e) => {
+o.rollback().await.unwrap();
+Some(e.code().to_owned())
+}
+                        Ok(_) => code(o.commit().await),
+                    }
+                };
+                let (one, other) = match (first, early) {
+                    (Some(_), Some(w)) => (code(t.commit().await), finish(w).await),
+                    (Some(_), None) => (code(t.commit().await), finish(writing.await).await),
+                    (None, Some(w)) => {
+                        let mut ending = Box::pin(finish(w));
+                        match tokio::time::timeout(SOON, &mut ending).await {
+                            Ok(end) => (code(t.rollback().await), end),
+                            Err(_) => (code(t.rollback().await), ending.await),
+                        }
+                    }
+                    (None, None) => (code(t.rollback().await), finish(writing.await).await),
+                };
+                let failed = [&one, &other].into_iter().flatten().collect::<Vec<_>>();
+                let known = failed.iter().all(|c| REFUSED.contains(&c.as_str()));
+                if rule.is_broken(&s, &graph).await || failed.len() != 1 || !known {
+                    found.push(format!(
+                        "{isolation:?}: {:?} {:?} {first:?} ;; {second}: {one:?}, {other:?}",
+                        rule.entity, (rule.kind)(),
+                    ));
+                }
+            }
+        }
+        none(&found);
+        let report = db.check_integrity().await.unwrap();
+        assert!(report.is_ok(), "{:?}", report.problems);
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// TS-17 Tokens: a name is known to the database from the first write that
+    /// uses it, whatever becomes of its transaction. An algorithm accepts such
+    /// a name and finds nothing by it; one that was never used is refused.
+    async fn a_name_stays_when_its_transaction_does_not(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let (s, r) = (session(&db, OWNER).await, session(&db, OWNER).await);
+        rows(&s, "INSERT (:A)").await;
+        let runs = [
+            "CALL gds.pageRank.stream({nodeLabels: ['Fresh']}) YIELD nodeId RETURN COUNT(*) AS n",
+            "MATCH (n:Fresh) RETURN COUNT(*) AS n",
+            "MATCH (n) WHERE PROPERTY_EXISTS(n, fresh) RETURN COUNT(*) AS n",
+        ];
+        assert_eq!(all_once(&r, runs[0], &Parameters::new()).await, Err("22N11".into()));
+        let t = s.begin(TransactionOptions::default()).await.unwrap();
+        all(&t, "INSERT (:Fresh {fresh: 1})", &Parameters::new()).await.unwrap();
+        for run in runs {
+            assert_eq!(rows(&r, run).await, [[Value::Int(0)]], "not committed: {run}");
+        }
+        t.rollback().await.unwrap();
+        for run in runs {
+            assert_eq!(rows(&r, run).await, [[Value::Int(0)]], "rolled back: {run}");
+        }
+        db.close().await.unwrap();
+    }
+}
+
+/// The transactions of Bolt take the same path (FR-TX-003, FR-BOLT-016).
+#[cfg(feature = "bolt")]
+mod bolt {
+    use super::*;
+    use crate::bolt::tag;
+    use crate::test_support::bolt::Remote;
+
+    lpg_test! {
+        async fn a_transaction_of_bolt_is_serializable(ctx) {
+            ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+            let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+            let s = session(&db, OWNER).await;
+            let p = Parameters::new();
+            let (t, o) = (Remote::to(&db, ctx.rng()).await, Remote::to(&db, ctx.rng()).await);
+            // A write skew, by a name that the database has and by a new one.
+            for (read, change) in [
+                ("MATCH (d:D) WHERE d.i = 1 RETURN COUNT(*) AS n", "MATCH (d:D) SET d.i = 1"),
+                ("MATCH (d:D) WHERE d.fresh IS NULL RETURN COUNT(*) AS n", "MATCH (d:D) SET d.fresh = 1"),
+            ] {
+                rows(&s, "MATCH (n) DETACH DELETE n").await;
+                rows(&s, "INSERT (:D {i: 9}), (:Mark)").await;
+                t.control(tag::BEGIN).await.unwrap();
+                o.control(tag::BEGIN).await.unwrap();
+                t.rows(read, &p).await.unwrap();
+                t.rows("INSERT (:Mark)", &p).await.unwrap();
+                o.rows("MATCH (m:Mark) RETURN COUNT(*) AS n", &p).await.unwrap();
+                o.rows(change, &p).await.unwrap();
+                o.control(tag::COMMIT).await.unwrap();
+                assert_eq!(code(t.control(tag::COMMIT).await).as_deref(), Some("25N11"), "{read}");
+                assert_eq!(rows(&s, "MATCH (m:Mark) RETURN COUNT(*) AS n").await, [[Value::Int(1)]]);
+            }
+
+            for rule in RULES {
+                // A constraint whose creation waits for a writer that breaks it.
+                let graph = rule.graph(&s).await;
+                t.control(tag::BEGIN).await.unwrap();
+                t.rows(&format!("USE {graph} {}", rule.writes[0]), &p).await.unwrap();
+                let mut creating = Box::pin(rule.create(&s, &graph));
+                assert!(tokio::time::timeout(SOON, &mut creating).await.is_err(), "it waits");
+                t.control(tag::COMMIT).await.unwrap();
+                assert!(REFUSED.contains(&&*code(creating.await).expect("a violation")));
+                assert!(rule.is_broken(&s, &graph).await);
+
+                // Two writers that break it together.
+                let Some((first, second)) = rule.pairs.first() else {
+                    continue;
+                };
+                let graph = rule.graph(&s).await;
+                rule.create(&s, &graph).await.unwrap();
+                t.control(tag::BEGIN).await.unwrap();
+                o.control(tag::BEGIN).await.unwrap();
+                o.rows("MATCH (m:Mark) RETURN COUNT(*) AS n", &p).await.unwrap();
+                t.rows(&format!("USE {graph} {first}"), &p).await.unwrap();
+                let text = format!("USE {graph} {second}");
+                let mut writing = Box::pin(o.rows(&text, &p));
+                let early = tokio::time::timeout(SOON, &mut writing).await.ok();
+                let one = code(t.control(tag::COMMIT).await);
+                let written = match early {
+                    Some(r) => r,
+                    None => writing.await,
+                };
+                let other = match written {
+                    Err(e) => Some(e.code().to_owned()),
+                    Ok(_) => code(o.control(tag::COMMIT).await),
+                };
+                assert_eq!([&one, &other].into_iter().flatten().count(), 1, "{first} ;; {second}: {one:?}, {other:?}");
+                assert!(!rule.is_broken(&s, &graph).await, "{first} ;; {second}");
+            }
+            t.leave().await;
+            o.leave().await;
+            db.close().await.unwrap();
+        }
     }
 }

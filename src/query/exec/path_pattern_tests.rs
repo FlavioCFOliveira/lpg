@@ -454,6 +454,29 @@ fn check_trails(e: &Engine, cases: &[(&str, i64)]) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The graph of the test above without its undirected self-loop: a trail has
+/// one edge.
+#[test]
+fn a_trail_of_two_edges_needs_two_edges() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (n0 {uid: 0}), (n1 {uid: 1}), (n1)-[:R {uid: 100}]->(n0)",
+    );
+    check_trails(
+        &e,
+        &[
+            // No walk goes on from n0 along the arrow.
+            ("~[e1]~>{2} -[]-", 0),
+            ("~[e1]~>{1} -[]-", 0),
+            ("~[e1]~>{1} <-[]-", 0),
+            ("-[e1]-{1} -[]-", 0),
+            ("-[e1]-{2} -[]-", 0),
+            ("-[e1]-{1,2}", 2),
+        ],
+    );
+}
+
 /// No edge is undirected and none is a self-loop.
 #[test]
 fn a_trail_repeats_no_directed_edge_after_a_quantified_step() {

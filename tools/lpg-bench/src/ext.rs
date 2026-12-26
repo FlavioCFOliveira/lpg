@@ -151,11 +151,47 @@ pub struct RunExt {
     data_version: AtomicU64,
     /// Writes between [`RunExt::write_guard`] and its drop.
     writes_in_flight: AtomicU64,
+    /// Which threads wrote ([`RunExt::write_guard`]).
+    write_order: Mutex<WriteOrder>,
     /// Per read task, how its results were checked (rmp #213).
     read_checks: Mutex<BTreeMap<String, ReadChecks>>,
     /// The Bolt host between `OpenBolt` and `CloseBolt` (rmp #518).
     #[cfg(feature = "bolt")]
     bolt: crate::tasks::bolt::Slot,
+}
+
+/// The threads that made the run's guarded writes, to tell the data versions
+/// that hold the same data in every process from those that do not (rmp
+/// #601).
+struct WriteOrder {
+    /// The thread that made the run's state and runs its main sequence.
+    home: std::thread::ThreadId,
+    /// The data version of the first write of another thread.
+    first_other: Option<u64>,
+    /// The threads that wrote from that write on.
+    writers: std::collections::HashSet<std::thread::ThreadId>,
+}
+
+impl Default for WriteOrder {
+    fn default() -> WriteOrder {
+        WriteOrder {
+            home: std::thread::current().id(),
+            first_other: None,
+            writers: std::collections::HashSet::new(),
+        }
+    }
+}
+
+impl WriteOrder {
+    fn note(&mut self, version: u64) {
+        let me = std::thread::current().id();
+        if me != self.home {
+            self.first_other = Some(self.first_other.map_or(version, |v| v.min(version)));
+        }
+        if self.first_other.is_some() {
+            self.writers.insert(me);
+        }
+    }
 }
 
 /// How the results of one read task were checked (rmp #213, DECISION 159:
@@ -354,8 +390,25 @@ impl RunExt {
     #[must_use]
     pub fn write_guard(&self) -> WriteGuard<'_> {
         self.writes_in_flight.fetch_add(1, Ordering::SeqCst);
-        self.data_version.fetch_add(1, Ordering::SeqCst);
+        let version = self.data_version.fetch_add(1, Ordering::SeqCst) + 1;
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
+        lock(&self.write_order).note(version);
         WriteGuard(self)
+    }
+
+    /// The first data version whose data depends on how the scheduler
+    /// ordered the writes of several threads, once the run has ended (rmp
+    /// #601). The version counts writes, so from the first write of a
+    /// thread other than the main one, when more than one thread wrote from
+    /// there on, the same version can hold other data in another process.
+    /// `None` when the writes had one order. Threads that wrote one after
+    /// the other count as several too: their results are then compared
+    /// within the process only, and the comparison counts them.
+    #[must_use]
+    pub fn unordered_from(&self) -> Option<u64> {
+        let o = lock(&self.write_order);
+        o.first_other.filter(|_| o.writers.len() > 1)
     }
 
     /// Whether the data stayed unchanged since a read took `v0` from

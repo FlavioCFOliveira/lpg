@@ -57,6 +57,8 @@ mod copy;
 mod criteria_tests;
 pub(crate) mod deferred;
 #[cfg(test)]
+mod define_tests;
+#[cfg(test)]
 mod duration_tests;
 #[cfg(test)]
 mod element_cache_tests;

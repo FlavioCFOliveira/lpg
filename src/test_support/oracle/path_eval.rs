@@ -11,9 +11,9 @@
 //! * A condition is one of the match, or of the iteration that it is in. It
 //!   reads every variable of the graph pattern, NULL for one that the match
 //!   does not bind.
-//! * Two matches of a path pattern with `|`, `|+|`, `?` or a quantifier
-//!   inside another are one when their paths, their variables and their
-//!   operands of `|+|` are equal.
+//! * Two matches of a path pattern are one when they have the same path, the
+//!   same variables and operands of `|+|` at the same places of it, and the
+//!   same value of each variable.
 //! * A path search prefix then chooses among the matches with the same end
 //!   nodes. The edges of the other path patterns, and the `WHERE` of the
 //!   graph pattern, are looked at after the choice.
@@ -57,14 +57,16 @@ struct Walk<'a> {
     /// The variables of the innermost iteration, or of the path.
     env: Env,
     asks: Vec<Ask<'a>>,
-    /// The operands of the multiset alternations.
-    operands: Vec<(usize, usize)>,
     /// The names met, in order, each with the places in `elements` of what
     /// has it. With the walk they are the reduced path binding ("Graph
     /// Pattern Matching in GQL and SQL/PGQ", arXiv 2112.06217): a sequence
     /// of pairs of a variable and an element (6), in which adjacent node
     /// patterns give one element (6.3) and which does not say the iteration
-    /// or the operand of a variable (6.5).
+    /// or the operand of a variable (6.5). The operand taken of a `|+|` is an
+    /// entry too, `|+|` and its number, at the node where the alternation
+    /// starts: "to avoid deduplication" (6.5) it must stay in the binding
+    /// (derived; the paper has no example of its place; decision of rmp
+    /// #572).
     names: Vec<(usize, usize, String)>,
 }
 
@@ -81,7 +83,7 @@ impl Walk<'_> {
     /// too, and what a walk holds is mostly its variables and conditions.
     fn cost(&self) -> usize {
         let asks = self.asks.iter().map(|a| 1 + a.env.len() / 4);
-        1 + self.env.len() / 4 + (self.operands.len() + self.names.len()) / 8 + asks.sum::<usize>()
+        1 + self.env.len() / 4 + self.names.len() / 8 + asks.sum::<usize>()
     }
 }
 
@@ -455,7 +457,6 @@ impl Reference {
                 elements: vec![id],
                 env: Env::new(),
                 asks: Vec::new(),
-                operands: Vec::new(),
                 names: Vec::new(),
             };
             all.extend(self.take(&p.pat, walk, scopes, most, env)?);
@@ -470,7 +471,6 @@ impl Reference {
             for v in p.decls.keys() {
                 w.env.entry(v.clone()).or_insert(Value::Null);
             }
-            let operands = std::mem::take(&mut w.operands);
             let names = std::mem::take(&mut w.names);
             let mut all = env.clone();
             all.extend(w.env);
@@ -483,7 +483,7 @@ impl Reference {
                 // Equal matches are merged once their conditions have held:
                 // those that wait, at the end of the graph pattern.
                 let id = match merges {
-                    true => format!("{:?}", (&w.elements, &names, &all, &operands)),
+                    true => format!("{:?}", (&w.elements, &names, &all)),
                     false => out.len().to_string(),
                 };
                 if merges && wait.is_empty() && !seen.insert(id.clone()) {
@@ -612,7 +612,11 @@ impl Reference {
                 for (i, x) in xs.iter().enumerate() {
                     let mut walk = walk.clone();
                     if *multiset {
-                        walk.operands.push((xs.as_ptr() as usize, i));
+                        // Two for each edge before it, whether or not the
+                        // node is already met.
+                        let at = walk.elements.len() / 2 * 2;
+                        walk.names
+                            .push((at, at, format!("|+| {:?} {i}", xs.as_ptr())));
                     }
                     out.extend(self.take(x, walk, scopes, most, outer)?);
                 }
@@ -703,7 +707,6 @@ impl Reference {
                                 elements: w.elements,
                                 env: walk.env.clone(),
                                 asks,
-                                operands: w.operands,
                                 names: w.names,
                             };
                             self.burn_by(walk.cost() + 2 * lists.len())?;

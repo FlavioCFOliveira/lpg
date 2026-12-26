@@ -223,6 +223,8 @@ lpg_test! {
             // divide the path among the quantifiers; nested lists differ.
             (three("->{1,2}->{1,2}"), "1"),
             (three("((-[e]->){1,2}){2}"), "2"),
+            // The place of the operand counts too.
+            ("INSERT (:P)-[:R]->(:P)-[:R]->(:P) ;; MATCH ((-[:R]-> |+| -[:S]->) | -[:R]->){2} RETURN COUNT(*)".into(), "4"),
             // A statement sees the catalog that those before it left.
             ("CREATE GRAPH n ANY NEXT USE n INSERT (:P) ;; USE n MATCH (p) RETURN COUNT(*)".into(), "1"),
             // IF EXISTS: an object of another kind is not the one named.
