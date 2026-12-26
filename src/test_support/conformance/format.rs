@@ -28,7 +28,7 @@
 use std::path::Path;
 
 use crate::ops::bulk::tests::{
-    Content, assert_same_in, content, export_graph, import, load_generated, new_graph,
+    Content, assert_same_in, content, ends, export_graph, import, load_generated, new_graph,
     report_lines, request,
 };
 use crate::ops::bulk::{Format, ImportMode, OnInvalid};
@@ -100,7 +100,10 @@ fn files_dir(ctx: &mut TestContext) -> std::path::PathBuf {
 
 /// A generated graph of up to 15 nodes and 25 edges, with generated names.
 fn generated(ctx: &mut TestContext) -> Graph {
-    let spec = GraphSpec::random(ctx.rng(), 15, 25);
+    let spec = GraphSpec {
+        undirected: true,
+        ..GraphSpec::random(ctx.rng(), 15, 25)
+    };
     graph(ctx.rng(), &spec)
 }
 
@@ -125,13 +128,9 @@ pub(crate) fn generated_content(g: &Graph) -> Content {
         g.1.iter()
             .enumerate()
             .map(|(i, e): (usize, &GenEdge)| {
-                (
-                    i as i64,
-                    e.src as i64,
-                    e.dst as i64,
-                    e.ty.clone(),
-                    sorted(&e.props),
-                )
+                let (src, dst) = ends(e.src as i64, e.dst as i64, e.directed);
+                let ty = e.ty.clone();
+                (i as i64, src, dst, ty, sorted(&e.props), e.directed)
             })
             .collect();
     Content {

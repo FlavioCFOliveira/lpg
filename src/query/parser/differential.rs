@@ -220,6 +220,16 @@ fn corpora() -> Vec<PathBuf> {
 /// (`tests/tck/`, `crate::tck::scenario_texts`).
 const SCENARIO_TEXTS: &str = "src/query/testdata/scenarios";
 
+/// The scenario texts that lpg accepts and `GQL.g4` does not, with the
+/// production of the ISO BNF insert that it lacks. gql-compat @ `9de1991`
+/// expects them to run (GL12, GQ19; `ISO_BNF` in
+/// `docs/evidence/lab-sprint-3/gqlcompat_translate.py`).
+const ISO_BNF: [(&str, &str); 3] = [
+    ("0f071b5d3e6e3c88.gql", "<SQL-interval literal>"),
+    ("cd64e9116bd4938e.gql", "<SQL-interval literal>"),
+    ("a1d7d5d363856b07.gql", "<graph pattern yield item list>"),
+];
+
 /// The corpus of the GQL texts of lpg's tests.
 const TEST_TEXTS: &str = "src/query/testdata/tests";
 
@@ -401,16 +411,28 @@ fn stored_corpora_match_the_oracle_labels() {
     for dir in corpora() {
         let rows = labelled_dir(&dir);
         assert!(!rows.is_empty(), "{}", dir.display());
+        let mut beyond = 0;
         let mismatches: Vec<_> = rows
             .iter()
-            .filter(|(_, text, accepted)| lpg_accepts(text) != *accepted)
+            .filter(|(name, text, accepted)| {
+                let differs = lpg_accepts(text) != *accepted;
+                if ISO_BNF.iter().any(|(file, _)| file == name) {
+                    beyond += 1;
+                    // Listed: lpg must accept it, and the grammar must not.
+                    return !differs || *accepted;
+                }
+                differs
+            })
             .map(|(name, _, accepted)| (name.clone(), *accepted))
             .collect();
         assert!(
             mismatches.is_empty(),
-            "{}: lpg differs from the oracle on {mismatches:?}",
+            "{}: lpg differs from the oracle on {mismatches:?}, or no longer on a text of ISO_BNF",
             dir.display()
         );
+        if dir.ends_with(SCENARIO_TEXTS) {
+            assert_eq!(beyond, ISO_BNF.len(), "a text of ISO_BNF is gone");
+        }
     }
 }
 

@@ -9,15 +9,35 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 - **Bolt endpoints**, behind the cargo feature `bolt`, which is off by default. They speak Bolt 5.0 to 5.4, 5.6 to 5.8, 6.0 and 6.1, and carry GQL only. The application opens or accepts the connections and does the TLS. The documentation of the module `bolt` lists the differences from Neo4j that a driver can see.
   - `bolt::Server` serves a `Database` to Neo4j drivers. The official drivers for Python, Go, Java, JavaScript and .NET are tested with it.
   - `bolt::Client` runs statements and transactions on a Bolt server.
+- **All 228 optional features of GQL**, where version 0.1.0 has 44. [`docs/supported-features.md`](docs/supported-features.md) lists them; the list is provisional, because the project has no copy of the text of the standard. Corrigendum 1 of 2026 is not covered. The main additions:
+  - *Queries*: `UNION`, `EXCEPT`, `INTERSECT` and `OTHERWISE`; `GROUP BY`; `ORDER BY` on any expression, with `NULLS FIRST` and `NULLS LAST`; `CALL { … }`; `OPTIONAL CALL`; the clause `AT`; variable, graph and binding table definitions; `FOR … WITH ORDINALITY` and `WITH OFFSET`.
+  - *Patterns*: the path modes `WALK`, `TRAIL`, `ACYCLIC` and `SIMPLE`, optional edges with `?`, the label wildcard `%`, abbreviated and simplified path patterns, path pattern unions, match modes, and conditions inside a path.
+  - *Undirected edges*, `~[]~`, in `INSERT`, patterns, graph types, algorithms, import and export. Neo4j has none: over Bolt such an edge is a relationship whose direction means nothing.
+  - *Expressions*: `CAST`, `IS TYPED`, `IS LABELED`, `IS DIRECTED`, `ELEMENT_ID`, `PROPERTY_EXISTS`, the mathematical functions, `TRIM` and its variants, and percentiles.
+  - *Values*: integers of 8 to 256 bits, signed and unsigned; decimals of up to 38 digits, also as literals such as `1.5`; floats of 16 to 256 bits; record and byte string literals; graph references and binding tables.
+  - *Graph types*: named element types, key and implied labels, `NOT NULL`, strings and numbers with a length or precision, and lists, records, points and byte strings as property types.
+  - *Catalog*: `IF EXISTS`, `IF NOT EXISTS`, `LIKE`, `AS COPY OF`, and catalog statements beside data statements in one block.
+  - *Sessions and transactions*: `SESSION SET` and `SESSION RESET`, session parameters and time zone, and `START TRANSACTION READ ONLY`, in which a write fails with 25G03.
+  - Comments that start with `//` or `--`.
+- In the Rust API: `Session::time_zone`, `set_time_zone`, `reset` and the other `reset_` methods, `graph` and `graph_path`; `TransactionOptions::access_mode`; `TypeSpec::Declared`; `Parameter::table`, `Parameter::graph` and `Parameter::or_null`, with `ReadContext::rows`, `ReadContext::query_on` and `WriteContext::execute_on`, for procedures that take a table or a graph.
+- Status objects with diagnostic records: `Summary::statuses`, `Error::record` and `Error::additional`. The order of the objects and the operation codes may still change before the release.
+- `GraphTypeResolver` and `Options::graph_types`, with which the application gives the graph types that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names. This interface may still change before the release.
 - `Authoriser::authenticate`, which only the Bolt server calls: it receives a scheme and credentials, and returns a principal or a refusal.
 
 ### Changed
 
+- **On-disk format 5.** A database of version 0.1.0 (format 4) is refused until `Database::migrate` has run. The migration writes one block of the file `CONTROL` and copies no data, but version 0.1.0 cannot open the database afterwards. A backup made by version 0.1.0 must be restored with that version and then migrated. A native dump of version 0.1.0 can be imported.
+- Floats follow IEEE 754: a result out of range is an infinity, and a division by the float zero is an infinity or NaN. Before, these failed with 22003 and 22012. Integers fail as before.
+- In a graph of a closed type, `INSERT`, `SET` and imports adjust a value to the length, scale or precision that its property declares. A string that is too long fails with 22001 unless only spaces are cut. That imports do so may still change before the release.
+- The summary of a statement with a warning has the GQLSTATUS of the warning, such as 01G11 when an aggregate function skipped a null, in place of 00000 or 00001.
+- `GqlStatus::description` puts a colon between the class and the subclass: `data exception: division by zero`. Before, it put a comma.
+- Code that uses the Rust API may need changes: `Value`, `PropertyType` and `TypeSpec` have new variants, `TypeSpec` is no longer `Copy`, and `Options`, `TransactionOptions` and `Summary` have new fields.
 - A commit that fails after its record began to be written fails with 08007, "transaction resolution unknown", and the failure as its cause: the transaction may be stored, so check it before running it again. Before, it failed with 50N00 or 08N09, as a commit that stored nothing. A panic of the application's metrics sink or `tracing` subscriber after a commit also gives 08007, not 50N00.
 - Errors carry the causes that Neo4j sends: 42N45 or 42I06 for a syntax error, 42N62 for an undefined variable, 42N38 for a repeated column name, 42N81 for a missing parameter, 22N27 for a wrong type, 22N28 for a division by zero and 22N80 for a repeated unique value. The GQLSTATUS of the errors is the same as before.
 
 ### Fixed
 
+- **An edge type written with a left arrow keeps its direction** (#602). Version 0.1.0 stored `(:B)<-[:T]-(:A)` and `CONNECTING (b <- a)` in a graph type with the two ends exchanged, so a closed graph of that type accepts edges from `B` to `A` and refuses those from `A` to `B` with G2000. The stored type stays so after an upgrade, because it does not say how it was written. If you created such a type with version 0.1.0, follow the [known limitations of 0.1.0](docs/releases/0.1.0.md#known-limitations).
 - A statement returns the rows that come before a row that fails, and then the error. Before, those rows were lost, and a `LIMIT` that did not need the failing row failed too.
 - A row that `OFFSET` or `LIMIT` leaves out can no longer fail the statement through an expression of `RETURN`.
 - A node that the pattern excludes can no longer fail the statement through a predicate inside a quantified step.

@@ -854,6 +854,7 @@ fn scc_and_condensation_return_on_a_path_deeper_than_the_stack() {
             .collect(),
         edges: (0..N)
             .map(|i| GenEdge {
+                directed: true,
                 src: i,
                 dst: (i + 1) % N,
                 ty: "E".to_owned(),

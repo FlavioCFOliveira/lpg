@@ -110,6 +110,7 @@ fn a_fast_load_is_the_same_on_every_number_of_workers() {
         degree: Degree::Zipf,
         mixed: true,
         names: 1,
+        undirected: true,
     };
     let g = graph(&mut rng, &spec);
     let files = import_files(&mut rng, Format::Csv, &g, "in", 25);
