@@ -1,14 +1,14 @@
 # ldbc-snb/updates.alg - the interactive updates IU1-IU8 from the update streams (rmp #126; TS-30 Suites).
 #
 # Purpose: what each update type costs (inserts of persons, forums, posts,
-# comments, likes, memberships and friendships, each in its transaction with
-# its element statements), alone and against a cold cache, and the commit,
+# comments, likes, memberships and friendships, each with its lists in one
+# statement and one transaction), alone and against a cold cache, and the commit,
 # WAL and fsync work behind it.
 # Source: the official update streams of the dataset,
 # updateStream_0_0_person.csv and updateStream_0_0_forum.csv, merged by
 # scheduled start time and decoded as driver v1.2.0 decodes them
 # (WriteEventStreamReaderRegex); each event runs the rmp #110 translation of
-# its type (snb.tasks, categories IU1-IU8 and the element statements), as
+# its type (snb.tasks, categories IU1-IU8), as
 # rmp #110's replay runs an update. All eight types are translated.
 # Pattern: Lucene conf/indexing.alg (measured writes, then a check) @
 # 3d903e3, Apache-2.0.

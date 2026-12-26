@@ -46,8 +46,8 @@
 //! `testing/sqltest/src/comparison/exact.rs:6-33` @ `1ce6968`).
 //!
 //! The GQL texts live in `src/suites/ldbc_snb/` (one file per operation
-//! type, and one per element statement of an update; each starts with a
-//! `/* … */` comment naming its source, licence and status), outside every
+//! type; each starts with a `/* … */` comment naming its source, licence and
+//! status), outside every
 //! directory named `datasets`, which the repository guard reserves
 //! (`.config/datasets.sh guard`).
 
@@ -853,18 +853,6 @@ const GQL: &[(&str, &str)] = &[
         include_str!("../../suites/ldbc_snb/interactive-update-1.gql"),
     ),
     (
-        "interactive-update-1-add-person-tags",
-        include_str!("../../suites/ldbc_snb/interactive-update-1-add-person-tags.gql"),
-    ),
-    (
-        "interactive-update-1-add-person-universities",
-        include_str!("../../suites/ldbc_snb/interactive-update-1-add-person-universities.gql"),
-    ),
-    (
-        "interactive-update-1-add-person-companies",
-        include_str!("../../suites/ldbc_snb/interactive-update-1-add-person-companies.gql"),
-    ),
-    (
         "interactive-update-2",
         include_str!("../../suites/ldbc_snb/interactive-update-2.gql"),
     ),
@@ -877,10 +865,6 @@ const GQL: &[(&str, &str)] = &[
         include_str!("../../suites/ldbc_snb/interactive-update-4.gql"),
     ),
     (
-        "interactive-update-4-add-forum-tags",
-        include_str!("../../suites/ldbc_snb/interactive-update-4-add-forum-tags.gql"),
-    ),
-    (
         "interactive-update-5",
         include_str!("../../suites/ldbc_snb/interactive-update-5.gql"),
     ),
@@ -889,16 +873,8 @@ const GQL: &[(&str, &str)] = &[
         include_str!("../../suites/ldbc_snb/interactive-update-6.gql"),
     ),
     (
-        "interactive-update-6-add-post-tags",
-        include_str!("../../suites/ldbc_snb/interactive-update-6-add-post-tags.gql"),
-    ),
-    (
         "interactive-update-7",
         include_str!("../../suites/ldbc_snb/interactive-update-7.gql"),
-    ),
-    (
-        "interactive-update-7-add-comment-tags",
-        include_str!("../../suites/ldbc_snb/interactive-update-7-add-comment-tags.gql"),
     ),
     (
         "interactive-update-8",
@@ -1041,7 +1017,7 @@ fn field<'a>(op: &'a serde_json::Map<String, J>, keys: &[&str]) -> Result<&'a J,
 /// (`CypherQueryStore.java` `addDays`), which has no daylight saving.
 const DAY_MS: i64 = 86_400_000;
 
-/// The parameters of the main statement of `ty` from its JSON object: the
+/// The parameters of the statement of `ty` from its JSON object: the
 /// driver's keys renamed to the GQL parameters, as R-LDBCI's
 /// `CypherQueryStore.java` and `CypherDb.java` map them (dates are epoch
 /// milliseconds; IC3 and IC4 get `endDate` = `startDate` + `durationDays`).
@@ -1180,108 +1156,44 @@ pub(crate) fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<P
             .ok_or("durationDays is not an integer")?;
         p.insert("endDate".to_owned(), Value::Int(start + days * DAY_MS));
     }
-    Ok(p)
-}
-
-/// One stage of an update: a GQL file run once per element of a JSON list.
-struct Stage {
-    /// The GQL file.
-    file: &'static str,
-    /// The JSON key of the list.
-    list: &'static str,
-    /// How an element becomes parameters.
-    element: Element,
-}
-
-#[derive(Clone, Copy)]
-enum Element {
-    /// An integer, as this parameter.
-    Int(&'static str),
-    /// An organisation `{organizationId, year}` (or `[id, year]`), as
-    /// `organisationId` and this parameter.
-    Organisation(&'static str),
-}
-
-/// The stages of update `n` after its main statement, and whether a stage
-/// runs only if the stage before returned a row (IU1's `WITH p, count(*)`).
-fn stages(n: u8) -> (&'static [Stage], bool) {
-    match n {
-        1 => (
-            &[
-                Stage {
-                    file: "interactive-update-1-add-person-tags",
-                    list: "tagIds",
-                    element: Element::Int("tagId"),
-                },
-                Stage {
-                    file: "interactive-update-1-add-person-universities",
-                    list: "studyAt",
-                    element: Element::Organisation("classYear"),
-                },
-                Stage {
-                    file: "interactive-update-1-add-person-companies",
-                    list: "workAt",
-                    element: Element::Organisation("workFrom"),
-                },
-            ],
-            true,
-        ),
-        4 => (
-            &[Stage {
-                file: "interactive-update-4-add-forum-tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        6 => (
-            &[Stage {
-                file: "interactive-update-6-add-post-tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        7 => (
-            &[Stage {
-                file: "interactive-update-7-add-comment-tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        _ => (&[], false),
+    if let OpType::Update(1 | 4 | 6 | 7) = ty {
+        p.insert("tagIds".to_owned(), value_of(field(op, &["tagIds"])?));
     }
-}
-
-/// The parameters of one element of a stage: the main statement's
-/// parameters plus the element's own.
-fn element_params(base: &Parameters, e: Element, j: &J) -> Result<Parameters, String> {
-    let mut p = base.clone();
-    match e {
-        Element::Int(name) => {
-            let v = j
-                .as_i64()
-                .ok_or_else(|| format!("element {j} is not an integer"))?;
-            p.insert(name.to_owned(), Value::Int(v));
-        }
-        Element::Organisation(year) => {
-            let (id, y) = match j {
-                J::Object(o) => (
-                    field(o, &["organizationId", "organisationId"])?.as_i64(),
-                    field(o, &["year"])?.as_i64(),
-                ),
-                J::Array(a) if a.len() == 2 => (a[0].as_i64(), a[1].as_i64()),
-                _ => (None, None),
-            };
-            let (Some(id), Some(y)) = (id, y) else {
-                return Err(format!("element {j} is not an organisation"));
-            };
-            p.insert("organisationId".to_owned(), Value::Int(id));
-            p.insert(year.to_owned(), Value::Int(y));
+    if ty == OpType::Update(1) {
+        for (list, year) in [("studyAt", "classYear"), ("workAt", "workFrom")] {
+            p.insert(list.to_owned(), organisations(field(op, &[list])?, year)?);
         }
     }
     Ok(p)
+}
+
+/// The organisations of `j`, each `{organizationId, year}` or `[id, year]`,
+/// as a list of records with the fields `organisationId` and `year`: GQL has
+/// no list subscript, so the statement reads fields.
+fn organisations(j: &J, year: &str) -> Result<Value, String> {
+    let list = j.as_array().ok_or_else(|| format!("{j} is not a list"))?;
+    let of = |j: &J| -> Result<Value, String> {
+        let (id, y) = match j {
+            J::Object(o) => (
+                field(o, &["organizationId", "organisationId"])?.as_i64(),
+                field(o, &["year"])?.as_i64(),
+            ),
+            J::Array(a) if a.len() == 2 => (a[0].as_i64(), a[1].as_i64()),
+            _ => (None, None),
+        };
+        let (Some(id), Some(y)) = (id, y) else {
+            return Err(format!("element {j} is not an organisation"));
+        };
+        Ok(Value::Record(
+            vec![
+                ("organisationId".into(), Value::Int(id)),
+                (year.into(), Value::Int(y)),
+            ]
+            .into(),
+        ))
+    };
+    let list: Vec<Value> = list.iter().map(of).collect::<Result<_, _>>()?;
+    Ok(Value::List(list.into()))
 }
 
 // ---------------------------------------------------------------------
@@ -2057,10 +1969,8 @@ pub(crate) async fn run_read(
     Ok((columns, rows))
 }
 
-/// Runs update `line` in one transaction: its main statement, then each
-/// stage's statement once per element of its list (a gated stage runs only
-/// if the stage before returned a row).
-async fn update(s: &Session, graph: &str, line: &Line, n: u8) -> Result<(), String> {
+/// Runs update `line` in one transaction.
+async fn update(s: &Session, graph: &str, line: &Line) -> Result<(), String> {
     // A compare-exchange loop: `fetch_update` is deprecated on the current
     // toolchain and `try_update` is newer than the MSRV (1.89).
     let mut left = REFUSE_UPDATES.load(std::sync::atomic::Ordering::Relaxed);
@@ -2077,43 +1987,18 @@ async fn update(s: &Session, graph: &str, line: &Line, n: u8) -> Result<(), Stri
             Err(now) => left = now,
         }
     }
-    let base = params_of(line.ty, &line.op)?;
+    let params = params_of(line.ty, &line.op)?;
     let tx = s
         .begin(TransactionOptions::default())
         .await
         .map_err(|e| format!("begin: {e}"))?;
-    let r: Result<(), String> = {
-        let run = |text: &'static str, p: Parameters| {
-            let tx = &tx;
-            async move {
-                let gql = format!("USE {graph}\n{text}");
-                let mut st = tx.execute(&gql, p).await.map_err(|e| format!("{e}"))?;
-                let mut rows = 0u64;
-                while st.next().await.map_err(|e| format!("{e}"))?.is_some() {
-                    rows += 1;
-                }
-                Ok::<u64, String>(rows)
-            }
-        };
-        async {
-            run(gql(&line.ty.name()), base.clone()).await?;
-            let (stages, gated) = stages(n);
-            for st in stages {
-                let list = field(&line.op, &[st.list])?
-                    .as_array()
-                    .ok_or_else(|| format!("{} is not a list", st.list))?;
-                let mut matched = 0u64;
-                for e in list {
-                    matched += run(gql(st.file), element_params(&base, st.element, e)?).await?;
-                }
-                if gated && matched == 0 {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        .await
-    };
+    let r: Result<(), String> = async {
+        let gql = format!("USE {graph}\n{}", gql(&line.ty.name()));
+        let mut st = tx.execute(&gql, params).await.map_err(|e| format!("{e}"))?;
+        while st.next().await.map_err(|e| format!("{e}"))?.is_some() {}
+        Ok(())
+    }
+    .await;
     match r {
         Ok(()) => tx.commit().await.map_err(|e| format!("commit: {e}")),
         Err(e) => {
@@ -2352,9 +2237,9 @@ pub(crate) async fn replay(
         }
         let line = parse_line(&text, number)?;
         let entry = out.per_type.entry(line.ty).or_default();
-        if let OpType::Update(n) = line.ty {
+        if let OpType::Update(_) = line.ty {
             let started = std::time::Instant::now();
-            match update(updater, graph, &line, n).await {
+            match update(updater, graph, &line).await {
                 Ok(()) => {}
                 // Refused by the memory cap while reads held their
                 // workspaces (rmp #191 FINDING: the commit's page-copy
@@ -2365,7 +2250,7 @@ pub(crate) async fn replay(
                 Err(e) if e.contains("51N72") => {
                     r.drain().await;
                     out.update_rerun += 1;
-                    if let Err(e) = update(updater, graph, &line, n).await {
+                    if let Err(e) = update(updater, graph, &line).await {
                         r.fail(number, failure(&line, &e));
                     }
                 }
@@ -2572,11 +2457,22 @@ mod tests {
     }
 
     #[test]
-    fn organisation_elements_become_two_parameters() {
-        let base = Parameters::new();
-        let j: J = serde_json::from_str(r#"{"organizationId":9,"year":2001}"#).unwrap();
-        let p = element_params(&base, Element::Organisation("classYear"), &j).unwrap();
-        assert_eq!(p["organisationId"], Value::Int(9));
-        assert_eq!(p["classYear"], Value::Int(2001));
+    fn organisations_become_records() {
+        let j: J = serde_json::from_str(r#"[{"organizationId":9,"year":2001},[8,2002]]"#).unwrap();
+        let of = |id: i64, year: i64| {
+            Value::Record(
+                vec![
+                    ("organisationId".into(), Value::Int(id)),
+                    ("classYear".into(), Value::Int(year)),
+                ]
+                .into(),
+            )
+        };
+        assert_eq!(
+            organisations(&j, "classYear"),
+            Ok(Value::List(vec![of(9, 2001), of(8, 2002)].into()))
+        );
+        let bad: J = serde_json::from_str("[[8]]").unwrap();
+        assert!(organisations(&bad, "classYear").is_err());
     }
 }

@@ -5,7 +5,7 @@
 //! (rmp #110; lpg's own code, MIT), which is `cfg(test)`: the operation
 //! types, the deduction of a type from the keys of its JSON operation, the
 //! renaming of the driver's keys to the GQL parameters (`params_of`), the
-//! update stages, the result specs and their comparison (`compare`) and the
+//! result specs and their comparison (`compare`) and the
 //! validation-file line. Those pieces port R-LDBCI
 //! (`ldbc/ldbc_snb_interactive_v1_impls` @ `11db98c`, Apache-2.0) and the
 //! driver (`ldbc/ldbc_snb_interactive_v1_driver` @ `v1.2.0`, Apache-2.0,
@@ -196,7 +196,7 @@ fn field<'a>(op: &'a serde_json::Map<String, J>, keys: &[&str]) -> Result<&'a J,
 /// The milliseconds in a day: R-LDBCI adds days in GMT.
 const DAY_MS: i64 = 86_400_000;
 
-/// The parameters of the main statement of `ty` from its JSON object: the
+/// The parameters of the statement of `ty` from its JSON object: the
 /// driver's keys renamed to the GQL parameters, as R-LDBCI's
 /// `CypherQueryStore.java` and `CypherDb.java` map them; IC3 and IC4 get
 /// `endDate` = `startDate` + `durationDays` days (#110 `params_of`).
@@ -219,37 +219,65 @@ pub fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Paramete
             .ok_or("durationDays is not an integer")?;
         p.insert("endDate".to_owned(), Value::Int(start + days * DAY_MS));
     }
+    if let OpType::Update(1 | 4 | 6 | 7) = ty {
+        p.insert("tagIds".to_owned(), value_of(field(op, &["tagIds"])?));
+    }
+    if ty == OpType::Update(1) {
+        for (list, year) in [("studyAt", "classYear"), ("workAt", "workFrom")] {
+            p.insert(
+                list.to_owned(),
+                organisation_records(field(op, &[list])?, year)?,
+            );
+        }
+    }
     Ok(p)
 }
 
-/// The GQL parameter names `params_of` makes for the main statement of
-/// `category` (`IC1` … `IU8`), or for a stage of an update (`IU1_tags`, …:
-/// its update's names and the element's); `None` for a category no SNB
-/// task runs. For `run --check` (rmp #124).
-#[must_use]
-pub fn category_params(category: &str) -> Option<Vec<&'static str>> {
-    let names = |ty: OpType| -> Option<Vec<&'static str>> {
-        let mut v: Vec<&'static str> = param_map(ty)?.iter().map(|(n, _)| *n).collect();
-        if matches!(ty, OpType::Complex(3 | 4)) {
-            v.push("endDate");
-        }
-        Some(v)
+/// The organisations of `j`, each `{organizationId, year}` or `[id, year]`,
+/// as a list of records with the fields `organisationId` and `year`: GQL has
+/// no list subscript, so the statement reads fields.
+fn organisation_records(j: &J, year: &str) -> Result<Value, String> {
+    let list = j.as_array().ok_or_else(|| format!("{j} is not a list"))?;
+    let of = |j: &J| -> Result<Value, String> {
+        let (id, y) = match j {
+            J::Object(o) => (
+                field(o, &["organizationId", "organisationId"])?.as_i64(),
+                field(o, &["year"])?.as_i64(),
+            ),
+            J::Array(a) if a.len() == 2 => (a[0].as_i64(), a[1].as_i64()),
+            _ => (None, None),
+        };
+        let (Some(id), Some(y)) = (id, y) else {
+            return Err(format!("element {j} is not an organisation"));
+        };
+        Ok(Value::Record(
+            vec![
+                ("organisationId".into(), Value::Int(id)),
+                (year.into(), Value::Int(y)),
+            ]
+            .into(),
+        ))
     };
-    if let Some(ty) = OpType::parse(category) {
-        return names(ty);
-    }
-    (1..=8u8).find_map(|n| {
-        let st = stages(n).0.iter().find(|st| st.category == category)?;
-        let mut v = names(OpType::Update(n))?;
-        match st.element {
-            Element::Int(name) => v.push(name),
-            Element::Organisation(year) => v.extend(["organisationId", year]),
-        }
-        Some(v)
-    })
+    let list: Vec<Value> = list.iter().map(of).collect::<Result<_, _>>()?;
+    Ok(Value::List(list.into()))
 }
 
-/// The GQL parameters of the main statement of `ty` and the driver's keys
+/// The GQL parameter names `params_of` makes for `category` (`IC1` … `IU8`);
+/// `None` for a category no SNB task runs. For `run --check` (rmp #124).
+#[must_use]
+pub fn category_params(category: &str) -> Option<Vec<&'static str>> {
+    let ty = OpType::parse(category)?;
+    let mut v: Vec<&'static str> = param_map(ty)?.iter().map(|(n, _)| *n).collect();
+    match ty {
+        OpType::Complex(3 | 4) => v.push("endDate"),
+        OpType::Update(1) => v.extend(["tagIds", "studyAt", "workAt"]),
+        OpType::Update(4 | 6 | 7) => v.push("tagIds"),
+        _ => {}
+    }
+    Some(v)
+}
+
+/// The scalar GQL parameters of the statement of `ty` and the driver's keys
 /// each is read from (R-LDBCI's `CypherQueryStore.java` and
 /// `CypherDb.java`); `None` for a type without a translation.
 fn param_map(ty: OpType) -> Option<&'static [(&'static str, &'static [&'static str])]> {
@@ -372,120 +400,38 @@ fn param_map(ty: OpType) -> Option<&'static [(&'static str, &'static [&'static s
 // Updates
 // ---------------------------------------------------------------------
 
-/// How an element of a stage's list becomes parameters.
-#[derive(Clone, Copy)]
-enum Element {
-    /// An integer, as this parameter.
-    Int(&'static str),
-    /// An organisation `{organizationId, year}` or `[id, year]`, as
-    /// `organisationId` and this parameter.
-    Organisation(&'static str),
-}
-
-/// One stage of an update: a statement run once per element of a list.
-struct Stage {
-    /// Its category in `snb.tasks`.
-    category: &'static str,
-    /// The JSON key of the list.
-    list: &'static str,
-    element: Element,
-}
-
-/// The stages of update `n` after its main statement, and whether a stage
-/// runs only if the stage before returned a row (IU1's `WITH p, count(*)`;
-/// #110 `stages`).
-fn stages(n: u8) -> (&'static [Stage], bool) {
-    match n {
-        1 => (
-            &[
-                Stage {
-                    category: "IU1_tags",
-                    list: "tagIds",
-                    element: Element::Int("tagId"),
-                },
-                Stage {
-                    category: "IU1_universities",
-                    list: "studyAt",
-                    element: Element::Organisation("classYear"),
-                },
-                Stage {
-                    category: "IU1_companies",
-                    list: "workAt",
-                    element: Element::Organisation("workFrom"),
-                },
-            ],
-            true,
-        ),
-        4 => (
-            &[Stage {
-                category: "IU4_tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        6 => (
-            &[Stage {
-                category: "IU6_tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        7 => (
-            &[Stage {
-                category: "IU7_tags",
-                list: "tagIds",
-                element: Element::Int("tagId"),
-            }],
-            false,
-        ),
-        _ => (&[], false),
-    }
-}
-
-/// The parameters of one element of a stage (#110 `element_params`).
-fn element_params(base: &Parameters, e: Element, j: &J) -> Result<Parameters, String> {
-    let mut p = base.clone();
-    match e {
-        Element::Int(name) => {
-            let v = j
-                .as_i64()
-                .ok_or_else(|| format!("element {j} is not an integer"))?;
-            p.insert(name.to_owned(), Value::Int(v));
-        }
-        Element::Organisation(year) => {
-            let (id, y) = match j {
-                J::Object(o) => (
-                    field(o, &["organizationId", "organisationId"])?.as_i64(),
-                    field(o, &["year"])?.as_i64(),
-                ),
-                J::Array(a) if a.len() == 2 => (a[0].as_i64(), a[1].as_i64()),
-                _ => (None, None),
-            };
-            let (Some(id), Some(y)) = (id, y) else {
-                return Err(format!("element {j} is not an organisation"));
-            };
-            p.insert("organisationId".to_owned(), Value::Int(id));
-            p.insert(year.to_owned(), Value::Int(y));
-        }
-    }
-    Ok(p)
-}
-
-/// The nodes and edges the main statement of update `n` creates
+/// The nodes and edges that update `n` creates, `op` being its operation
 /// (`algs/ldbc-snb/snb.tasks`: one node and its `IS_LOCATED_IN` edge for
 /// IU1; one `LIKES` edge for IU2 and IU3; a forum and its moderator edge
 /// for IU4; one `HAS_MEMBER` edge for IU5; a message and its three edges
-/// for IU6 and IU7; the two `KNOWS` edges for IU8). Fewer means that a
-/// `MATCH` found no endpoint: the update did nothing, a wrong result.
-fn creates(n: u8) -> (u64, u64) {
-    match n {
-        1 | 4 => (1, 1),
+/// for IU6 and IU7; the two `KNOWS` edges for IU8), and one edge per element
+/// of its lists. IU1 inserts the elements of a list only if it inserted some
+/// of the list before (`WITH p, count(*)`). Fewer means that a `MATCH` found
+/// no endpoint: a wrong result.
+fn creates(n: u8, op: &serde_json::Map<String, J>) -> Result<(u64, u64), String> {
+    let len = |list: &str| -> Result<u64, String> {
+        field(op, &[list])?
+            .as_array()
+            .map(|l| l.len() as u64)
+            .ok_or_else(|| format!("{list} is not a list"))
+    };
+    Ok(match n {
+        1 => {
+            let mut edges = 1;
+            for list in ["tagIds", "studyAt", "workAt"] {
+                let n = len(list)?;
+                if n == 0 {
+                    break;
+                }
+                edges += n;
+            }
+            (1, edges)
+        }
+        4 => (1, 1 + len("tagIds")?),
         2 | 3 | 5 => (0, 1),
-        6 | 7 => (1, 3),
+        6 | 7 => (1, 3 + len("tagIds")?),
         _ => (0, 2),
-    }
+    })
 }
 
 /// An open transaction that runs the statements of an update: lpg's own,
@@ -516,15 +462,12 @@ impl Statements for lpg::Transaction {
     }
 }
 
-/// The statements of one update operation with their parameters, to run in
-/// one transaction.
+/// The statement of one update operation with its parameters.
 pub(crate) struct UpdatePlan<'a> {
-    main: &'a str,
-    base: Parameters,
-    /// The nodes and edges that the main statement creates.
+    gql: &'a str,
+    params: Parameters,
+    /// The nodes and edges that the statement creates.
     creates: (u64, u64),
-    stages: Vec<(&'a str, Vec<Parameters>)>,
-    gated: bool,
 }
 
 impl<'a> UpdatePlan<'a> {
@@ -543,88 +486,38 @@ impl<'a> UpdatePlan<'a> {
         let OpType::Update(n) = ty else {
             return Err(fatal(format!("{what}: {} is not an update", ty.code())));
         };
-        let base = params_of(ty, op).map_err(|e| fatal(format!("{what}: {e}")))?;
-        let main = gql.get(&ty.code())?;
-        let (stage_list, gated) = stages(n);
-        let mut plan = Vec::new();
-        for st in stage_list {
-            let list = field(op, &[st.list])
-                .and_then(|l| {
-                    l.as_array()
-                        .ok_or_else(|| format!("{} is not a list", st.list))
-                })
-                .map_err(|e| fatal(format!("{what}: {e}")))?;
-            let mut items = Vec::with_capacity(list.len());
-            for e in list {
-                items.push(
-                    element_params(&base, st.element, e)
-                        .map_err(|e| fatal(format!("{what}: {e}")))?,
-                );
-            }
-            plan.push((gql.get(st.category)?, items));
-        }
+        let at = |e: String| fatal(format!("{what}: {e}"));
         Ok(UpdatePlan {
-            main,
-            base,
-            creates: creates(n),
-            stages: plan,
-            gated,
+            gql: gql.get(&ty.code())?,
+            params: params_of(ty, op).map_err(at)?,
+            creates: creates(n, op).map_err(at)?,
         })
     }
 
-    /// The statements in the order [`UpdatePlan::run`] sends them, when
-    /// every stage matches, and the nodes and edges they create: the main
-    /// statement's, and one edge per stage statement. A gated plan ends at
-    /// its first empty stage. The comparison harness (`crate::external`;
-    /// rmp #516) sends them to a server.
-    pub(crate) fn steps(&self) -> (Vec<(&'a str, &Parameters)>, (u64, u64)) {
-        let mut steps = vec![(self.main, &self.base)];
-        for (text, items) in &self.stages {
-            if self.gated && items.is_empty() {
-                break;
-            }
-            steps.extend(items.iter().map(|p| (*text, p)));
-        }
-        let (nodes, edges) = self.creates;
-        let stages = steps.len() as u64 - 1;
-        (steps, (nodes, edges + stages))
+    /// The statement, its parameters, and the nodes and edges it creates.
+    /// The comparison harness (`crate::external`; rmp #516) sends it to a
+    /// server.
+    pub(crate) fn statement(&self) -> (&'a str, &Parameters, (u64, u64)) {
+        (self.gql, &self.params, self.creates)
     }
 
-    /// Runs the statements in `tx` and checks what each one wrote; returns
-    /// the elements written. The caller commits.
+    /// Runs the statement in `tx` and checks what it wrote; returns the
+    /// elements written. The caller commits.
     ///
     /// # Errors
     ///
     /// The statement's error, or `WRONG: ` and a counter that differs.
     pub(crate) async fn run(&self, tx: &mut impl Statements) -> Result<u64, String> {
-        let (_, c) = tx.run(self.main, &self.base).await?;
+        let (_, c) = tx.run(self.gql, &self.params).await?;
         let (nodes, edges) = self.creates;
         if c.nodes_created != nodes || c.edges_created != edges {
             return Err(format!(
-                "WRONG: the main statement created {} nodes and {} edges, expected {nodes} \
+                "WRONG: the statement created {} nodes and {} edges, expected {nodes} \
                  and {edges}",
                 c.nodes_created, c.edges_created
             ));
         }
-        let mut written = nodes + edges;
-        for (text, items) in &self.stages {
-            let mut matched = 0u64;
-            for p in items {
-                let (rows, c) = tx.run(text, p).await?;
-                if c.edges_created != rows {
-                    return Err(format!(
-                        "WRONG: a stage statement returned {rows} rows and created {} edges",
-                        c.edges_created
-                    ));
-                }
-                matched += rows;
-                written += c.edges_created;
-            }
-            if self.gated && matched == 0 {
-                break;
-            }
-        }
-        Ok(written)
+        Ok(nodes + edges)
     }
 }
 
@@ -639,11 +532,8 @@ pub(crate) fn update_error(what: &str, e: &str) -> TaskError {
     }
 }
 
-/// Applies update `ty` of `op` in one transaction: its main statement,
-/// then each stage once per element of its list (a gated stage runs only
-/// if the stage before returned a row), as #110 `update` does; each
-/// statement's write counters are checked ([`creates`]; a stage statement
-/// creates one edge per row it returns). Returns the elements written.
+/// Applies update `ty` of `op` in one transaction and checks its write
+/// counters ([`creates`]). Returns the elements written.
 ///
 /// # Errors
 ///
@@ -2024,13 +1914,21 @@ mod tests {
         .unwrap();
         assert_eq!(deduce(&op).unwrap(), ty);
         assert_eq!(op["workAt"], serde_json::json!([[1, 2009], [2, 2009]]));
-        let e = element_params(
-            &params_of(ty, &op).unwrap(),
-            Element::Organisation("workFrom"),
-            &op["workAt"][0],
-        )
-        .unwrap();
-        assert_eq!(e["organisationId"], Value::Int(1));
+        let Value::List(works) = &params_of(ty, &op).unwrap()["workAt"] else {
+            panic!("a list of works")
+        };
+        let work = |id: i64| {
+            Value::Record(
+                vec![
+                    ("organisationId".into(), Value::Int(id)),
+                    ("workFrom".into(), Value::Int(2009)),
+                ]
+                .into(),
+            )
+        };
+        assert_eq!(works[..], [work(1), work(2)]);
+        // Two tags; no study, so that no work is inserted (`WITH p, count(*)`).
+        assert_eq!(creates(1, &op), Ok((1, 3)));
     }
 
     #[test]

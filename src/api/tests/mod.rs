@@ -16,6 +16,7 @@ mod contents;
 mod durations;
 mod external;
 mod graph_copy;
+mod graph_types;
 mod limits;
 mod nan_unique;
 mod obs;

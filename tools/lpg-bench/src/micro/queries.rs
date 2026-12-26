@@ -20,12 +20,10 @@
 //!   (<https://github.com/ldbc/ldbc_snb_interactive_v1_impls>,
 //!   `cypher/queries/interactive-short-{1..7}.cypher`, Copyright 2020-2025
 //!   Linked Data Benchmark Council, Apache-2.0, see lpg's
-//!   `LICENSE-APACHE`), rewritten in the approved GQL subset over a small
-//!   SNB-shaped graph. The changes, each forced by an unsupported feature:
-//!   every edge pattern points right, `<-[ ]-` and `-[ ]-` being G043, so
-//!   `KNOWS` is stored in both directions; `LIMIT` (GQ13) is dropped;
-//!   `-[:REPLY_OF*0..]->` (G035) is dropped, so IS2 and IS6 take Posts,
-//!   whose root post is themselves; `CASE r WHEN null …` becomes
+//!   `LICENSE-APACHE`), in GQL over a small SNB-shaped graph. The texts are
+//!   those of `src/suites/ldbc_snb/`. Two forms differ from the reference:
+//!   `KNOWS` is stored in both directions, as the datasets' converter does,
+//!   and followed to the right; `CASE r WHEN null …` becomes
 //!   `r IS NOT NULL`. Expected results come from a reference evaluation
 //!   over the graph's own data.
 //!
@@ -386,6 +384,14 @@ fn message(id: i64) -> &'static Message {
         .expect("the reference data names its messages")
 }
 
+/// The post that message `m` is or, through its replies, answers.
+fn root(mut m: &'static Message) -> &'static Message {
+    while let Some(r) = m.reply_of {
+        m = message(r);
+    }
+    m
+}
+
 fn knows(a: i64, b: i64) -> Option<i64> {
     KNOWS
         .iter()
@@ -561,31 +567,32 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
             Value::Int(p.created),
         ]],
     ));
-    // IS2: recent messages (posts) of a person.
-    let mut posts: Vec<&Message> = MESSAGES
-        .iter()
-        .filter(|m| m.post && m.creator == 1)
-        .collect();
-    posts.sort_by_key(|m| (std::cmp::Reverse(m.created), m.id));
-    let author = person(1);
+    // IS2: recent messages of a person, each with the post it goes back to.
+    let mut recent: Vec<&'static Message> = MESSAGES.iter().filter(|m| m.creator == 2).collect();
+    recent.sort_by_key(|m| (std::cmp::Reverse(m.created), m.id));
     out.push((
         "IS2",
-        "MATCH (message:Post)-[:HAS_CREATOR]->(person:Person {id: $personId})\n\
-         RETURN message.id AS messageId,\n\
-         COALESCE(message.imageFile, message.content) AS messageContent,\n\
-         message.creationDate AS messageCreationDate, message.id AS postId,\n\
-         person.id AS personId, person.firstName AS personFirstName,\n\
-         person.lastName AS personLastName\n\
+        "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(message)\n\
+         RETURN message, message.id AS messageId, message.creationDate AS messageCreationDate\n\
+         ORDER BY messageCreationDate DESC, messageId ASC\n\
+         LIMIT 10\n\
+         NEXT\n\
+         MATCH (message)-[:REPLY_OF]->{0,}(post:Post), (post)-[:HAS_CREATOR]->(person)\n\
+         RETURN messageId, COALESCE(message.imageFile, message.content) AS messageContent,\n\
+         messageCreationDate, post.id AS postId, person.id AS personId,\n\
+         person.firstName AS personFirstName, person.lastName AS personLastName\n\
          ORDER BY messageCreationDate DESC, messageId ASC",
-        param(&[("personId", Value::Int(1))]),
-        posts
+        param(&[("personId", Value::Int(2))]),
+        recent
             .iter()
             .map(|m| {
+                let post = root(m);
+                let author = person(post.creator);
                 vec![
                     Value::Int(m.id),
                     opt(m.image.or(m.content)),
                     Value::Int(m.created),
-                    Value::Int(m.id),
+                    Value::Int(post.id),
                     Value::Int(author.id),
                     s(author.first),
                     s(author.last),
@@ -633,19 +640,19 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
         param(&[("messageId", Value::Int(202))]),
         vec![vec![Value::Int(c.id), s(c.first), s(c.last)]],
     ));
-    // IS6: forum of a message (a post).
+    // IS6: forum of a message, here a reply to a reply.
     let (fid, title, moderator, _) = FORUMS
         .iter()
-        .find(|f| f.3.contains(&102))
-        .expect("a forum holds post 102");
+        .find(|f| f.3.contains(&root(message(202)).id))
+        .expect("a forum holds the post of message 202");
     let mo = person(*moderator);
     out.push((
         "IS6",
-        "MATCH (f:Forum)-[:CONTAINER_OF]->(p:Post {id: $messageId}),\n\
-         (f)-[:HAS_MODERATOR]->(moderator:Person)\n\
+        "MATCH (m:Message {id: $messageId})-[:REPLY_OF]->{0,}(p:Post)\n\
+         <-[:CONTAINER_OF]-(f:Forum)-[:HAS_MODERATOR]->(moderator:Person)\n\
          RETURN f.id AS forumId, f.title AS forumTitle, moderator.id AS moderatorId,\n\
          moderator.firstName AS moderatorFirstName, moderator.lastName AS moderatorLastName",
-        param(&[("messageId", Value::Int(102))]),
+        param(&[("messageId", Value::Int(202))]),
         vec![vec![
             Value::Int(*fid),
             s(title),
@@ -663,8 +670,7 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
     replies.sort_by_key(|r| (std::cmp::Reverse(r.created), r.creator));
     out.push((
         "IS7",
-        "MATCH (c:Comment)-[:REPLY_OF]->(m:Message {id: $messageId}),\n\
-         (c)-[:HAS_CREATOR]->(p:Person)\n\
+        "MATCH (m:Message {id: $messageId})<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person)\n\
          OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]->(p)\n\
          RETURN c.id AS commentId, c.content AS commentContent,\n\
          c.creationDate AS commentCreationDate, p.id AS replyAuthorId,\n\

@@ -75,6 +75,8 @@ A `StatusObject` is a condition, its standard description and a `DiagnosticRecor
   | `DATA-MODIFYING STATEMENT` | 4 |
   | `QUERY STATEMENT` | 5 |
 
+  `GQL.g4` places a lone `CALL` among the catalog-modifying statements; its operation is `QUERY STATEMENT`.
+
 `GqlStatus::description` is the name of the condition, then of its subcondition: `data exception: division by zero`. It holds no value (IV016).
 
 ### GQLSTATUS codes
