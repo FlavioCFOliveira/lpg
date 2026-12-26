@@ -14,10 +14,10 @@ use super::Binder;
 use super::statements::{rule, undefined};
 use crate::error::Error;
 use crate::query::ast;
-use crate::query::bound::{Combination, Part, Project, Ty, VarKind};
+use crate::query::bound::{Combination, Part, Project, SlotNames, Ty, VarKind};
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::gate;
-use crate::query::span::Spanned;
+use crate::query::span::{Span, Spanned};
 use crate::types::Value;
 
 /// A bound operand of a composite query.
@@ -26,25 +26,29 @@ pub(super) struct Operand {
     columns: Vec<(Box<str>, Slot)>,
     /// Whether it has rows without a column.
     unit: bool,
+    /// The names of its variables ([`Part::Combine`]).
+    pub(super) names: SlotNames,
 }
 
-/// The bound operands of a composite query so far. The operators have equal
-/// precedence and associate to the left, so they apply in order.
+/// The bound operands of a composite query so far. The operator applies from
+/// left to right.
 pub(super) struct Chain {
-    ops: Vec<(Combination, bool)>,
+    op: Combination,
     /// Per operand, its parts and its columns, in the order of `columns`.
     operands: Vec<(Vec<Part>, Vec<Slot>)>,
+    names: Vec<SlotNames>,
     /// The columns of the first operand, which name those of the result.
     columns: Vec<(Box<str>, Slot)>,
     unit: bool,
 }
 
 impl Chain {
-    pub(super) fn new(first: Operand) -> Chain {
+    pub(super) fn new(op: Combination, first: Operand) -> Chain {
         let slots = first.columns.iter().map(|(_, s)| *s).collect();
         Chain {
-            ops: Vec::new(),
+            op,
             operands: vec![(first.parts, slots)],
+            names: vec![first.names],
             columns: first.columns,
             unit: first.unit,
         }
@@ -75,35 +79,63 @@ fn row_wise(parts: &[Part]) -> bool {
 }
 
 impl Binder<'_> {
-    /// Adds the operand `right` to `chain`. The result columns of the operands
-    /// agree by name, and the result has the order of the first ones.
-    pub(super) fn bind_conjunction(
+    /// The operator of a composite query, which is the same between all its
+    /// operands. `UNION`, `EXCEPT` and `INTERSECT` mean `DISTINCT` without a
+    /// quantifier.
+    ///
+    /// ISO/IEC 39075 14.2 Syntax Rule 3, as graphglot @ dbdc680 cites it
+    /// (`graphglot/analysis/rules/structural_rules.py`); Neo4j and GoogleSQL
+    /// refuse a mixture too. An operand in braces, or one after `NEXT`, is a
+    /// composite query of its own.
+    pub(super) fn conjunction<'c>(
         &mut self,
-        Spanned(conjunction, span): &Spanned<ast::QueryConjunction>,
+        conjunctions: impl Iterator<Item = &'c Spanned<ast::QueryConjunction>>,
+    ) -> Result<Combination, Error> {
+        use ast::SetOpKind as K;
+        let mut op = None;
+        for Spanned(conjunction, span) in conjunctions {
+            let (code, own) = match conjunction {
+                ast::QueryConjunction::Otherwise => ("GQ02", Combination::Otherwise),
+                ast::QueryConjunction::SetOp { kind, quantifier } => {
+                    let all = *quantifier == Some(ast::SetQuantifier::All);
+                    match kind {
+                        K::Union => ("GQ03", Combination::Union(all)),
+                        K::Except if all => ("GQ05", Combination::Except(true)),
+                        K::Except => ("GQ04", Combination::Except(false)),
+                        K::Intersect if all => ("GQ07", Combination::Intersect(true)),
+                        K::Intersect => ("GQ06", Combination::Intersect(false)),
+                    }
+                }
+            };
+            self.at(*span, |_| gate(code))?;
+            if op.is_some_and(|o| o != own) {
+                return Err(self.locate(
+                    rule(
+                        "a composite query with different operators; put braces around the \
+                         operands that belong together",
+                    ),
+                    *span,
+                ));
+            }
+            op = Some(own);
+        }
+        op.ok_or_else(|| rule("a composite query without an operator"))
+    }
+
+    /// Adds the operand `right`, after the operator at `span`, to `chain`. The
+    /// result columns of the operands agree by name, and the result has the
+    /// order of the first ones.
+    pub(super) fn add_operand(
+        &mut self,
+        span: Span,
         chain: &mut Chain,
         right: Operand,
     ) -> Result<(), Error> {
-        use ast::SetOpKind as K;
-        let all = |q: &Option<ast::SetQuantifier>| *q == Some(ast::SetQuantifier::All);
-        let (code, op, distinct) = match conjunction {
-            ast::QueryConjunction::Otherwise => ("GQ02", Combination::Otherwise, false),
-            ast::QueryConjunction::SetOp { kind, quantifier } => {
-                let all = all(quantifier);
-                match kind {
-                    K::Union => ("GQ03", Combination::Union, !all),
-                    K::Except if all => ("GQ05", Combination::Except(true), false),
-                    K::Except => ("GQ04", Combination::Except(false), false),
-                    K::Intersect if all => ("GQ07", Combination::Intersect(true), false),
-                    K::Intersect => ("GQ06", Combination::Intersect(false), false),
-                }
-            }
-        };
-        self.at(*span, |_| gate(code))?;
         let (lc, rc) = (&chain.columns, right.columns);
         if (lc.is_empty() && !chain.unit) || (rc.is_empty() && !right.unit) {
             return Err(self.locate(
                 rule("an operand of a composite query without a result"),
-                *span,
+                span,
             ));
         }
         let slots: Vec<Slot> = lc
@@ -114,11 +146,11 @@ impl Binder<'_> {
         if slots.len() != lc.len() || lc.len() != rc.len() {
             return Err(self.locate(
                 rule("the operands of a composite query have different column names"),
-                *span,
+                span,
             ));
         }
-        chain.ops.push((op, distinct));
         chain.operands.push((right.parts, slots));
+        chain.names.push(right.names);
         Ok(())
     }
 
@@ -141,8 +173,9 @@ impl Binder<'_> {
             out.push((name, s));
         }
         self.parts.push(Part::Combine {
-            ops: chain.ops,
+            op: chain.op,
             operands: chain.operands,
+            names: chain.names,
             columns: out.iter().map(|(_, s)| *s).collect(),
         });
         self.unit_result = chain.unit;
@@ -176,6 +209,7 @@ impl Binder<'_> {
             parts: own,
             columns: std::mem::take(&mut self.columns),
             unit: std::mem::take(&mut self.unit_result),
+            names: SlotNames::default(),
         })
     }
 

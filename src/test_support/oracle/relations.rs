@@ -20,12 +20,12 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 use tokio::runtime::Runtime;
 
-use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, Truth};
+use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, SetOp, Truth};
 use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
 use super::path::Rules;
 use super::path_eval::group_variables;
-use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict};
+use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict, class_of};
 use super::value::{group, total};
 use crate::types::Value;
 
@@ -48,9 +48,19 @@ pub(crate) enum Relation {
     Dqe,
     /// An equivalent form of `p` keeps the same rows.
     Eet,
+    /// `UNION ALL` of the three parts is all the rows (rmp #594).
+    TlpUnion,
+    /// All the rows `EXCEPT ALL` and `INTERSECT ALL` those where `p` is TRUE
+    /// are the other rows and those.
+    SetSplit,
+    /// A statement inside `CALL { … }` has the rows that it has alone.
+    Called,
+    /// A simplified path pattern has the rows of the full one that it stands
+    /// for.
+    Simplified,
 }
 
-pub(crate) const RELATIONS: [Relation; 8] = [
+pub(crate) const RELATIONS: [Relation; 12] = [
     Relation::TlpWhere,
     Relation::TlpDistinct,
     Relation::TlpAggregate,
@@ -59,6 +69,10 @@ pub(crate) const RELATIONS: [Relation; 8] = [
     Relation::Pqs,
     Relation::Dqe,
     Relation::Eet,
+    Relation::TlpUnion,
+    Relation::SetSplit,
+    Relation::Called,
+    Relation::Simplified,
 ];
 
 /// The statement that carries a pattern, a predicate and the variables.
@@ -209,7 +223,7 @@ impl Case<'_> {
                 return Verdict::Skipped(TOO_MANY_WALKS);
             }
             wrong(
-                &format!("error {}", e.code),
+                &format!("error {}", class_of(&e.text)),
                 format!("{}\n  in: {q:?}", e.text),
             )
         })
@@ -239,6 +253,14 @@ impl Case<'_> {
             },
             r,
         ])
+    }
+
+    /// `MATCH … [FILTER p] RETURN` of the variables.
+    fn body(&self, p: Option<Expr>) -> Vec<Clause> {
+        let mut out = vec![self.pattern.clone()];
+        out.extend(p.map(Clause::Filter));
+        out.push(result(self.items.to_vec()));
+        out
     }
 
     fn all(&self, items: Vec<(Expr, String)>, distinct: bool) -> Got {
@@ -457,22 +479,96 @@ impl Case<'_> {
                 ])?)?;
                 Ok(Verdict::Rows)
             }
+            Relation::TlpUnion => {
+                let mut clauses = Vec::new();
+                for p in parts(self.p) {
+                    if !clauses.is_empty() {
+                        clauses.push(Clause::Op(SetOp::Union(true)));
+                    }
+                    clauses.extend(self.body(Some(p)));
+                }
+                let split = self.run(clauses)?;
+                Ok(differ(
+                    "the union of the parts is not the rows",
+                    &self.all(items, false)?,
+                    &split,
+                ))
+            }
+            Relation::SetSplit => {
+                let [yes, no, unknown] = parts(self.p);
+                let combined = |op| {
+                    let mut clauses = self.body(None);
+                    clauses.push(Clause::Op(op));
+                    clauses.extend(self.body(Some(yes.clone())));
+                    self.run(clauses)
+                };
+                let kept = combined(SetOp::Intersect(true))?;
+                let want = self.filtered(&yes, items.clone(), false)?;
+                let v = differ("INTERSECT ALL is not the part", &want, &kept);
+                if !matches!(v, Verdict::Rows) {
+                    return Ok(v);
+                }
+                let left = combined(SetOp::Except(true))?;
+                let mut want = self.filtered(&no, items.clone(), false)?;
+                want.extend(self.filtered(&unknown, items, false)?);
+                Ok(differ("EXCEPT ALL is not the other parts", &want, &left))
+            }
+            Relation::Called => {
+                let want = self.run(self.body(Some(self.p.clone())))?;
+                let names = (items.iter())
+                    .map(|(_, n)| (Expr::Var(n.clone()), n.clone()))
+                    .collect();
+                let got = self.run(vec![
+                    Clause::Call {
+                        optional: false,
+                        scope: Some(vec![]),
+                        body: Box::new(Query {
+                            clauses: self.body(Some(self.p.clone())),
+                        }),
+                    },
+                    result(names),
+                ])?;
+                Ok(differ("a called statement differs", &want, &got))
+            }
+            Relation::Simplified => {
+                let mut full = self.pattern.clone();
+                let Clause::Match { paths, .. } = &mut full else {
+                    unreachable!()
+                };
+                let mut changed = false;
+                for rich in paths.iter_mut().filter_map(|p| p.rich.as_mut()) {
+                    let to = rich.1.full();
+                    changed |= to != rich.1;
+                    rich.1 = to;
+                }
+                if !changed {
+                    return Ok(Verdict::Skipped("no simplified pattern"));
+                }
+                let got = self.run(vec![full, result(items.clone())])?;
+                Ok(differ(
+                    "a simplified pattern differs from the full one",
+                    &self.all(items, false)?,
+                    &got,
+                ))
+            }
         }
+    }
+
+    /// Whether `v` holds one node or edge of a match. An aggregate of a
+    /// group variable is horizontal, and `SET` refuses one.
+    fn is_element(&self, v: &str) -> bool {
+        let Clause::Match { paths, .. } = self.pattern else {
+            unreachable!()
+        };
+        (v.starts_with('n') || v.starts_with('e')) && !group_variables(paths).iter().any(|g| g == v)
     }
 
     /// A property of the first element, else the variable itself.
     fn scalar(&self, pick: usize) -> Expr {
         let props = ["uid", "s", "d", "i", "f", "t"];
         let e = &self.items[pick % self.items.len()].0;
-        let Clause::Match { paths, .. } = self.pattern else {
-            unreachable!()
-        };
-        // An aggregate of a group variable is horizontal.
-        let groups = group_variables(paths);
-        let element =
-            |v: &String| (v.starts_with('n') || v.starts_with('e')) && !groups.contains(v);
         match e {
-            Expr::Var(v) if element(v) => {
+            Expr::Var(v) if self.is_element(v) => {
                 Expr::Prop(Box::new(e.clone()), props[pick % props.len()].to_owned())
             }
             _ => Expr::Lit(Value::Int(1), false),
@@ -481,7 +577,7 @@ impl Case<'_> {
 
     fn affected(&self, g: &Graph) -> Result<Verdict, Verdict> {
         let node = self.items.iter().find_map(|(e, _)| match e {
-            Expr::Var(v) if v.starts_with('n') => Some(v.clone()),
+            Expr::Var(v) if v.starts_with('n') && self.is_element(v) => Some(v.clone()),
             _ => None,
         });
         let Some(v) = node else {

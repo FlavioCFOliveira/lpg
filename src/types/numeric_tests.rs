@@ -6,6 +6,8 @@
 //! says of it, that no other number of the format is nearer, and that a tie
 //! has an even significand.
 
+mod vectors;
+
 use std::cmp::Ordering;
 
 use num_bigint::{BigInt, BigUint, Sign};

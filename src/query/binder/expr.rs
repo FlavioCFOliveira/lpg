@@ -968,7 +968,13 @@ fn compare(op: CmpOp, l: Box<Expr>, r: Box<Expr>) -> Result<Expr, Error> {
 /// Whether `e` is a list by its form, that of a group variable's elements'
 /// values aside.
 fn is_list(e: &Expr) -> bool {
-    matches!(e, Expr::Call(Func::List, _) | Expr::Lit(Value::List(_)))
+    match e {
+        Expr::Call(Func::List | Func::TrimList | Func::Elements, _) | Expr::Lit(Value::List(_)) => {
+            true
+        }
+        Expr::Concat(a, b) => is_list(a) || is_list(b),
+        _ => false,
+    }
 }
 
 /// The value of a numeric literal, with the gates of its form (GL01 to

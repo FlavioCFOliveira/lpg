@@ -49,6 +49,9 @@
 //!   b` needs (openCypher TCK `Delete4.feature` [1]). `DETACH` deletes the
 //!   node's edges with it. Deleting an element twice, or one already
 //!   deleted, changes nothing.
+//! * **Elements of another graph.** A row may hold them, after `NEXT` with
+//!   another `USE`. A `SET`, `REMOVE` or `DELETE` of one fails with 22G03
+//!   ([`of_this_graph`]), and an `INSERT` of an edge to one with G1003.
 //! * **Deleted referents.** A `SET` or `REMOVE` of an element this
 //!   transaction deleted fails with 22G11, as a read of its properties does
 //!   ([`super::Cx::referent`]); an `INSERT` of an edge to such a node fails
@@ -69,7 +72,7 @@ use super::copy::copy_graph;
 use super::ops::{corrupt, too_large};
 use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, no_external, take, value_bytes};
 use crate::auth::{Action, on_graph};
-use crate::catalog::{Definition, Kind, ROOT, TokenKind};
+use crate::catalog::{Definition, INLINE_TYPE, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
@@ -234,8 +237,8 @@ fn eval_props(
     Ok(out)
 }
 
-/// The element whose properties [`fit_props`] prepares.
-enum Owner<'a> {
+/// The element whose properties [`fit_to_type`] prepares.
+pub(super) enum Owner<'a> {
     /// A node with these labels.
     Node(&'a [u64]),
     /// An edge of this type, from a node to a node, and whether it is
@@ -243,14 +246,12 @@ enum Owner<'a> {
     Edge(u64, u64, u64, bool),
 }
 
-/// Adjusts the properties `props` of `owner` to the types that the closed type
-/// of graph `graph` of the statement declares
-/// ([`crate::query::graph_type::fit_props`]). A value or an element of another
-/// type is left to the check at the end of the statement.
+/// [`fit_to_type`] for graph `graph` of the statement, `g`, if its type is
+/// closed.
 ///
 /// # Errors
 ///
-/// Those of [`crate::types::cast::fit`]; storage errors.
+/// As [`fit_to_type`].
 fn fit_props(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -258,9 +259,30 @@ fn fit_props(
     owner: &Owner<'_>,
     props: &mut [(u64, Value)],
 ) -> Result<(), Error> {
-    let Some(gt) = &cx.st.graph_types[graph] else {
+    // Taken out for the call, which needs `cx`: a copy for each row would cost.
+    let Some(gt) = cx.st.graph_types[graph].take() else {
         return Ok(());
     };
+    let r = fit_to_type(cx, g, &gt, owner, props);
+    cx.st.graph_types[graph] = Some(gt);
+    r
+}
+
+/// Adjusts the properties `props` of `owner` to the types that `gt`, the
+/// closed type of `g`, declares ([`crate::query::graph_type::fit_props`]). A
+/// value or an element of another type is left to the check at the end of the
+/// statement.
+///
+/// # Errors
+///
+/// Those of [`crate::types::cast::fit`]; storage errors.
+pub(super) fn fit_to_type(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    owner: &Owner<'_>,
+    props: &mut [(u64, Value)],
+) -> Result<(), Error> {
     // The types the element may be of. Those that share labels (GG24) may
     // declare different lengths.
     let declared: Vec<Vec<(String, ValueType)>> = match *owner {
@@ -535,11 +557,39 @@ fn apply(
 }
 
 /// Deletes edge `id` of `g` and counts it if the snapshot saw it.
+///
+/// # Errors
+///
+/// As [`of_this_graph`]; errors of [`crate::tx::Transaction::delete_edge`].
 fn delete_edge(cx: &mut Cx<'_>, g: &Graph, id: u64) -> Result<(), Error> {
     if cx.tx.delete_edge(g, id)? {
         cx.st.counters.edges_deleted += 1;
+        Ok(())
+    } else {
+        of_this_graph(cx, g, (false, id))
     }
-    Ok(())
+}
+
+/// Fails if `el`, which `g` does not hold, is an element of another graph: a
+/// statement writes the elements of the graph in use, and leaving one out
+/// would lose the write without an error (rmp #616).
+///
+/// # Errors
+///
+/// 22G03: no source states the rule, and G1003 is for an endpoint of an edge
+/// (Neo4j @ `60ecacb5` refuses with 22000 and the cause 42N04, whose text is
+/// about the database of a session); those of
+/// [`crate::tx::Transaction::elsewhere`].
+fn of_this_graph(cx: &mut Cx<'_>, g: &Graph, el: Element) -> Result<(), Error> {
+    let (node, id) = el;
+    // First, so that a second `DELETE` of one element searches no graph.
+    if cx.tx.deleted_here(g, node, id)? || !cx.tx.elsewhere(g, node, id)? {
+        return Ok(());
+    }
+    let what = if node { "a node" } else { "an edge" };
+    Err(invalid_type(&format!(
+        "a write to {what} of another graph than the one in use"
+    )))
 }
 
 /// The nodes a `DELETE` deletes after its last row (module
@@ -563,7 +613,8 @@ impl Nodes<'_> {
     ///
     /// # Errors
     ///
-    /// G1001 for a node that still has an edge without `detach`; errors of
+    /// G1001 for a node that still has an edge without `detach`; as
+    /// [`of_this_graph`]; errors of
     /// [`crate::tx::Transaction::delete_node`]; the spool's read errors.
     fn delete(&mut self, cx: &mut Cx<'_>, g: &Graph, detach: bool) -> Result<(), Error> {
         let Some(spool) = &mut self.spool else {
@@ -581,6 +632,8 @@ impl Nodes<'_> {
             if let Some(edges) = cx.tx.delete_node_counting(g, id, detach)? {
                 cx.st.counters.nodes_deleted += 1;
                 cx.st.counters.edges_deleted += edges;
+            } else {
+                of_this_graph(cx, g, (true, id))?;
             }
         }
         self.spool = None;
@@ -618,18 +671,15 @@ struct Change {
 
 /// The records a row's `SET` or `REMOVE` items are changing, written once
 /// each and not once per item: a list of `n` items on one element writes
-/// its record once, not `n` records of up to `n` properties (rmp #417). A
-/// constraint is checked on the record the items leave.
+/// its record once, not `n` records of up to `n` properties (rmp #417). The
+/// constraints and the declared types see the record that all the items leave,
+/// so none is written before the last item. Each is charged from its read to
+/// its write.
 struct Changes {
     /// The graph, by its index in the statement.
     graph: usize,
     list: Vec<Change>,
 }
-
-/// The most records [`Changes`] holds at once: enough for items that
-/// alternate between the variables of a pattern. Each is charged from its
-/// read to its write.
-const CHANGES: usize = 8;
 
 impl Changes {
     fn of_graph(graph: usize) -> Changes {
@@ -646,8 +696,8 @@ impl Changes {
     /// # Errors
     ///
     /// 22G11 for an element this transaction deleted; 22G03 for a value
-    /// that is no element; 51N72 or 51N73 when the memory refuses the
-    /// record; errors of [`Changes::write`].
+    /// that is no element or one of another graph; 51N72 or 51N73 when the
+    /// memory refuses the record.
     fn of(
         &mut self,
         cx: &mut Cx<'_>,
@@ -674,11 +724,9 @@ impl Changes {
         };
         let Some((edge, labels, props)) = record else {
             cx.referent(value)?;
+            of_this_graph(cx, g, el)?;
             return Ok(None);
         };
-        if self.list.len() == CHANGES {
-            self.write(cx, g)?;
-        }
         let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         let mark = cx.mark();
         cx.build(bytes as u64)?;
@@ -1300,7 +1348,7 @@ impl Write {
     #[inline(never)]
     fn apply_all(&mut self, cx: &mut Cx<'_>, mut input: RowSpool) -> Result<(), Error> {
         let mark = cx.mark();
-        let g = cx.st.graphs[self.graph];
+        let g = cx.st.graph(self.graph)?;
         let mut written = Written::new(cx, self.graph, SPOOLS);
         let out = self
             .out
@@ -1464,7 +1512,7 @@ fn in_schema<'p>(cx: &mut Cx<'_>, path: &'p [Box<str>]) -> Result<(u64, &'p str)
 
 /// The name of the graph type object of a graph's inline type.
 pub(crate) fn inline_type_name(graph: &str) -> String {
-    format!("$graph type of {graph}")
+    format!("{INLINE_TYPE}{graph}")
 }
 
 /// Drops `name` of `kind` in `parent`; 42002 if there is none.
@@ -1569,8 +1617,16 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             copy,
         } => {
             let (schema, name) = in_schema(cx, path)?;
-            // What the statement reads is resolved first: it may be the graph
-            // that it replaces.
+            let old = match existing {
+                OnExisting::Fail => None,
+                _ => cx.tx.lookup(schema, name)?,
+            };
+            let old = old.filter(|o| o.kind == Kind::Graph);
+            if *existing == OnExisting::Keep && old.is_some() {
+                return Ok(());
+            }
+            // What the statement reads is resolved before anything changes: it
+            // may be the graph that it replaces.
             let source = match copy {
                 None => None,
                 Some(h) => Some(
@@ -1584,15 +1640,7 @@ fn run_catalog(cx: &mut Cx<'_>, op: &CatalogOp) -> Result<(), Error> {
             // The name of the new graph until the graph it replaces, from
             // which it is copied, is dropped.
             let mut made = name.to_string();
-            if *existing != OnExisting::Fail
-                && let Some(old) = cx
-                    .tx
-                    .lookup(schema, name)?
-                    .filter(|o| o.kind == Kind::Graph)
-            {
-                if *existing == OnExisting::Keep {
-                    return Ok(());
-                }
+            if let Some(old) = old {
                 if source == Some(old.id) {
                     made = free_name(cx, schema)?;
                 } else {
@@ -1712,7 +1760,8 @@ impl Operator for Catalog {
         let run = |cx: &mut Cx<'_>| {
             self.ops
                 .iter()
-                .try_for_each(|op| run_catalog(cx, op).map_err(catalog_failure))
+                .try_for_each(|op| run_catalog(cx, op).map_err(catalog_failure))?;
+            cx.reopen_graphs()
         };
         let Some(child) = &mut self.child else {
             if !std::mem::replace(&mut self.done, true) {

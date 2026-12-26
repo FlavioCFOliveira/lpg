@@ -519,6 +519,7 @@ impl ValueType {
             | (K::Node(_), K::Node(None))
             | (K::Edge(_), K::Edge(None))
             | (K::Graph(_), K::Graph(None)) => true,
+            (K::Graph(Some(a)), K::Graph(Some(b))) => a.same(b),
             (K::Record(Some(a)), K::Record(Some(b))) | (K::Table(a), K::Table(b)) => {
                 a.len() == b.len()
                     && a.iter()
@@ -910,6 +911,14 @@ fn write_graph(f: &mut fmt::Formatter<'_>, g: &GraphType) -> fmt::Result {
         sep = ", ";
     }
     f.write_str("}")
+}
+
+/// The text that a graph type definition has in GQL, its element types in the
+/// order they are stored in; [`GraphType::normal`] sorts them.
+impl fmt::Display for GraphType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_graph(f, self)
+    }
 }
 
 /// The filler of the node type `n`: `:A => :B {x INT}`, or `:A&B {x INT}`

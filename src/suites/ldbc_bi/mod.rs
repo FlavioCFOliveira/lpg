@@ -7,8 +7,7 @@
 //! `[2020-]2026` Linked Data Benchmark Council), its Neo4j implementation:
 //! `neo4j/queries/bi-<n>.cypher`, `neo4j/dml/*.cypher` and
 //! `neo4j/benchmark.py`. The GQL of a query is `bi-<n>.gql`, whose leading
-//! comment gives its status and each change. BI15 is not expressible in
-//! lpg's GQL; its file holds the call of the reference without its weights. The statements of
+//! comment gives its status and each change. The statements of
 //! the precomputations and of the batches are
 //! `tools/lpg-bench/algs/ldbc-bi/precompute.tasks` and `updates.tasks`, which
 //! the benchmark runs too; `bi.tasks` holds the queries, each on one line.
@@ -19,19 +18,17 @@
 //!   `bi.tasks` holds the texts of the `.gql` files.
 //! - **Fixture** (every run): a hand-made network of 6 persons in the layout
 //!   of the archive (`fixture.txt`), with one batch of inserts and deletes.
-//!   Every translated query runs before and after the batch, and its rows
-//!   equal `fixture.expected.jsonl`. That file was computed from the
-//!   reference's Cypher by a separate program that shares no code with lpg;
-//!   `tools/lpg-bench/algs/ldbc-bi/expected.py --fixture` computes it on
-//!   Neo4j.
+//!   Every query runs before and after the batch, and its rows
+//!   equal `fixture.expected.jsonl`: the values that the reference's Cypher
+//!   gives on Neo4j 2026.09.0
+//!   (`tools/lpg-bench/algs/ldbc-bi/expected.py --fixture`).
 //! - **SF1** (`LPG_TEST_DATASETS=full` and `LPG_TEST_MONSTER=1`, database
 //!   under `persistent_dir()`): the official data set and parameters. The
 //!   expected rows come from the reference's Cypher on Neo4j, written into
 //!   the dataset cache by `expected.py` ([`EXPECTED`]).
 //!
 //! **Comparison.** Row by row in order, column by column by position: the
-//! names of the reference's columns are its Cypher expressions. A column of
-//! lpg after the reference's is a sort key and is not compared. Integers,
+//! names of the reference's columns are its Cypher expressions. Integers,
 //! texts and dates are equal; if one side is a `FLOAT64`, the values differ
 //! by at most [`TOLERANCE`], relative to the larger.
 //!
@@ -86,9 +83,6 @@ const QUERIES: [&str; 20] = [
     include_str!("bi-20.gql"),
 ];
 
-/// The query lpg's GQL cannot express.
-const NOT_EXPRESSIBLE: usize = 15;
-
 /// The graph of the suite.
 const GRAPH: &str = "/public/lpg";
 
@@ -126,12 +120,9 @@ const INDEXES: &[(&str, &str)] = &[
     ("Forum", "creationDate"),
 ];
 
-/// Persons per statement of a precomputation: 64 chains of 38 nodes keep the
-/// write set of one statement in a few megabytes.
+/// Persons per statement of a precomputation, so that the write set of one
+/// statement stays small.
 const PERSONS: usize = 64;
-
-/// The largest weight the chains of BI20 can hold (`precompute.tasks`).
-const MAX_WEIGHT_20: i64 = 31;
 
 /// The rows of the fixture's batch, counted in `fixture.txt`: inserted,
 /// inserted without an endpoint, deleted.
@@ -277,39 +268,16 @@ impl Run {
         }
     }
 
-    /// Removes the chains and edges of BI19 and BI20: before a batch.
+    /// Removes the edges of BI19 and BI20: before a batch.
     async fn drop_precomputed(&self, s: &Session, precompute: &Statements) {
         self.for_all_persons(s, precompute, &["PRE19_DROP", "PRE20_DROP"])
             .await;
     }
 
-    /// Builds the chains and edges of BI19 and BI20 on a graph without them.
+    /// Stores the edges of BI19 and BI20 in a graph without them.
     async fn precompute(&self, s: &Session, precompute: &Statements) {
-        let max = self
-            .read(s, precompute.get("PRE20_MAX"), Parameters::new())
-            .await
-            .unwrap_or_else(|e| panic!("PRE20_MAX: {e}"));
-        match max.first().map(|r| &r[0]) {
-            Some(Value::Int(w)) => assert!(
-                *w <= MAX_WEIGHT_20,
-                "BI20: a weight of {w} is above the {MAX_WEIGHT_20} the chains hold"
-            ),
-            Some(Value::Null) | None => {}
-            Some(other) => panic!("PRE20_MAX returned {other:?}"),
-        }
-        self.for_all_persons(
-            s,
-            precompute,
-            &[
-                "PRE19_NODES",
-                "PRE19_CHAINS",
-                "PRE19_EDGES",
-                "PRE20_NODES",
-                "PRE20_CHAINS",
-                "PRE20_EDGES",
-            ],
-        )
-        .await;
+        self.for_all_persons(s, precompute, &["PRE19_EDGES", "PRE20_EDGES"])
+            .await;
     }
 }
 
@@ -393,7 +361,7 @@ fn same(want: &J, actual: &Value) -> bool {
 /// The first difference between the expected and the actual rows, if any.
 fn difference(want: &[Vec<J>], actual: &[Vec<Value>]) -> Option<String> {
     for (i, (w, a)) in want.iter().zip(actual).enumerate() {
-        if a.len() < w.len() || !w.iter().zip(a).all(|(w, a)| same(w, a)) {
+        if a.len() != w.len() || !w.iter().zip(a).all(|(w, a)| same(w, a)) {
             return Some(format!(
                 "row {i}: expected {}, got {a:?}",
                 J::from(w.clone())
@@ -443,9 +411,6 @@ impl Tally {
     ) {
         for w in want.iter().filter(|w| w.after == after) {
             let n = number(&w.variant);
-            if n == NOT_EXPRESSIBLE {
-                continue;
-            }
             let what = format!(
                 "BI{} row {} {:?} {} the batch",
                 w.variant,
@@ -497,7 +462,7 @@ impl Tally {
             self.differences.len(),
             self.differences.join("\n")
         );
-        for n in (1..=QUERIES.len()).filter(|n| *n != NOT_EXPRESSIBLE) {
+        for n in 1..=QUERIES.len() {
             let (count, empty) = by_query.get(&n).copied().unwrap_or_default();
             assert!(
                 count > empty,
@@ -538,12 +503,12 @@ async fn check(db: &Database, s: &Session, root: &Path, want: &[Expected], dir: 
     let left = run
         .read(
             s,
-            "MATCH (n:Bi19Step|Bi20Step) RETURN COUNT(n) AS n",
+            "MATCH ()-[e:BI15_INTERACTION|BI19_INTERACTION|BI20_INTERACTION]->() RETURN COUNT(e) AS n",
             Parameters::new(),
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(left, [[Value::Int(0)]], "chains left after the drop");
+    assert_eq!(left, [[Value::Int(0)]], "edges left after the drop");
     let applied = apply_batch(s, &run, &updates, root, BATCH)
         .await
         .unwrap_or_else(|e| panic!("the batch of {BATCH}: {e}"));
@@ -603,8 +568,7 @@ fn snapshot_files(dir: &Path) -> Vec<PathBuf> {
 
 lpg_test! {
     /// rmp #515: every translated query, precomputation and update binds with
-    /// the parameters of the fixture, BI15 too, whose rows are not those of the
-    /// reference (its file says why); `bi.tasks` holds the queries of the `.gql` files.
+    /// the parameters of the fixture; `bi.tasks` holds the queries of the `.gql` files.
     async fn every_bi_statement_binds(ctx) {
         // Binding is checked, not the handling of refused reservations.
         ctx.env().suppress(Suppress::Cranky);
@@ -645,7 +609,6 @@ lpg_test! {
         let want: Vec<(String, String)> = QUERIES
             .iter()
             .enumerate()
-            .filter(|(i, _)| i + 1 != NOT_EXPRESSIBLE)
             .map(|(i, q)| (format!("BI{}", i + 1), one_line(q)))
             .collect();
         assert_eq!(Statements::read("bi.tasks").list, want, "bi.tasks and the .gql files");
@@ -700,7 +663,7 @@ lpg_test! {
                 Err(e) => {
                     let cause = e.cause().map(|c| format!("{} {}", c.code(), c.message()));
                     eprintln!("NOTE: ldbc-bi: {what}: {} {e}; {cause:?}", e.code());
-                    if e.code() != "42001" || cause.is_some_and(|c| c.starts_with("51N26")) {
+                    if e.code() != "42001" || e.message().contains("is not supported") {
                         wrong.push(format!("{what}: {} {e}", e.code()));
                     }
                 }
@@ -717,8 +680,8 @@ lpg_test! {
     /// the reference before and after the batch, no query only empty ones,
     /// and the batch changes as many elements as its files say.
     async fn the_bi_queries_match_the_reference_on_the_fixture(ctx) {
-        // The answers are checked here; the chains of the precomputation
-        // need more than the smallest caps.
+        // The answers are checked here; the precomputation needs more than
+        // the smallest caps.
         ctx.env()
             .suppress(Suppress::Cranky)
             .suppress(Suppress::ExtremeCap)

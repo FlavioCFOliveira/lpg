@@ -14,8 +14,8 @@
 //!   tokens (absent tokens stay names: no element has them, and an insert
 //!   creates them when it runs); graphs and schemas by path; procedures
 //!   are #50's registry (round C): until then a `CALL` fails with 42N08.
-//! * **Feature gates**: every construct outside the approved set fails
-//!   with [`super::features::unsupported`].
+//! * **Feature gates**: each construct of an optional feature asks the gate
+//!   of its code ([`super::features::gate`]).
 //! * **Parameters** are [`super::expr::Expr::Param`] indexes, never values.
 //!
 //! The binder's layout (one `bind_*` function per AST rule over a
@@ -38,6 +38,8 @@ mod compose;
 mod definitions;
 mod expr;
 mod graph_ops;
+#[cfg(test)]
+mod graph_type_tests;
 mod group;
 mod pattern;
 mod projection;
@@ -50,11 +52,13 @@ mod tests;
 mod type_tests;
 mod types;
 
-use std::collections::HashMap;
+pub(crate) use catalog::invalid_reference;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast;
 use super::bound::{
-    Body, Degree, Part, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
+    Body, Degree, Part, Path, Program, Query, SessionCmd, SlotInfo, StatementKind, Ty, VarKind,
 };
 use super::exec::Params;
 use super::expr::{Expr, Slot};
@@ -151,8 +155,7 @@ pub(crate) fn session_zone(text: &str) -> Result<Zone, Error> {
 ///
 /// # Errors
 ///
-/// The "feature not supported" error of an unsupported construct
-/// (42001 with cause 51N26); 42002 for a name that resolves to nothing;
+/// 42002 for a name that resolves to nothing;
 /// 42000 for a rule of the bound form that the program breaks (a
 /// duplicate binding, an implicit join on a conditional singleton, an
 /// aggregate where none is allowed); the data exceptions of literals;
@@ -195,9 +198,7 @@ pub(crate) fn bind(
                 if !start.0.is_empty() {
                     b.at(*span, |_| gate("GT02"))?;
                 }
-                let mode = access_mode(start).ok_or_else(|| {
-                    statements::rule("READ ONLY and READ WRITE in one START TRANSACTION")
-                });
+                let mode = access_mode(start);
                 out.start = Some(b.at(*span, |_| mode)?);
             }
             if let Some(Spanned(proc_, span)) = &t.procedure {
@@ -215,9 +216,12 @@ pub(crate) fn bind(
 }
 
 /// The access mode that `start` asks for: read write unless it says
-/// otherwise (ID006); `None` if it names both modes. An access mode of our
-/// own (IE002) does not exist.
-pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
+/// otherwise (ID006). An access mode of our own (IE002) does not exist.
+///
+/// # Errors
+///
+/// 42000 if it names both modes.
+pub(crate) fn access_mode(start: &ast::StartTransaction) -> Result<AccessMode, Error> {
     let mut mode = None;
     for Spanned(m, _) in &start.0 {
         let m = match m {
@@ -225,10 +229,12 @@ pub(crate) fn access_mode(start: &ast::StartTransaction) -> Option<AccessMode> {
             ast::TransactionMode::ReadWrite => AccessMode::ReadWrite,
         };
         if *mode.get_or_insert(m) != m {
-            return None;
+            return Err(statements::rule(
+                "READ ONLY and READ WRITE in one START TRANSACTION",
+            ));
         }
     }
-    Some(mode.unwrap_or_default())
+    Ok(mode.unwrap_or_default())
 }
 
 /// The names and the slots of a query's result columns.
@@ -245,6 +251,13 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The slots of values that hold no node and no edge in any row.
+    plain: HashSet<Slot>,
+    /// The paths that the catalog-modifying statements bound so far change,
+    /// and whether each leaves an object there.
+    touched: BTreeMap<Path, bool>,
+    /// The late graphs ([`Query::late`]).
+    late: Vec<Path>,
     /// The visible binding variable definitions, by name: the slot stands for
     /// the definition, and no row holds it.
     constants: Vec<(Box<str>, Slot)>,
@@ -252,7 +265,7 @@ pub(crate) struct Binder<'a> {
     top_constants: Vec<Slot>,
     /// The values that this program's `SESSION SET` commands give to
     /// parameters.
-    session_values: Vec<(Box<str>, Expr)>,
+    session_values: Vec<(Box<str>, Slot, Expr)>,
     current_schema: u64,
     current_graph: u64,
     slots: Vec<SlotInfo>,
@@ -383,6 +396,9 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            plain: HashSet::new(),
+            touched: BTreeMap::new(),
+            late: Vec::new(),
             constants: Vec::new(),
             many: false,
             top_constants: Vec::new(),
@@ -437,42 +453,46 @@ impl<'a> Binder<'a> {
     }
 
     /// A slot for a new variable: a new one, or that of a like variable of an
-    /// earlier operand ([`Binder::next`]). The slots of a scope ascend in the
-    /// order of its variables either way.
+    /// earlier operand ([`Binder::next`]), of which nothing noted holds any
+    /// more. The slots of a scope ascend in the order of its variables either
+    /// way.
     fn slot(&mut self, name: &str, kind: VarKind, ty: Ty, graph: Option<usize>) -> Slot {
-        let hidden = name.starts_with('$');
-        let like = |i: &SlotInfo| {
-            (i.kind, i.ty, i.graph) == (kind, ty, graph)
-                && (*i.name == *name || hidden && i.name.starts_with('$'))
-        };
-        let from = self.next;
-        if let Some(i) = self.slots[from..].iter().position(like) {
-            let slot = from + i;
-            self.slots[slot].degree = Degree::Singleton;
-            self.known_graphs.remove(&slot);
-            self.next = slot + 1;
-            return slot;
-        }
-        self.slots.push(SlotInfo {
+        let new = SlotInfo {
             name: name.into(),
             kind,
             degree: Degree::Singleton,
             ty,
             graph,
-        });
-        self.next = self.slots.len();
-        self.next - 1
+        };
+        let like = |i: &SlotInfo| (i.kind, i.ty, i.graph) == (kind, ty, graph);
+        let slot = match self.slots[self.next..].iter().position(like) {
+            Some(i) => {
+                let slot = self.next + i;
+                self.slots[slot] = new;
+                self.known_graphs.remove(&slot);
+                self.plain.remove(&slot);
+                self.groups.remove(&slot);
+                slot
+            }
+            None => {
+                self.slots.push(new);
+                self.slots.len() - 1
+            }
+        };
+        self.next = slot + 1;
+        slot
     }
 
     /// A slot no name refers to.
     fn hidden(&mut self, kind: VarKind, graph: Option<usize>) -> Slot {
-        let n = format!("${}", self.slots.len());
         let ty = match kind {
             VarKind::Node => Ty::Node,
             VarKind::Edge => Ty::Edge,
             VarKind::Value => Ty::Any,
         };
-        self.slot(&n, kind, ty, graph)
+        let slot = self.slot("", kind, ty, graph);
+        self.slots[slot].name = format!("${slot}").into();
+        slot
     }
 
     /// The visible variable `name`.
@@ -547,7 +567,11 @@ impl<'a> Binder<'a> {
         let outer = std::mem::replace(&mut self.outer, first);
         // A subquery reads a group variable as the list it is.
         let each = self.each.take();
+        // Its aggregates read a variable of a `LET` around it as they read
+        // any other outer variable.
+        let lets = std::mem::take(&mut self.lets);
         let r = self.watching(f);
+        self.lets = lets;
         self.each = each;
         self.many = many;
         self.outer = outer;
@@ -729,6 +753,7 @@ impl<'a> Binder<'a> {
             fixed: std::mem::take(&mut self.fixed),
             constants: std::mem::take(&mut self.top_constants),
             graphs: std::mem::take(&mut self.graphs),
+            late: std::mem::take(&mut self.late),
             parts: std::mem::take(&mut self.parts),
             columns: std::mem::take(&mut self.columns),
             subqueries: std::mem::take(&mut self.subqueries),

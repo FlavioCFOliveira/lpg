@@ -156,6 +156,16 @@ fn a_union_of_path_patterns_merges_equal_matches() {
         let m = format!("MATCH (a)-[:X]->(b) {op} (a)-[:X]->(b)");
         assert_eq!(count(&e, &m), n, "{m}");
     }
+    // Operands of two alternations differ, also with one index in each.
+    let step = |op: &str| format!("(-[:X]-> {op} -[:Y]->)?");
+    for (first, second, n) in [("|+|", "|+|", 2), ("|", "|+|", 2), ("|", "|", 1)] {
+        let m = format!(
+            "MATCH (a {{k: 1}}) {} {} (b {{k: 2}})",
+            step(first),
+            step(second)
+        );
+        assert_eq!(count(&e, &m), n, "{m}");
+    }
     rows(
         &e,
         "MATCH (a {k: 1}), (b {k: 2}) INSERT (a)-[:Y {w: 2}]->(b)",
@@ -338,4 +348,102 @@ fn the_cardinality_of_a_path_counts_its_nodes_and_edges() {
     let q = "OPTIONAL MATCH p = (a {k: 9})-[]->(b) RETURN CARDINALITY(p) AS n";
     assert_eq!(ints(&e, q), [[-1]]);
     refused(&e, "MATCH p = (a)-[]->(b) RETURN SIZE(p) AS n", "22G03");
+}
+
+#[test]
+fn a_trail_of_three_edges_needs_three_edges() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (n0 {uid: 0}), (n1 {uid: 1}), (n1)-[:R {uid: 100}]->(n0), (n0)~[:R {uid: 102}]~(n0)",
+    );
+    let mut wrong = Vec::new();
+    let mut check = |m: String, n: usize| {
+        let got = rows(&e, &format!("{m} RETURN e1")).len();
+        if got != n {
+            wrong.push(format!("{m}: {got} instead of {n}"));
+        }
+    };
+    for last in ["-[]-", "-[]->", "<-[]-"] {
+        let path = format!("~[e1]~>{{2}} {last}");
+        check(format!("MATCH {path}"), 0);
+        for mode in ["TRAIL", "ACYCLIC", "SIMPLE"] {
+            check(format!("MATCH REPEATABLE ELEMENTS {path} KEEP {mode}"), 0);
+            check(format!("MATCH REPEATABLE ELEMENTS {mode} {path}"), 0);
+        }
+    }
+    // Walks do repeat an edge, and two edges make a trail of two.
+    check("MATCH REPEATABLE ELEMENTS ~[e1]~>{2} -[]-".into(), 4);
+    check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{2}".into(), 1);
+    check("MATCH REPEATABLE ELEMENTS TRAIL ~[e1]~>{1} -[]-".into(), 2);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two names of one node, one of them bound by a path pattern that is matched
+/// later: the match was lost.
+#[test]
+fn a_node_with_two_names_joins_a_path_pattern_matched_later() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:N {k: 1})-[:R]->(:N {k: 2})");
+    // [1], [2] and [1, 2].
+    let union = "(() |+| -[]->()) (n)";
+    for (m, n) in [
+        (format!("MATCH {union}, (m) (n)"), 3),
+        (format!("MATCH {union}, (n) (m)"), 3),
+        (format!("MATCH (m) (n), {union}"), 3),
+        (format!("MATCH (n) (m), {union}"), 3),
+        // Both names are bound by patterns matched later: 2 by [2] and
+        // [1, 2] twice, but not by the edge twice.
+        (format!("MATCH {union}, (() |+| -[]->()) (m), (m) (n)"), 4),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, (() |+| -[]->()) (m), (n) (m)"),
+            5,
+        ),
+        // The first pattern waits for the last one, and the second for it.
+        (
+            "MATCH REPEATABLE ELEMENTS (() |+| -[]->()) (n WHERE n.k = d.k), \
+             ANY SHORTEST (a)-[]->{1,2}(b) (n), ANY SHORTEST (c)-[]->{1,2}(d)"
+                .to_owned(),
+            2,
+        ),
+        (format!("MATCH {union}, (m WHERE m.k = 2) (n)"), 2),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, (m) (n)-[]->()"),
+            1,
+        ),
+        (
+            format!("MATCH REPEATABLE ELEMENTS {union}, ANY SHORTEST (a)-[]->{{1,2}}(b) (n)"),
+            2,
+        ),
+        (
+            format!("MATCH {union}, ANY SHORTEST (a)-[]->{{1,2}}(b) (n)"),
+            1,
+        ),
+    ] {
+        assert_eq!(count(&e, &m), n, "{m}");
+    }
+    let q = "OPTIONAL MATCH (() |+| -[]->()) (n), (m) (n) RETURN m.k AS m, n.k AS n";
+    assert_eq!(ints(&e, q), [[1, 1], [2, 2], [2, 2]]);
+}
+
+/// The same with the forms of version 0.1.0: two parentheses that meet in a
+/// node, and a path search prefix.
+#[test]
+fn two_parentheses_meet_in_a_node_that_a_path_search_binds() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:N {k: 4})-[:S]->(b:N {k: 2}), (:N {k: 1})-[:R]->(b)-[:R]->(:N {k: 3})",
+    );
+    let search = "ANY SHORTEST (a)-[:S]->{1,2}(n)";
+    let meet = "((c)-[:R]->(m)) ((n)-[:R]->(d))";
+    for m in [
+        format!("MATCH {search}, {meet}"),
+        format!("MATCH {meet}, {search}"),
+        format!("OPTIONAL MATCH {search}, {meet}"),
+        format!("OPTIONAL MATCH {meet}, {search}"),
+    ] {
+        let q = format!("{m} RETURN a.k AS a, c.k AS c, m.k AS m, n.k AS n, d.k AS d");
+        assert_eq!(ints(&e, &q), [[4, 1, 2, 2, 3]], "{m}");
+    }
 }

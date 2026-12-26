@@ -24,13 +24,6 @@ pub(super) fn rule(what: &str) -> Error {
     )
 }
 
-/// The operands after the first of a chain of set operators that have slots of
-/// their own. Sharing has a price, which a chain this short need not pay: the
-/// authorisation of elements (TS-23) takes the variables of one slot for one,
-/// so a value of one operand can be asked `READ` on the graphs of its like
-/// variables in the others.
-const OWN_SLOTS: usize = 16;
-
 impl Binder<'_> {
     pub(super) fn bind_composite(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
         // A query allows only reads (a read-write procedure fails, rmp #50).
@@ -41,27 +34,31 @@ impl Binder<'_> {
     }
 
     /// Binds a chain of set operators. A row has a column for each slot of
-    /// the statement, so the operands after the first [`OWN_SLOTS`] use the
-    /// slots of those before them for their like variables: a row of a chain
-    /// of 1 000 operands has not 1 000 columns.
+    /// the statement, so the operands after the first use the same slots: a
+    /// row of a chain of 1 000 operands has not 1 000 columns.
     fn bind_composite_inner(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
         let (first, rest) = match q {
             ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
             ast::CompositeQueryExpr::Conjunction { first, rest } => (first, rest),
         };
+        let op = self.conjunction(rest.iter().map(|(c, _)| c))?;
         let scope = self.scope.clone();
-        let mut chain = Chain::new(self.operand(|b| b.bind_linear_query(first))?);
-        let (mut start, mut end) = (self.next, self.next);
-        for (i, (conjunction, right)) in rest.iter().enumerate() {
+        let mut chain = Chain::new(op, self.operand(|b| b.bind_linear_query(first))?);
+        let start = self.next;
+        let mut end = start;
+        for (conjunction, right) in rest {
             self.scope.clone_from(&scope);
-            if i < OWN_SLOTS {
-                start = self.next;
-            } else {
-                self.next = start;
+            self.next = start;
+            // The slot that the operand before this one gave to the elements of
+            // a group variable of the rows before the chain is not theirs here.
+            for g in self.groups.values_mut() {
+                g.element = g.element.filter(|e| *e < start);
             }
-            let right = self.operand(|b| b.at(right.1, |b| b.bind_linear_query(&right.0)))?;
+            let mut right = self.operand(|b| b.at(right.1, |b| b.bind_linear_query(&right.0)))?;
+            let names = self.slots[start..self.next].iter().map(|i| i.name.clone());
+            right.names = (start, names.collect());
             end = end.max(self.next);
-            self.bind_conjunction(conjunction, &mut chain, right)?;
+            self.add_operand(conjunction.1, &mut chain, right)?;
         }
         self.next = end;
         self.composed(chain);
@@ -195,6 +192,11 @@ impl Binder<'_> {
                     return Err(rule("two catalog-modifying statements joined by NEXT"));
                 }
                 b.next_scope(n.yield_clause.as_ref())?;
+                if modifies_catalog(&n.statement) {
+                    // It runs once, whatever the rows of the statement
+                    // before it.
+                    b.unit_table();
+                }
                 b.bind_block_statement(&n.statement, true, procedure)
             })?;
             last = &n.statement;
@@ -241,19 +243,30 @@ impl Binder<'_> {
     }
 
     /// Catalog-modifying statements as parts of a pipeline: they and the
-    /// procedures called among them run in order and give no result.
+    /// procedures called among them run in order, each once, and give no
+    /// result.
     pub(super) fn bind_catalog_list(
         &mut self,
         list: &[Spanned<ast::CatalogModifyingStatement>],
     ) -> Result<(), Error> {
+        // A statement of the list sees no result of a call before it.
+        let scope = self.scope.clone();
+        let mut called = false;
         for Spanned(c, span) in list {
+            if std::mem::take(&mut called) {
+                self.unit_table();
+                self.scope.clone_from(&scope);
+            }
             if let ast::CatalogModifyingStatement::Call(c) = c {
                 self.at(*span, |b| b.bind_call(c, true))?;
+                called = true;
                 continue;
             }
             let op = self
                 .at(*span, |b| b.bind_catalog(c))
                 .map_err(crate::query::bound::catalog_failure)?;
+            let (path, there) = op.changes();
+            self.touched.insert(path.to_vec(), there);
             match self.parts.last_mut() {
                 Some(Part::Catalog(ops)) => ops.push(op),
                 _ => self.parts.push(Part::Catalog(vec![op])),
@@ -261,6 +274,19 @@ impl Binder<'_> {
         }
         self.columns.clear();
         Ok(())
+    }
+
+    /// One row with no column after the last row so far: a grouping without
+    /// keys.
+    fn unit_table(&mut self) {
+        self.parts.push(Part::Project(Project {
+            items: Vec::new(),
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: Some(Expr::Lit(crate::types::Value::Bool(true))),
+            output: Vec::new(),
+        }));
     }
 
     /// The scope after `NEXT [YIELD …]` (GQ20, rmp #203): the previous
@@ -276,14 +302,7 @@ impl Binder<'_> {
         // `RETURN NO BINDINGS` hands on its rows, without a column.
         let unit = std::mem::take(&mut self.unit_result);
         if incoming.is_empty() && !unit {
-            self.parts.push(Part::Project(Project {
-                items: Vec::new(),
-                aggregates: Vec::new(),
-                post: Vec::new(),
-                distinct: false,
-                having: Some(Expr::Lit(crate::types::Value::Bool(true))),
-                output: Vec::new(),
-            }));
+            self.unit_table();
         }
         let scope = match yields {
             None => incoming,
@@ -427,7 +446,7 @@ impl Binder<'_> {
             }
         };
         let slot = self.slot(name, kind, of, graph);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         Ok((name.clone(), slot, e))
     }
 
@@ -448,6 +467,9 @@ impl Binder<'_> {
             ));
         }
         let alias = self.slot(name, VarKind::Value, Ty::Any, None);
+        if self.holds_plain(&source) {
+            self.plain.insert(alias);
+        }
         self.scope.push((name.clone(), alias));
         let mut position = None;
         if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
@@ -465,6 +487,7 @@ impl Binder<'_> {
                 ));
             }
             let slot = self.slot(name, VarKind::Value, Ty::Any, None);
+            self.plain.insert(slot);
             self.scope.push((name.clone(), slot));
             position = Some((slot, first));
         }
@@ -480,7 +503,7 @@ impl Binder<'_> {
     /// the sort, if either is written. Each is an INT64 literal or a
     /// parameter (ID062: the declared type of a non-negative integer
     /// specification is INT64); a parameter's value is checked when the
-    /// statement runs (22G03 unless a non-negative INT64).
+    /// statement runs (22G02 if negative, 22G03 unless an INT64).
     fn page(
         &mut self,
         offset: Option<&Spanned<ast::NonNegativeInteger>>,

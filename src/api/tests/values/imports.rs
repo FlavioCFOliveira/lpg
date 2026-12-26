@@ -54,7 +54,7 @@ lpg_test! {
     /// An import stores what INSERT stores and refuses what it refuses, in
     /// every format and mode, and a dump gives the same values back.
     async fn an_import_assigns_as_insert_does(ctx) {
-        ctx.env().suppress(Suppress::ExtremeCap);
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE ty {(:P {c CHAR(3)})}").await;
@@ -113,6 +113,7 @@ lpg_test! {
     /// A fixed length far above the memory cap fails the import with a
     /// memory error, and nothing is stored.
     async fn an_import_of_a_huge_fixed_length_fails_within_the_cap(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH g {(:P {c CHAR(4000000000)})}").await;

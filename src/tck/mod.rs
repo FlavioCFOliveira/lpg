@@ -289,24 +289,6 @@ const EXCEPTIONS: &[Exception] = &[
     ),
     (
         "opencypher",
-        "clauses/union/Union3.feature",
-        "Scenario: [1] Failing when mixing UNION and UNION ALL",
-        "",
-        Why::NotGql,
-        Instead::Returns(&["1", "2", "3"]),
-        "a composite query may join its operands with different set operators (`GQL.g4` 14.2 `compositeQueryExpression`)",
-    ),
-    (
-        "opencypher",
-        "clauses/union/Union3.feature",
-        "Scenario: [2] Failing when mixing UNION ALL and UNION",
-        "",
-        Why::NotGql,
-        Instead::Returns(&["1", "2", "3"]),
-        "a composite query may join its operands with different set operators (`GQL.g4` 14.2 `compositeQueryExpression`)",
-    ),
-    (
-        "opencypher",
         "expressions/comparison/Comparison1.feature",
         "Scenario Outline: [7] Comparing maps to maps",
         "{} | {k: null} | false",
@@ -900,6 +882,11 @@ fn the_selection_manifest_matches_the_vendored_files() {
             None => k,
         };
         assert!(sel.get(&k).is_some_and(Selection::selected), "{e:?}");
+    }
+    // A condition case that the grammar refuses names the rule (rmp #593).
+    for (k, x) in &sel {
+        let refused = x.state == "not-gql" && k.3 == "condition";
+        assert!(!refused || !x.codes.is_empty(), "{k:?} names no rule");
     }
 }
 

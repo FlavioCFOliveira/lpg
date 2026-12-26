@@ -261,7 +261,8 @@ pub(crate) fn distance(a: &Point, b: &Point) -> Option<f64> {
     let (lon2, lat2) = (q[0].to_radians(), q[1].to_radians());
     let h = ((lat2 - lat1) / 2.0).sin().powi(2)
         + lat1.cos() * lat2.cos() * ((lon2 - lon1) / 2.0).sin().powi(2);
-    let angle = 2.0 * h.sqrt().atan2((1.0 - h).sqrt());
+    // Rounding can take the haversine of two opposite points above 1.
+    let angle = 2.0 * h.sqrt().atan2((1.0 - h).max(0.0).sqrt());
     if a.srid.dims() == 2 {
         return Some(EARTH_RADIUS * angle);
     }

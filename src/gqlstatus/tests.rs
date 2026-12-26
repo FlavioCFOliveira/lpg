@@ -266,6 +266,11 @@ fn every_iso_class_and_subclass_is_present_once_with_its_category() {
         let status = GqlStatus::from_code(&row.code).expect("constructible");
         assert!(status.is_iso());
         assert_eq!(status.code(), row.code);
+        let text = match &row.subclass {
+            Some(s) => format!("{}: {s}", row.class),
+            None => row.class.clone(),
+        };
+        assert_eq!(status.description(), text, "{}", row.code);
     }
     // Self-closing classes do not take the next class's subclasses (the
     // regression zu pins): 08007 and 40003 keep their classes.
@@ -300,7 +305,7 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     // The constants and the table agree.
     assert_eq!(codes::C25N11.code(), "25N11");
     assert_eq!(codes::C50N05.code(), "50N05");
-    assert_eq!(codes::C51N26.code(), "51N26");
+    assert_eq!(codes::C51N66.code(), "51N66");
     assert_eq!(codes::C42001.code(), "42001");
     assert_eq!(
         codes::C42001.description(),

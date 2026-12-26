@@ -18,6 +18,9 @@
 # batches, entries read, peak memory) against the Explain time (phase split);
 # heap per row.
 #
+# GE02_SpilledTable is made to spill at memory.cap=256M: its store.spill_bytes
+# must not be 0. A cap above it lets the table stay in memory.
+#
 # Checks: every category of composition.tasks has its expected result there: the
 # rows of a second GQL statement of the same meaning, or rows computed in
 # Rust from the generated graph (src/workloads/gql.rs); a difference fails

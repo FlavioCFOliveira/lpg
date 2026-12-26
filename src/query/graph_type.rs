@@ -39,8 +39,8 @@
 //! Apache-2.0, see `LICENSE-APACHE`), `crates/zu-zu1/src/catalog.rs`
 //! (`GraphType`, `closed`, `types_for`, `closed_type_of`) and
 //! `crates/zu/src/declare.rs` (`promised`: an element that no element
-//! type describes fails with G2000). Adapted: one element type per label
-//! set; property values are checked by type. The type descriptors of
+//! type describes fails with G2000). Adapted: property values are checked by
+//! type. The type descriptors of
 //! frogql @ `b5dd0f0` (MIT) `src/typing/` were studied only.
 //!
 //! **Names and tokens.** A [`GraphType`] names its labels and properties by
@@ -136,21 +136,124 @@ impl<N: Ord> NodeType<N> {
             && self.key.iter().all(|k| labels.into_iter().any(|l| l == k))
     }
 
-    /// Whether `o` describes the same nodes: a type with the same labels and
-    /// properties, whatever its name is.
-    pub(crate) fn same_content(&self, o: &NodeType<N>) -> bool {
-        (&self.key, &self.labels, &self.props) == (&o.key, &o.labels, &o.props)
+    /// What says which nodes the type describes: its labels and properties,
+    /// without its name.
+    fn content(&self) -> impl Ord + use<'_, N> {
+        (&self.key, &self.labels, &self.props)
     }
 }
 
 impl<N: Ord> EdgeType<N> {
-    /// Whether `o` describes the same edges, whatever its name is.
-    pub(crate) fn same_content(&self, o: &EdgeType<N>) -> bool {
-        self.label == o.label
-            && self.directed == o.directed
-            && ((self.src, self.dst) == (o.src, o.dst)
-                || !self.directed && (self.src, self.dst) == (o.dst, o.src))
-            && self.props == o.props
+    /// What says which edges the type describes: neither its name nor the
+    /// labels it implies, which no edge has. The ends of an undirected type
+    /// have no order.
+    fn content(&self) -> impl Ord + use<'_, N> {
+        let ends = if self.directed {
+            (self.src, self.dst)
+        } else {
+            (self.src.min(self.dst), self.src.max(self.dst))
+        };
+        (&self.label, self.directed, ends, &self.props)
+    }
+}
+
+/// An element type of a [`GraphType`], by its index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Element {
+    /// A node type.
+    Node(usize),
+    /// An edge type.
+    Edge(usize),
+}
+
+impl GraphType {
+    /// The normal form (IV003), whose text re-creates the type: labels and
+    /// properties are sorted already, and here the node types too, by their
+    /// labels, then their properties and name, and the edge types by their
+    /// labels, then their ends, properties and name. Neo4j's `SHOW CURRENT
+    /// GRAPH TYPE` is the precedent (`docs/technical-spec/values-and-types.md`,
+    /// IV003).
+    pub(crate) fn normal(&self) -> GraphType {
+        // The labels first: the end of an edge type that names a node type by
+        // its labels alone means the first with them, which is then the one
+        // without properties.
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_by_key(|i| {
+            let n = &self.nodes[*i];
+            (&n.labels, &n.key, &n.props, &n.name)
+        });
+        let mut place = vec![0; order.len()];
+        for (new, old) in order.iter().enumerate() {
+            place[*old] = new;
+        }
+        let edge = |e: &EdgeType| {
+            let (a, b) = (place[e.src], place[e.dst]);
+            let (src, dst) = if e.directed || a <= b { (a, b) } else { (b, a) };
+            EdgeType {
+                src,
+                dst,
+                ..e.clone()
+            }
+        };
+        let mut edges: Vec<EdgeType> = self.edges.iter().map(edge).collect();
+        edges.sort_by(|x, y| {
+            let key = |e: &EdgeType| (e.src, e.dst, !e.directed);
+            (&x.label, &x.implied, key(x), &x.props, &x.name).cmp(&(
+                &y.label,
+                &y.implied,
+                key(y),
+                &y.props,
+                &y.name,
+            ))
+        });
+        GraphType {
+            nodes: order.iter().map(|i| self.nodes[*i].clone()).collect(),
+            edges,
+        }
+    }
+
+    /// The first element type that breaks a rule of the module documentation
+    /// about a graph type as a whole, and that rule; `None` for a valid graph
+    /// type. The binder applies it to a type written in GQL and a dump to a
+    /// type that it holds (`src/ops/bulk/dump.rs`), so that every type that a
+    /// database can hold can also be imported (rmp #604).
+    pub(crate) fn broken_rule(&self) -> Option<(Element, String)> {
+        fn twice<'a>(names: &mut BTreeSet<&'a str>, name: Option<&'a String>) -> Option<String> {
+            let n = name.filter(|n| !names.insert(n.as_str()))?;
+            Some(format!("two element types are named '{n}'"))
+        }
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let broken = if n.key.len() > MAX_KEY_LABELS {
+                Some(format!(
+                    "a node type with more than {MAX_KEY_LABELS} key labels"
+                ))
+            } else if n.key.is_empty() && !n.labels.is_empty() {
+                Some("a node type with labels and no key label".into())
+            } else if !seen.insert(n.content()) {
+                Some("two node types with the same labels and properties".into())
+            } else {
+                twice(&mut names, n.name.as_ref())
+            };
+            if let Some(rule) = broken {
+                return Some((Element::Node(i), rule));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (i, e) in self.edges.iter().enumerate() {
+            let broken = if e.implied.contains(&e.label) {
+                Some("an edge type that implies its key label".into())
+            } else if !seen.insert(e.content()) {
+                Some("two edge types with the same label, end node types and properties".into())
+            } else {
+                twice(&mut names, e.name.as_ref())
+            };
+            if let Some(rule) = broken {
+                return Some((Element::Edge(i), rule));
+            }
+        }
+        None
     }
 }
 
@@ -330,6 +433,38 @@ impl<N: Ord> GraphType<N> {
 }
 
 impl GraphType {
+    /// Whether the two types have the same element types: a graph type is a
+    /// set of them, so neither their order nor that of the ends of an
+    /// undirected edge type counts.
+    pub(crate) fn same(&self, o: &GraphType) -> bool {
+        self.nodes.len() == o.nodes.len()
+            && self.edges.len() == o.edges.len()
+            && self.sorted() == o.sorted()
+    }
+
+    /// The element types in order. No two node types of a graph type are
+    /// equal ([`GraphType::broken_rule`]), so there is one such order.
+    fn sorted(&self) -> GraphType {
+        let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+        order.sort_by(|a, b| self.nodes[*a].cmp(&self.nodes[*b]));
+        let mut place = vec![0; order.len()];
+        for (to, from) in order.iter().enumerate() {
+            place[*from] = to;
+        }
+        let mut edges = self.edges.clone();
+        for e in &mut edges {
+            (e.src, e.dst) = (place[e.src], place[e.dst]);
+            if !e.directed && e.src > e.dst {
+                std::mem::swap(&mut e.src, &mut e.dst);
+            }
+        }
+        edges.sort();
+        GraphType {
+            nodes: order.iter().map(|i| self.nodes[*i].clone()).collect(),
+            edges,
+        }
+    }
+
     /// The type with its names replaced by the tokens `token` gives, one of
     /// its own for each name of a kind.
     pub(crate) fn by_token(&self, token: impl Fn(TokenKind, &str) -> u64) -> GraphType<u64> {

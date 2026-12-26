@@ -53,6 +53,8 @@ pub(crate) mod bounds_tests;
 pub(crate) mod charge;
 mod combine;
 mod copy;
+#[cfg(test)]
+mod criteria_tests;
 pub(crate) mod deferred;
 #[cfg(test)]
 mod duration_tests;
@@ -65,6 +67,8 @@ mod flight_tests;
 #[cfg(test)]
 mod for_tests;
 #[cfg(test)]
+mod late_tests;
+#[cfg(test)]
 mod limit_tests;
 #[cfg(test)]
 mod number_tests;
@@ -73,11 +77,15 @@ mod ops;
 mod oracle_tests;
 mod path;
 #[cfg(test)]
+mod path_join_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_tests;
 mod product;
 pub(crate) mod profile;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod row_error_tests;
 #[cfg(test)]
@@ -108,7 +116,7 @@ pub(crate) use ops::spy;
 use std::collections::BTreeMap;
 
 use super::binder::{SessionCtx, SessionParams, bind};
-use super::bound::{Body, SessionCmd, StatementKind};
+use super::bound::{Body, Path, SessionCmd, StatementKind, late_index};
 use super::cache::{PlanCache, Scope};
 use super::expr::{Env, Slot};
 use super::graph_type::GraphType;
@@ -124,8 +132,8 @@ use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
 use crate::sync::Arc;
 use crate::tx::{AccessMode, Transaction};
-use crate::types::Value;
 use crate::types::limits::{self, Refused};
+use crate::types::{Table, Value};
 use charge::{Charges, Ledger};
 
 /// The most rows of a batch (TS-20).
@@ -291,8 +299,15 @@ pub(crate) struct State {
     pub(crate) width: usize,
     /// The parameter values, by index.
     pub(crate) params: Vec<Value>,
-    /// The graphs, by index, and their object identifiers.
-    pub(crate) graphs: Vec<Graph>,
+    /// The graphs, by index: `None` for one that the statement dropped, and
+    /// for a late one that is not in the catalog ([`State::graph`]).
+    pub(crate) graphs: Vec<Option<Graph>>,
+    /// Their catalog object identifiers, or `late_id`s.
+    pub(crate) graph_ids: Vec<u64>,
+    /// The paths of the late graphs ([`Plan::late`]).
+    pub(crate) late: Vec<Path>,
+    /// Whether the statement dropped a graph of its own.
+    pub(crate) dropped: bool,
     /// The closed graph type of each graph, `None` for an open one.
     pub(crate) graph_types: Vec<Option<GraphType>>,
     /// The argument rows of the `Apply` operators and subqueries running.
@@ -1205,6 +1220,25 @@ impl Env for Cx<'_> {
         self.table_of(sub, columns, row)
     }
 
+    fn change_table(
+        &mut self,
+        t: &Arc<Table>,
+        change: &mut crate::query::expr::RowChange<'_>,
+    ) -> Result<Arc<Table>, Error> {
+        let mut rows = table::Reader::new(t.clone(), self)?;
+        let mut out = table::Builder::new(t.columns().into());
+        loop {
+            let mark = self.mark();
+            let Some(mut row) = rows.row(self)? else {
+                return out.finish(self);
+            };
+            change(&mut row, self)?;
+            out.push(&row, self)?;
+            drop(row);
+            self.forget(mark);
+        }
+    }
+
     fn constant(&self, slot: Slot) -> Result<Value, Error> {
         self.st
             .constants
@@ -1216,6 +1250,17 @@ impl Env for Cx<'_> {
 
     fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
         graph_type_of(self.tx, id)
+    }
+
+    fn named_graph(&mut self, path: &[Box<str>]) -> Result<u64, Error> {
+        let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+        match self.tx.resolve(&names)? {
+            Some(o) if o.kind == Kind::Graph => Ok(o.id),
+            _ => Err(super::binder::invalid_reference(&format!(
+                "no graph at /{}",
+                names.join("/")
+            ))),
+        }
     }
 
     fn now(&self) -> jiff::Timestamp {
@@ -1259,6 +1304,18 @@ impl Env for Cx<'_> {
         self.referent(element)
     }
 
+    fn is_in(&mut self, element: &Value, graph: usize) -> Result<bool, Error> {
+        if self.st.graphs.len() == 1 {
+            return self.with_record(element, |r| !matches!(r, ElementRecord::Missing));
+        }
+        let g = self.st.graph(graph)?;
+        Ok(match *element {
+            Value::Node(id) => self.tx.node_bytes(&g, id)?.is_some(),
+            Value::Edge(id) => self.tx.edge(&g, id)?.is_some(),
+            _ => false,
+        })
+    }
+
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
         self.with_record(edge, |r| match r {
             ElementRecord::Edge(e) => Some((e.src, e.dst)),
@@ -1278,8 +1335,9 @@ impl Cx<'_> {
     /// `element` is a node or edge that this transaction deleted in a graph
     /// of the statement: a statement that reads or writes an element after
     /// a `DELETE` of it (gql-compat `condition/22g11/property-of-a-node-just-deleted`,
-    /// ISO subclauses 13.5 and 20.11). Called only for an element no graph
-    /// of the statement holds.
+    /// ISO subclauses 13.5 and 20.11), or when no graph of the statement
+    /// holds it any more, after the statement dropped one: an element does
+    /// not say which graph it was in.
     ///
     /// # Errors
     ///
@@ -1290,16 +1348,27 @@ impl Cx<'_> {
             Value::Edge(id) => (false, id),
             _ => return Ok(()),
         };
-        for g in &self.st.graphs {
-            if self.tx.deleted_here(g, node, id)? {
-                return Err(Error::new(
-                    codes::C22G11,
-                    format!(
-                        "reference value, referent deleted: the {} was deleted",
-                        if node { "node" } else { "edge" }
-                    ),
-                ));
-            }
+        let mut gone = false;
+        let mut held = false;
+        for g in self.st.graphs.iter().flatten() {
+            gone = gone || self.tx.deleted_here(g, node, id)?;
+            held = held
+                || self.st.dropped
+                    && if node {
+                        self.tx.node_bytes(g, id)?.is_some()
+                    } else {
+                        self.tx.edge(g, id)?.is_some()
+                    };
+        }
+        gone = gone || self.st.dropped && !held;
+        if gone {
+            return Err(Error::new(
+                codes::C22G11,
+                format!(
+                    "reference value, referent deleted: the {} was deleted",
+                    if node { "node" } else { "edge" }
+                ),
+            ));
         }
         Ok(())
     }
@@ -1323,7 +1392,9 @@ impl Cx<'_> {
         }
         let mut rec = ElementRecord::Missing;
         for i in 0..self.st.graphs.len() {
-            let g = &self.st.graphs[i];
+            let Some(g) = &self.st.graphs[i] else {
+                continue;
+            };
             if node {
                 if let Some(n) = self.tx.node_bytes(g, id)? {
                     rec = ElementRecord::Node(n);
@@ -1369,7 +1440,6 @@ pub(crate) struct Cursor {
     root: Tree,
     st: State,
     plan: std::sync::Arc<Plan>,
-    graph_ids: Vec<u64>,
     columns: Vec<(Box<str>, Slot)>,
     kind: StatementKind,
     catalog: bool,
@@ -1431,7 +1501,7 @@ impl Cursor {
     ) -> Result<Vec<crate::auth::Request>, Error> {
         crate::auth::requests(
             &self.plan,
-            &self.graph_ids,
+            &self.st.graph_ids,
             &self.st.params,
             tx,
             &self.st.session.principal,
@@ -1489,7 +1559,7 @@ impl Cursor {
     }
 
     /// The graphs the statement names.
-    pub(crate) fn graphs(&self) -> &[Graph] {
+    pub(crate) fn graphs(&self) -> &[Option<Graph>] {
         &self.st.graphs
     }
 
@@ -1911,6 +1981,73 @@ pub(crate) fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<Grap
     }
 }
 
+/// The graph at `path` with its closed graph type; `None` twice if there is
+/// none.
+fn open_late(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+) -> Result<(Option<Graph>, Option<GraphType>), Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    match tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph) {
+        None => Ok((None, None)),
+        Some(o) => Ok((Some(tx.graph(o.id)?), graph_type_of(tx, o.id)?)),
+    }
+}
+
+impl State {
+    /// Graph `i` of the statement.
+    ///
+    /// # Errors
+    ///
+    /// 42002 for a late graph that is not in the catalog; 22G11 for a graph
+    /// that the statement dropped.
+    pub(crate) fn graph(&self, i: usize) -> Result<Graph, Error> {
+        if let Some(g) = self.graphs[i] {
+            return Ok(g);
+        }
+        Err(match late_index(self.graph_ids[i]) {
+            Some(l) => super::binder::invalid_reference(&format!(
+                "no graph at /{}",
+                self.late[l].join("/")
+            )),
+            None => Error::new(
+                codes::C22G11,
+                "reference value, referent deleted: the graph was dropped",
+            ),
+        })
+    }
+}
+
+impl Cx<'_> {
+    /// Opens the graphs of the statement again, after a change of the
+    /// catalog: a late graph is the one its path now names, and a graph that
+    /// was dropped is closed, as its trees are gone.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    pub(crate) fn reopen_graphs(&mut self) -> Result<(), Error> {
+        for i in 0..self.st.graphs.len() {
+            let old = self.st.graphs[i].map(|g| g.id);
+            match (late_index(self.st.graph_ids[i]), old) {
+                (Some(l), _) => {
+                    let (g, t) = open_late(self.tx, &self.st.late[l])?;
+                    self.st.dropped |= old.is_some() && old != g.map(|g| g.id);
+                    self.st.graphs[i] = g;
+                    self.st.graph_types[i] = t;
+                }
+                (None, Some(id)) if self.tx.object(id)?.is_none() => {
+                    self.st.graphs[i] = None;
+                    self.st.graph_types[i] = None;
+                    self.st.dropped = true;
+                }
+                (None, _) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 fn start(
     text: &str,
     tx: &mut Transaction,
@@ -1959,8 +2096,12 @@ fn start_prepared(
     let mut graphs = Vec::new();
     let mut graph_types = Vec::new();
     for &g in &p.graph_ids {
-        graphs.push(tx.graph(g)?);
-        graph_types.push(graph_type_of(tx, g)?);
+        let (graph, graph_type) = match late_index(g) {
+            None => (Some(tx.graph(g)?), graph_type_of(tx, g)?),
+            Some(i) => open_late(tx, &p.plan.late[i])?,
+        };
+        graphs.push(graph);
+        graph_types.push(graph_type);
     }
     let mut profiler = profiling.then(profile::Profiler::default);
     let asserting = asserting_ops(tx);
@@ -1979,6 +2120,9 @@ fn start_prepared(
         levels: p.plan.levels,
         params: p.params,
         graphs,
+        graph_ids: p.graph_ids,
+        late: p.plan.late.clone(),
+        dropped: false,
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
@@ -2006,7 +2150,6 @@ fn start_prepared(
         root,
         st,
         plan: p.plan,
-        graph_ids: p.graph_ids,
         columns: p.columns,
         kind: p.kind,
         catalog: p.catalog,
@@ -2117,7 +2260,17 @@ fn authorise_arguments(
         return Ok(());
     };
     let mut reqs = Vec::new();
-    for id in crate::auth::graph_arguments(&p.plan, &p.params) {
+    let (ids, late) = crate::auth::graph_arguments(&p.plan, &p.params);
+    for path in late {
+        let read = crate::auth::Action::Read;
+        reqs.extend(crate::auth::on_late_graph(
+            tx,
+            read,
+            &path,
+            &session.principal,
+        )?);
+    }
+    for id in ids {
         if tx.object(id)?.is_some_and(|o| o.kind == Kind::Graph) {
             reqs.push(crate::auth::on_graph(tx, crate::auth::Action::Read, id)?);
         }

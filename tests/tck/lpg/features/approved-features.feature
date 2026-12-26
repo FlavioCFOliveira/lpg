@@ -410,3 +410,59 @@ Feature: Approved optional features without TCK coverage
       """
     Then the result should be empty
     And no side effects
+
+  @GP18
+  Scenario: [23] A program writes and reads the graph it creates
+    Given an empty graph
+    When executing query:
+      """
+      CREATE GRAPH /public/g ANY
+      NEXT
+      USE /public/g INSERT (:A {k: 1}), (:A {k: 2})
+      NEXT
+      USE /public/g MATCH (a:A) RETURN SUM(a.k) AS k
+      """
+    Then the result should be, in order:
+      | k |
+      | 3 |
+    And the side effects should be:
+      | +graphs     | 1 |
+      | +labels     | 1 |
+      | +nodes      | 2 |
+      | +properties | 2 |
+
+  @GP18
+  Scenario: [24] A graph that the program dropped is not in the catalog
+    Given an empty graph
+    And having executed:
+      """
+      CREATE GRAPH /public/g ANY
+      """
+    When executing query:
+      """
+      DROP GRAPH /public/g
+      NEXT
+      USE /public/g MATCH (n) RETURN COUNT(*) AS n
+      """
+    Then an exception condition should be raised: 42002
+
+  @GP18
+  Scenario: [25] A catalog-modifying statement after NEXT runs once
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (:P), (:P)
+      """
+    When executing query:
+      """
+      MATCH (p:P) RETURN p
+      NEXT
+      CREATE GRAPH /public/g ANY
+      NEXT
+      RETURN 1 AS one
+      """
+    Then the result should be, in order:
+      | one |
+      | 1 |
+    And the side effects should be:
+      | +graphs | 1 |

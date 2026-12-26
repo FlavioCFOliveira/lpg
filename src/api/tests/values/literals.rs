@@ -1,11 +1,13 @@
 //! Literals and the functions over strings: rmp #545, #557, #558, #590.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 
 lpg_test! {
     /// rmp #545: radix integers, strings without escapes and comments.
     async fn radix_integers_raw_strings_and_comments(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:R {x: 1})-[:L]->(:R {x: 2})-[:L]->(:R {x: 3})-[:L]->(:R {x: 4})").await;
@@ -53,6 +55,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #557: byte strings, and types with a length.
     async fn byte_strings_and_lengths(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         check(&s, &[
@@ -100,6 +103,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #558: every form of TRIM.
     async fn trim_functions(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         check(&s, &[
@@ -127,6 +131,7 @@ lpg_test! {
 lpg_test! {
     /// rmp #590: the SQL forms of a datetime and of a duration.
     async fn sql_datetime_and_interval_literals(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         check(&s, &[

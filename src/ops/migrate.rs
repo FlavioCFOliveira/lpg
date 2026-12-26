@@ -397,4 +397,6 @@ fn write_converted(
 #[cfg(any(test, feature = "bench"))]
 pub(crate) mod format0;
 #[cfg(test)]
+mod format4_tests;
+#[cfg(test)]
 pub(crate) mod tests;

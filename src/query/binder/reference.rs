@@ -13,7 +13,8 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Kind as ParameterKind, Parameter};
 use crate::query::ast;
-use crate::query::bound::Part;
+use crate::query::bound::{Part, late_index};
+use crate::query::expr::graph::GraphOp;
 use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot, invalid_type, type_name};
 use crate::query::features::gate;
@@ -39,7 +40,13 @@ impl Binder<'_> {
         let x = match g {
             ast::GraphExpr::Object(o) => self.object_value(o)?,
             ast::GraphExpr::Name(n) if self.names_value(n) => self.variable(n)?,
-            _ => return Ok(Expr::Lit(Value::Graph(self.resolve_graph_expr(g)?))),
+            _ => {
+                let id = self.resolve_graph_expr(g)?;
+                return Ok(match late_index(id) {
+                    Some(i) => Expr::Graph(GraphOp::Named(self.late[i].clone()), Vec::new()),
+                    None => Expr::Lit(Value::Graph(id)),
+                });
+            }
         };
         Ok(match x {
             Expr::Lit(Value::Graph(_)) => x,
@@ -129,7 +136,9 @@ impl Binder<'_> {
             Some(id) => id,
             None => return Err(not_static()),
         };
-        crate::query::exec::stored_graph(self.tx, id)?;
+        if late_index(id).is_none() {
+            crate::query::exec::stored_graph(self.tx, id)?;
+        }
         Ok(id)
     }
 
@@ -143,6 +152,7 @@ impl Binder<'_> {
         };
         match x {
             Expr::Lit(Value::Graph(id)) => Ok(Some(*id)),
+            Expr::Graph(GraphOp::Named(path), _) => Ok(Some(self.late_graph(path))),
             Expr::Lit(v) => not_a_graph(v),
             Expr::Call(Func::GraphRef, args) => match args.as_slice() {
                 [x] => self.graph_of(x),
@@ -175,8 +185,12 @@ impl Binder<'_> {
         }
     }
 
-    /// Notes that `slot` has the graph of `x` in every row, if it is so.
-    pub(super) fn note_graph(&mut self, slot: Slot, x: &Expr) {
+    /// Notes what is known of `slot`, whose value is `x`: that it has the same
+    /// graph in every row, or an element in none.
+    pub(super) fn note(&mut self, slot: Slot, x: &Expr) {
+        if self.is_plain(x) {
+            self.plain.insert(slot);
+        }
         if self.is_graph(x)
             && let Ok(Some(id)) = self.graph_of(x)
         {
@@ -184,10 +198,33 @@ impl Binder<'_> {
         }
     }
 
+    /// Whether `x` is a node or an edge in no row, by its form.
+    fn is_plain(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Lit(v) => !matches!(v, Value::Null | Value::Node(_) | Value::Edge(_)),
+            Expr::Slot(s) | Expr::Const(s) => self.plain.contains(s),
+            // No function returns an element.
+            Expr::Call(..) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether no element of the list `x` is a node or an edge, by its form.
+    pub(super) fn holds_plain(&self, x: &Expr) -> bool {
+        match x {
+            Expr::Lit(Value::List(l)) => l
+                .iter()
+                .all(|v| !matches!(v, Value::Node(_) | Value::Edge(_))),
+            Expr::Call(Func::List, xs) => xs.iter().all(|x| self.is_plain(x)),
+            _ => false,
+        }
+    }
+
     /// Whether `x` is one graph for every row, by its form.
     fn is_graph(&self, x: &Expr) -> bool {
         match x {
             Expr::Lit(v) => matches!(v, Value::Graph(_)),
+            Expr::Graph(op, _) => matches!(op, GraphOp::Named(_)),
             Expr::Slot(s) | Expr::Const(s) => self.known_graphs.contains_key(s),
             Expr::Param(i) => {
                 matches!(self.given(&self.params[*i]), Some(Value::Graph(_)))
@@ -209,7 +246,7 @@ impl Binder<'_> {
     ///
     /// 42002 for a parameter that is not given.
     pub(super) fn fixed_param(&mut self, name: &str) -> Result<Value, Error> {
-        if let Some(e) = self.session_value(name) {
+        if let Some((_, e)) = self.session_value(name) {
             return match e {
                 Expr::Lit(v) => Ok(v.clone()),
                 _ => Err(Error::new(

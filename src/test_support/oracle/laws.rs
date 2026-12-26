@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use rand::rngs::ChaCha8Rng;
 
 use super::ast::Cmp;
-use super::r#gen::{SCALARS, value};
+use super::r#gen::{SCALARS, Ty, value};
 use super::value::{compare, equal, total};
 use crate::query::expr::{CmpOp, compare as lpg_compare, equals};
 use crate::test_support::r#gen::values::mixed_property_value;
@@ -24,6 +24,7 @@ pub(crate) fn values(rng: &mut ChaCha8Rng, n: usize) -> Vec<Value> {
         for ty in &SCALARS {
             out.push(value(rng, ty, true));
         }
+        out.push(value(rng, &Ty::Big, false));
         out.push(mixed_property_value(rng));
         let i = out.len();
         let list = |v: Vec<Value>| Value::List(v.into());

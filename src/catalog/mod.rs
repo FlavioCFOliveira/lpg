@@ -161,6 +161,9 @@ pub(crate) const DEFAULT_GRAPH: &str = "lpg";
 /// in bytes: 16 383 characters, the longest identifier of GB01, of 4 bytes
 /// each.
 pub(crate) const MAX_NAME: usize = 4 * 16_383;
+/// What the name of the graph type object of an inline type begins with; the
+/// name of its graph follows.
+pub(crate) const INLINE_TYPE: &str = "$graph type of ";
 /// The longest name that a name key holds whole, in bytes, each 0x00 byte
 /// counted twice: the key is the kind byte, the parent identifier and the
 /// escaped name with its 2-byte terminator, at most 1 000 bytes, the
@@ -293,6 +296,17 @@ fn name_hash(name: &str) -> [u8; 16] {
 /// holds no U+0000, as in Neo4j (42I11; rmp #445).
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('\0')
+}
+
+/// Whether an object of `kind` may be called `name`, as far as its length
+/// goes: 1 to [`MAX_NAME`] bytes, and as many after [`INLINE_TYPE`], so that a
+/// graph with the longest name can have an inline type (rmp #604).
+pub(crate) fn name_fits(kind: Kind, name: &str) -> bool {
+    let name = match name.strip_prefix(INLINE_TYPE) {
+        Some(graph) if kind == Kind::GraphType && !graph.is_empty() => graph,
+        _ => name,
+    };
+    (1..=MAX_NAME).contains(&name.len())
 }
 
 /// Refuses U+0000 in the name of a new catalog object: no statement can
@@ -1914,7 +1928,7 @@ impl Transaction {
         definition: impl FnOnce(&mut Self) -> Result<Definition>,
     ) -> Result<u64> {
         self.check_active()?;
-        if name.is_empty() || name.len() > MAX_NAME {
+        if !name_fits(kind, name) {
             return Err(Error::InvalidArgument(
                 "a catalog name is empty or longer than 65 532 bytes",
             ));

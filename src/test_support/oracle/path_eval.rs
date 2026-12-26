@@ -165,6 +165,9 @@ struct Found<'a> {
     used: BTreeSet<u64>,
     /// The conditions that read what is not bound yet.
     asks: Vec<Ask<'a>>,
+    /// What tells the match of each path pattern from the others, equal for
+    /// matches that are one.
+    ids: Vec<String>,
 }
 
 /// The lengths up to which a walk without a bound is looked for.
@@ -194,6 +197,29 @@ impl Reference {
         }
         let declares =
             |p: &Part<'_>, v: &str| p.decls.contains_key(v) || p.path.var.as_deref() == Some(v);
+        // Path patterns whose conditions read each other's variables may be
+        // refused (TS-20).
+        let mut read_by: Vec<BTreeSet<usize>> = (parts.iter())
+            .map(|p| {
+                let mut pat = p.pat.clone();
+                let inside = pat.exprs_mut();
+                let of = |q: &Part<'_>| {
+                    (inside.iter()).any(|e| reads(e, |v| declares(q, v) && !declares(p, v)))
+                };
+                (0..parts.len()).filter(|j| of(&parts[*j])).collect()
+            })
+            .collect();
+        for _ in 0..parts.len() {
+            for i in 0..parts.len() {
+                let more: Vec<usize> = (read_by[i].iter())
+                    .flat_map(|j| read_by[*j].iter().copied())
+                    .collect();
+                read_by[i].extend(more);
+            }
+        }
+        if (read_by.iter().enumerate()).any(|(i, all)| all.contains(&i)) {
+            self.hidden.insert("42000");
+        }
         // The selective ones after the others, each after those that its
         // conditions read.
         let mut order: Vec<&Part<'_>> = Vec::new();
@@ -217,6 +243,7 @@ impl Reference {
             env: env.clone(),
             used: BTreeSet::new(),
             asks: Vec::new(),
+            ids: Vec::new(),
         }];
         for (i, p) in order.iter().enumerate() {
             let later = |v: &str| order[i + 1..].iter().any(|p| declares(p, v));
@@ -231,6 +258,7 @@ impl Reference {
                     let (now, wait): (Vec<Ask<'_>>, Vec<Ask<'_>>) =
                         (f.asks.iter().cloned()).partition(|a| !reads(a.what.expr(), later));
                     one.asks.extend(wait);
+                    one.ids.splice(0..0, f.ids.iter().cloned());
                     if self.asked(&mut one.env, &now)? {
                         out.push(one);
                     }
@@ -239,7 +267,11 @@ impl Reference {
             found = out;
         }
         let mut out = Vec::new();
-        for Found { env, .. } in found {
+        let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+        for Found { env, ids, .. } in found {
+            if !seen.insert(ids) {
+                continue;
+            }
             let mut codes = tainted(&env);
             if let Some(c) = cond {
                 match self.row(&[c], &env, |me| me.holds(c, &env))? {
@@ -308,7 +340,8 @@ impl Reference {
         }
         for most in LENGTHS {
             let all = self.walks(p, env, &scopes, most, later)?;
-            if decided(&all, &p.prefix, most) {
+            // A pair of ends without a walk may have a longer one.
+            if p.pat.through() as usize <= most / 2 && decided(&all, &p.prefix, most) {
                 self.most = self.most.min(most);
                 return Ok(self.selected(all, &p.prefix));
             }
@@ -344,9 +377,7 @@ impl Reference {
             for v in p.decls.keys() {
                 w.env.entry(v.clone()).or_insert(Value::Null);
             }
-            if merges && !seen.insert(format!("{:?}", (&w.elements, &w.env, &w.operands))) {
-                continue;
-            }
+            let operands = std::mem::take(&mut w.operands);
             let mut all = env.clone();
             all.extend(w.env);
             if let Some(v) = &p.path.var {
@@ -355,10 +386,20 @@ impl Reference {
             let (wait, now): (Vec<Ask<'a>>, Vec<Ask<'a>>) =
                 (w.asks.into_iter()).partition(|a| reads(a.what.expr(), later));
             if self.asked(&mut all, &now)? {
+                // Equal matches are merged once their conditions have held:
+                // those that wait, at the end of the graph pattern.
+                let id = match merges {
+                    true => format!("{:?}", (&w.elements, &all, &operands)),
+                    false => out.len().to_string(),
+                };
+                if merges && wait.is_empty() && !seen.insert(id.clone()) {
+                    continue;
+                }
                 let found = Found {
                     env: all,
                     used: BTreeSet::new(),
                     asks: wait,
+                    ids: vec![id],
                 };
                 out.push((found, w.elements));
             }

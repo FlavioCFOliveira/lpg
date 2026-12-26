@@ -96,7 +96,7 @@ impl Binder<'_> {
             ));
         }
         let slot = self.slot(name, VarKind::Value, Ty::Any, None);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         self.constants.push((name.clone(), slot));
         Ok((slot, e))
     }
@@ -154,47 +154,56 @@ impl Binder<'_> {
         };
         let e = self.bind_init(&init, codes)?;
         let name = &p.name.0;
-        let set = |(n, _): &(Box<str>, Expr)| n == name;
         if p.if_not_exists
-            && (self.session.params.get(name).is_some() || self.session_values.iter().any(set))
+            && (self.session.params.get(name).is_some() || self.session_value(name).is_some())
         {
             return Ok(None);
         }
         let column = self.session_values.len();
-        self.session_values.push((name.clone(), e));
+        let slot = self.slot(name, VarKind::Value, Ty::Any, None);
+        self.note(slot, &e);
+        self.session_values.push((name.clone(), slot, e));
         Ok(Some(SessionCmd::Parameter {
             name: name.clone(),
             column,
         }))
     }
 
-    /// The value that an earlier command of this program gives `name`: a
-    /// later one reads it, and no parameter of the request or of the session.
-    pub(super) fn session_value(&self, name: &str) -> Option<&Expr> {
+    /// The value that an earlier command of this program gives `name`, and its
+    /// slot: a later one reads it, and no parameter of the request or of the session.
+    pub(super) fn session_value(&self, name: &str) -> Option<(Slot, &Expr)> {
         self.session_values
             .iter()
             .rev()
-            .find(|(n, _)| &**n == name)
-            .map(|(_, e)| e)
+            .find(|(n, ..)| &**n == name)
+            .map(|(_, s, e)| (*s, e))
     }
 
-    /// `$name`: its value, if an earlier command of this program sets it.
+    /// `$name`: its value, if an earlier command of this program sets it. It
+    /// is read from its slot, not copied: `$a = $a + $a`, thirty times over,
+    /// would be an expression of 2^30 nodes.
     pub(super) fn parameter(&mut self, name: &str) -> Expr {
         match self.session_value(name) {
-            Some(e) => e.clone(),
+            Some((_, Expr::Lit(v))) => Expr::Lit(v.clone()),
+            Some((slot, _)) => Expr::Const(slot),
             None => Expr::Param(self.param(name)),
         }
     }
 
     /// Makes the query whose one row holds the values of the session
-    /// parameters set, a column each.
+    /// parameters set, a column each. They are evaluated in order, each over
+    /// the ones before it, as the definitions of a body.
     pub(super) fn bind_session_values(&mut self) {
         let mut items = Vec::with_capacity(self.session_values.len());
-        for (name, e) in std::mem::take(&mut self.session_values) {
+        let mut values = Vec::with_capacity(self.session_values.len());
+        for (name, value, e) in std::mem::take(&mut self.session_values) {
+            values.push((value, e));
             let slot = self.slot(&name, VarKind::Value, Ty::Any, None);
-            items.push((slot, e));
+            items.push((slot, Expr::Const(value)));
             self.columns.push((name, slot));
         }
+        self.top_constants = values.iter().map(|(s, _)| *s).collect();
+        self.parts.push(Part::Define(values));
         self.parts.push(Part::Project(Project {
             output: items.iter().map(|(s, _)| *s).collect(),
             items,

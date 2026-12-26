@@ -15,23 +15,26 @@ use crate::catalog::Kind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
-use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting};
+use crate::query::bound::{
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, Path, late_id, late_index,
+};
 use crate::query::features::gate;
-use crate::query::graph_type::{EdgeType, GraphType, MAX_KEY_LABELS, NodeType};
+use crate::query::graph_type::{EdgeType, Element, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
 use crate::types::value_type::ValueType;
 
 /// The 42002 "invalid reference" error.
-pub(super) fn invalid_reference(what: &str) -> Error {
+pub(crate) fn invalid_reference(what: &str) -> Error {
     Error::new(codes::C42002, format!("invalid reference: {what}"))
 }
-
-type Path = Vec<Box<str>>;
 
 impl Binder<'_> {
     /// The path of catalog object `id`.
     fn path_of(&mut self, id: u64) -> Result<Path, Error> {
+        if let Some(i) = late_index(id) {
+            return Ok(self.late[i].clone());
+        }
         match self.tx.path(id)? {
             Some(p) => Ok(p.into_iter().map(Into::into).collect()),
             None => Err(invalid_reference("an object the transaction does not see")),
@@ -70,8 +73,24 @@ impl Binder<'_> {
         })
     }
 
-    /// The object at `path`, which must be of `kind`.
+    /// The object at `path`, which must be of `kind`. A path that an earlier
+    /// statement of the program changes gives a late identifier (GP18): the
+    /// catalog is asked when the program runs, and may then have no such
+    /// object. No text of the inserts of ISO/IEC 39075 says what a later
+    /// statement sees; tamnd/zu @ a821319 `docs/07-query-engine.md` §9 and
+    /// averdeny/graphglot @ dbdc680 `docs/gql_query_composition.md` let it see
+    /// the change.
     fn resolve_path(&mut self, path: &Path, kind: Kind) -> Result<u64, Error> {
+        match self.touched.get(path) {
+            Some(false) if kind == Kind::Schema => {
+                return Err(invalid_reference(&format!(
+                    "the program drops the schema /{}",
+                    path.join("/")
+                )));
+            }
+            Some(_) => return Ok(self.late_graph(path)),
+            None => {}
+        }
         let names: Vec<&str> = path.iter().map(|s| &**s).collect();
         match self.tx.resolve(&names)? {
             Some(o) if o.kind == kind => Ok(o.id),
@@ -86,6 +105,18 @@ impl Binder<'_> {
                 names.join("/")
             ))),
         }
+    }
+
+    /// The identifier that stands for the object at `path` when the program
+    /// runs.
+    pub(super) fn late_graph(&mut self, path: &[Box<str>]) -> u64 {
+        late_id(match self.late.iter().position(|p| **p == *path) {
+            Some(i) => i,
+            None => {
+                self.late.push(path.to_vec());
+                self.late.len() - 1
+            }
+        })
     }
 
     /// The schema a schema reference names.
@@ -156,6 +187,11 @@ impl Binder<'_> {
                     p
                 }
             },
+            // A definition hides the graph of its name in the catalog.
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
             ast::GraphExpr::Name(n) => {
                 let mut p = self.path_of(self.current_schema)?;
                 p.push(n.clone());
@@ -315,9 +351,6 @@ impl Binder<'_> {
                     if g.nodes.iter().any(|o| o.key == t.key) {
                         gate("GG24")?;
                     }
-                    if g.nodes.iter().any(|o| o.same_content(&t)) {
-                        return Err(rule("two node types with the same labels and properties"));
-                    }
                     for Spanned(a, _) in n.name.iter().chain(&n.alias) {
                         names.add(a, Named::Node(g.nodes.len()))?;
                     }
@@ -333,11 +366,6 @@ impl Binder<'_> {
                     if g.edges.iter().any(|o| o.label == t.label) {
                         gate("GG25")?;
                     }
-                    if g.edges.iter().any(|o| o.same_content(&t)) {
-                        return Err(rule(
-                            "two edge types with the same label, end node types and properties",
-                        ));
-                    }
                     if let Some(Spanned(n, _)) = &e.name {
                         names.add(n, Named::Edge)?;
                     }
@@ -346,7 +374,22 @@ impl Binder<'_> {
                 })?;
             }
         }
-        Ok(g)
+        let Some((broken, why)) = g.broken_rule() else {
+            return Ok(g);
+        };
+        // The specification of the element type. A node type that an end
+        // declares comes after the written ones and repeats none.
+        let is_node =
+            |s: &&Spanned<ast::ElementTypeSpec>| matches!(s.0, ast::ElementTypeSpec::Node(_));
+        let at = match broken {
+            Element::Node(i) => spec.iter().filter(is_node).nth(i),
+            Element::Edge(i) => spec.iter().filter(|s| !is_node(s)).nth(i),
+        };
+        let e = rule(&why);
+        Err(match at {
+            Some(Spanned(_, span)) => self.locate(e, *span),
+            None => e,
+        })
     }
 }
 

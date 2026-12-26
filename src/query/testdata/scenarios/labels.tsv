@@ -6,6 +6,7 @@ ACCEPT	0056f7917a0dc3ee.gql
 ACCEPT	005a260441f3a762.gql
 REJECT	00689850c6d3865c.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	00970e9e401365bf.gql	1:14 mismatched input '/' expecting {<EOF>, 'SESSION'}
+ACCEPT	00b03931f60b8c6d.gql
 ACCEPT	00e285f55400e8b7.gql
 ACCEPT	00e5ffe77458df82.gql
 ACCEPT	00efa81a2dd9d3af.gql
@@ -635,6 +636,7 @@ REJECT	489723d706f809da.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	48b494325434f07f.gql
 ACCEPT	48c79d5ad0f2dc67.gql
 ACCEPT	48cb24bc9700c95a.gql
+ACCEPT	48e00e02b68ca07e.gql
 ACCEPT	48e217ab4e98c16a.gql
 ACCEPT	48eddd948e3754c5.gql
 REJECT	494c18a35f11f3f3.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -655,6 +657,7 @@ REJECT	4ae39ddb14c94426.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	4af14dab8bf96c6a.gql
 REJECT	4b24e4eef0df8abd.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	4b2b0b77dd3ca646.gql
+ACCEPT	4b567a9fac39f7ea.gql
 ACCEPT	4b6495f324ea87cc.gql
 REJECT	4b6a78385fc1ab6e.gql	1:24 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	4b9da04de69d15e6.gql
@@ -1503,6 +1506,7 @@ ACCEPT	aa6d31d52155ddb2.gql
 REJECT	aa898acf822ca6f4.gql	1:17 no viable alternative at input 'MATCH ()-[]-(r)-[*'
 ACCEPT	aabe71774ac4a5b3.gql
 ACCEPT	aad00972d0a05e6b.gql
+ACCEPT	aad27cedf1fafa2c.gql
 ACCEPT	ab01809f203b55ee.gql
 ACCEPT	ab3b1d09f6804f35.gql
 ACCEPT	ab5088d586dbbc41.gql
@@ -2140,6 +2144,7 @@ ACCEPT	f5b8e5602cfdc261.gql
 ACCEPT	f5fe710bf6089be8.gql
 ACCEPT	f6070c467fb61e9f.gql
 ACCEPT	f61d72690513d2bc.gql
+ACCEPT	f61e88deea50163c.gql
 REJECT	f62b392aa620a923.gql	2:11 mismatched input ':' expecting {<EOF>, 'SESSION'}
 REJECT	f649b94c7f1f34bf.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	f64a212816d418af.gql

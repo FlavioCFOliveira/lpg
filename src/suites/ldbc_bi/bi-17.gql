@@ -1,6 +1,6 @@
 /*
  * LDBC SNB Business Intelligence query 17 (BI17: Information propagation
- * analysis) in lpg GQL (rmp #515).
+ * analysis) in lpg GQL (rmp #515, #600).
  * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
  * neo4j/queries/bi-17.cypher. Copyright [2020-]2026 Linked Data Benchmark
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
@@ -8,24 +8,19 @@
  * STATUS: translated
  * * lpg matches different edges within one MATCH, as Cypher does, so the two
  *   HAS_MEMBER edges in one MATCH make person2 and person3 different, as the
- *   comment of the reference explains. The tag of message2 is matched apart,
- *   also as in the reference.
- * * `(forum1)<-[:HAS_MEMBER]->(person2)` (either direction) is
- *   `-[:HAS_MEMBER]->`: every HAS_MEMBER edge goes from a forum to a person.
- * * The reference matches the tag of the comment twice; once is enough.
+ *   comment of the reference explains.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
- * membership is an EXISTS over FOR; sort keys are result columns (GQ14), and
- * a column that follows the columns of the reference is only a sort key,
- * which the comparison with the reference ignores; `WITH … MATCH` is `RETURN
- * … NEXT MATCH` (GQ20); a count over an `OPTIONAL MATCH` is a counting value
- * subquery (GQ18) where that keeps the same rows.
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
  */
 MATCH (tag:Tag {name: $tag}),
       (person1:Person)<-[:HAS_CREATOR]-(message1:Message)-[:REPLY_OF]->{0,}(post1:Post)<-[:CONTAINER_OF]-(forum1:Forum),
       (message1)-[:HAS_TAG]->(tag),
-      (forum1)-[:HAS_MEMBER]->(person2:Person)<-[:HAS_CREATOR]-(comment:Comment)-[:HAS_TAG]->(tag),
-      (forum1)-[:HAS_MEMBER]->(person3:Person)<-[:HAS_CREATOR]-(message2:Message),
+      (forum1)<-[:HAS_MEMBER]->(person2:Person)<-[:HAS_CREATOR]-(comment:Comment)-[:HAS_TAG]->(tag),
+      (forum1)<-[:HAS_MEMBER]->(person3:Person)<-[:HAS_CREATOR]-(message2:Message),
       (comment)-[:REPLY_OF]->(message2)-[:REPLY_OF]->{0,}(post2:Post)<-[:CONTAINER_OF]-(forum2:Forum)
+MATCH (comment)-[:HAS_TAG]->(tag)
 MATCH (message2)-[:HAS_TAG]->(tag)
 WHERE forum1 <> forum2
   AND message2.creationDate > message1.creationDate + DURATION({hours: $delta})

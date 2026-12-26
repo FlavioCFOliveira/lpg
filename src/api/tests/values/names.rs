@@ -1,6 +1,7 @@
 //! Long identifiers (GB01): rmp #545.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::{ExportScope, Format};
 
@@ -9,6 +10,7 @@ lpg_test! {
     /// type, a property, a graph, a graph type and a schema, and names that
     /// share a long prefix stay apart, also after a reopen and in an export.
     async fn names_of_every_length(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         let lengths = [128, 129, 988, 989, 990, 1_014, 1_015, 1_024, 4_096, 16_383];
@@ -62,6 +64,7 @@ lpg_test! {
 lpg_test! {
     /// A label of 16 383 characters leaves in an export.
     async fn a_long_name_is_exported(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         let label = "é".repeat(16_383);

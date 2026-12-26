@@ -142,8 +142,11 @@ pub(crate) struct Query {
     pub(crate) params: Vec<Box<str>>,
     /// The parameters, by index, whose values the bound form depends on.
     pub(crate) fixed: Vec<usize>,
-    /// The graphs used, as catalog object identifiers.
+    /// The graphs used, as catalog object identifiers, or as [`late_id`]s.
     pub(crate) graphs: Vec<u64>,
+    /// The paths of the late graphs: those the program names after a
+    /// catalog-modifying statement of its own that changes the name.
+    pub(crate) late: Vec<Path>,
     /// The slots of its own binding variable definitions, which have one
     /// value for the whole statement.
     pub(crate) constants: Vec<Slot>,
@@ -157,6 +160,24 @@ pub(crate) struct Query {
     pub(crate) subqueries: Vec<Vec<Part>>,
     /// Read, write or both.
     pub(crate) kind: StatementKind,
+}
+
+/// The path of a catalog object: its names, from the root.
+pub(crate) type Path = Vec<Box<str>>;
+
+/// The bit of an identifier that stands for the path of a late graph, whose
+/// object is known only when the program runs. No catalog object has it:
+/// their identifiers count up from 1.
+const LATE: u64 = 1 << 63;
+
+/// The identifier that stands for path `i` of the late graphs.
+pub(crate) fn late_id(i: usize) -> u64 {
+    LATE | i as u64
+}
+
+/// The late graph that `id` stands for; `None` for a catalog object.
+pub(crate) fn late_index(id: u64) -> Option<usize> {
+    (id & LATE != 0).then_some((id & !LATE) as usize)
 }
 
 /// One stage of the pipeline.
@@ -198,12 +219,14 @@ pub(crate) enum Part {
     /// A composite query (GQ02 to GQ07, rmp #552): the rows of the operands,
     /// each over the whole incoming table, combined from the left.
     Combine {
-        /// The operator before each operand after the first, and whether equal
-        /// rows of its result are kept once ([`Combination::Except`] and
-        /// [`Combination::Intersect`] hold it themselves).
-        ops: Vec<(Combination, bool)>,
+        /// The operator between the operands: one for all of them.
+        op: Combination,
         /// Per operand, its parts and the slots of its columns.
         operands: Vec<(Vec<Part>, Vec<Slot>)>,
+        /// Per operand, the names of its variables, for plan descriptions.
+        /// The operands after the first use the same slots, so a slot has not
+        /// one name; the first one has its own, and its entry is empty.
+        names: Vec<SlotNames>,
         /// The slots of the result's columns.
         columns: Vec<Slot>,
     },
@@ -233,7 +256,8 @@ pub(crate) enum Part {
         items: Vec<Expr>,
     },
     /// Catalog-modifying statements in a procedure body or in a block with
-    /// `NEXT` (GP18), run in order once per row, which they keep.
+    /// `NEXT` (GP18), run in order once per row, which they keep. A body has
+    /// one row before them, so they run once each time it runs.
     Catalog(Vec<CatalogOp>),
     /// A named procedure call (GP04; rmp #50): the routine, one argument
     /// per parameter (defaults filled in), the result columns it yields
@@ -246,12 +270,16 @@ pub(crate) enum Part {
     },
 }
 
+/// The names of consecutive slots, and the first of them.
+pub(crate) type SlotNames = (Slot, Vec<Box<str>>);
+
 /// How a composite query combines the rows of its operands. Rows are equal
 /// when no column distinguishes them, as for `DISTINCT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Combination {
-    /// The rows of the left operand, then those of the right one.
-    Union,
+    /// The rows of the left operand, then those of the right one: with `true`
+    /// (`ALL`) every one of them, else equal ones once.
+    Union(bool),
     /// The rows of the left operand, or those of the right one when it has
     /// none.
     Otherwise,
@@ -730,6 +758,34 @@ pub(crate) enum CatalogOp {
     },
 }
 
+impl CatalogOp {
+    /// The path of the object the statement creates or drops, and whether an
+    /// object is there afterwards.
+    pub(crate) fn changes(&self) -> (&[Box<str>], bool) {
+        match self {
+            CatalogOp::CreateSchema { path, .. }
+            | CatalogOp::CreateGraph { path, .. }
+            | CatalogOp::CreateGraphType { path, .. } => (path, true),
+            CatalogOp::DropSchema { path, .. }
+            | CatalogOp::DropGraph { path, .. }
+            | CatalogOp::DropGraphType { path, .. } => (path, false),
+        }
+    }
+
+    /// Whether the statement keeps an object that is there already
+    /// (`IF NOT EXISTS`).
+    pub(crate) fn keeps(&self) -> bool {
+        match self {
+            CatalogOp::CreateSchema { existing, .. }
+            | CatalogOp::CreateGraph { existing, .. }
+            | CatalogOp::CreateGraphType { existing, .. } => *existing == OnExisting::Keep,
+            CatalogOp::DropSchema { .. }
+            | CatalogOp::DropGraph { .. }
+            | CatalogOp::DropGraphType { .. } => false,
+        }
+    }
+}
+
 /// What a `CREATE` does when an object of its kind has the name. One of
 /// another kind makes it fail with 42N11 whatever this says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,9 +802,8 @@ pub(crate) enum OnExisting {
 /// object exists), 42002 (a name resolves to nothing or to an object of
 /// another kind) or G1000 (the object still has dependants): 42000, with
 /// that error as its cause, as opengql/tck expects 42000 for each of them
-/// (`Create1.feature`, `drop1.feature`). The pair follows the 42001 +
-/// 51N26 pattern of an unsupported feature (`interfaces.md` "GQLSTATUS
-/// codes"; DECISION 386 on rmp #52). Any other error is returned as it is.
+/// (`Create1.feature`, `drop1.feature`). (DECISION
+/// 386 on rmp #52). Any other error is returned as it is.
 pub(crate) fn catalog_failure(e: crate::error::Error) -> crate::error::Error {
     use crate::gqlstatus::codes;
     let what = match e.status() {

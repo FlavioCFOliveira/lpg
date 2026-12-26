@@ -329,7 +329,7 @@ impl Binder<'_> {
             }
         };
         for (s, x) in &project.items {
-            self.note_graph(*s, x);
+            self.note(*s, x);
         }
         if grouped || !project.items.is_empty() {
             self.parts.push(Part::Project(project));

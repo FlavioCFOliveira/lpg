@@ -54,7 +54,7 @@ use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
 use crate::types::temporal::Zone;
 use crate::types::value_type::ValueType;
-use crate::types::{Group, Value, limits, numeric, sorted_fields, total_cmp};
+use crate::types::{Group, Table, Value, limits, numeric, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
@@ -309,6 +309,9 @@ impl When {
     }
 }
 
+/// The change of one row of a table, one value per column.
+pub(crate) type RowChange<'a> = dyn FnMut(&mut [Value], &mut dyn Env) -> Result<(), Error> + 'a;
+
 /// What an expression reads beyond its row.
 pub(crate) trait Env {
     /// Parameter `i`.
@@ -353,6 +356,20 @@ pub(crate) trait Env {
         let _ = (sub, columns, row);
         Err(internal("a subquery without a graph"))
     }
+    /// A table of the columns of `t` with its rows, in their order, each
+    /// changed by `change`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `change`, of the memory and of the spill file.
+    fn change_table(
+        &mut self,
+        t: &Arc<Table>,
+        change: &mut RowChange<'_>,
+    ) -> Result<Arc<Table>, Error> {
+        let _ = (t, change);
+        Err(internal("a table converted without a statement"))
+    }
     /// The value of the binding variable definition of `slot`.
     ///
     /// # Errors
@@ -370,6 +387,15 @@ pub(crate) trait Env {
     fn graph_type(&mut self, id: u64) -> Result<Option<super::graph_type::GraphType>, Error> {
         let _ = id;
         Err(internal("a graph's type read without a catalog"))
+    }
+    /// The graph at `path` in the catalog.
+    ///
+    /// # Errors
+    ///
+    /// 42002 if there is none; storage errors.
+    fn named_graph(&mut self, path: &[Box<str>]) -> Result<u64, Error> {
+        let _ = path;
+        Err(internal("a graph's name read without a catalog"))
     }
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
@@ -405,6 +431,15 @@ pub(crate) trait Env {
     fn is_directed(&mut self, edge: &Value) -> Result<bool, Error> {
         let _ = edge;
         Err(internal("an edge read without a graph"))
+    }
+    /// Whether the node or edge `element` is in the graph with index `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn is_in(&mut self, element: &Value, graph: usize) -> Result<bool, Error> {
+        let _ = (element, graph);
+        Err(internal("an element read without a graph"))
     }
     /// Fails when the transaction deleted `element` in a graph of the
     /// statement.

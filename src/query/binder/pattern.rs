@@ -61,9 +61,10 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
 use crate::query::bound::{
-    Check, Degree, Dirs, IEdge, INode, InsertPattern, Name, PEdge, PNode, PathExpr, Pattern,
-    Product, Repeat, SearchPattern, Selector, Ty, VarKind,
+    Check, Degree, Dirs, IEdge, INode, InsertPattern, Name, PEdge, PNode, Part, PathExpr, Pattern,
+    Product, Project, Repeat, SearchPattern, Selector, Ty, VarKind,
 };
+use crate::query::expr::graph::GraphOp;
 use crate::query::expr::{CmpOp, Expr, LabelTest, Slot};
 use crate::query::features::gate;
 use crate::query::functions::Func;
@@ -480,36 +481,33 @@ impl Build<'_> {
 }
 
 /// The order in which path patterns matched on their own are matched: each
-/// after those that bind a slot its conditions read and it does not bind.
+/// once every slot that its conditions read is bound, by itself or by any
+/// path pattern before it.
 ///
 /// # Errors
 ///
 /// 42000 when the conditions of two read each other's variables.
 fn in_order(searches: &[Search<'_>], main: &BTreeSet<Slot>) -> Result<Vec<usize>, Error> {
+    let mut order: Vec<usize> = Vec::with_capacity(searches.len());
     let slots: Vec<BTreeSet<Slot>> = searches
         .iter()
         .map(|s| s.build.slots().into_iter().collect())
         .collect();
-    let mut order: Vec<usize> = Vec::with_capacity(searches.len());
+    // Those that no path pattern in `order` binds yet; a slot of the join plan
+    // or of an earlier statement is never one.
+    let mut unbound: BTreeSet<Slot> = slots.iter().flatten().copied().collect();
+    unbound.retain(|s| !main.contains(s));
     while order.len() < searches.len() {
         let ready = |i: &usize| {
-            !order.contains(i)
-                && searches[*i]
-                    .reads
-                    .iter()
-                    .filter(|s| !main.contains(s) && !slots[*i].contains(s))
-                    .all(|s| {
-                        slots
-                            .iter()
-                            .enumerate()
-                            .all(|(j, o)| !o.contains(s) || order.contains(&j))
-                    })
+            let has = |s: &Slot| slots[*i].contains(s) || !unbound.contains(s);
+            !order.contains(i) && searches[*i].reads.iter().all(has)
         };
         let Some(next) = (0..searches.len()).find(ready) else {
             return Err(rule(
                 "path patterns whose conditions read each other's variables",
             ));
         };
+        unbound.retain(|s| !slots[next].contains(s));
         order.push(next);
     }
     Ok(order)
@@ -585,6 +583,36 @@ struct Search<'a> {
     mode: Option<ast::PathMode>,
     /// The slots of the graph pattern its conditions read.
     reads: BTreeSet<Slot>,
+    /// Where it is written.
+    span: Span,
+}
+
+impl Search<'_> {
+    /// The slots it names, each once: those it binds, and those that a node
+    /// of two names must equal.
+    fn named(&self) -> BTreeSet<Slot> {
+        let equal = self.build.predicates.iter().flat_map(Expr::slots);
+        self.build.slots().into_iter().chain(equal).collect()
+    }
+
+    /// The slots of its two end nodes, under every name that they have.
+    fn end_names(&self) -> BTreeSet<Slot> {
+        let mut ends = BTreeSet::from([self.ends.0, self.ends.1]);
+        if let Some((e, ..)) = &self.product {
+            for first in [true, false] {
+                ends.extend(super::automaton::end_nodes(e, first).0);
+            }
+        }
+        for e in &self.build.predicates {
+            if let Expr::Cmp(CmpOp::Eq, a, b) = e
+                && let (Expr::Slot(a), Expr::Slot(b)) = (&**a, &**b)
+                && ends.contains(a)
+            {
+                ends.insert(*b);
+            }
+        }
+        ends
+    }
 }
 
 /// Whether a breadth-first search over nodes finds the paths of `items` that
@@ -727,6 +755,7 @@ impl Binder<'_> {
                 }
             }
         }
+        let shadows = self.join_values(&per_path, graph);
         // Gates, prefixes and the form of each path pattern.
         let names: Vec<&str> = per_path
             .iter()
@@ -801,6 +830,7 @@ impl Binder<'_> {
                         ));
                     }
                     let s = self.slot(name, VarKind::Value, Ty::Any, None);
+                    self.plain.insert(s);
                     n.local.push((name.clone(), s));
                     n.fresh.push(s);
                     Some(s)
@@ -827,6 +857,7 @@ impl Binder<'_> {
                 product,
                 mode: p.mode,
                 reads: BTreeSet::new(),
+                span,
             });
         }
         if different {
@@ -852,18 +883,23 @@ impl Binder<'_> {
                 }
             }
         }
+        self.isolated(&main, &searches, start_slot)?;
         for (name, slot) in &n.local {
             self.scope.push((name.clone(), *slot));
         }
         // Element predicates. A condition of the joined path patterns that
         // reads an element of one matched after them waits for it.
-        let mut post = Vec::new();
+        let mut post: Vec<Expr>;
         let main_slots: BTreeSet<Slot> = main.slots().into_iter().collect();
         let after: BTreeSet<Slot> = searches
             .iter()
             .flat_map(|s| s.build.slots())
             .filter(|s| !main_slots.contains(s))
             .collect();
+        // The equality of a node with one of them waits too.
+        let equal = std::mem::take(&mut main.predicates);
+        (post, main.predicates) =
+            (equal.into_iter()).partition(|e| e.slots().iter().any(|s| after.contains(s)));
         for c in self.finish_build(&mut main, start_slot)? {
             if c.reads.iter().any(|s| after.contains(s)) {
                 post.push(c.expr);
@@ -874,6 +910,15 @@ impl Binder<'_> {
         let mut done: Vec<SearchPattern> = Vec::with_capacity(searches.len());
         let mut bound: Vec<Search<'_>> = Vec::with_capacity(searches.len());
         for mut s in searches {
+            // The equality of a node with one that another of them binds
+            // waits for both.
+            let known: BTreeSet<Slot> = s.build.slots().into_iter().collect();
+            let here = |x: &Slot| known.contains(x) || !after.contains(x);
+            let (now, later): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut s.build.predicates)
+                .into_iter()
+                .partition(|e| e.slots().iter().all(here));
+            s.build.predicates = now;
+            post.extend(later);
             let plain = self.finish_search(&mut s, start_slot, different)?;
             bound.push(s);
             done.push(plain);
@@ -988,7 +1033,110 @@ impl Binder<'_> {
         let mut pattern = main.into_pattern();
         pattern.searches = searches;
         pattern.post = post;
+        self.scope.drain(shadows);
         Ok(pattern)
+    }
+
+    /// The variables bound before a graph pattern in `graph` that it declares
+    /// and that may hold no element of that graph: those that no pattern of the
+    /// graph bound (`FOR x IN nodes MATCH (x)-[]->(y)`, rmp #605). For the
+    /// pattern, each is another variable: its value where it is such an
+    /// element and NULL where it is not, so the pattern joins with it by
+    /// identity. Gives their places in the scope, which hide the first ones;
+    /// the caller removes them.
+    ///
+    /// A variable that is an element in no row is left for
+    /// [`Binder::element_var`] to refuse.
+    fn join_values(&mut self, declared: &[Decls], graph: usize) -> std::ops::Range<usize> {
+        let first = self.scope.len();
+        let mut items: Vec<(Slot, Expr)> = Vec::new();
+        for (name, (kind, _)) in declared.iter().flatten() {
+            let ty = match kind {
+                VarKind::Node => Ty::Node,
+                VarKind::Edge => Ty::Edge,
+                VarKind::Value => continue,
+            };
+            let Some(of) = self.lookup(name) else {
+                continue;
+            };
+            let info = &self.slots[of];
+            let joins = match info.kind {
+                VarKind::Value => !self.plain.contains(&of),
+                k => k == *kind && info.graph != Some(graph),
+            };
+            if !joins || self.scope[first..].iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let slot = self.slot(name, *kind, ty, Some(graph));
+            let node = *kind == VarKind::Node;
+            let op = GraphOp::Element { node, graph };
+            items.push((slot, Expr::Graph(op, vec![Expr::Slot(of)])));
+            self.scope.push((name.clone(), slot));
+        }
+        if !items.is_empty() {
+            let output = items.iter().map(|(s, _)| *s).collect();
+            self.parts.push(Part::Project(Project {
+                items,
+                aggregates: Vec::new(),
+                post: Vec::new(),
+                distinct: false,
+                having: None,
+                output,
+            }));
+        }
+        first..self.scope.len()
+    }
+
+    /// Refuses a path pattern with a path search prefix that chooses among
+    /// paths (any but `ALL`) and that shares a variable other than those of
+    /// its end nodes, with another path pattern of the graph pattern or with
+    /// an earlier statement, whose slots are below `start`. Such a prefix
+    /// chooses among all the paths between two nodes; a shared element between
+    /// them would leave it only those that pass there (rmp #614).
+    ///
+    /// Neo4j refuses it between path patterns
+    /// (`Clause.checkStrictInteriorVariableOverlap`), not for a variable of an
+    /// earlier clause; frogql refuses both (`check_selective_isolation`,
+    /// citing ISO/IEC 39075 §16.6).
+    ///
+    /// # Errors
+    ///
+    /// 42000 for such a variable.
+    fn isolated(
+        &self,
+        main: &Build<'_>,
+        searches: &[Search<'_>],
+        start: Slot,
+    ) -> Result<(), Error> {
+        if searches.iter().all(|s| s.selector == Selector::All) {
+            return Ok(());
+        }
+        let names: Vec<BTreeSet<Slot>> = searches.iter().map(Search::named).collect();
+        let equal = main.predicates.iter().flat_map(Expr::slots);
+        let joined: BTreeSet<Slot> = main.slots().into_iter().chain(equal).collect();
+        let mut uses: BTreeMap<Slot, usize> = BTreeMap::new();
+        for s in names.iter().chain([&joined]).flatten() {
+            *uses.entry(*s).or_default() += 1;
+        }
+        for (s, names) in searches.iter().zip(&names) {
+            if s.selector == Selector::All {
+                continue;
+            }
+            let ends = s.end_names();
+            let shared = |x: &&Slot| !ends.contains(x) && (**x < start || uses[*x] > 1);
+            if let Some(x) = names.iter().find(shared) {
+                let name = &self.slots[*x].name;
+                return Err(self.locate(
+                    rule(&format!(
+                        "the variable '{name}' lies between the ends of a path pattern with a \
+                         path search prefix and is also bound outside it; such a path pattern \
+                         may share only the variables of its end nodes"
+                    )),
+                    s.span,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Counts the pairs of `n` elements, which grow with its square: a
@@ -1074,7 +1222,8 @@ impl Binder<'_> {
     }
 
     /// Adds the predicates of `distinct` to `b`, for the path of the slots
-    /// `parts` (a node, then an edge and a node per step).
+    /// `parts`: a node, then an edge and a node per edge pattern, and the walk
+    /// alone, which holds its last node, per quantified step.
     fn distinct(
         &mut self,
         distinct: Distinct,
@@ -1105,7 +1254,8 @@ impl Binder<'_> {
                 }
             }
             Distinct::Edges => {
-                let edges: Vec<Slot> = parts.iter().skip(1).step_by(2).copied().collect();
+                let edge = |s: &Slot| b.edges.iter().any(|e| e.slot == *s);
+                let edges: Vec<Slot> = parts.iter().copied().filter(edge).collect();
                 self.count_pairs(edges.len())?;
                 let walk = |s: Slot| {
                     b.edges

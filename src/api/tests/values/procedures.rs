@@ -5,6 +5,7 @@ use crate::auth::{Action, Object};
 use crate::proc::{
     Parameter, ReadContext, ReadProcedure, Rows, Signature, WriteContext, WriteProcedure,
 };
+use crate::test_support::env::Suppress;
 use crate::test_support::{graph_dir, lpg_test};
 
 fn one(row: Vec<Value>) -> Rows {
@@ -120,6 +121,7 @@ fn register(db: &Database) -> Arc<Order> {
 lpg_test! {
     /// Every form of an argument, and the ones refused.
     async fn arguments(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         register(&db);
@@ -170,6 +172,7 @@ lpg_test! {
 lpg_test! {
     /// A table of 100 000 rows, in memory or in a file, within the cap.
     async fn a_large_table_is_streamed(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         register(&db);
@@ -181,6 +184,9 @@ lpg_test! {
                  CALL test.total(t) YIELD rows, total RETURN rows, total, CARDINALITY(t) AS c";
         let r = rows_with(&s, q, param("l", l)).await.unwrap();
         assert_eq!(r, [[Value::Int(100_000), Value::Int(4_999_950_000), Value::Int(100_000)]]);
+        let engine = db.engine_handle();
+        let acc = engine.accountant();
+        assert!(acc.peak() <= acc.cap(), "peak {} over cap {}", acc.peak(), acc.cap());
     }
 }
 
