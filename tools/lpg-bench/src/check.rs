@@ -15,12 +15,15 @@
 //! `/tmp/lpgram/check-<pid>-<n>` (deleted after the check), each
 //! statement once ([`CheckItem`]):
 //!
-//! * every entry of every task file the run reads (`tasks.file`,
+//! * every entry, and every reference statement (`# same as:`), of every
+//!   task file the run reads (`tasks.file`,
 //!   `snb.tasks.file`, default `snb.tasks` for the SNB tasks, `GqlWrite`'s
 //!   `file=`), its `$name` placeholders bound to typed dummy values
 //!   ([`dummy`]), also for `GqlWrite`, which binds none: that is reported
 //!   as a missing parameter source (below), not as lpg's unbound
 //!   parameter;
+//!   A catalog statement (`CREATE`, `DROP`) is then run, so that the
+//!   statements after it, in the order of the algorithm, find what it made;
 //! * every `tasks.sample.<Category>` query; a sample that is the
 //!   parameter source of a category with placeholders is executed, and
 //!   its result columns are checked against the placeholders;
@@ -42,8 +45,9 @@
 //! ([`TaskParams`]): for a `QueryMaker` task, `tasks.params.<Category>`
 //! (its keys are in the dataset cache, not checked, listed as not
 //! checkable) or a `tasks.sample.<Category>` that returns a column of that
-//! name, not both (`QueryMaker::from_config`); for an SNB task, a
-//! parameter `snb::category_params` gives the category; a `GqlWrite`
+//! name, not both (`QueryMaker::from_config`), or else the default sample
+//! `tasks.sample`; for an SNB task, a parameter `snb::category_params`
+//! gives the category; a `GqlWrite`
 //! category runs with no parameters, so it has none. A missing source is
 //! a problem naming the file, line, category and placeholder.
 //!
@@ -67,7 +71,7 @@ use lpg::{Parameters, Value};
 
 use crate::alg::{self, Node, Repeat};
 use crate::config::Config;
-use crate::feeds::query_maker::{Entry, parse_tasks, placeholders};
+use crate::feeds::query_maker::{COMPUTED, Entry, parse_tasks, placeholders};
 use crate::task::{CheckItem, Registry, TaskError, TaskParams, TaskSpec};
 use crate::tasks::algo::{call_parameters, gql_query, phases_procedure, register_procs};
 
@@ -133,7 +137,8 @@ struct Sources<'a> {
     /// The `QueryMaker` categories whose properties were checked.
     categories: BTreeSet<String>,
     /// Per category, the entries (origin) and the placeholders its
-    /// `tasks.sample.<Category>` must return.
+    /// `tasks.sample.<Category>` must return; those of `tasks.sample`
+    /// under the empty category.
     needs: BTreeMap<String, Vec<(String, String)>>,
 }
 
@@ -157,7 +162,18 @@ impl Sources<'_> {
                 continue;
             }
             let at = format!("{} line {}: {}", path.display(), e.line, e.category);
-            let names = placeholders(&e.gql);
+            let mut names = placeholders(&e.gql);
+            for n in e.same_as.iter().flat_map(|g| placeholders(g)) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+            if e.expected.as_deref() == Some(COMPUTED)
+                && !crate::workloads::gql::computes(&e.category)
+            {
+                r.problems
+                    .push(format!("{at}: no computed result has this name"));
+            }
             let missing =
                 |p: &str, why: &str| format!("{at}: ${p} has no parameter source ({why})");
             match params {
@@ -209,6 +225,10 @@ impl Sources<'_> {
                         }
                         (None, Some(_)) => {
                             let needs = self.needs.entry(e.category.clone()).or_default();
+                            needs.extend(names.iter().map(|p| (at.clone(), p.clone())));
+                        }
+                        (None, None) if self.config.get_str("tasks.sample").is_some() => {
+                            let needs = self.needs.entry(String::new()).or_default();
                             needs.extend(names.iter().map(|p| (at.clone(), p.clone())));
                         }
                         (None, None) => {
@@ -369,8 +389,11 @@ pub fn check_text(
         }
     }
     for (key, value) in config.resolved() {
-        let Some(category) = key.strip_prefix("tasks.sample.") else {
-            continue;
+        // The default sample is kept under the empty category.
+        let category = match key.strip_prefix("tasks.sample") {
+            Some("") => "",
+            Some(rest) if rest.starts_with('.') => &rest[1..],
+            _ => continue,
         };
         let line =
             property_line(text, &key).map_or_else(|| "--set".to_owned(), |l| format!("line {l}"));
@@ -439,8 +462,16 @@ fn entry_jobs(
         if !seen.insert(key) {
             continue;
         }
+        let origin = format!("{} line {}: {}", path.display(), e.line, e.category);
+        if let Some(text) = e.same_as {
+            jobs.push(Job::Explain {
+                origin: format!("{origin} (same as)"),
+                params: params_for(&text, bind),
+                text,
+            });
+        }
         jobs.push(Job::Explain {
-            origin: format!("{} line {}: {}", path.display(), e.line, e.category),
+            origin,
             params: params_for(&e.gql, bind),
             text: e.gql,
         });
@@ -596,16 +627,29 @@ async fn hold_names(
     Ok(())
 }
 
+/// Whether `gql` holds a statement that creates or drops a catalog object.
+fn is_catalog(gql: &str) -> bool {
+    gql.split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("CREATE") || w.eq_ignore_ascii_case("DROP"))
+}
+
 async fn run_job(s: &lpg::Session, job: Job, config: &Config, r: &mut CheckReport) {
     match job {
         Job::Explain {
             origin,
             text,
             params,
-        } => match s.explain(&text, params).await {
-            Ok(_) => r.checked += 1,
-            Err(e) => r.problems.push(lpg_problem(&origin, &e)),
-        },
+        } => {
+            let mut done = s.explain(&text, params).await.map(drop);
+            // The statements after a catalog statement name what it made.
+            if done.is_ok() && is_catalog(&text) {
+                done = rows(s, &text, Parameters::new()).await.map(drop);
+            }
+            match done {
+                Ok(()) => r.checked += 1,
+                Err(e) => r.problems.push(lpg_problem(&origin, &e)),
+            }
+        }
         Job::Sample {
             origin,
             text,

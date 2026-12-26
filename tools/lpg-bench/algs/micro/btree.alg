@@ -42,6 +42,12 @@ warm.skip=0
 { "btree.scan.zipf.100" Micro(btree.scan dist:zipf share:100 batch:10000 warmup:5) } : 20
 { "btree.scan.uniform.10" Micro(btree.scan dist:uniform share:10 batch:10000 warmup:5) } : 20
 
+# Every direction of a node and an edge type, over directed, undirected and
+# mixed edges with the same endpoints (rmp #599). Not calibrated.
+{ "btree.adjacency.directed" Micro(btree.adjacency mix:directed dist:zipf share:100 batch:10000 warmup:5) } : 20
+{ "btree.adjacency.undirected" Micro(btree.adjacency mix:undirected dist:zipf share:100 batch:10000 warmup:5) } : 20
+{ "btree.adjacency.mixed" Micro(btree.adjacency mix:mixed dist:zipf share:100 batch:10000 warmup:5) } : 20
+
 { "btree.insert.zipf.100" Micro(btree.insert dist:zipf share:100 batch:5000 warmup:2) } : 20
 { "btree.insert.uniform.10" Micro(btree.insert dist:uniform share:10 batch:5000 warmup:2) } : 20
 

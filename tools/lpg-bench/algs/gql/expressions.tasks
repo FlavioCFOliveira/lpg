@@ -1,0 +1,25 @@
+# gql/expressions.tasks - functions and predicates, one evaluation per node
+# or edge, the statements of gql/expressions.alg (rmp #598). Form, category
+# names and result checks: gql/paths.tasks. Most are identities that must
+# hold on every row, so that the count of the rows that pass is the count of
+# all rows.
+GF01_Numeric: MATCH (n:N) RETURN sum(FLOOR(n.amount)) AS f, sum(CEIL(n.amount)) AS c, sum(ABS(n.num - 500)) AS a, sum(MOD(n.num, 7)) AS m # expected: computed
+GF01_PowerAndRoot: MATCH (n:N) WHERE ABS(SQRT(POWER(n.num, 2)) - n.num) < 0.000001 RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GF02_Trigonometric: MATCH (n:N) WHERE ABS(SIN(n.amount) * SIN(n.amount) + COS(n.amount) * COS(n.amount) - 1) < 0.000001 RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GF03_Logarithmic: MATCH (n:N) WHERE ABS(EXP(LN(n.amount + 1)) - n.amount - 1) < 0.000001 RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GF05_MultiCharacterTrim: MATCH (n:N) WHERE BTRIM('xyx' || n.name || 'yyx', 'xy') = n.name RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GF06_ExplicitTrim: MATCH (n:N) WHERE TRIM(LEADING 'x' FROM 'xxx' || n.name) = n.name RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GF07_ByteTrim: MATCH (n:N) WHERE OCTET_LENGTH(TRIM(BOTH X'00' FROM X'00AB00')) = 1 AND n.num >= 500 RETURN count(*) AS n # same as: MATCH (n:N) WHERE n.num >= 500 RETURN count(*) AS n
+GF12_Cardinality: MATCH (n:N) RETURN sum(CARDINALITY([n.num, n.id, 1])) AS n # same as: MATCH (n:N) RETURN 3 * count(*) AS n
+GF13_Size: MATCH (n:N) RETURN sum(SIZE([n.num, n.id] || [1])) AS n # same as: MATCH (n:N) RETURN 3 * count(*) AS n
+GV50_ListTrim: MATCH (n:N) WHERE TRIM([n.num, n.id, 1], 1) = [n.num, n.id] RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+GE07_Xor: MATCH (n:N) WHERE n.num < 600 XOR n.num >= 400 RETURN count(*) AS n # same as: MATCH (n:N) WHERE n.num < 400 OR n.num >= 600 RETURN count(*) AS n
+GE03_LetInExpression: MATCH (n:N) RETURN sum(LET x = n.num IN x + x END) AS s # same as: MATCH (n:N) RETURN 2 * sum(n.num) AS s
+G100_ElementId: MATCH (n:N) RETURN count(DISTINCT ELEMENT_ID(n)) AS n # same as: MATCH (n:N) RETURN count(*) AS n
+G110_IsDirected: MATCH (a:N)-[e:T0]->(b:N) WHERE e IS DIRECTED RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
+G111_IsLabeled: MATCH (a:N)-[e]->(b:N) WHERE e IS LABELED T0|T1 RETURN count(*) AS n # same as: MATCH ()-[:T0|T1]->() RETURN count(*) AS n
+G112_IsSource: MATCH (a:N)-[e:T0]-(b:N) WHERE a IS SOURCE OF e RETURN count(*) AS n # same as: MATCH ()-[:T0]->() RETURN count(*) AS n
+G113_AllDifferent: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) WHERE ALL_DIFFERENT(a, b, c) RETURN count(*) AS n # same as: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) WHERE a.id <> b.id AND a.id <> c.id AND b.id <> c.id RETURN count(*) AS n
+G114_Same: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) WHERE NOT SAME(a, c) RETURN count(*) AS n # same as: MATCH (a:N)-[:T0]->(b:N)-[:T1]->(c:N) WHERE a.id <> c.id RETURN count(*) AS n
+G115_PropertyExists: MATCH (n:N) WHERE PROPERTY_EXISTS(n, opt) RETURN count(*) AS n # same as: MATCH (n:N) RETURN count(n.opt) AS n
+GA04_UniversalComparison: MATCH (n:N) RETURN count(CASE WHEN n.num < n.name THEN 1 WHEN n.num >= n.name THEN 1 ELSE NULL END) AS n # same as: RETURN 0 AS n
