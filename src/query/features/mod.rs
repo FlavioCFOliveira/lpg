@@ -93,8 +93,12 @@ pub(crate) fn gate(code: &str) -> Result<(), Error> {
     if is_supported(code) {
         return Ok(());
     }
+    let description = features()
+        .iter()
+        .find(|f| f.code == code)
+        .map_or("", |f| f.description);
     Err(Error::new(
         codes::C42001,
-        format!("feature {code} is not supported"),
+        format!("feature {code} ({description}) is not supported"),
     ))
 }
