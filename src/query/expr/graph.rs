@@ -118,10 +118,11 @@ pub(crate) fn eval(op: &GraphOp, args: &[Value], env: &mut dyn Env) -> Result<Va
                 .all(|(i, a)| !xs[i + 1..].iter().any(|b| same(a, b))),
         ),
         (GraphOp::Same, xs) => Value::Bool(xs.windows(2).all(|w| same(&w[0], &w[1]))),
-        (GraphOp::PropertyExists(key), [x]) => match key.resolve(env) {
-            Some(k) => Value::Bool(!env.property(x, k)?.is_null()),
-            None => Value::Bool(false),
-        },
+        (GraphOp::PropertyExists(key), [x]) => {
+            // As for the property itself.
+            let k = key.resolve(env).unwrap_or(crate::catalog::NO_TOKEN);
+            Value::Bool(!env.property(x, k)?.is_null())
+        }
         (GraphOp::Element { graph, .. }, [x]) => {
             if env.is_in(x, *graph)? {
                 x.clone()

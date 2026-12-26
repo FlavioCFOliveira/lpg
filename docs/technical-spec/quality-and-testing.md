@@ -719,6 +719,7 @@ related:
         | `NOT (d < d)` of two equal durations or points: TRUE in Neo4j, NULL in lpg | `d < d` is NULL in both, and the negation of NULL is NULL (three-valued logic). Neo4j gives NULL too when `d < d` has a name first |
         | Neo4j refuses `UNWIND ([n.w] \|\| [n.w]) AS x RETURN x + 1 AS y`, a list of integers | Its type check takes an element of the concatenation for a Boolean. Not compared |
         | Items of a `SET` on several variables: Neo4j carries out the first for every row, then the second; lpg computes every value of every row before it writes | Values of a `SET`, [TS-20](query-engine.md). Neo4j's result then depends on the order of its rows: 40 runs of `MATCH ()-[e]->(n)<-[]-() SET n.du = e.du, e = {du: NULL}` gave two results, under each runtime and with `updateStrategy=eager` |
+        | A path whose edges several quantified parts can share out: Neo4j gives one row for each way, lpg one for each path, unless a variable or an operand of `\|+\|` tells them apart | Duplicates of path patterns, [TS-20](query-engine.md) (rmp #572) |
         | Dates outside the years -9999 to 9999 | Range of lpg's temporal types, [TS-21](values-and-types.md) |
         | Order of strings with characters above U+FFFF | lpg orders by code point; Neo4j orders one string differently as a literal and after `normalize` |
         | `=`, `DISTINCT` and grouping of the two instants of a repeated local time in a named zone | Neo4j finds them equal and one the greater; they are an hour apart |
@@ -733,7 +734,7 @@ related:
         | An internal error of Neo4j (`Neo.DatabaseError`) | It is no answer. Counted; the reference still judges lpg |
         | A statement that Neo4j does not finish in 20 s, or whose answer passes 64 MiB | Not compared; counted as such |
         | `OPTIONAL MATCH p = (n:L)`, or `p = (n) (()-[]->()-[]->()){1,2} ()`, that fails for a bound `n` | Neo4j returns the path of `n` alone, and NULL for the other variables; a failed optional match binds nothing |
-        | A pattern that a `DISTINCT` makes Neo4j leave out of an `OPTIONAL MATCH`; a selective path that ends where it starts; a pattern that sees what its own statement writes | Neo4j's other plans, or the statement without `DISTINCT`, give the reference's answer |
+        | A pattern that a `DISTINCT` makes Neo4j leave out of an `OPTIONAL MATCH`; a selective path that ends where it starts; a pattern that sees what its own statement writes; a constant that is NULL above an `OPTIONAL MATCH` of several path patterns | Neo4j's other plans, or the statement without `DISTINCT`, give the reference's answer |
 
       - **Coverage by feature:** `tests/features/coverage.tsv` ("Coverage by feature", below) names the function that generates or judges each optional feature, or the reason why none does. `CAST`, `IS TYPED`, `PATH[…]`, byte strings, decimals, integers above 64 bits and the path patterns that Cypher cannot express are checked against the evaluator only, which follows TS-20 and TS-21. Such agreement shows that lpg does what they say, not that they are right.
     - **Coverage by feature** (rmp #597; `tests/features/coverage.tsv`). One table says which tests prove a feature and which benchmarks measure it. It has one line for each of the 228 optional features of the insert, in code order, and four columns separated by tabs:
