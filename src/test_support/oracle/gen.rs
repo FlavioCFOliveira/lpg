@@ -999,6 +999,9 @@ impl<'a> Gen<'a> {
             Ty::List(of) if **of == Int && !self.groups().is_empty() && self.chance(25) => {
                 self.each()
             }
+            Ty::List(of) if **of == Str && !self.groups().is_empty() && self.chance(25) => {
+                self.each_text(depth)
+            }
             Ty::List(of) => match self.rng.random_range(0..4) {
                 0 => {
                     let (a, mut b) = (self.sub(ty, depth), self.sub(ty, depth));
@@ -1266,6 +1269,7 @@ impl<'a> Gen<'a> {
             8 if self.chance(50) && !self.groups().is_empty() => {
                 self.fold().unwrap_or_else(|| self.leaf(&Int))
             }
+            7 | 8 if self.chance(35) => self.cardinality(depth),
             7 | 8 => {
                 let f = if self.rng.random() {
                     Fun::Size
@@ -1382,6 +1386,21 @@ impl<'a> Gen<'a> {
             x = Expr::Arith(op, Box::new(x), Box::new(other));
         }
         Expr::Each(v, Box::new(x))
+    }
+
+    /// The strings of the elements of a group variable, joined with the same
+    /// string for each or with another one of the element.
+    fn each_text(&mut self, depth: u32) -> Expr {
+        let groups = self.groups();
+        let v = pick(self.rng, &groups).clone();
+        let text = |v: &str| Box::new(Expr::Each(v.to_owned(), Box::new(prop(v, "s"))));
+        let own = text(&v);
+        match self.rng.random_range(0..4) {
+            0 => *own,
+            1 => Expr::Concat(own, text(&v)),
+            2 => Expr::Concat(own, self.sub(&Str, depth)),
+            _ => Expr::Concat(self.sub(&Str, depth), own),
+        }
     }
 
     fn list(&mut self, depth: u32) -> Expr {
@@ -1519,6 +1538,43 @@ impl<'a> Gen<'a> {
         self.nested -= 1;
         self.scope = scope;
         Expr::Exists(Box::new(Query { clauses }))
+    }
+
+    /// `CARDINALITY` of a path, a record or a binding table (rmp #496).
+    fn cardinality(&mut self, depth: u32) -> Expr {
+        let paths = [self.vars(&Ty::Path), self.vars(&Ty::Length)].concat();
+        if !paths.is_empty() && self.chance(50) {
+            let path = var(pick(self.rng, &paths));
+            return Expr::Call(Fun::PathCardinality, vec![path]);
+        }
+        if self.nested >= 2 || self.rng.random() {
+            let fields = (0..self.rng.random_range(1..5))
+                .map(|i| (format!("f{i}"), pick(self.rng, &[Int, Str]).clone()));
+            let ty = Ty::Record(fields.collect());
+            return Expr::Call(Fun::Fields, vec![*self.sub(&ty, depth)]);
+        }
+        let scope = self.scope.clone();
+        self.nested += 1;
+        let c = self.pattern(true);
+        let alias = self.fresh("c");
+        let ty = pick(self.rng, &[Int, Str]).clone();
+        let item = self.leaf(&ty);
+        let distinct = self.rng.random();
+        self.nested -= 1;
+        self.scope = scope;
+        Expr::Rows(Box::new(Query {
+            clauses: vec![
+                c,
+                Clause::Return(Return {
+                    distinct,
+                    items: vec![(item, alias)],
+                    group: None,
+                    having: None,
+                    select: false,
+                    page: Page::default(),
+                }),
+            ],
+        }))
     }
 
     /// `VALUE { … }` of at most one row.

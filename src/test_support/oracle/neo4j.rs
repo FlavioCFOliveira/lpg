@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
@@ -68,6 +69,13 @@ fn encode(v: &Value) -> Option<Json> {
             typed("List", Json::Array(l?))
         }
         Value::Bytes(b) => typed("Base64", json!(base64(b))),
+        Value::Record(fields) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in fields.iter() {
+                map.insert(k.to_string(), encode(v)?);
+            }
+            typed("Map", Json::Object(map))
+        }
         _ => return None,
     })
 }
@@ -201,6 +209,11 @@ impl Neo4j {
                     .collect::<Vec<_>>()
                     .into(),
             ),
+            "Map" => {
+                let fields = value.as_object().unwrap().iter();
+                let fields = fields.map(|(k, v)| (Arc::from(k.as_str()), self.decode(v)));
+                Value::Record(fields.collect::<Vec<_>>().into())
+            }
             "Date" => match temporal::parse_datetime(&format!("{}T00:00", dated())) {
                 Some(Value::LocalDateTime(d)) => Value::Date(d.date()),
                 _ => Value::string(text()),
