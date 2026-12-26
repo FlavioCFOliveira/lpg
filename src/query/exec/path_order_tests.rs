@@ -355,6 +355,101 @@ fn a_second_name_of_a_node_is_known_with_its_path_pattern() {
     );
 }
 
+/// A selection that declares every name it reads comes first, also when another
+/// one gave its node the slot of another name.
+#[test]
+fn a_selection_that_declares_what_it_reads_comes_first() {
+    let walks = "MATCH REPEATABLE ELEMENTS";
+    in_every_order(
+        PATH,
+        &[
+            (
+                walks,
+                &[
+                    "SHORTEST 2 GROUPS (a WHERE a.k <= x.k)",
+                    "ANY 2 (n) ((a WHERE a.k > 1) (x))",
+                ],
+                "RETURN a.k, x.k, n.k",
+                "2, 2, 2; 3, 3, 3",
+            ),
+            (
+                walks,
+                &[
+                    "ANY SHORTEST (x) ( WHERE n.k > 1)",
+                    "SHORTEST 2 (n) (x WHERE x.k < 3)",
+                ],
+                "RETURN x.k, n.k",
+                "2, 2",
+            ),
+            (
+                walks,
+                &["ANY 2 (a WHERE b.k > 1)", "ANY 2 (b WHERE a.k < 3) (a)"],
+                "RETURN a.k, b.k",
+                "2, 2",
+            ),
+            (
+                walks,
+                &[
+                    "ANY (a WHERE x.k > 1)-[]->(b)",
+                    "ANY (n) ((a WHERE n.k > 0) ((x)-[]->()))",
+                ],
+                "RETURN a.k, x.k, b.k",
+                "2, 2, 3",
+            ),
+        ],
+    );
+    // As the generated tests drew them.
+    let (_d, e) = db();
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    for (one, two, keep, ordered) in [
+        (
+            "SHORTEST 2 GROUPS (n5 WHERE n7)",
+            "ANY 2 (n4) ((n5 WHERE n5) (n7))",
+            "",
+            true,
+        ),
+        (
+            "ANY SHORTEST (n7) ( WHERE n10)",
+            "SHORTEST 2 (n10) (n7 WHERE n7)",
+            "",
+            true,
+        ),
+        ("ANY 2 (n2 WHERE n3)", "ANY 2 (n3 WHERE n2) (n2)", "", true),
+        (
+            "ANY 2 TRAIL -/(R | R)>/-> () <~[e1]~ (n2:B WHERE (n2 <> n3))",
+            "ANY 2 WALK (n3 WHERE (n3 <> n2)) (n2:A) ~[e5:!S]~ (n3:A)",
+            "",
+            true,
+        ),
+        // Here each reads a name that only the other declares.
+        (
+            "(n3 WHERE n4) (n2)",
+            "(n3) (n4 WHERE n2)",
+            "KEEP SHORTEST 2 PATH GROUPS",
+            false,
+        ),
+        (
+            "SHORTEST 2 (n3 WHERE n9) (n2)",
+            "SHORTEST 1 (n3) (n9 WHERE n2)",
+            "",
+            false,
+        ),
+    ] {
+        for (a, b) in [(one, two), (two, one)] {
+            for clause in ["MATCH", "OPTIONAL MATCH"] {
+                let text = format!("{clause} REPEATABLE ELEMENTS {a}, {b} {keep} RETURN 1 AS x");
+                match explain(&text, &mut tx, &session(), &Params::new()) {
+                    Ok(_) => assert!(ordered, "{text}"),
+                    Err(e) => {
+                        let e = e.to_string();
+                        assert!(!ordered && e.contains("read each other's"), "{text}: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Only what has no order is matched without its conditions.
 #[test]
 fn an_order_is_used_where_there_is_one() {

@@ -809,7 +809,7 @@ impl Binder<'_> {
         let ordered = gp.patterns.iter().filter(|p| chooses(&p.0)).count() > 1;
         // The variables that a node pattern of another path pattern or an
         // earlier statement also binds.
-        let shared: BTreeSet<&str> = if ordered && gp.patterns.len() > 2 {
+        let shared: BTreeSet<&str> = if ordered {
             let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
             for name in per_path.iter().flat_map(|d| d.keys()) {
                 *uses.entry(name).or_default() += 1;
@@ -1294,10 +1294,11 @@ impl Binder<'_> {
             ));
         }
         let merges = (selector.is_some() || !tested) && super::automaton::ambiguous(expr);
-        // The join plan binds one name of a node and compares the others that
-        // have a slot; the path matcher binds each.
-        let twins = !shared.is_empty() && super::automaton::twins(expr, shared);
-        let form = if !merges && !twins && super::automaton::listed(self, expr, all) {
+        // The join plan binds the first name of a node and compares it with the
+        // others that have a slot; the path matcher binds each, so that they
+        // are known after it.
+        let renames = !shared.is_empty() && super::automaton::renames(expr, shared);
+        let form = if !merges && !renames && super::automaton::listed(self, expr, all) {
             let (mut items, mut wheres) = (Vec::new(), Vec::new());
             flatten(expr, false, &mut items, &mut wheres)?;
             let steps = items.iter().any(|i| matches!(i, Item::Rep { .. }));
