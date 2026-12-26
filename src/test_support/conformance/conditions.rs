@@ -162,10 +162,13 @@ const TABLE: &[(&str, How)] = &[
         "22G12",
         Never("the insert gives 22G03 the same name, and lpg raises 22G03, as Neo4j does"),
     ),
-    ("22G13", By(&["MATCH (a)-[e]->{2,3}(b) RETURN e.x AS x"])),
+    (
+        "22G13",
+        By(&["MATCH (a)-[e]->{2,3}(b) FILTER e.x = 1 RETURN a"]),
+    ),
     (
         "22G14",
-        By(&["RETURN DURATION_BETWEEN(DATE '2024-01-01', LOCAL_TIME '10:00:00') AS x"]),
+        By(&["RETURN DURATION_BETWEEN(DATE '2024-01-01', TIME '10:00:00') AS x"]),
     ),
     ("25000", Never(SUBCLASS)),
     ("25G01", By(&["START TRANSACTION", "START TRANSACTION"])),
@@ -265,28 +268,33 @@ fn every_condition_has_a_line() {
 }
 
 lpg_test! {
-    /// Each statement of the table raises the condition of its line.
+    /// Each statement of the table raises the condition of its line, in a
+    /// schema and a graph of its own.
     async fn statements_raise_their_conditions(ctx) {
+        let options = Options::new(Arc::new(AllowAll));
+        let db = Database::create(ctx.temp_dir(), no_flush(), CAP, OWNER, options).await.unwrap();
         let mut wrong = Vec::new();
         for (i, (code, how)) in TABLE.iter().enumerate() {
             let By(all) = how else { continue };
-            let dir = ctx.temp_dir().join(format!("c{i}"));
-            std::fs::create_dir(&dir).unwrap();
-            let options = Options::new(Arc::new(AllowAll));
-            let db = Database::create(&dir, no_flush(), CAP, OWNER, options).await.unwrap();
             let s = db.session(OWNER, None, None).await.unwrap();
+            let own = format!("CREATE SCHEMA /s{i} CREATE GRAPH /s{i}/own ANY");
+            assert_eq!(ends(&s, &own).await, ["00001"]);
+            let own = format!("SESSION SET SCHEMA /s{i} SESSION SET GRAPH own");
+            assert_eq!(ends(&s, &own).await, ["00001"]);
             let (last, setup) = all.split_last().unwrap();
             for q in setup {
                 let got = ends(&s, q).await;
-                assert!(got[0].starts_with("00"), "{code}: {q}: {got:?}");
+                if !got[0].starts_with("00") {
+                    wrong.push(format!("{code}: {q}: {got:?}"));
+                }
             }
             let got = ends(&s, last).await;
             if !got.contains(code) {
                 wrong.push(format!("{code}: {last}: {got:?}"));
             }
-            db.close().await.unwrap();
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        db.close().await.unwrap();
     }
 }
 

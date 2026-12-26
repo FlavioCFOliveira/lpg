@@ -197,8 +197,8 @@ Every condition of `ISO_IEC_39075(en)-conditions.xml`, with a statement that rai
 | 22G10 | data exception: path data, right truncation | Unreachable: a path has no maximum length; the memory cap precedes any (51N72) |
 | 22G11 | data exception: reference value, referent deleted | `INSERT (:P {x: 1})`, then `MATCH (p:P) DETACH DELETE p RETURN p.x AS x` |
 | 22G12 | data exception: invalid value type | Unreachable: the insert gives 22G03 the same name, and lpg raises 22G03, as Neo4j does |
-| 22G13 | data exception: invalid group variable value | `MATCH (a)-[e]->{2,3}(b) RETURN e.x AS x` |
-| 22G14 | data exception: incompatible temporal instant unit groups | `RETURN DURATION_BETWEEN(DATE '2024-01-01', LOCAL_TIME '10:00:00') AS x` |
+| 22G13 | data exception: invalid group variable value | `MATCH (a)-[e]->{2,3}(b) FILTER e.x = 1 RETURN a` |
+| 22G14 | data exception: incompatible temporal instant unit groups | `RETURN DURATION_BETWEEN(DATE '2024-01-01', TIME '10:00:00') AS x` |
 | 25000 | invalid transaction state | Unreachable: lpg always raises a subclass, or a Neo4j code of the class |
 | 25G01 | invalid transaction state: active GQL-transaction | `START TRANSACTION`, then `START TRANSACTION` |
 | 25G02 | invalid transaction state: catalog and data statement mixing not supported | Unreachable: a transaction may mix catalog and data statements (GP18) |

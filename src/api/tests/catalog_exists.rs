@@ -186,9 +186,13 @@ lpg_test! {
         for g in ["h", "i"] {
             rows(&other, &format!("USE /s/{g} INSERT (:Other), (:Other)")).await;
         }
-        for q in ["MATCH (n) RETURN COUNT(*) AS c", "USE $g MATCH (n) RETURN COUNT(*) AS c", "INSERT (:X)"] {
+        for (q, code) in [
+            ("MATCH (n) RETURN COUNT(*) AS c", "22N51"),
+            ("USE $g MATCH (n) RETURN COUNT(*) AS c", "22G11"),
+            ("INSERT (:X)", "22N51"),
+        ] {
             let e = error(&s, q).await;
-            assert!(["42002", "22G11"].contains(&e.code()), "{q}: {e}");
+            assert_eq!(e.code(), code, "{q}: {e}");
         }
         // Its schema is still there.
         assert_eq!(int(&s, "USE h MATCH (n) RETURN COUNT(*) AS c").await, 2);

@@ -26,14 +26,8 @@ fn id_at(tx: &mut crate::tx::Transaction, path: &str) -> Result<Option<u64>, Err
     Ok(tx.resolve(&names)?.map(|o| o.id))
 }
 
-/// Writes `g` into the graph at `path` in one transaction; `directed` says of
-/// each edge whether it is.
-pub(crate) fn write(
-    e: &Engine,
-    path: &str,
-    g: &Graph,
-    mut directed: impl FnMut() -> bool,
-) -> Result<(), Error> {
+/// Writes `g` into the graph at `path` in one transaction.
+pub(crate) fn write(e: &Engine, path: &str, g: &Graph) -> Result<(), Error> {
     let mut tx = e.begin(Isolation::Serializable)?;
     let id = id_at(&mut tx, path)?.expect("the graph is there");
     let to = tx.graph(id)?;
@@ -50,7 +44,7 @@ pub(crate) fn write(
     }
     for d in &g.1 {
         let ty = e.token(TokenKind::EdgeType, &d.ty)?;
-        let ends = EdgeEnds::new(ids[d.src], ids[d.dst], ty, directed());
+        let ends = EdgeEnds::new(ids[d.src], ids[d.dst], ty, d.directed);
         tx.insert_edge(&to, ends, &props(&d.props)?)?;
     }
     tx.commit()?;

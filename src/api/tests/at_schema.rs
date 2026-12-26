@@ -19,11 +19,14 @@ async fn fixture(db: &Database) -> Session {
         rows(&s, &format!("CREATE GRAPH {schema}/g ANY")).await;
         rows(
             &s,
-            &format!("USE {schema}/g FOR i IN RANGE(1, {n}) INSERT (:N {{i: i}})"),
+            &format!(
+                "USE {schema}/g FOR i IN {:?} INSERT (:N {{i: i}})",
+                (1..=n).collect::<Vec<i32>>()
+            ),
         )
         .await;
     }
-    rows(&s, "FOR i IN RANGE(1, 5) INSERT (:N {i: i})").await;
+    rows(&s, "FOR i IN [1, 2, 3, 4, 5] INSERT (:N {i: i})").await;
     s
 }
 
@@ -79,9 +82,9 @@ lpg_test! {
         let s = fixture(&db).await;
         let row = |x: &[i64]| vec![x.iter().copied().map(Value::Int).collect::<Vec<_>>()];
         for (q, want) in [
-            ("AT /a CALL { AT /b USE g MATCH (n) RETURN COUNT(*) AS b } USE g MATCH (n) RETURN b, COUNT(*) AS a GROUP BY b", row(&[2, 1])),
-            ("AT /a CALL { USE g MATCH (n) RETURN COUNT(*) AS b } USE g MATCH (n) RETURN b, COUNT(*) AS a GROUP BY b", row(&[1, 1])),
-            ("AT /a CALL { AT ../b CALL { AT ../d/c USE g MATCH (n) RETURN COUNT(*) AS c } USE g MATCH (n) RETURN c, COUNT(*) AS b GROUP BY c } USE g MATCH (n) RETURN c, b, COUNT(*) AS a GROUP BY c, b", row(&[3, 2, 1])),
+            ("AT /a CALL { AT /b USE g MATCH (n) RETURN COUNT(*) AS b } RETURN b NEXT USE g MATCH (n) RETURN b, COUNT(*) AS a GROUP BY b", row(&[2, 1])),
+            ("AT /a CALL { USE g MATCH (n) RETURN COUNT(*) AS b } RETURN b NEXT USE g MATCH (n) RETURN b, COUNT(*) AS a GROUP BY b", row(&[1, 1])),
+            ("AT /a CALL { AT ../b CALL { AT ../d/c USE g MATCH (n) RETURN COUNT(*) AS c } RETURN c NEXT USE g MATCH (n) RETURN c, COUNT(*) AS b GROUP BY c } RETURN c, b NEXT USE g MATCH (n) RETURN c, b, COUNT(*) AS a GROUP BY c, b", row(&[3, 2, 1])),
             ("AT /b LET x = VALUE { AT /a USE g MATCH (n) RETURN COUNT(*) AS c }, y = VALUE { USE g MATCH (n) RETURN COUNT(*) AS c } RETURN x, y", row(&[1, 2])),
             ("AT /b GRAPH h = g USE h MATCH (n) RETURN COUNT(*) AS c", row(&[2])),
             ("AT /b GRAPH h = g AT /a USE h MATCH (n) RETURN COUNT(*) AS c", vec![]),

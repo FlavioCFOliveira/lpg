@@ -1,8 +1,6 @@
 //! `LIKE` and `AS COPY OF` (GG04, GG05; rmp #587). The copy under a crash and
 //! over the memory cap is in `src/suites/copy.rs`.
 
-use rand::RngExt;
-
 use super::*;
 use crate::catalog::Kind;
 use crate::test_support::r#gen::graph::{self, GraphSpec};
@@ -25,10 +23,10 @@ lpg_test! {
             let db = create(&dir, &auth).await;
             let s = session(&db, OWNER).await;
             let e = db.engine_handle();
-            let spec = GraphSpec::random(ctx.rng(), 60, 200);
+            let mut spec = GraphSpec::random(ctx.rng(), 60, 200);
+            spec.undirected = true;
             let g = graph::graph(ctx.rng(), &spec);
-            let mut rng = ctx.stream(&format!("directed {i}"));
-            graphs::write(&e, HOME, &g, || rng.random_bool(0.6)).unwrap();
+            graphs::write(&e, HOME, &g).unwrap();
             let source = graphs::read(&e, HOME).unwrap().unwrap();
             assert_eq!((source.nodes.len(), source.edges.len()), (g.0.len(), g.1.len()));
 
@@ -80,30 +78,36 @@ lpg_test! {
         let (s, other) = (session(&db, OWNER).await, session(&db, OWNER).await);
         rows(&s, "INSERT (:P {uid: 1})~[:R {eid: 1}]~(:P {uid: 2})").await;
         let count = |g: &str| format!("USE {g} MATCH (n) RETURN COUNT(*) AS c");
-        for end in ["ROLLBACK", "COMMIT"] {
+        for (end, others) in [("ROLLBACK", 0), ("COMMIT", 1)] {
             rows(&s, "START TRANSACTION").await;
             rows(&s, "INSERT (:P {uid: 3})").await;
             rows(&s, "MATCH (n {uid: 1}) DETACH DELETE n").await;
             rows(&s, "CREATE GRAPH c ANY AS COPY OF CURRENT_GRAPH CREATE GRAPH d ANY AS COPY OF c").await;
             rows(&s, "USE d INSERT (:P)").await;
-            assert_eq!((int(&s, &count("c")).await, int(&s, &count("d")).await), (2, 3));
-            // Another writer of the source is not seen.
-            rows(&other, "INSERT (:Q)").await;
-            rows(&s, end).await;
+            assert_eq!((int(&s, &count("c")).await, int(&s, &count("d")).await), (2 + others, 3 + others));
             let there = end == "COMMIT";
+            if !there {
+                // Another writer of the source is not seen. A commit would
+                // fail with 25N11: the copy read all of the source.
+                rows(&other, "INSERT (:Q)").await;
+                assert_eq!(int(&s, "MATCH (n:Q) RETURN COUNT(*) AS c").await, 0);
+            }
+            rows(&s, end).await;
             assert_eq!(rows_with(&s, &count("c"), Parameters::new()).await.is_ok(), there, "{end}");
         }
-        assert_eq!((int(&s, &count("c")).await, int(&s, &count("d")).await), (2, 3));
+        assert_eq!((int(&s, &count("c")).await, int(&s, &count("d")).await), (3, 4));
         let mut p = Parameters::new();
         p.insert("g".into(), s.graph("/public/d").await.unwrap());
         rows_with(&s, "CREATE GRAPH e ANY AS COPY OF $$g", p.clone()).await.unwrap();
         rows_with(&s, "CREATE GRAPH f ANY AS COPY OF VARIABLE $g", p).await.unwrap();
+        // The definition hides the graph of its name.
+        rows(&s, "CREATE GRAPH x {(:Decoy)}").await;
         rows(&s, "GRAPH x = d CREATE GRAPH h LIKE x AS COPY OF x").await;
         rows(&s, "SESSION SET GRAPH d").await;
         rows(&s, "CREATE GRAPH i ANY AS COPY OF CURRENT_GRAPH").await;
         rows(&s, "SESSION RESET").await;
         for g in ["e", "f", "h", "i"] {
-            assert_eq!(int(&s, &count(g)).await, 3, "{g}");
+            assert_eq!(int(&s, &count(g)).await, 4, "{g}");
         }
         db.close().await.unwrap();
     }
@@ -170,7 +174,7 @@ lpg_test! {
             "CREATE GRAPH named :: t",
             "CREATE GRAPH own {(:Q {y STRING})}",
             "USE named INSERT (:P {x: 1})",
-            "INSERT (:Any)",
+            "INSERT (:Loose)",
         ] {
             rows(&s, q).await;
         }
@@ -199,6 +203,12 @@ lpg_test! {
         for q in ["USE d INSERT (:Q {y: 'a'})", "USE e INSERT (:P {x: 1})"] {
             assert_eq!(error(&s, q).await.code(), "G2000", "{q}");
         }
+        // `AS COPY OF` after the name of a type copies a type: `TYPE` is not
+        // the name of a graph.
+        rows(&s, "CREATE GRAPH TYPE x AS COPY OF u CREATE GRAPH f :: x").await;
+        assert_eq!(error(&s, "USE f INSERT (:Q {y: 'a'})").await.code(), "G2000");
+        rows(&s, "CREATE GRAPH TYPE :: x AS COPY OF f").await;
+        rows(&s, "USE \"TYPE\" INSERT (:P {x: 1})").await;
         for (q, codes) in [
             ("CREATE GRAPH TYPE w LIKE CURRENT_GRAPH", ("42000", None)),
             ("CREATE GRAPH w LIKE none", ("42000", Some("42002"))),

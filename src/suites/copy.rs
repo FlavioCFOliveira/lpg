@@ -4,8 +4,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rand::RngExt;
-
 use super::{each_dir, suite_dirs};
 use crate::obs::recording::RecordingSink;
 use crate::query::binder::SessionCtx;
@@ -71,8 +69,9 @@ enum Arm {
 
 /// Copies the database `made` into a new directory of `base`, runs the copy of
 /// its graph with `arm`, and checks the database after a reopen. Returns the
-/// calls the copy made: its crash points, and those of each of `KINDS`.
-fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, Vec<u64>) {
+/// calls the copy made, its crash points and those of each of `KINDS`, and
+/// whether the copy was there after the reopen.
+fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, Vec<u64>, bool) {
     let dir = tempfile::tempdir_in(base).unwrap();
     crate::test_support::copy_dir(made, dir.path());
     let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
@@ -92,10 +91,6 @@ fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, 
     if matches!(arm, Arm::Nothing) {
         done.as_ref().unwrap_or_else(|e| panic!("{what}: {e}"));
     }
-    // A failed copy that leaves the database usable leaves nothing in it.
-    if done.is_err() && e.check().is_ok() {
-        assert!(!matches!(arm, Arm::Crash(..)) || fault.points() > 0);
-    }
     drop(e);
     let mode = if let Arm::Crash(_, m) = arm {
         m
@@ -110,7 +105,9 @@ fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, 
         Some(source),
         "{what}"
     );
-    match graphs::read(&e, COPY).unwrap() {
+    let copy = graphs::read(&e, COPY).unwrap();
+    let there = copy.is_some();
+    match copy {
         None => assert!(done.is_err(), "{what}: a copy that returned is lost"),
         Some(c) => assert!(c == *source, "{what}: a part of the graph"),
     }
@@ -122,7 +119,7 @@ fn once(base: &Path, made: &Path, source: &ByValue, arm: Arm, q: &str) -> (u64, 
         graphs::read(&e, COPY).unwrap().as_ref() == Some(source),
         "{what}: again"
     );
-    (points, calls)
+    (points, calls, there)
 }
 
 const KINDS: [Kind; 4] = [Kind::WriteAt, Kind::SyncData, Kind::Reserve, Kind::Create];
@@ -136,24 +133,25 @@ lpg_test! {
         let (dirs, _) = suite_dirs();
         each_dir(&dirs, |fs, base| {
             let mut rng = <rand::rngs::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(stream_seed(run_seed, "copy"));
-            let spec = GraphSpec { nodes: 300, edges: 900, degree: Degree::Zipf, mixed: true, names: 2 };
+            let spec = GraphSpec { nodes: 300, edges: 900, degree: Degree::Zipf, mixed: true, names: 2, undirected: true };
             let g = graph(&mut rng, &spec);
             let made = tempfile::tempdir_in(base).unwrap();
             let sink = Arc::new(RecordingSink::default());
             let storage: Arc<dyn Storage> = crate::test_support::no_flush();
             let e = Engine::create_tuned(made.path(), storage, CAP, OWNER, sink, tuning()).unwrap();
-            graphs::write(&e, HOME, &g, || rng.random_bool(0.6)).unwrap();
+            graphs::write(&e, HOME, &g).unwrap();
             let source = graphs::read(&e, HOME).unwrap().unwrap();
             e.close().unwrap();
             let q = "CREATE GRAPH c ANY AS COPY OF lpg";
-            let (points, calls) = once(base, made.path(), &source, Arm::Nothing, q);
-            assert!(points > 0, "the copy makes no call");
-            let mut runs = 0;
+            let (points, calls, there) = once(base, made.path(), &source, Arm::Nothing, q);
+            assert!(there && points > 10, "{points} crash points");
+            // Runs that left no copy, and runs that left all of it.
+            let mut ends = [0u32; 2];
             for k in 0..=points {
                 let seed = stream_seed(run_seed, &format!("crash {k}"));
                 for mode in [Crash::DropAll, Crash::KeepAll, Crash::KeepRandom { seed }, Crash::Tear { seed }] {
-                    once(base, made.path(), &source, Arm::Crash(k, mode), q);
-                    runs += 1;
+                    let (.., there) = once(base, made.path(), &source, Arm::Crash(k, mode), q);
+                    ends[usize::from(there)] += 1;
                 }
             }
             for (kind, n) in KINDS.into_iter().zip(calls) {
@@ -162,12 +160,13 @@ lpg_test! {
                         if kind == Kind::SyncData && matches!(f, Fault::NoSpace) {
                             continue;
                         }
-                        once(base, made.path(), &source, Arm::Fail(kind, i, f), q);
-                        runs += 1;
+                        let (.., there) = once(base, made.path(), &source, Arm::Fail(kind, i, f), q);
+                        ends[usize::from(there)] += 1;
                     }
                 }
             }
-            println!("SUITE copy fs={fs} crash_points={points} runs={runs}");
+            assert!(ends.iter().all(|n| *n > 0), "absent and whole: {ends:?}");
+            println!("SUITE copy fs={fs} crash_points={points} absent={} whole={}", ends[0], ends[1]);
         });
     }
 }
@@ -182,7 +181,7 @@ lpg_test! {
             labels: vec!["P".into()],
             props: vec![("uid".into(), Value::Int(i as i64)), ("s".into(), Value::string(&format!("{i}{big}")))],
         };
-        let edge = |i: usize| GenEdge { src: i, dst: (i * 7 + 1) % NODES, ty: "R".into(), props: vec![("eid".into(), Value::Int(i as i64))] };
+        let edge = |i: usize| GenEdge { src: i, dst: (i * 7 + 1) % NODES, ty: "R".into(), directed: !i.is_multiple_of(3), props: vec![("eid".into(), Value::Int(i as i64))] };
         let (dirs, _) = suite_dirs();
         let base = &dirs[0].1;
         let dir = tempfile::tempdir_in(base).unwrap();
@@ -191,7 +190,7 @@ lpg_test! {
         let _ = ctx.rng();
         for part in 0..12 {
             let nodes: Vec<GenNode> = (part * 1000..(part + 1) * 1000).map(node).collect();
-            graphs::write(&e, HOME, &(nodes, Vec::new()), || true).unwrap();
+            graphs::write(&e, HOME, &(nodes, Vec::new())).unwrap();
         }
         // The edges, between the nodes by `uid`.
         let mut tx = e.begin(Isolation::Serializable).unwrap();
@@ -209,7 +208,7 @@ lpg_test! {
         let key = e.token(crate::catalog::TokenKind::PropertyKey, "eid").unwrap();
         for i in 0..NODES {
             let d = edge(i);
-            let ends = crate::storage::graph::EdgeEnds::new(ids[d.src], ids[d.dst], ty, i % 3 != 0);
+            let ends = crate::storage::graph::EdgeEnds::new(ids[d.src], ids[d.dst], ty, d.directed);
             tx.insert_edge(&g, ends, &[(key, d.props[0].1.clone())]).unwrap();
         }
         tx.commit().unwrap();

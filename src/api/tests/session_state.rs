@@ -46,9 +46,9 @@ lpg_test! {
             // The local functions are the wall clock of the zone: in one
             // statement, that of the zoned ones.
             let same = "LET t = CURRENT_TIMESTAMP, l = LOCAL_TIMESTAMP, u = LOCAL_TIME, d = CURRENT_DATE, c = CURRENT_TIME \
-                 RETURN t.hour = l.hour AND t.minute = l.minute AND t.day = l.day AND t.nanosecond = l.nanosecond \
-                   AND u.hour = t.hour AND u.second = t.second AND d.ordinalDay = t.ordinalDay \
-                   AND c.hour = t.hour AND c.minute = t.minute AS x";
+                 RETURN t.\"hour\" = l.\"hour\" AND t.\"minute\" = l.\"minute\" AND t.\"day\" = l.\"day\" AND t.\"nanosecond\" = l.\"nanosecond\" \
+                   AND u.\"hour\" = t.\"hour\" AND u.\"second\" = t.\"second\" AND d.\"ordinalDay\" = t.\"ordinalDay\" \
+                   AND c.\"hour\" = t.\"hour\" AND c.\"minute\" = t.\"minute\" AS x";
             assert_eq!(one(&s, same).await, Value::Bool(true), "{zone}");
             // The same instant as another session's, a moment apart.
             let at = "LET t = CURRENT_TIMESTAMP RETURN t.epochMillis AS x";
@@ -60,7 +60,7 @@ lpg_test! {
         }
         // Any other text fails, and nothing of its request applies.
         s.set_time_zone("+02:00").unwrap();
-        for bad in ["x", "", "+25:00", "+2", "Mars/Phobos", "localtime", "UTC+1", " +01:00"] {
+        for bad in ["x", "", "+26:00", "+2", "Mars/Phobos", "localtime", "UTC+1", " +01:00"] {
             let q = format!("SESSION SET TIME ZONE '-03:00' SESSION SET TIME ZONE '{bad}'");
             assert_eq!(fails(&s, &q).await, Some("22007"), "{bad:?}");
             assert_eq!(s.set_time_zone(bad).unwrap_err().code(), "22007", "{bad:?}");
@@ -104,32 +104,31 @@ fn a_cached_plan_does_not_keep_a_zone() {
             IndexKind::SingleProperty,
             crate::Entity::Node,
             "E",
-            &["at"],
+            &["w"],
         )
         .await
         .unwrap();
         super::auth::wait_builds(&db);
         for (s, off) in &all {
-            let q =
-                format!("INSERT (:E {{off: {off}, at: ZONED_DATETIME('2020-07-01T10:00:00')}})");
+            let q = format!("INSERT (:E {{off: {off}, w: ZONED_DATETIME('2020-07-01T10:00:00')}})");
             rows(s, &q).await;
         }
-        rows(s, "FOR i IN [1, 2, 3, 4, 5, 6, 7, 8, 9] INSERT (:E {off: i, at: ZONED_DATETIME({\"epochMillis\": i})})").await;
+        rows(s, "FOR i IN [1, 2, 3, 4, 5, 6, 7, 8, 9] INSERT (:E {off: i, w: ZONED_DATETIME({\"epochMillis\": i})})").await;
         let p = || param("t", string("2020-07-01T10:00:00"));
         let hits = || sink.snapshot().counter(plan_cache::HITS);
         let start = hits();
         for _ in 0..2 {
             for (s, off) in &all {
                 for x in ZONELESS {
-                    let q = format!("LET z = {x} RETURN z.offsetSeconds AS o, z.hour AS h");
+                    let q = format!("LET z = {x} RETURN z.offsetSeconds AS o, z.\"hour\" AS h");
                     let r = rows_with(s, &q, p())
                         .await
                         .unwrap_or_else(|e| panic!("{q}: {e}"));
                     assert_eq!(r, [[Value::Int(*off), Value::Int(10)]], "{q}");
                 }
-                let q = "MATCH (e:E) WHERE e.at = ZONED_DATETIME('2020-07-01T10:00:00') RETURN e.off AS o";
+                let q = "MATCH (e:E) WHERE e.w = ZONED_DATETIME('2020-07-01T10:00:00') RETURN e.off AS o";
                 assert_eq!(int(s, q).await, *off, "{q}");
-                let q = "MATCH (e:E {at: ZONED_DATETIME('2020-07-01T10:00:00')}) RETURN e.off AS o";
+                let q = "MATCH (e:E {w: ZONED_DATETIME('2020-07-01T10:00:00')}) RETURN e.off AS o";
                 assert_eq!(int(s, q).await, *off, "{q}");
             }
         }
@@ -280,7 +279,7 @@ lpg_test! {
         for (set, code) in [
             ("VALUE $x :: INT8 = 300", "22G03"),
             ("VALUE $x :: STRING = 3", "22G03"),
-            ("VALUE $x :: INT64 NOT NULL = NULL", "22G03"),
+            ("VALUE $x :: INT64 NOT NULL = NULL", "22004"),
             ("VALUE $x = 1 / 0", "22012"),
             ("VALUE $x = y", "42002"),
             ("VALUE $x = $none", "42002"),
@@ -501,8 +500,8 @@ lpg_test! {
         for (name, gql) in [
             ("t.p", "RETURN $p AS x"),
             ("t.zone", "LET t = CURRENT_TIMESTAMP RETURN t.offsetSeconds AS x"),
-            ("t.set", "SESSION SET VALUE $p = 2"),
-            ("t.reset", "SESSION RESET"),
+            ("t.sets", "SESSION SET VALUE $p = 2"),
+            ("t.resets", "SESSION RESET"),
         ] {
             db.register_procedure(Signature::new(name, vec![], &["x"]), Arc::new(Runs(gql))).unwrap();
         }
@@ -510,7 +509,7 @@ lpg_test! {
         rows(&s, "SESSION SET VALUE $p = 1 SESSION SET TIME ZONE '+03:00'").await;
         assert_eq!(fails(&s, "CALL t.p()").await, Some("42002"));
         assert_eq!(int(&s, "CALL t.zone()").await, 10_800);
-        for q in ["CALL t.set()", "CALL t.reset()"] {
+        for q in ["CALL t.sets()", "CALL t.resets()"] {
             assert_eq!(fails(&s, q).await, Some("42000"), "{q}");
         }
         assert_eq!(int(&s, "RETURN $p AS p").await, 1);

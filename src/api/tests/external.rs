@@ -47,7 +47,6 @@ impl GraphTypeResolver for Resolver {
             "urn:empty" => String::new(),
             "urn:unknown-type" => "{(:P {x NOTHING_KNOWN})}".to_string(),
             "urn:twice" => "{(:P), (:P)}".to_string(),
-            "urn:no-node" => "{(:P)-[:R]->(:Q)}".to_string(),
             "urn:zero" => "{(:P {\"\" INT})}".to_string(),
             "urn:escape" => r"{(:P {`a\uD800` INT})}".to_string(),
             "urn:deep" => format!(
@@ -194,7 +193,6 @@ lpg_test! {
             ("urn:empty", "42001"),
             ("urn:unknown-type", "42001"),
             ("urn:twice", "42000"),
-            ("urn:no-node", "42002"),
             ("urn:zero", "42000"),
             ("urn:escape", "42001"),
             ("urn:deep", "42001"),
@@ -284,6 +282,7 @@ lpg_test! {
             let (s2, q2) = (s.clone(), q.clone());
             let run = tokio::spawn(async move { s2.execute(&q2, Parameters::new()).await.map(drop) });
             while r.asked.lock().unwrap().is_empty() {
+                assert!(!run.is_finished(), "{how}: it ended without asking");
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             r.take();

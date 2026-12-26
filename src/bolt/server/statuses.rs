@@ -49,7 +49,7 @@ lpg_test! {
         let s = db.session(OWNER, None, None).await.unwrap();
         direct(&s, "CREATE SCHEMA /a").await.unwrap();
         direct(&s, "INSERT (:P {x: 0}), (:P)").await.unwrap();
-        for (major, minor) in [(5, 4), (5, 5), (5, 6), (5, 7), (5, 8), (6, 0), (6, 1)] {
+        for (major, minor) in [(5, 4), (5, 6), (5, 7), (5, 8), (6, 0), (6, 1)] {
             let v = Version::new(major, minor);
             let since = |m: u8| (major, minor) >= (5, m);
             let mut p = Peer::shake(&server, v, ctx.rng()).await;

@@ -49,7 +49,8 @@ lpg_test! {
             ("MATCH (p:None) RETURN SUM(p.x) AS s".into(), vec!["00000"]),
             ("MATCH (p:None) RETURN p.x AS s".into(), vec!["02000"]),
             ("MATCH (p:P) RETURN SUM(p.x) AS s NEXT FILTER s < 0 RETURN s".into(), vec!["02000", "01G11"]),
-            ("MATCH (p:P) RETURN SUM(p.x) AS s LIMIT 0".into(), vec!["02000", "01G11"]),
+            // It reads no row, so it aggregates none.
+            ("MATCH (p:P) RETURN SUM(p.x) AS s LIMIT 0".into(), vec!["02000"]),
         ] {
             for _ in 0..2 {
                 let x = summary(&s, &q).await;
@@ -57,7 +58,7 @@ lpg_test! {
             }
         }
         // Two warnings of one statement: both, before success and after no data.
-        for (end, first, last) in [("", None, Some("00000")), (" LIMIT 0", Some("02000"), None)] {
+        for (end, first, last) in [("", None, Some("00000")), (" NEXT FILTER s < 0 RETURN s", Some("02000"), None)] {
             let q = format!("MATCH (p:P) RETURN SUM(p.x) AS s, MAX({cut}) AS c{end}");
             let x = summary(&s, &q).await;
             let mut all = checked(&q, &x, QUERY, "/public");
@@ -186,7 +187,7 @@ lpg_test! {
     async fn warnings_of_a_nested_statement(ctx) {
         let db = create(ctx.temp_dir(), &TestAuth::new()).await;
         for (name, gql) in [
-            ("t.nulls", "MATCH (p:P) RETURN SUM(p.x) AS x"),
+            ("t.holes", "MATCH (p:P) RETURN SUM(p.x) AS x"),
             ("t.fails", "MATCH (p:P) RETURN SUM(p.x) AS s NEXT RETURN 1 / s AS x"),
             ("t.clean", "RETURN 1 AS x"),
         ] {
@@ -196,8 +197,8 @@ lpg_test! {
         rows(&s, "INSERT (:P {x: 0}), (:P)").await;
         for (q, want) in [
             ("CALL t.clean()", vec!["00000"]),
-            ("CALL t.nulls()", vec!["01G11", "00000"]),
-            ("CALL t.nulls() YIELD x MATCH (p:P) RETURN SUM(p.x) + MAX(x) AS y", vec!["01G11", "00000"]),
+            ("CALL t.holes()", vec!["01G11", "00000"]),
+            ("CALL t.holes() YIELD x MATCH (p:P) RETURN SUM(p.x) + MAX(x) AS y", vec!["01G11", "00000"]),
         ] {
             assert_eq!(checked(q, &summary(&s, q).await, QUERY, "/public"), want, "{q}");
         }

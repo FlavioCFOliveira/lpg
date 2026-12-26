@@ -27,7 +27,7 @@ related:
     - `WHITESPACE` (BNF pre-reserved) is a regular identifier.
     - `TEMP` (BNF non-reserved, in `[ TEMP ] <element variable>`, `ISO_IEC_39075(en).bnf.txt:753-754`) is a regular identifier and, before the variable of an element pattern, the prefix of the BNF (above).
   - **Identifier characters.** `IDENTIFIER_START` is `\p{ID_Start}` or `\p{Pc}` and `IDENTIFIER_EXTEND` is `\p{ID_Continue}` (`GQL.g4:3612-3627`). The lexer uses tables generated from the Unicode Character Database 15.0.0, the version the oracle's ANTLR tool jar uses, with a test that regenerates them and fails on drift. Changing the version needs the oracle's jar to change with it.
-  - **Ambiguities.** Each ambiguous decision is resolved to its lowest-numbered alternative, which is the oracle's choice (antlr4rust 0.6.0 `src/prediction_mode.rs:117-119, 185-196`, used at `src/parser_atn_simulator.rs:494`). Decisions found ambiguous ([round-s](../evidence/planning/round-s/README.md) `ambiguities.py`, 2026-10-08; 4 978 accepted texts):
+  - **Ambiguities.** Each ambiguous decision is resolved to its lowest-numbered alternative, which is the oracle's choice, with one exception: `CREATE GRAPH TYPE t AS COPY OF u` creates a graph type and not a graph named `TYPE` of the type `t`, which is written `CREATE GRAPH TYPE :: t AS COPY OF u` or with `"TYPE"` (rmp #588) (antlr4rust 0.6.0 `src/prediction_mode.rs:117-119, 185-196`, used at `src/parser_atn_simulator.rs:494`). Decisions found ambiguous ([round-s](../evidence/planning/round-s/README.md) `ambiguities.py`, 2026-10-08; 4 978 accepted texts):
 
     | Rule (decision) | Alternatives | Resolution | Example | Texts |
     |---|---|---|---|---|
