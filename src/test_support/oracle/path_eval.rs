@@ -155,6 +155,28 @@ pub(super) fn group_variables(paths: &[Path]) -> Vec<String> {
         .collect()
 }
 
+/// Whether no path pattern that chooses among paths shares a variable, but
+/// those of its end nodes, with another path pattern or with what is `bound`
+/// before: a selection is made before the join, so such a variable must not
+/// say which paths it chooses among ("Graph Pattern Matching in GQL and
+/// SQL/PGQ", arXiv 2112.06217, section 6.5; rmp #614).
+pub(super) fn isolated(rules: &Rules, paths: &[Path], bound: impl Fn(&str) -> bool) -> bool {
+    let pats: Vec<Pat> = paths.iter().map(expression).collect();
+    let names = |i: usize| -> Vec<String> {
+        let decls = pats[i].decls(true).unwrap_or_default();
+        decls.into_keys().chain(paths[i].var.clone()).collect()
+    };
+    let all: Vec<Vec<String>> = (0..paths.len()).map(names).collect();
+    (0..paths.len()).all(|i| {
+        let ends = super::path_gen::ends(&pats[i]);
+        !rules.prefix(&paths[i]).selective()
+            || all[i].iter().filter(|v| !ends.contains(v)).all(|v| {
+                let mut others = all.iter().enumerate().filter(|(j, _)| *j != i);
+                !bound(v) && !others.any(|(_, names)| names.contains(v))
+            })
+    })
+}
+
 /// The scopes of path modes that a walk is in, each with its first place.
 type Scopes = Vec<(Mode, usize)>;
 
@@ -189,6 +211,9 @@ impl Reference {
         cond: Option<&Expr>,
         env: &Env,
     ) -> Eval<Vec<Row<Env>>> {
+        if !isolated(rules, paths, |v| env.contains_key(v)) {
+            return Err(Fault::Skip("a selection that shares an inner variable"));
+        }
         let mut parts = Vec::new();
         for path in paths {
             let pat = expression(path);

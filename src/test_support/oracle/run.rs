@@ -53,7 +53,8 @@ pub(crate) struct Lpg {
 }
 
 /// The code of a statement that lpg did not finish in [`PATIENCE`] on a
-/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow.
+/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow, or
+/// as many combinations of the walks of the path patterns that are joined.
 pub(crate) const UNFINISHED: &str = "unfinished";
 /// Why such a statement is not judged.
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
@@ -332,8 +333,13 @@ impl Lpg {
             for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
                 walks(&self.ends, at, most, 0, repeats, &mut left);
             }
+            // The walks of several path patterns of one `MATCH` are joined.
+            let mut patterns = Vec::new();
+            q.patterns(&mut patterns);
+            let joined = patterns.iter().map(|p| p.len() as u32).max().unwrap_or(1);
+            let visited = (MANY_WALKS - left).saturating_pow(joined.max(1));
             assert!(
-                left == 0,
+                visited >= MANY_WALKS,
                 "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
                 self.ends
             );

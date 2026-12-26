@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -11,7 +11,9 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, Sort, print};
+use super::ast::{
+    Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, SetOp, Sort, print,
+};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
@@ -973,6 +975,37 @@ lpg_test! {
     }
 }
 
+/// Whether no selection of `q` shares an inner variable; `bound`: the
+/// variables before it.
+fn isolated(q: &Query, bound: &mut BTreeSet<String>) -> bool {
+    q.clauses.iter().all(|c| {
+        let before = bound.clone();
+        let nested = |q: &Query| isolated(q, &mut before.clone());
+        let here = match c {
+            Clause::Match { rules, paths, .. } => {
+                bound.extend(super::eval::pattern_variables(paths));
+                super::path_eval::isolated(rules, paths, |v| before.contains(v))
+            }
+            Clause::Call { body, .. } | Clause::Braces(body) => nested(body),
+            Clause::Block(body) => isolated(body, bound),
+            Clause::Return(r) => {
+                bound.extend(r.items.iter().map(|(_, v)| v.clone()));
+                true
+            }
+            _ => true,
+        };
+        let mut inside = true;
+        for e in c.clone().exprs_mut() {
+            e.walk(&mut |e| {
+                if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                    inside &= isolated(q, &mut bound.clone());
+                }
+            });
+        }
+        here && inside
+    })
+}
+
 /// Ten constructs that have an operator of their own, each by one of its
 /// names in [`Query::features`].
 pub(super) const COMBINED: [&[&str]; 10] = [
@@ -1010,8 +1043,11 @@ lpg_test! {
         let share = if ctx.config.nightly { 1 } else { 50 };
         let mut alone: BTreeMap<String, usize> = BTreeMap::new();
         let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut shared = 0;
         for _ in 0..1_000_000 / share {
-            let seen = any(ctx.rng()).query.features();
+            let s = any(ctx.rng());
+            shared += usize::from(!isolated(&s.query, &mut BTreeSet::new()));
+            let seen = s.query.features();
             for pair in tally::pairs(|n| seen.contains(n)) {
                 *pairs.entry(pair).or_default() += 1;
             }
@@ -1020,11 +1056,21 @@ lpg_test! {
             }
         }
         println!("{alone:#?}{pairs:?}");
+        assert_eq!(shared, 0, "selections that share an inner variable (rmp #614)");
         let mut rare: Vec<String> = Vec::new();
         for c in CONSTRUCTS {
             let n = alone.get(*c).copied().unwrap_or(0);
             if n < 100 / share {
                 rare.push(format!("{c}: {n}"));
+            }
+        }
+        for inner in SetOp::ALL {
+            for op in SetOp::ALL {
+                let name = SetOp::in_braces(inner, op);
+                let n = alone.get(&name).copied().unwrap_or(0);
+                if n < 100 / share {
+                    rare.push(format!("{name}: {n}"));
+                }
             }
         }
         for (i, a) in COMBINED.iter().enumerate() {

@@ -603,7 +603,7 @@ fn rename(p: &mut Pat, from: &str, to: &str) {
 }
 
 /// The variables of the node patterns at the ends of `p`.
-fn ends(p: &Pat) -> BTreeSet<&String> {
+pub(super) fn ends(p: &Pat) -> BTreeSet<&String> {
     fn node<'p>(p: Option<&&'p Pat>) -> Option<&'p String> {
         match p {
             Some(Pat::Node(e)) => e.var.as_ref(),

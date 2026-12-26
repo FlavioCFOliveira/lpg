@@ -288,6 +288,22 @@ pub(crate) enum SetOp {
 }
 
 impl SetOp {
+    pub(super) const ALL: [SetOp; 7] = [
+        SetOp::Union(true),
+        SetOp::Union(false),
+        SetOp::Except(true),
+        SetOp::Except(false),
+        SetOp::Intersect(true),
+        SetOp::Intersect(false),
+        SetOp::Otherwise,
+    ];
+
+    /// The construct of an operand of `op` that is in braces and has the
+    /// operator `inner`.
+    pub(super) fn in_braces(inner: SetOp, op: SetOp) -> String {
+        format!("{} in braces in {}", inner.text(), op.text())
+    }
+
     fn text(self) -> &'static str {
         match self {
             SetOp::Union(true) => "UNION ALL",
@@ -1473,7 +1489,7 @@ impl Query {
     }
 
     /// The path patterns of each `MATCH`, those of nested blocks included.
-    fn patterns<'a>(&'a self, out: &mut Vec<&'a Vec<Path>>) {
+    pub(super) fn patterns<'a>(&'a self, out: &mut Vec<&'a Vec<Path>>) {
         for c in &self.clauses {
             match c {
                 Clause::Match { paths, .. } => out.push(paths),
@@ -1652,6 +1668,15 @@ impl Query {
                 }
                 Clause::Braces(q) => {
                     add("operand in braces");
+                    let operator = |q: &Query| {
+                        q.clauses.iter().find_map(|c| match c {
+                            Clause::Op(op) => Some(*op),
+                            _ => None,
+                        })
+                    };
+                    if let (Some(inner), Some(op)) = (operator(q), operator(self)) {
+                        add(&SetOp::in_braces(inner, op));
+                    }
                     q.clause_features(out);
                     continue;
                 }
