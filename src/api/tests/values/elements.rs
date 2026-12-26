@@ -25,6 +25,7 @@ lpg_test! {
         p.insert("e".into(), one(&s, "MATCH ()-[e:K {w: 1}]->() RETURN e").await);
         p.insert("h".into(), one(&s, "USE g2 MATCH (n:P {x: 10}) RETURN n").await);
         p.insert("i".into(), one(&s, "USE g2 MATCH ()-[e]->() RETURN e").await);
+        p.insert("m".into(), one(&s, "MATCH (n:P {x: 2}) RETURN n").await);
         p.insert("one".into(), Value::Int(1));
         p.insert("none".into(), Value::Null);
         p.insert("empty".into(), Value::List(Vec::new().into()));
@@ -76,6 +77,12 @@ lpg_test! {
                 ("MATCH (n:P {x: 1}) LET m = VALUE { RETURN n AS q } MATCH (m)-[:K]->(y) RETURN y.x", "2"),
                 ("MATCH (n:P) LET m = CASE WHEN n.x = 1 THEN n ELSE NULL END MATCH (m)-[:K]->(y) RETURN y.x", "2"),
                 ("MATCH (n:P {x: 1}) CALL (n) { RETURN [n] AS l NEXT FOR q IN l RETURN q } MATCH (q)-[:K]->(y) RETURN y.x", "2"),
+                // A path search shares only its end nodes (rmp #614).
+                ("LET m = $m MATCH ANY (a)-[]->(m)-[]->(b) RETURN b.x", "!42000"),
+                ("FOR m IN [$m] MATCH ANY SHORTEST (a)-[]->{0,1}(m)-[]->(b) RETURN b.x", "!42000"),
+                ("LET f = $e MATCH ANY (a)-[f]->(b) RETURN b.x", "!42000"),
+                ("LET m = $m MATCH ANY (a)-[]->(x)-[]->(b) WHERE x = m RETURN a.x, b.x", "1, 3"),
+                ("LET m = $n MATCH ANY SHORTEST (m)-[]->{2}(b) RETURN m.x, b.x", "1, 3"),
                 // A value that is no element: known before the statement runs,
                 // or not.
                 ("LET m = 1 MATCH (m) RETURN m", "!42000<22N27"),

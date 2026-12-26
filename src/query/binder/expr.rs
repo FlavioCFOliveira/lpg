@@ -475,6 +475,7 @@ impl Binder<'_> {
         let (i, _) = self.subquery(|b| match x {
             ast::Exists::Pattern(p) => {
                 let graph = b.graph_index(b.current_graph);
+                b.tested = true;
                 let pattern = b.at(p.1, |b| b.bind_graph_pattern(&p.0, graph))?;
                 b.parts.push(Part::Match {
                     optional: false,
@@ -495,11 +496,15 @@ impl Binder<'_> {
                             *span,
                         ));
                     }
+                    b.tested = true;
                     b.at(*span, |b| b.bind_match(m, false))?;
                 }
                 Ok(())
             }
-            ast::Exists::Nested(p) => b.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate")),
+            ast::Exists::Nested(p) => {
+                b.tested = first_match_is_tested(&p.0);
+                b.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate"))
+            }
         })?;
         Ok(Expr::Exists(i))
     }
@@ -1042,4 +1047,40 @@ fn temporal_literal(kind: ast::TemporalLiteralKind, s: &str) -> Result<Value, Er
             format!("invalid date, time, or datetime format: '{s}'"),
         )
     })
+}
+
+/// Whether how many matches the first pattern of the body `p` of an `EXISTS`
+/// predicate has changes nothing: it is a `MATCH`, followed only by others and
+/// by `FILTER`, and the result counts no rows, so no aggregate, `NEXT`,
+/// `OFFSET` or `LIMIT`. False for a body that this does not know.
+fn first_match_is_tested(p: &ast::Procedure) -> bool {
+    use ast::SimpleQueryStatement::{Filter, Match};
+    let ast::Statement::Query(ast::CompositeQueryExpr::Primary(q)) = &p.statement.0 else {
+        return false;
+    };
+    let ast::LinearQueryStatement::Ambient(ast::AmbientLinearQueryStatement::Parts {
+        statements,
+        result:
+            Spanned(
+                ast::ResultStatement::Return {
+                    statement,
+                    order_by: None,
+                },
+                _,
+            ),
+    }) = &**q
+    else {
+        return false;
+    };
+    let plain = match &statement.0.items.0 {
+        ast::ReturnItems::All | ast::ReturnItems::NoBindings => true,
+        ast::ReturnItems::Items(xs) => (xs.iter())
+            .all(|x| matches!(x.0.value.0, ast::Expr::Literal(_) | ast::Expr::Variable(_))),
+    };
+    plain
+        && statement.0.group_by.is_none()
+        && p.next_statements.is_empty()
+        && p.binding_variable_defs.is_empty()
+        && matches!(statements.first(), Some(Spanned(Match(_), _)))
+        && (statements.iter()).all(|s| matches!(s.0, Match(_) | Filter(_)))
 }

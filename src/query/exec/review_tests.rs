@@ -407,7 +407,7 @@ fn writes_to_elements_held_as_values() {
             ("FOR n IN [NULL] REMOVE n:A RETURN n", "NULL"),
             ("LET n = 1 SET n.i = 1", "42000"),
             ("FOR n IN [1, 2] REMOVE n.i", "42000"),
-            ("MATCH (a) LET n = a.i SET n.x = 1", "22G03"),
+            ("MATCH (a) LET n = a.i SET n.x = 1", "42000"),
             ("MATCH p = ()-[]->() SET p.x = 1", "42000"),
             ("MATCH (a:A) LET m = a DETACH DELETE a SET m.i = 1", "22G11"),
             (
@@ -442,7 +442,7 @@ fn writes_to_elements_held_as_values() {
             ("LET n = NULL INSERT (n)-[:K]->(:Q)", "22004"),
             ("OPTIONAL MATCH (n:None) INSERT (n)-[:K]->(:Q)", "22004"),
             ("LET n = 1 INSERT (n)-[:K]->(:Q)", "42000"),
-            ("MATCH (a) LET n = a.i INSERT (n)-[:K]->(:Q)", "22G03"),
+            ("MATCH (a) LET n = a.i INSERT (n)-[:K]->(:Q)", "42000"),
             (
                 "MATCH ()-[e]->() RETURN COLLECT_LIST(e) AS es NEXT FOR e IN es INSERT (e)-[:K]->(:Q)",
                 "22G03",

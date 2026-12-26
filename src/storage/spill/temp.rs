@@ -65,6 +65,7 @@
 //!   only if it belongs to this process's user. The folder of this open
 //!   is removed when the last spill file and the engine release it.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags};
 
 // `std` directly, not `crate::sync`: no model checker runs the tiers.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
 use super::TMP;
 use crate::storage::error::Result;
@@ -313,7 +314,13 @@ pub(crate) struct Tiers {
     /// Whether the open has ended ([`Tiers::retire`]). Held shared while a
     /// name is created, opened or removed.
     retired: RwLock<bool>,
+    /// The files at rest ([`Tiers::rest`]) by path. Locked after `retired`.
+    resting: Mutex<HashMap<PathBuf, Resting>>,
 }
+
+/// A file that no handle holds open: its tier and, once the open has ended,
+/// the handle that its owner reads it through.
+type Resting = (usize, Option<Arc<dyn StorageFile>>);
 
 impl std::fmt::Debug for Tiers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -338,6 +345,7 @@ impl Tiers {
             }],
             probe: Arc::new(SysProbe),
             retired: RwLock::new(false),
+            resting: Mutex::default(),
         })
     }
 
@@ -361,6 +369,7 @@ impl Tiers {
                 .collect(),
             probe,
             retired: RwLock::new(false),
+            resting: Mutex::default(),
         })
     }
 
@@ -461,6 +470,7 @@ impl Tiers {
             tiers,
             probe: plan.probe.clone(),
             retired: RwLock::new(false),
+            resting: Mutex::default(),
         }))
     }
 
@@ -550,9 +560,17 @@ impl Tiers {
     /// files of its own, so the files are removed now, before `LOCK` is
     /// released, and their owners then create, open and remove nothing. The
     /// space of a removed file is free once its owner drops its handle. A
-    /// removal that fails leaves a file the next open removes.
+    /// removal that fails leaves a file the next open removes. A file at rest
+    /// is opened first, so that its owner reads it all the same; one that
+    /// cannot be opened, as past the limit of open files, is lost to it.
     pub(crate) fn retire(&self) {
-        *self.retired.write().unwrap_or_else(PoisonError::into_inner) = true;
+        let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
+        *retired = true;
+        for (path, (tier, file)) in self.resting().iter_mut() {
+            if file.is_none() {
+                *file = self.tiers[*tier].storage.open(path).ok().map(Arc::from);
+            }
+        }
         for t in &self.tiers {
             for name in t.storage.list(&t.dir).unwrap_or_default() {
                 let _ = t.storage.remove(&t.dir.join(name));
@@ -582,10 +600,36 @@ impl Tiers {
         self.tiers[i].storage.open(path)
     }
 
+    fn resting(&self) -> MutexGuard<'_, HashMap<PathBuf, Resting>> {
+        self.resting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes note that the owner of the file `path` of tier `i` drops its
+    /// handle and reads the file with [`Tiers::open_resting`], past the end
+    /// of the open too. `false` when that has come: the owner keeps it.
+    pub(super) fn rest(&self, i: usize, path: &Path) -> bool {
+        let retired = self.retired();
+        if !*retired {
+            self.resting().insert(path.to_path_buf(), (i, None));
+        }
+        !*retired
+    }
+
+    /// Opens the file `path` of tier `i`, at rest or closed, for one read.
+    pub(super) fn open_resting(&self, i: usize, path: &Path) -> io::Result<Arc<dyn StorageFile>> {
+        let retired = self.retired();
+        if !*retired {
+            return self.tiers[i].storage.open(path).map(Arc::from);
+        }
+        let file = self.resting().get(path).and_then(|(_, f)| f.clone());
+        file.ok_or_else(|| io::Error::other("the database is closed"))
+    }
+
     /// Removes the file `path` of tier `i`; nothing once the open has
     /// ended, which removed it.
     pub(crate) fn remove(&self, i: usize, path: &Path) -> io::Result<()> {
         let retired = self.retired();
+        self.resting().remove(path);
         if *retired {
             return Ok(());
         }

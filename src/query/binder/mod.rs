@@ -286,6 +286,9 @@ pub(crate) struct Binder<'a> {
     unit_result: bool,
     /// The variables of the `LET` expressions being bound.
     lets: Vec<Slot>,
+    /// Whether only the presence of a row of the next graph pattern counts:
+    /// that of an `EXISTS` predicate.
+    tested: bool,
     /// The group variables bound so far ([`group::Group`]).
     groups: HashMap<Slot, group::Group>,
     /// While the argument of an aggregate is bound: the group variables it
@@ -325,8 +328,7 @@ struct Watched {
     foreign: std::cell::RefCell<Vec<Slot>>,
 }
 
-/// Refuses a text whose comments need a feature lpg has not, or that has an
-/// invalid literal or name.
+/// Refuses a text that has an invalid literal or name.
 fn check_text(text: &str, invalid: &[(ast::Invalid, Span)]) -> Result<(), Error> {
     if let Some((invalid, span)) = invalid.first() {
         let e = match invalid {
@@ -414,6 +416,7 @@ impl<'a> Binder<'a> {
             outer: 0,
             unit_result: false,
             lets: Vec::new(),
+            tested: false,
             parts: Vec::new(),
             columns: Vec::new(),
             scope: Vec::new(),

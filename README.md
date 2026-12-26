@@ -12,7 +12,7 @@ The crate is not a server process. It does not open sockets, negotiate TLS or ac
 
 ## Status
 
-Version 0.1.0 is the first release. The API and the on-disk format may change in any 0.x release. [CHANGELOG.md](CHANGELOG.md) lists what each version contains, and [`docs/releases/`](docs/releases/0.1.0.md) holds the release notes, with a minimal program and the known limitations. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports.
+Version 0.1.0 is the first release. The API and the on-disk format may change in any 0.x release. [CHANGELOG.md](CHANGELOG.md) lists what each version contains, and [`docs/releases/`](docs/releases/0.1.0.md) holds the release notes, with a minimal program and the known limitations. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports, and [`docs/gql-conformance.md`](docs/gql-conformance.md) states how it conforms to the standard, and the limits of that statement. Both describe the current sources: version 0.1.0 supports 44 of the 228 optional features.
 
 ## Scope
 

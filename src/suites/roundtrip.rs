@@ -518,6 +518,95 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// Values that a closed graph adjusted to their declared types when they
+    /// were written: what is stored, not what was given, comes back from each
+    /// format, into a graph of the type and into an open one, from copies, a
+    /// backup and a migration.
+    async fn an_adjusted_value_comes_back_as_it_is_stored(ctx) {
+        let (db, s) = new_database(ctx).await;
+        let run = async |gql: String| rows(&s, &gql, &[]).await.unwrap_or_else(|e| panic!("{gql}: {e}"));
+        let props = "c CHAR(5), b BINARY(3), d DECIMAL(4, 2), f FLOAT32, s STRING(3), \
+                     l LIST<DECIMAL(4, 2)>";
+        let given = "c: 'ab', b: X'01', d: 1, f: 0.1E0, s: 'abc  ', l: [1, 2]";
+        run(format!(
+            "CREATE GRAPH source {{(a:A => :B {{uid INT, {props}}}), (a)~[:R {{eid INT, {props}}}]~(a)}}"
+        ))
+        .await;
+        run(format!("USE source INSERT (a:A&B {{uid: 1, {given}}})~[:R {{eid: 1, {given}}}]~(a)")).await;
+        let decimal = |n| Value::from(Decimal::new(n, 2).expect("a decimal"));
+        let stored = |id: &str| {
+            let mut p: Vec<(String, Value)> = [
+                (id, Value::Int(1)),
+                ("c", Value::string("ab   ")),
+                ("b", Value::Bytes(Arc::from(&b"\x01\0\0"[..]))),
+                ("d", decimal(100)),
+                ("f", Value::Float(f64::from(0.1f32))),
+                ("s", Value::string("abc")),
+                ("l", Value::List(vec![decimal(100), decimal(200)].into())),
+            ]
+            .map(|(k, v)| (k.to_owned(), v))
+            .to_vec();
+            p.sort_by(|a, b| a.0.cmp(&b.0));
+            p
+        };
+        let want = Content {
+            nodes: vec![(1, vec!["A".to_owned(), "B".to_owned()], stored("uid"))],
+            edges: vec![edge(1, (1, 1), "R", false, stored("eid"))],
+            ids: Vec::new(),
+        };
+        holds(&db, "source", &want, "as written");
+        let dir = ctx.temp_dir().join("files");
+        std::fs::create_dir(&dir).expect("a directory");
+        for (i, format) in FORMATS.into_iter().enumerate() {
+            let files = match format {
+                Format::Csv => vec![format!("{i}n"), format!("{i}e")],
+                _ => vec![format!("{i}")],
+            };
+            let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+            let scope = ExportScope::Graph("/public/source".into());
+            s.export(scope, format, &dir, &refs).await.expect("an export");
+            for mode in MODES {
+                for ty in ["LIKE source", "ANY"] {
+                    let what = format!("{format:?} {mode:?} {ty}");
+                    run(format!("CREATE GRAPH back {ty}")).await;
+                    let mut req = request(format, "/public/back", &dir, &files, "report");
+                    req.mode = mode;
+                    let r = s.import(req).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(r.invalid, 0, "{what}");
+                    holds(&db, "back", &want, &what);
+                    run("DROP GRAPH back".into()).await;
+                    let _ = std::fs::remove_file(dir.join("report"));
+                }
+            }
+        }
+        run("CREATE GRAPH back LIKE source AS COPY OF source".into()).await;
+        let artefact = ctx.temp_dir().join("backup");
+        std::fs::create_dir(&artefact).expect("a directory");
+        db.backup(&artefact).await.expect("a backup");
+        let location = db.inner.location.clone();
+        drop(s);
+        db.close().await.expect("close");
+        downgrade_to_format_0(&location);
+        assert!(migrate_with(&location, &FsStorage, &TEST_FORMATS).expect("migrate").is_some());
+        for (db, what) in [
+            (ctx.restore_database(&artefact).await, "a backup"),
+            (ctx.open_database(&location).await, "a migration"),
+        ] {
+            for g in ["source", "back"] {
+                holds(&db, g, &want, &format!("{g}, {what}"));
+            }
+            // The type came too, and adjusts what is written now.
+            let s = db.session(OWNER, None, None).await.expect("a session");
+            rows(&s, "USE back INSERT (:A {uid: 2, c: 'x'})", &[]).await.expect("an insert");
+            let got = rows(&s, "USE back MATCH (n {uid: 2}) RETURN n.c AS c", &[]).await;
+            assert_eq!(got.expect("a row"), [[Value::string("x    ")]], "{what}");
+            drop(s);
+            db.close().await.expect("close");
+        }
+    }
+}
+
 /// Names of record fields that a format or GQL gives a meaning.
 const FIELDS: [&str; 18] = [
     "a",
@@ -630,7 +719,8 @@ lpg_test! {
         let sink = Arc::new(RecordingSink::default());
         let db = ctx.new_database_with(Options::new(Arc::new(AllowAll)).with_metrics(sink.clone())).await;
         let s = db.session(OWNER, None, None).await.expect("a session");
-        let n = ctx.at_least(400);
+        // Enough rows to spill, whatever values are drawn.
+        let n = ctx.at_least(1000);
         let vs = nested_values(&mut ctx.stream("nested"), n);
         let mut wrong = Wrong::default();
         for v in &vs {

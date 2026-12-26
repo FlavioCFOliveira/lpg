@@ -81,6 +81,8 @@ mod path_join_tests;
 #[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
+mod path_split_tests;
+#[cfg(test)]
 mod path_tests;
 mod product;
 pub(crate) mod profile;

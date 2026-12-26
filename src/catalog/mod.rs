@@ -157,6 +157,8 @@ pub(crate) const DEFAULT_SCHEMA: &str = "public";
 /// `/public/lpg` (user decision 2026-10-08, rmp #31): named after the
 /// product, as Neo4j and Memgraph name their default database.
 pub(crate) const DEFAULT_GRAPH: &str = "lpg";
+/// The token of no name: what reads by a name that has none reads by this one.
+pub(crate) const NO_TOKEN: u64 = u64::MAX;
 /// The longest name of a catalog object, a label, an edge type or a property,
 /// in bytes: 16 383 characters, the longest identifier of GB01, of 4 bytes
 /// each.

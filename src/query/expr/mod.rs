@@ -1065,8 +1065,11 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             }
             match (&el, key.resolve(env)) {
                 (Value::Null, _) => Value::Null,
-                (Value::Node(_) | Value::Edge(_), None) => Value::Null,
-                (Value::Node(_) | Value::Edge(_), Some(k)) => env.property(&el, k)?,
+                // A name without a token reads the record too: that nothing
+                // is there takes part in isolation (rmp #625).
+                (Value::Node(_) | Value::Edge(_), k) => {
+                    env.property(&el, k.unwrap_or(crate::catalog::NO_TOKEN))?
+                }
                 (other, _) => {
                     return Err(invalid_type(&format!("a property of {}", type_name(other))));
                 }

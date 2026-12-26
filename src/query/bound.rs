@@ -522,8 +522,10 @@ pub(crate) struct Product {
     /// The path modes the whole path follows: that of its prefix, and TRAIL
     /// under DIFFERENT EDGES; none for a walk.
     pub(crate) modes: Vec<PathMode>,
-    /// The slots of its variables: two matches whose path, variables and
-    /// alternation operands are equal are one match.
+    /// Whether equal matches are one: those with one path that bind the same
+    /// variables at the same places and take the same alternation operands.
+    pub(crate) merges: bool,
+    /// The slots of its variables.
     pub(crate) named: Vec<Slot>,
     /// Every slot the pattern binds that no earlier part bound.
     pub(crate) fresh: Vec<Slot>,
