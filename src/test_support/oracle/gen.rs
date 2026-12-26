@@ -429,6 +429,8 @@ impl<'a> Gen<'a> {
         });
         g.names = 3;
         let mut r = g.result(false);
+        // The last item reads `n1`.
+        r.group = None;
         let own = Expr::Coalesce(vec![prop("n1", "s"), Expr::Lit(Value::string(""), false)]);
         let pad = Expr::Lit(Value::string(&"x".repeat(600)), true);
         let pad = Expr::Concat(Box::new(own), Box::new(pad));

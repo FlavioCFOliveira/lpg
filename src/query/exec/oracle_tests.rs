@@ -26,4 +26,9 @@ fn a_definition_is_a_grouping_variable() {
     rows(&e, "INSERT (:A), (:A)");
     let q = "VALUE v = 'x' MATCH (n:A) RETURN v AS v, COUNT(*) AS n GROUP BY v";
     assert_eq!(rows(&e, q), [[Value::string("x"), Value::Int(2)]]);
+    let q = "VALUE v = 'x' MATCH (n:A) RETURN v || 'y' AS w, COUNT(*) AS n GROUP BY v";
+    assert_eq!(rows(&e, q), [[Value::string("xy"), Value::Int(2)]]);
+    // No row, so no group: without the clause there is one.
+    let q = "VALUE v = 'x' MATCH (n:B) RETURN COUNT(*) AS n GROUP BY v";
+    assert_eq!(rows(&e, q), Vec::<Vec<Value>>::new());
 }
