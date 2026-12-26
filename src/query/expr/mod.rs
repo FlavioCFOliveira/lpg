@@ -54,7 +54,7 @@ use crate::gqlstatus::{GqlStatus, codes};
 use crate::sync::Arc;
 use crate::types::temporal::Zone;
 use crate::types::value_type::ValueType;
-use crate::types::{Group, Value, limits, numeric, sorted_fields, total_cmp};
+use crate::types::{Group, Table, Value, limits, numeric, sorted_fields, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
@@ -352,6 +352,20 @@ pub(crate) trait Env {
     ) -> Result<Value, Error> {
         let _ = (sub, columns, row);
         Err(internal("a subquery without a graph"))
+    }
+    /// A table of the columns of `t` with its rows, in their order, each
+    /// changed by `change`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `change`, of the memory and of the spill file.
+    fn change_table(
+        &mut self,
+        t: &Arc<Table>,
+        change: &mut dyn FnMut(&mut [Value], &mut dyn Env) -> Result<(), Error>,
+    ) -> Result<Arc<Table>, Error> {
+        let _ = (t, change);
+        Err(internal("a table converted without a statement"))
     }
     /// The value of the binding variable definition of `slot`.
     ///

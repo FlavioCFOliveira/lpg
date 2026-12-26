@@ -48,11 +48,14 @@ use super::numeric::{self, Exact};
 use super::temporal::Zone;
 use super::value_type::{DecimalType, Elements, Fields, Length, TypeKind, ValueType, field};
 use super::wide_float::Format;
-use super::{Decimal, IsoDuration, Value, ZonedDateTime, ZonedTime, lexical, temporal};
+use super::{Decimal, IsoDuration, Table, Value, ZonedDateTime, ZonedTime, lexical, temporal};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::expr::type_name;
 use crate::sync::Arc;
+
+/// The change of one row of a table, one value per column.
+pub(crate) type RowChange<'a> = dyn FnMut(&mut [Value], &mut dyn Site) -> Result<(), Error> + 'a;
 
 /// What a conversion needs besides the value and the type.
 pub(crate) trait Site: Elements {
@@ -73,6 +76,19 @@ pub(crate) trait Site: Elements {
     ///
     /// Where no session runs the conversion, which is then not done there.
     fn zone(&self) -> Result<Zone, Error>;
+    /// A table of the columns of `t` with its rows, in their order, each
+    /// changed by `change`.
+    ///
+    /// # Errors
+    ///
+    /// Those of `change`, of the memory and of the spill file; 50N00 where no
+    /// statement runs the conversion, which then meets no table.
+    fn table(&mut self, t: &Arc<Table>, change: &mut RowChange<'_>) -> Result<Arc<Table>, Error> {
+        let _ = (t, change);
+        Err(crate::query::expr::internal(
+            "a table converted without a statement",
+        ))
+    }
 }
 
 /// The bytes of a value in a list or a record.
@@ -304,7 +320,7 @@ pub(crate) fn adjusts(t: &ValueType) -> bool {
         // FLOAT256 holds every float.
         TypeKind::Float(bits) => *bits != 256,
         TypeKind::List(t, _) => adjusts(t),
-        TypeKind::Record(Some(fs)) => fs.iter().any(|(_, t)| adjusts(t)),
+        TypeKind::Record(Some(fs)) | TypeKind::Table(fs) => fs.iter().any(|(_, t)| adjusts(t)),
         TypeKind::Union(ts) => ts.iter().any(adjusts),
         _ => false,
     }
@@ -316,7 +332,7 @@ pub(crate) fn rescales(t: &ValueType) -> bool {
     match t.kind() {
         TypeKind::Decimal(_) => true,
         TypeKind::List(t, _) => rescales(t),
-        TypeKind::Record(Some(fs)) => fs.iter().any(|(_, t)| rescales(t)),
+        TypeKind::Record(Some(fs)) | TypeKind::Table(fs) => fs.iter().any(|(_, t)| rescales(t)),
         TypeKind::Union(ts) => ts.iter().any(rescales),
         _ => false,
     }
@@ -368,6 +384,19 @@ pub(crate) fn fit(v: Value, t: &ValueType, site: &mut dyn Site) -> Result<Value,
                 out.push((n.clone(), x));
             }
             Value::Record(out.into())
+        }
+        (TypeKind::Table(fs), Value::Table(t)) => {
+            let types: Option<Vec<&ValueType>> = t.columns().iter().map(|c| field(fs, c)).collect();
+            // A table of other columns is of another type.
+            let Some(types) = types.filter(|ts| ts.len() == fs.len()) else {
+                return Ok(Value::Table(t));
+            };
+            Value::Table(site.table(&t, &mut |row, site| {
+                for (v, t) in row.iter_mut().zip(&types) {
+                    *v = fit(std::mem::replace(v, Value::Null), t, site)?;
+                }
+                Ok(())
+            })?)
         }
         (TypeKind::Union(ts), v) => {
             for m in ts {
