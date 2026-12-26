@@ -113,8 +113,9 @@ pub(crate) fn insert(g: &Graph) -> (String, Parameters) {
         parts.push(format!("(n{id}{labels} {{{}}})", fields(&n.props)));
     }
     for e in g.edges.values() {
+        let (a, b) = if e.directed { ("-", "->") } else { ("~", "~") };
         parts.push(format!(
-            "(n{})-[:{} {{{}}}]->(n{})",
+            "(n{}){a}[:{} {{{}}}]{b}(n{})",
             e.from,
             quote_plain(&e.label),
             fields(&e.props),
@@ -255,6 +256,7 @@ impl Lpg {
         for text in [
             "MATCH (n) RETURN n, n.uid",
             "MATCH (a)-[e]->(b) RETURN e, e.uid, a, b",
+            "MATCH (a)~[e]~(b) RETURN e, e.uid, a, b",
         ] {
             for row in execute(&self.session, text, Parameters::new())
                 .await
@@ -398,9 +400,10 @@ impl Lpg {
                 g.nodes.get_mut(&id).unwrap().labels.insert(l.to_owned());
             }
         }
-        for t in super::r#gen::TYPES {
+        let both = super::r#gen::TYPES.map(|t| [(t, "-", "->"), (t, "~", "~")]);
+        for (t, open, close) in both.into_iter().flatten() {
             for row in read(&format!(
-                "MATCH (a)-[e:{t}]->(b) RETURN e, a, b, {}",
+                "MATCH (a){open}[e:{t}]{close}(b) RETURN e, a, b, {}",
                 props("e")
             )) {
                 let (Value::Edge(id), Value::Node(from), Value::Node(to)) =
@@ -414,6 +417,7 @@ impl Lpg {
                         label: t.to_owned(),
                         from: *from,
                         to: *to,
+                        directed: open == "-",
                         props: kept(&row[3..]),
                     },
                 );
@@ -443,14 +447,19 @@ pub(crate) fn content(g: &Graph) -> Vec<String> {
         let mut around: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for e in g.edges.values() {
             let edge = format!("{}{:?}", e.label, e.props);
+            let (out, into) = if e.directed {
+                ("out", "in")
+            } else {
+                ("with", "with")
+            };
             around
                 .entry(e.from)
                 .or_default()
-                .push(digest(&format!("out{edge}{}", name[&e.to])));
+                .push(digest(&format!("{out}{edge}{}", name[&e.to])));
             around
                 .entry(e.to)
                 .or_default()
-                .push(digest(&format!("in{edge}{}", name[&e.from])));
+                .push(digest(&format!("{into}{edge}{}", name[&e.from])));
         }
         for (id, text) in &mut name {
             let mut near = around.remove(id).unwrap_or_default();
@@ -508,7 +517,12 @@ pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
         Ruling::Wrong(class, why) if text.is_empty() => Verdict::Wrong(class, why),
         Ruling::Wrong(class, why) => {
             // The message without the place and the names.
-            let message: Vec<&str> = text.split([' ', '\'']).take(5).collect();
+            let most = if text.starts_with("42") { 16 } else { 5 };
+            let message: Vec<&str> = (text.split([' ', '\'']))
+                .take_while(|w| *w != "(at")
+                .filter(|w| !w.contains(|c: char| c.is_ascii_digit()) || text.starts_with("42002"))
+                .take(most)
+                .collect();
             Verdict::Wrong(
                 format!("{class}: {}", message.join(" ")),
                 format!("{text}\n  {why}"),
@@ -532,6 +546,9 @@ const SHUFFLES: usize = 40;
 pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
     let mut reference = Reference::new(g.clone());
     let want = reference.run(&s.query)?;
+    if reference.open {
+        return Err(Fault::Skip("a choice among paths"));
+    }
     // A row that another one overwrites: with every row the last one once,
     // once with the rows reversed, and in random orders: a row that reads
     // what others write may need several of them in place.

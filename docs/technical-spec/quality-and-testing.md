@@ -709,7 +709,6 @@ related:
 
         | Difference | Reason |
         |---|---|
-        | Neo4j returns infinite and NaN results of arithmetic and divides by 0.0; lpg fails | User decision of 2026-10-08 (22003); division by zero is an error in ISO/IEC 39075 |
         | Neo4j multiplies or divides a duration by NaN and takes a component that is NaN for 0; lpg fails with 22015 | User decision of 2026-12-22, [TS-21](values-and-types.md) |
         | Neo4j computes `-x` as `0 - x`, so it has no `-(0.0)` | IEEE 754 negation changes the sign |
         | Neo4j orders nodes, edges and paths by identifier with `<`; lpg gives NULL | Decision on rmp #201 |
