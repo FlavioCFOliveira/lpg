@@ -21,8 +21,8 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
   - Comments that start with `//` or `--`.
 - In the Rust API: `Session::time_zone`, `set_time_zone`, `reset` and the other `reset_` methods, `graph` and `graph_path`; `TransactionOptions::access_mode`; `TypeSpec::Declared`; `Parameter::table`, `Parameter::graph` and `Parameter::or_null`, with `ReadContext::rows`, `ReadContext::query_on` and `WriteContext::execute_on`, for procedures that take a table or a graph.
 - `show_catalog()` has a fifth column, `definition`: the text that re-creates a graph type.
-- Status objects with diagnostic records: `Summary::statuses`, `Error::record` and `Error::additional`. The order of the objects and the operation codes may still change before the release.
-- `GraphTypeResolver` and `Options::graph_types`, with which the application gives the graph types that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names. This interface may still change before the release.
+- Status objects with diagnostic records: `Summary::statuses`, `Error::record` and `Error::additional`.
+- `GraphTypeResolver` and `Options::graph_types`, with which the application gives the graph types that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names.
 - `Authoriser::authenticate`, which only the Bolt server calls: it receives a scheme and credentials, and returns a principal or a refusal.
 
 ### Changed
@@ -32,7 +32,7 @@ All notable changes to `lpg` are recorded in this file. The format follows [Keep
 - **A path is returned once, however the steps of its pattern share its edges out** (#572). In version 0.1.0, `MATCH p = (a)-[:K]->{1,2}()-[:K]->{1,2}(b)` returned a path of three edges twice, as one edge and then two, and as two and then one; Neo4j does so too. Now it returns the path once, as the published description of GQL patterns states, so `COUNT(*)` over such a pattern can be lower, and no error reports the difference. This concerns two or more quantifiers without a fixed count and without a variable in or between them. To get one row for each way again, name the node between them, as in `(a)-[:K]->{1,2}(m)-[:K]->{1,2}(b)`.
 - `CURRENT_GRAPH` in a later part of a statement, as in `USE g MATCH … USE CURRENT_GRAPH MATCH …`, means the graph in use where the statement starts. Before, it meant the graph of the part before it.
 - Floats follow IEEE 754: a result out of range is an infinity, and a division by the float zero is an infinity or NaN. Before, these failed with 22003 and 22012. Integers fail as before.
-- In a graph of a closed type, `INSERT`, `SET` and imports adjust a value to the length, scale or precision that its property declares. A string that is too long fails with 22001 unless only spaces are cut. That imports do so may still change before the release.
+- In a graph of a closed type, `INSERT`, `SET` and imports adjust a value to the length, scale or precision that its property declares. A string that is too long fails with 22001 unless only spaces are cut.
 - The summary of a statement with a warning has the GQLSTATUS of the warning, such as 01G11 when an aggregate function skipped a null, in place of 00000 or 00001.
 - `GqlStatus::description` puts a colon between the class and the subclass: `data exception: division by zero`. Before, it put a comma.
 - Code that uses the Rust API may need changes: `Value`, `PropertyType` and `TypeSpec` have new variants, `TypeSpec` is no longer `Copy`, and `Options`, `TransactionOptions` and `Summary` have new fields.

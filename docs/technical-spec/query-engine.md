@@ -20,7 +20,7 @@ related:
     - It follows the rules of `GQL.g4` clause by clause; each function names the rule it implements.
     - It parses the whole of `GQL.g4`. What GQL does not allow fails in the binder ([TS-20](#ts-20-binder-planner-and-execution)).
     - It accepts three forms that the ISO BNF insert has and `GQL.g4` has not (rmp #544): `TEMP` before the variable of an element pattern of a match pattern, `RETURN NO BINDINGS`, and `GROUP LIST` and `GROUP ARRAY`, which mean `LIST`. Their General Rules are not available, so their meaning is unverified: `TEMP` on a variable already in scope fails with 42000, and a top-level `RETURN NO BINDINGS` gives a result without columns.
-    - It accepts a URI in single quotes after `COPY OF` in `CREATE GRAPH TYPE` (`graph_type_source`, `src/query/parser/catalog.rs`; GH01, rmp #588); a text in double quotes stays a delimited name. This reading waits for the user's confirmation.
+    - It accepts a URI in single quotes after `COPY OF` in `CREATE GRAPH TYPE` (`graph_type_source`, `src/query/parser/catalog.rs`; GH01, rmp #588); a text in double quotes stays a delimited name. The user confirmed this reading on 2026-12-26.
     - It accepts one form that `GQL.g4` does not have: `temporalDurationType` without its qualifier, the type `DURATION` of a property that takes every duration ([TS-21](values-and-types.md#ts-21-values-and-types); user decision of 2026-12-22, rmp #451). The parser differential accepts a text of that form when the oracle accepts it with a qualifier.
   - **Keywords.** The reserved, pre-reserved and non-reserved words are those of `GQL.g4` (`GQL.g4:3276-3584`: 218, 39 and 47 words), generated from it with a drift test. Where the ISO BNF insert differs, `GQL.g4` is followed (NFR-VER-002); provisional (OQ-005):
     - `TRUE`, `FALSE`, `UNKNOWN` (BNF reserved words) are the token `BOOLEAN_LITERAL` (`GQL.g4:3111-3115`), and `IMPLIES` (BNF reserved) is a token for `IMPLIES` or `=>` (`GQL.g4:3050-3053`): none of the four can be a regular identifier, as in the BNF.
@@ -352,10 +352,10 @@ related:
     | IE010 (338) | `00001` "omitted result" only. Same decision. | ISO conditions insert (57); Neo4j and zu use it. |
     | IW025 (514) | Every catalog-modifying procedure is under transaction control, any number in one transaction. | FR-CAT-004, FR-PROC-002. |
 
-    | ID017 (162) | The diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position if there is one ([interfaces.md](interfaces.md#gqlstatus-codes); rmp #591). The operation codes wait for the user's confirmation. | The keys are those of Neo4j's Bolt `diagnostic_record`; the numbers are lpg's own. |
+    | ID017 (162) | The diagnostic record holds `OPERATION`, `OPERATION_CODE` and `CURRENT_SCHEMA`, and the position if there is one ([interfaces.md](interfaces.md#gqlstatus-codes); rmp #591). The user confirmed the operation codes on 2026-12-26. | The keys are those of Neo4j's Bolt `diagnostic_record`; the numbers are lpg's own. |
     | ID057, ID058 | `INT64`; `WITH ORDINALITY` counts from 1 and `WITH OFFSET` from 0 (rmp #548). | The features' names; zu. |
     | ID076 (254) | `ELEMENT_ID` returns a `STRING`, the text that Bolt sends as `element_id` (rmp #546). | Neo4j's `elementId()` returns a `STRING`. |
-    | IE001 (302) | A URI after `COPY OF` in `CREATE GRAPH TYPE` names a graph type that the application supplies (rmp #588). It waits for the user's confirmation. | No reference implements GH01. |
+    | IE001 (302) | A URI after `COPY OF` in `CREATE GRAPH TYPE` names a graph type that the application supplies (rmp #588; confirmed by the user, 2026-12-26). | No reference implements GH01. |
     | IW018 (494) | None: a site of a declared type assigns the value ([TS-21](values-and-types.md#ts-21-values-and-types) Conversions) and no cast is generated (rmp #557). | selene-db @ `19b39d1` `character_string_type.rs`; zu. |
     | IW022 (506) | Setting a property to NULL removes it, so nothing is assigned to its site (rmp #555). | FR-GQL-004; Neo4j removes a property set to NULL. |
 

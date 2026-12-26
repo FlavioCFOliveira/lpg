@@ -39,6 +39,7 @@ The crate defines the following abstractions (traits). The application implement
 - **Authentication and authorisation**: receives an authentication scheme and credentials, and returns a principal or a refusal, which only the Bolt endpoints use; authorises each catalog and data action before the crate performs it.
 - **Storage**: optional; the crate provides a default filesystem implementation.
 - **Metrics sink**: receives the crate's metrics.
+- **Graph type resolver**: optional; from a principal and a URI, returns the text of the graph type that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names.
 - **Procedures and functions**: the application's procedures and functions, registered on each open database and invoked with `CALL`.
 
 ## Key commitments
