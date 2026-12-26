@@ -190,15 +190,18 @@ impl AggKind {
     fn between(self, p: &Value, n: u64) -> (u64, u64, f64) {
         let last = n.saturating_sub(1);
         let (num, den) = share(p);
-        let rank = |x: BigUint| u64::try_from(x).unwrap_or(last).min(last);
         if self == AggKind::PercentileDisc {
             // The least i for which (i + 1) / n is not below p.
-            let up = (num * n + &den - 1u8) / den;
-            let i = rank(up).max(1) - 1;
+            let count = (num * n + &den - 1u8) / den;
+            let i = u64::try_from(count)
+                .unwrap_or(n)
+                .saturating_sub(1)
+                .min(last);
             return (i, i, 0.0);
         }
         let at = num * last;
-        let (low, rest) = (rank(&at / &den), at % &den);
+        let low = u64::try_from(&at / &den).unwrap_or(last).min(last);
+        let rest = at % &den;
         if rest == BigUint::ZERO {
             return (low, low, 0.0);
         }

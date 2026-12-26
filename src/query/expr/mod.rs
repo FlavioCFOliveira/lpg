@@ -309,6 +309,9 @@ impl When {
     }
 }
 
+/// The change of one row of a table, one value per column.
+pub(crate) type RowChange<'a> = dyn FnMut(&mut [Value], &mut dyn Env) -> Result<(), Error> + 'a;
+
 /// What an expression reads beyond its row.
 pub(crate) trait Env {
     /// Parameter `i`.
@@ -362,7 +365,7 @@ pub(crate) trait Env {
     fn change_table(
         &mut self,
         t: &Arc<Table>,
-        change: &mut dyn FnMut(&mut [Value], &mut dyn Env) -> Result<(), Error>,
+        change: &mut RowChange<'_>,
     ) -> Result<Arc<Table>, Error> {
         let _ = (t, change);
         Err(internal("a table converted without a statement"))

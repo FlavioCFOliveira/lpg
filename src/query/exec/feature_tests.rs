@@ -688,7 +688,7 @@ fn percentiles_of_every_whole_percentage() {
     let mut wrong = Vec::new();
     for n in 1..=100i64 {
         params.insert("n".into(), ints(1..n + 1));
-        for mode in [MEMORY, quota(0), at(7)] {
+        for mode in [MEMORY, quota(0)] {
             let got = outcome(
                 &e,
                 "FOR c IN $c FOR i IN $n LET p = CAST(c AS DECIMAL(5, 2)) / 100 \

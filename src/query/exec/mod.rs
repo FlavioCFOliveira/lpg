@@ -1208,7 +1208,7 @@ impl Env for Cx<'_> {
     fn change_table(
         &mut self,
         t: &Arc<Table>,
-        change: &mut dyn FnMut(&mut [Value], &mut dyn Env) -> Result<(), Error>,
+        change: &mut crate::query::expr::RowChange<'_>,
     ) -> Result<Arc<Table>, Error> {
         let mut rows = table::Reader::new(t.clone(), self)?;
         let mut out = table::Builder::new(t.columns().into());

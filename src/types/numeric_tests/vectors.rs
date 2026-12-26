@@ -421,7 +421,7 @@ lpg_test! {
                 // A little to each side of the tie.
                 let far = number(negative, 1u8, unit - 900);
                 let sum = |x: &WideFloat| {
-                    let num = (&tie << 899u32) + if x.is_negative() == negative { BigInt::from(1) } else { BigInt::from(-1) };
+                    let num = BigInt::from(&tie << 899u32) + if x.is_negative() == negative { BigInt::from(1) } else { BigInt::from(-1) };
                     super::super::wide_float::round(negative, num.magnitude(), &1u8.into(), unit - 900, format)
                 };
                 assert_eq!(sum(&far), Rounded::Finite(number(negative, &q + 1u8, unit)), "above {q}");
