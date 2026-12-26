@@ -263,7 +263,8 @@ fn a_short_path_pattern_is_bound_as_its_full_form() {
             ("!K".to_owned(), edge(":!K")),
             ("K&!L".to_owned(), edge(":K&!L")),
             ("K L".to_owned(), format!("({k}{l})")),
-            ("K|L".to_owned(), format!("({k} | {l})")),
+            // One edge has either label once: no union of two paths.
+            ("K|L".to_owned(), edge(":K|L")),
             ("K|+|L".to_owned(), format!("({k} |+| {l})")),
             ("K?".to_owned(), format!("({k})?")),
             ("K*".to_owned(), format!("({k})*")),
