@@ -13,7 +13,7 @@ use rand::{RngExt, SeedableRng};
 
 use super::bounds_tests::{bounded, isolated};
 use super::tests::support::{error, rows, rows_in, session};
-use super::{Params, explain};
+use super::{Params, collect, explain, profile};
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::obs::recording::RecordingSink;
 use crate::storage::engine::Engine;
@@ -965,6 +965,40 @@ fn spilled_matches_are_checked_for_the_other_path_pattern() {
     assert!(got == want, "{} rows of {}", got.len(), want.len());
     let (got, _) = run_mode(&e, &sink, text, None, Some(4 << 20));
     assert!(got == want, "{} rows of {}", got.len(), want.len());
+}
+
+/// A quantified step does not follow the edges that an earlier step or edge
+/// took (rmp #630): it gives only rows of the answer, where it used to give
+/// each of its trails and a filter dropped them. The trails over 5 loops have 1
+/// to 5 edges, 5 + 20 + 60 + 120 + 120 of them; one of `n` edges has `n` splits.
+#[test]
+fn a_quantified_step_does_not_follow_the_edges_already_taken() {
+    let (_d, e) = db();
+    let loops = vec!["(a)-[:R]->(a)"; 5].join(", ");
+    rows(&e, &format!("INSERT (a), {loops}"));
+    for (text, want, most) in [
+        (
+            "MATCH p = (a)-[e]->*()-[f]->+(a) RETURN p, e, f",
+            1_305,
+            1_305,
+        ),
+        // 5 x (4 + 12 + 24 + 24) rows; 325 when the step comes first.
+        ("MATCH (a)-[e]->()-[f]->+(a) RETURN e, f", 320, 325),
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = profile(text, &mut tx, &session(), &Params::new()).unwrap();
+        assert_eq!(collect(&mut c, &mut tx).unwrap().len(), want, "{text}");
+        let mut steps = Vec::new();
+        let mut rest = vec![c.profile().unwrap()];
+        while let Some(mut d) = rest.pop() {
+            if d.name == "Repeat(Trail)" {
+                steps.push(d.profile.unwrap().rows);
+            }
+            rest.append(&mut d.children);
+        }
+        assert!(!steps.is_empty(), "{text}");
+        assert!(steps.iter().all(|n| *n <= most), "{text}: {steps:?} rows");
+    }
 }
 
 /// The places where a path takes an operand of `|+|` are part of what goes to

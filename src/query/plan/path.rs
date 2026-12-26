@@ -59,6 +59,10 @@ pub(crate) struct RepeatOp {
     pub(crate) groups: Vec<(Slot, Slot)>,
     /// `Some(all)`: a shortest-path search ([`Repeat::shortest`]).
     pub(crate) shortest: Option<bool>,
+    /// The edges and walks bound before, whose edges the walk may not take
+    /// (ID086): an iteration over one is not followed, so that the walks that
+    /// repeat it later are not enumerated.
+    pub(crate) apart: Vec<Slot>,
 }
 
 impl Planner<'_> {
@@ -118,6 +122,7 @@ impl Planner<'_> {
         forward: bool,
         outer: &BTreeSet<Slot>,
         est: f64,
+        apart: Vec<Slot>,
     ) -> Result<Node, Error> {
         let mut fb = outer.clone();
         fb.insert(rep.entry);
@@ -139,6 +144,7 @@ impl Planner<'_> {
             body_walk: rep.walk.clone(),
             groups: rep.groups.clone(),
             shortest: rep.shortest,
+            apart,
         }));
         Node::new(op, vec![cur, fwd, bwd], est).bounded()
     }
@@ -296,7 +302,19 @@ impl Planner<'_> {
         let rep = e.rep.as_ref().expect("a quantified step");
         let (src, dst) = (pat.nodes[e.src].slot, pat.nodes[e.dst].slot);
         let est = cur.est * self.rep_probability(g, rep).max(f64::MIN_POSITIVE);
-        cur = self.repeat_node(cur, g, rep, e.slot, (src, dst), true, true, &outer, est)?;
+        let apart = Vec::new();
+        cur = self.repeat_node(
+            cur,
+            g,
+            rep,
+            e.slot,
+            (src, dst),
+            true,
+            true,
+            &outer,
+            est,
+            apart,
+        )?;
         bound.insert(e.slot);
         bound.extend(rep.groups.iter().map(|(_, s)| *s));
         cur = Self::path_values(cur, &pat.paths, bound, None);
