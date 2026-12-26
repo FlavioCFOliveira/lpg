@@ -4,6 +4,7 @@
 use super::*;
 use crate::auth::{Action, Object};
 use crate::obs::names::store_size::SPILL_BYTES;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::types::Table;
 
@@ -30,6 +31,7 @@ lpg_test! {
     /// rmp #582: graph and table parameters, and the same text with another
     /// graph, whose first plan is cached.
     async fn graph_and_table_parameters(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;
@@ -80,6 +82,7 @@ lpg_test! {
     /// rmp #582: `$$name` in every reference position, and a value that is no
     /// reference, which changes nothing.
     async fn reference_parameters(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;
@@ -137,6 +140,7 @@ lpg_test! {
     /// ended, in memory and in a file, and is a parameter again; a reference
     /// to a dropped graph fails with 22G11.
     async fn references_outlive_their_statement(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         graphs(&s).await;

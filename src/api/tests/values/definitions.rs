@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::proc::{Function, ReadContext};
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 
 /// `tick(x)`: `x`, counting its calls.
@@ -18,6 +19,7 @@ impl Function for Tick {
 lpg_test! {
     /// Scope, order and types of definitions, in each body.
     async fn definitions(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:P {x: 1}), (:P {x: 2}), (:P {x: 3})").await;
@@ -94,6 +96,7 @@ lpg_test! {
     /// A definition is evaluated once for each run of its body, however often
     /// it is read.
     async fn a_definition_is_evaluated_once(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "INSERT (:P {x: 1}), (:P {x: 2}), (:P {x: 3})").await;

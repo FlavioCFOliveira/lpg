@@ -629,6 +629,24 @@ fn distances_follow_the_ts21_formulas() {
     );
 }
 
+/// The distance of two opposite points of the globe is half a great circle at
+/// every latitude, also where rounding takes their haversine above 1.
+#[test]
+fn opposite_points_are_half_a_great_circle_apart() {
+    let half = std::f64::consts::PI * spatial::EARTH_RADIUS;
+    for tenth in -900..=900 {
+        let lat = f64::from(tenth) / 10.0;
+        let near = |srid, a: &[f64], b: &[f64]| {
+            let (a, b) = (Point::new(srid, a).unwrap(), Point::new(srid, b).unwrap());
+            let d = distance(&a, &b).unwrap();
+            // The arc is as exact as the root of the rounding of 1 - h.
+            assert!((d - half).abs() < 1.0, "latitude {lat}: {d}");
+        };
+        near(Srid::Wgs84_2D, &[0.0, lat], &[180.0, -lat]);
+        near(Srid::Wgs84_3D, &[-90.0, lat, 0.0], &[90.0, -lat, 0.0]);
+    }
+}
+
 fn enc(v: &Value) -> Vec<u8> {
     let mut b = Vec::new();
     key::encode(v, &mut b);

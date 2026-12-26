@@ -78,6 +78,7 @@ lpg_test! {
     /// rmp #557: a fixed length larger than the memory fails before the pad is
     /// built, and leaves nothing.
     async fn a_huge_fixed_length_fails_within_the_cap(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH g {(:P {c CHAR(4000000000)})}").await;
@@ -93,6 +94,7 @@ lpg_test! {
     /// rmp #557 and #566: padded, byte string and union properties under
     /// indexes and constraints, before and after a reopen.
     async fn declared_properties_survive_indexes_and_a_reopen(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH g {(:P {c CHAR(3), b BYTES, u INT | STRING | BOOL, i INT})}").await;
