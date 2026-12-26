@@ -11,7 +11,7 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, print};
+use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, Sort, print};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
@@ -48,7 +48,7 @@ pub(super) fn report(
 
 /// The rounds of an oracle: about `n`, or 50 times as many in the nightly
 /// profile.
-fn rounds(ctx: &mut TestContext, n: usize) -> usize {
+pub(super) fn rounds(ctx: &mut TestContext, n: usize) -> usize {
     let n = if ctx.config.nightly { 50 * n } else { n };
     ctx.at_least(n)
 }
@@ -101,7 +101,7 @@ fn against_reference(
 type Draw = fn(&mut rand::rngs::ChaCha8Rng) -> Statement;
 
 /// What a new database is reached through.
-type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
+pub(super) type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
 
 /// [`against_reference`], with the statements sent as `through` says.
 fn against_reference_through(
@@ -110,6 +110,26 @@ fn against_reference_through(
     statements: usize,
     draw: Option<Draw>,
     through: Through<'_>,
+) -> BTreeMap<String, usize> {
+    let draw = |rng: &mut _, i| match draw {
+        Some(draw) => draw(rng),
+        None if i % 5 == 4 => Gen::write(rng),
+        None => Gen::read(rng),
+    };
+    against(ctx, graphs, statements, &graph, &draw, through, &check)
+}
+
+/// Compares lpg with what `check` says of `statements` statements of `draw`
+/// on each of `graphs` graphs of `model`.
+#[allow(clippy::type_complexity)]
+pub(super) fn against(
+    ctx: &mut TestContext,
+    graphs: usize,
+    statements: usize,
+    model: &dyn Fn(&mut rand::rngs::ChaCha8Rng) -> Graph,
+    draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng, usize) -> Statement,
+    through: Through<'_>,
+    check: &dyn Fn(&Runtime, &Lpg, &Graph, &Statement) -> Verdict,
 ) -> BTreeMap<String, usize> {
     ctx.env()
         .suppress(Suppress::Cranky)
@@ -123,14 +143,10 @@ fn against_reference_through(
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
             lpg = through(&rt, renewed(ctx, &rt, lpg), ctx.rng());
         }
-        let g = graph(ctx.rng());
+        let g = model(ctx.rng());
         lpg.load(&rt, &g);
         for i in 0..statements {
-            let s = match draw {
-                Some(draw) => draw(ctx.rng()),
-                None if i % 5 == 4 => Gen::write(ctx.rng()),
-                None => Gen::read(ctx.rng()),
-            };
+            let s = draw(ctx.rng(), i);
             print(&s.query, Dialect::Gql).unwrap();
             let v = check(&rt, &lpg, &g, &s);
             let key = match &v {
@@ -140,6 +156,9 @@ fn against_reference_through(
             };
             *counts.entry(key).or_default() += 1;
             if let Verdict::Wrong(class, _) = v {
+                if keep_going() > 1 {
+                    println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
+                }
                 wrong.push(report(
                     &rt,
                     &mut lpg,
@@ -221,6 +240,7 @@ fn third_row_fails(filter: bool, page: Page) -> Statement {
     let mut clauses = vec![Clause::For(
         "x".to_owned(),
         Expr::List([1, 1, 0, 1].map(int).to_vec()),
+        None,
     )];
     if filter {
         clauses.push(Clause::Filter(Expr::Cmp(
@@ -232,6 +252,7 @@ fn third_row_fails(filter: bool, page: Page) -> Statement {
     clauses.push(Clause::Return(Return {
         distinct: false,
         items: vec![(if filter { x() } else { quotient() }, "y".to_owned())],
+        group: None,
         having: None,
         select: false,
         page,
@@ -299,7 +320,7 @@ fn the_oracle_reports_an_error_on_a_row_that_is_not_needed() {
     assert_eq!(verdict(false, after(), Ok(rows(1))), Verdict::Rows);
     assert_eq!(verdict(true, after(), fails(0, "22012")), Verdict::Failed);
     let sorted = || Page {
-        keys: vec![("y".to_owned(), false)],
+        keys: vec![Sort::var("y", false)],
         ..page(None, Some(1))
     };
     assert_eq!(verdict(false, sorted(), fails(0, "22012")), Verdict::Failed);
@@ -327,12 +348,13 @@ fn no_rule_of_the_oracle_hides_a_lost_row() {
     // `FOR x IN [1, 1, 0, 1] <between> RETURN <items> <page>`.
     let statement = |between: Option<Clause>, distinct, items: Vec<Expr>, page| {
         let list = Expr::List([1, 1, 0, 1].map(int).to_vec());
-        let mut clauses = vec![Clause::For("x".to_owned(), list)];
+        let mut clauses = vec![Clause::For("x".to_owned(), list, None)];
         clauses.extend(between);
         let names = ["y", "z"].map(str::to_owned);
         clauses.push(Clause::Return(Return {
             distinct,
             items: items.into_iter().zip(names).collect(),
+            group: None,
             having: None,
             select: false,
             page,
@@ -348,7 +370,7 @@ fn no_rule_of_the_oracle_hides_a_lost_row() {
         limit,
     };
     let by_y = |limit| Page {
-        keys: vec![("y".to_owned(), true)],
+        keys: vec![Sort::var("y", true)],
         ..page(None, limit)
     };
     let insert = |fields| {
@@ -700,13 +722,30 @@ const CONSTRUCTS: &[&str] = &[
     "ANY SHORTEST",
     "ANY k",
     "COALESCE",
-    "DELETE",
     "DELETE VALUE",
+    "DELETE",
     "DETACH DELETE",
     "DISTINCT",
     "EXISTS",
     "FILTER",
     "FOR",
+    "GA03",
+    "GP02",
+    "GP03",
+    "GP05",
+    "GQ02",
+    "GQ03 ALL",
+    "GQ03 DISTINCT",
+    "GQ04",
+    "GQ05",
+    "GQ06",
+    "GQ07",
+    "GQ11",
+    "GQ14",
+    "GQ15",
+    "GQ19",
+    "GQ21",
+    "GQ24",
     "HAVING",
     "INSERT",
     "IS False",
@@ -717,42 +756,43 @@ const CONSTRUCTS: &[&str] = &[
     "LET",
     "LIMIT",
     "MATCH",
-    "NEXT",
     "NEXT YIELD",
+    "NEXT",
     "NOT",
     "NULLIF",
     "OFFSET",
+    "OPTIONAL CALL",
     "OPTIONAL MATCH",
     "OR",
-    "ORDER BY",
     "ORDER BY DESC",
     "ORDER BY statement",
+    "ORDER BY",
     "PATH",
     "REMOVE",
     "RETURN",
     "SELECT",
     "SET",
-    "SHORTEST k",
     "SHORTEST k GROUPS",
+    "SHORTEST k",
     "VALUE",
     "WHERE",
-    "aggregate Avg",
     "aggregate Avg DISTINCT",
-    "aggregate Collect",
+    "aggregate Avg",
     "aggregate Collect DISTINCT",
-    "aggregate Count",
+    "aggregate Collect",
     "aggregate Count DISTINCT",
+    "aggregate Count",
     "aggregate CountStar",
-    "aggregate Max",
     "aggregate Max DISTINCT",
-    "aggregate Min",
+    "aggregate Max",
     "aggregate Min DISTINCT",
-    "aggregate StddevPop",
+    "aggregate Min",
     "aggregate StddevPop DISTINCT",
-    "aggregate StddevSamp",
+    "aggregate StddevPop",
     "aggregate StddevSamp DISTINCT",
-    "aggregate Sum",
+    "aggregate StddevSamp",
     "aggregate Sum DISTINCT",
+    "aggregate Sum",
     "arithmetic Add",
     "arithmetic Div",
     "arithmetic Mul",
@@ -767,8 +807,8 @@ const CONSTRUCTS: &[&str] = &[
     "component",
     "concatenation",
     "edge any direction",
-    "edge left",
     "edge left or right",
+    "edge left",
     "edge right",
     "element WHERE",
     "element properties",
@@ -789,10 +829,10 @@ const CONSTRUCTS: &[&str] = &[
     "function TrimList",
     "function Upper",
     "grouping",
-    "label",
     "label AND",
     "label NOT",
     "label OR",
+    "label",
     "list",
     "literal",
     "parameter",

@@ -13,9 +13,10 @@ use rand::rngs::ChaCha8Rng;
 
 use super::ast::{
     Agg, Clause, Cmp, Dir, Element, Expr, Form, Fun, Label, NewEnd, Op, Page, Path, Quant, Query,
-    RemoveItem, Return, Select, SetItem, Step, Truth, When,
+    RemoveItem, Return, Select, SetItem, SetOp, Sort, Step, Truth, When,
 };
-use super::eval::{Edge, Graph, Node};
+use super::eval::{Edge, Graph, Node, pattern_variables};
+use super::path::Rules;
 use crate::test_support::r#gen::values::{offset_zoned, point, zoned};
 use crate::types::{IsoDuration, Srid, Value, ZonedTime, temporal};
 
@@ -329,6 +330,7 @@ pub(crate) fn graph(rng: &mut ChaCha8Rng) -> Graph {
                 label,
                 from,
                 to,
+                directed: true,
                 props,
             },
         );
@@ -422,6 +424,7 @@ impl<'a> Gen<'a> {
                     ..Element::default()
                 },
                 steps: vec![],
+                rich: None,
             }
         });
         g.names = 3;
@@ -435,6 +438,7 @@ impl<'a> Gen<'a> {
                 clauses: vec![
                     Clause::Match {
                         optional: false,
+                        rules: Rules::default(),
                         paths: paths.into(),
                         cond: None,
                     },
@@ -462,17 +466,19 @@ impl<'a> Gen<'a> {
             };
             clauses.push(Clause::Match {
                 optional: false,
+                rules: Rules::default(),
                 paths: vec![Path {
                     var: None,
                     select: None,
                     start,
                     steps: vec![],
+                    rich: None,
                 }],
                 cond: None,
             });
             clauses.push(Clause::Let(vec![(k.clone(), prop(&n, "uid"))]));
             clauses.push(Clause::Order(Page {
-                keys: vec![(k.clone(), g.rng.random())],
+                keys: vec![Sort::var(&k, g.rng.random())],
                 offset: None,
                 limit: None,
             }));
@@ -503,6 +509,7 @@ impl<'a> Gen<'a> {
         clauses.push(Clause::For(
             x.clone(),
             Expr::Lit(Value::List(list.into()), len >= 100 || g.rng.random()),
+            None,
         ));
         g.scope.push((x.clone(), Int));
         let mut of = x;
@@ -544,7 +551,7 @@ impl<'a> Gen<'a> {
             }
             let mut keys = Vec::new();
             if g.chance(10) {
-                keys.push((items[0].1.clone(), g.rng.random()));
+                keys.push(Sort::var(&items[0].1, g.rng.random()));
             }
             let limit = match (g.rng.random_range(0..10), len) {
                 (0..4, _) => None,
@@ -560,6 +567,7 @@ impl<'a> Gen<'a> {
             clauses.push(Clause::Return(Return {
                 distinct: g.chance(15),
                 items,
+                group: None,
                 having: None,
                 select: false,
                 page,
@@ -599,10 +607,11 @@ impl<'a> Gen<'a> {
                 let l = [(); 3].map(|()| int(self.rng.random_range(0..4)));
                 let exists = Expr::Exists(Box::new(Query {
                     clauses: vec![
-                        Clause::For(y.clone(), Expr::List(l.to_vec())),
+                        Clause::For(y.clone(), Expr::List(l.to_vec()), None),
                         Clause::Return(Return {
                             distinct: false,
                             items: vec![(Expr::Arith(Op::Div, x(), Box::new(var(&y))), c)],
+                            group: None,
                             having: None,
                             select: false,
                             page: Page::default(),
@@ -675,17 +684,20 @@ impl<'a> Gen<'a> {
                 clauses: vec![
                     Clause::Match {
                         optional: false,
+                        rules: Rules::default(),
                         paths: vec![Path {
                             var: None,
                             select: None,
                             start: node("n1", label),
                             steps,
+                            rich: None,
                         }],
                         cond,
                     },
                     Clause::Return(Return {
                         distinct: false,
                         items,
+                        group: None,
                         having: None,
                         select: false,
                         page: Page::default(),
@@ -701,19 +713,12 @@ impl<'a> Gen<'a> {
     pub(crate) fn pattern_and_predicate(rng: &mut ChaCha8Rng) -> (Clause, Expr, Vec<(String, Ty)>) {
         let mut g = Gen::new(rng);
         g.risky = false;
-        let Clause::Match { paths, .. } = g.pattern(false) else {
-            unreachable!()
-        };
+        let mut c = g.pattern(false);
+        if let Clause::Match { cond, .. } = &mut c {
+            *cond = None;
+        }
         let p = g.expr(&Bool, 3);
-        (
-            Clause::Match {
-                optional: false,
-                paths,
-                cond: None,
-            },
-            p,
-            g.scope,
-        )
+        (c, p, g.scope)
     }
 
     fn chance(&mut self, p: u32) -> bool {
@@ -734,6 +739,13 @@ impl<'a> Gen<'a> {
     }
 
     fn literal(&mut self, ty: &Ty) -> Expr {
+        let mut of = ty;
+        while let Ty::List(x) = of {
+            of = x;
+        }
+        if matches!(of, Ty::Node | Ty::Edge | Ty::Path | Ty::Length | Ty::Chosen) {
+            return Expr::Lit(Value::Null, false);
+        }
         let wild = self.risky || self.nested == 100;
         let wild = wild && self.rng.random();
         let v = value(self.rng, ty, wild);
@@ -938,6 +950,9 @@ impl<'a> Gen<'a> {
                 }
                 Expr::Call(Fun::PathLength, vec![var(pick(self.rng, &paths))])
             }
+            8 if self.chance(50) && !self.groups().is_empty() => {
+                self.fold().unwrap_or_else(|| self.leaf(&Int))
+            }
             7 | 8 => {
                 let f = if self.rng.random() {
                     Fun::Size
@@ -1014,6 +1029,30 @@ impl<'a> Gen<'a> {
             }
             _ => self.scalar_query(),
         }
+    }
+
+    /// The group variables in scope: no other variable holds a list of
+    /// elements.
+    fn groups(&self) -> Vec<String> {
+        let mut out = self.vars(&Ty::List(Box::new(Ty::Edge)));
+        out.extend(self.vars(&Ty::List(Box::new(Ty::Node))));
+        out
+    }
+
+    /// An `INT64` aggregate over the elements of a group variable, if there
+    /// is one.
+    fn fold(&mut self) -> Option<Expr> {
+        let groups = self.groups();
+        if groups.is_empty() {
+            return None;
+        }
+        let v = pick(self.rng, &groups).clone();
+        let kind = *pick(self.rng, &[Agg::Sum, Agg::Count, Agg::Min, Agg::Max]);
+        let mut x = prop(&v, pick(self.rng, &["i", "w", "uid"]));
+        if self.chance(25) {
+            x = Expr::Arith(Op::Add, Box::new(x), Box::new(prop(&v, "i")));
+        }
+        Some(Expr::Fold(kind, self.chance(25), vec![v], Box::new(x)))
     }
 
     fn list(&mut self, depth: u32) -> Expr {
@@ -1129,10 +1168,13 @@ impl<'a> Gen<'a> {
     fn exists(&mut self) -> Expr {
         let scope = self.scope.clone();
         self.nested += 1;
-        let c = self.pattern(true);
+        let mut clauses = vec![self.pattern(true)];
+        if self.chance(25) {
+            clauses.push(self.pattern(true));
+        }
         self.nested -= 1;
         self.scope = scope;
-        Expr::Exists(Box::new(Query { clauses: vec![c] }))
+        Expr::Exists(Box::new(Query { clauses }))
     }
 
     /// `VALUE { … }` of at most one row.
@@ -1161,7 +1203,7 @@ impl<'a> Gen<'a> {
             (
                 prop(pick(self.rng, &nodes), "uid"),
                 Page {
-                    keys: vec![(alias.clone(), self.rng.random())],
+                    keys: vec![Sort::var(&alias, self.rng.random())],
                     offset: None,
                     limit: Some(1),
                 },
@@ -1175,6 +1217,7 @@ impl<'a> Gen<'a> {
                 Clause::Return(Return {
                     distinct: false,
                     items: vec![(item, alias)],
+                    group: None,
                     having: None,
                     select: false,
                     page,
@@ -1341,8 +1384,62 @@ impl<'a> Gen<'a> {
         Step::Group(first, hops, q, n)
     }
 
+    /// A `MATCH` with path patterns of every form of the grammar.
+    fn rich(&mut self, correlated: bool) -> Clause {
+        let bound = if correlated || self.chance(25) {
+            self.vars(&Ty::Node)
+        } else {
+            Vec::new()
+        };
+        let drawn = super::path_gen::draw(self.rng, &mut self.names, &bound);
+        for (v, ty) in drawn.scope {
+            if !self.scope.iter().any(|(s, _)| *s == v) {
+                self.scope.push((v, ty));
+            }
+        }
+        let cond = if self.chance(40) {
+            Some(self.expr(&Bool, 2))
+        } else {
+            drawn.cond
+        };
+        Clause::Match {
+            optional: false,
+            rules: drawn.rules,
+            paths: drawn.paths,
+            cond,
+        }
+    }
+
     /// A `MATCH` and the variables it adds to the scope.
     fn pattern(&mut self, correlated: bool) -> Clause {
+        let before = self.scope.clone();
+        let mut c = if self.chance(20) {
+            self.rich(correlated)
+        } else {
+            self.simple(correlated)
+        };
+        if self.chance(10)
+            && let Clause::Match { rules, paths, .. } = &mut c
+        {
+            let mut new = pattern_variables(paths);
+            new.sort();
+            new.dedup();
+            new.retain(|v| !before.iter().any(|(b, _)| b == v));
+            let all = new.clone();
+            if new.len() > 1 {
+                new.retain(|_| percent(self.rng, 60));
+            }
+            if !new.is_empty() {
+                self.scope
+                    .retain(|(v, _)| !all.contains(v) || new.contains(v));
+                rules.only = Some(new);
+            }
+        }
+        c
+    }
+
+    /// A `MATCH` of the forms that Neo4j has too.
+    fn simple(&mut self, correlated: bool) -> Clause {
         let mut new = Vec::new();
         let mut paths = Vec::new();
         let selective = self.chance(12);
@@ -1374,6 +1471,7 @@ impl<'a> Gen<'a> {
                 select: None,
                 start,
                 steps,
+                rich: None,
             });
         }
         if selective {
@@ -1442,6 +1540,7 @@ impl<'a> Gen<'a> {
         let cond = self.chance(55).then(|| self.expr(&Bool, 3));
         Clause::Match {
             optional: false,
+            rules: Rules::default(),
             paths,
             cond,
         }
@@ -1463,11 +1562,34 @@ impl<'a> Gen<'a> {
         pick(self.rng, &types).clone()
     }
 
-    fn page(&mut self, keys: Vec<(String, bool)>) -> Page {
+    fn page(&mut self, keys: Vec<Sort>) -> Page {
         Page {
             offset: self.chance(30).then(|| self.rng.random_range(0..4)),
             limit: self.chance(45).then(|| self.rng.random_range(0..7)),
             keys,
+        }
+    }
+
+    /// A sort key of an expression that is no variable.
+    fn sort(&mut self) -> Sort {
+        let ty = pick(self.rng, &SCALARS).clone();
+        let nested = std::mem::replace(&mut self.nested, 9);
+        let mut by = self.expr(&ty, 2);
+        self.nested = nested;
+        if matches!(by, Expr::Var(_) | Expr::Lit(..)) {
+            by = Expr::Coalesce(vec![by, self.literal(&ty)]);
+        }
+        let mut sort = Sort::var("", self.chance(40));
+        sort.by = by;
+        sort
+    }
+
+    /// `NULLS FIRST` or `NULLS LAST` on some of `keys`.
+    fn nulls(&mut self, keys: &mut [Sort]) {
+        for k in keys {
+            if self.chance(25) {
+                k.way.nulls_first = Some(self.rng.random());
+            }
         }
     }
 
@@ -1519,6 +1641,13 @@ impl<'a> Gen<'a> {
             ),
             Agg::Sum => (self.expr(&number, 1), number),
         };
+        // Over a group variable it would be horizontal.
+        let groups = self.groups();
+        let x = if super::path_eval::reads(&x, |v| groups.iter().any(|g| g == v)) {
+            Expr::Lit(Value::Null, false)
+        } else {
+            x
+        };
         let e = Expr::Agg(kind, distinct && kind != Agg::CountStar, Box::new(x));
         match (kind, self.rng.random_range(0..5)) {
             (Agg::Collect, 0) => (Expr::Call(Fun::Size, vec![e]), Int),
@@ -1534,17 +1663,38 @@ impl<'a> Gen<'a> {
         let mut items: Vec<(Expr, String)> = Vec::new();
         let mut scope = Vec::new();
         let grouped = self.chance(35);
+        // The variables that `GROUP BY` names; the others are read by
+        // aggregates only.
+        let group = (grouped && self.chance(35)).then(|| {
+            let mut keys: Vec<String> = (self.scope.iter())
+                .filter(|(_, ty)| !matches!(ty, Ty::Length))
+                .map(|(v, _)| v.clone())
+                .collect();
+            while keys.len() > 2 {
+                let at = self.rng.random_range(0..keys.len());
+                keys.remove(at);
+            }
+            if self.chance(15) {
+                keys.clear();
+            }
+            keys
+        });
         let mut push = |g: &mut Self, e: Expr, ty: Ty| {
             let alias = g.fresh("c");
             scope.push((alias.clone(), kept(&e, ty)));
             items.push((e, alias));
         };
         if grouped {
+            let every = self.scope.clone();
+            if let Some(keys) = &group {
+                self.scope.retain(|(v, _)| keys.contains(v));
+            }
             for _ in 0..self.rng.random_range(0..3) {
                 let ty = self.any_type();
                 let e = self.expr(&ty, 1);
                 push(self, e, ty);
             }
+            self.scope = every;
             for _ in 0..self.rng.random_range(1..3) {
                 let (e, ty) = self.aggregate();
                 push(self, e, ty);
@@ -1601,15 +1751,27 @@ impl<'a> Gen<'a> {
         if self.chance(45) {
             for (_, alias) in &items {
                 if percent(self.rng, 60) {
-                    keys.push((alias.clone(), percent(self.rng, 40)));
+                    keys.push(Sort::var(alias, percent(self.rng, 40)));
                 }
             }
         }
+        let distinct = self.chance(25);
+        if self.chance(15) {
+            // A key over the columns, or over the variables before them.
+            let before = std::mem::replace(&mut self.scope, scope.clone());
+            if !distinct && !grouped && self.chance(60) {
+                self.scope = before;
+            }
+            let at = self.rng.random_range(0..=keys.len());
+            keys.insert(at, self.sort());
+        }
+        self.nulls(&mut keys);
         let page = self.page(keys);
         self.scope = scope;
         Return {
-            distinct: self.chance(25),
+            distinct,
             items,
+            group,
             having,
             select,
             page,
@@ -1625,9 +1787,24 @@ impl<'a> Gen<'a> {
             };
         }
         let mut clauses = Vec::new();
+        let mut defined = Vec::new();
+        if self.chance(8) {
+            // Whether an engine evaluates one that no row reads is open.
+            let risky = std::mem::take(&mut self.risky);
+            let mut defs = Vec::new();
+            for _ in 0..self.rng.random_range(1..3) {
+                let ty = self.any_type();
+                let e = self.expr(&ty, 2);
+                let v = self.fresh("v");
+                self.scope.push((v.clone(), kept(&e, ty)));
+                defs.push((v, e));
+            }
+            self.risky = risky;
+            defined.clone_from(&self.scope);
+            clauses.push(Clause::Define(defs));
+        }
         for part in 0..3 {
-            self.reading(&mut clauses, part > 0);
-            clauses.push(Clause::Return(self.result(false)));
+            self.statement(&mut clauses, part > 0);
             if !self.chance(20) || self.scope.is_empty() {
                 break;
             }
@@ -1650,13 +1827,108 @@ impl<'a> Gen<'a> {
                 names = Some(kept);
             }
             clauses.push(Clause::Next(names));
+            for d in &defined {
+                if !self.scope.contains(d) {
+                    self.scope.push(d.clone());
+                }
+            }
         }
         // The last clause is a result.
         while !matches!(clauses.last(), Some(Clause::Return(_))) {
-            self.reading(&mut clauses, true);
-            clauses.push(Clause::Return(self.result(false)));
+            self.statement(&mut clauses, true);
         }
         Query { clauses }
+    }
+
+    /// Clauses that read and their result, and the operands of set
+    /// operators after it.
+    fn statement(&mut self, clauses: &mut Vec<Clause>, bound: bool) {
+        let before = self.scope.clone();
+        let from = clauses.len();
+        self.reading(clauses, bound);
+        let inside = self.scope.clone();
+        clauses.push(Clause::Return(self.result(false)));
+        let columns = self.scope.clone();
+        if columns.iter().any(|(_, ty)| *ty == Ty::Length) || !self.chance(15) {
+            return;
+        }
+        let left = clauses[from..].to_vec();
+        for _ in 0..*pick(self.rng, &[1, 1, 2]) {
+            let all = self.rng.random();
+            clauses.push(Clause::Op(match self.rng.random_range(0..4) {
+                0 => SetOp::Union(all),
+                1 => SetOp::Except(all),
+                2 => SetOp::Intersect(all),
+                _ => SetOp::Otherwise,
+            }));
+            if self.chance(45) {
+                // Some of the rows of the left operand.
+                self.scope.clone_from(&inside);
+                let p = self.expr(&Bool, 2);
+                let mut same = left.clone();
+                same.insert(left.len() - 1, Clause::Filter(p));
+                clauses.extend(same);
+                continue;
+            }
+            self.scope.clone_from(&before);
+            self.reading(clauses, bound);
+            let mut items = Vec::new();
+            for (alias, ty) in &columns {
+                items.push((self.expr(ty, 1), alias.clone()));
+            }
+            let keys = match self.chance(20) {
+                true => vec![Sort::var(&columns[0].0, self.rng.random())],
+                false => vec![],
+            };
+            clauses.push(Clause::Return(Return {
+                distinct: self.chance(20),
+                items,
+                group: None,
+                having: None,
+                select: false,
+                page: self.page(keys),
+            }));
+        }
+        let chosen = |ty| match ty {
+            Ty::Node | Ty::Edge | Ty::Path => Ty::Chosen,
+            ty => ty,
+        };
+        self.scope = (columns.into_iter())
+            .map(|(v, ty)| (v, chosen(ty)))
+            .collect();
+    }
+
+    /// `CALL { … }`, with or without the list of its variables.
+    fn call_body(&mut self) -> Clause {
+        let before = self.scope.clone();
+        let scope = self.chance(50).then(|| {
+            self.scope.retain(|_| percent(self.rng, 60));
+            self.scope.iter().map(|(v, _)| v.clone()).collect()
+        });
+        self.nested += 1;
+        let mut clauses = Vec::new();
+        self.statement(&mut clauses, true);
+        self.nested -= 1;
+        let columns = std::mem::replace(&mut self.scope, before);
+        self.scope.extend(columns);
+        Clause::Call {
+            optional: self.chance(40),
+            scope,
+            body: Box::new(Query { clauses }),
+        }
+    }
+
+    /// `OPTIONAL { … }` of two or three pattern statements.
+    fn block(&mut self) -> Clause {
+        let mut clauses = Vec::new();
+        for i in 0..self.rng.random_range(2..4) {
+            let mut c = self.pattern(true);
+            if let Clause::Match { optional, .. } = &mut c {
+                *optional = i > 0 && self.chance(40);
+            }
+            clauses.push(c);
+        }
+        Clause::Block(Box::new(Query { clauses }))
     }
 
     /// Clauses that read, after a `NEXT` or at the start.
@@ -1665,17 +1937,16 @@ impl<'a> Gen<'a> {
             clauses.push(self.pattern(bound));
         }
         for _ in 0..*pick(self.rng, &[0, 0, 1, 1, 2, 3]) {
-            let c = match self.rng.random_range(0..12) {
+            let c = match self.rng.random_range(0..14) {
+                12 if self.nested < 2 => self.call_body(),
+                13 => self.block(),
                 0 => self.pattern(true),
                 1..=3 => {
-                    let Clause::Match { paths, cond, .. } = self.pattern(true) else {
-                        unreachable!()
-                    };
-                    Clause::Match {
-                        optional: true,
-                        paths,
-                        cond,
+                    let mut c = self.pattern(true);
+                    if let Clause::Match { optional, .. } = &mut c {
+                        *optional = true;
                     }
+                    c
                 }
                 4..=6 => {
                     let mut defs = Vec::new();
@@ -1701,7 +1972,12 @@ impl<'a> Gen<'a> {
                         (self.expr(&Ty::List(Box::new(ty.clone())), 2), ty)
                     };
                     self.scope.push((v.clone(), ty));
-                    Clause::For(v, e)
+                    let count = self.chance(25).then(|| {
+                        let n = self.fresh("o");
+                        self.scope.push((n.clone(), Int));
+                        (self.rng.random(), n)
+                    });
+                    Clause::For(v, e, count)
                 }
                 _ => {
                     let mut keys = Vec::new();
@@ -1709,9 +1985,13 @@ impl<'a> Gen<'a> {
                         if !matches!(ty, Ty::Node | Ty::Edge | Ty::Length | Ty::Chosen)
                             && percent(self.rng, 60)
                         {
-                            keys.push((v.clone(), percent(self.rng, 40)));
+                            keys.push(Sort::var(v, percent(self.rng, 40)));
                         }
                     }
+                    if self.chance(20) {
+                        keys.push(self.sort());
+                    }
+                    self.nulls(&mut keys);
                     let page = self.page(keys);
                     if page == Page::default() {
                         continue;
@@ -1748,13 +2028,14 @@ impl<'a> Gen<'a> {
                 pattern,
                 Clause::Let(vec![(key.clone(), prop(v, "uid"))]),
                 Clause::Order(Page {
-                    keys: vec![(key, self.rng.random())],
+                    keys: vec![Sort::var(&key, self.rng.random())],
                     offset: None,
                     limit: Some(1),
                 }),
                 Clause::Return(Return {
                     distinct: false,
                     items: vec![(var(v), alias)],
+                    group: None,
                     having: None,
                     select: false,
                     page: Page::default(),

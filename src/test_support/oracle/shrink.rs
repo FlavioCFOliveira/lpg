@@ -5,9 +5,11 @@
 //! `a513c87`, MIT, studied only): try each smaller form, keep the first that
 //! fails in the same way, and start again until none does.
 
-use super::ast::{Clause, Dialect, Element, Expr, Query, Return, Step, When, print};
+use super::ast::{Clause, Dialect, Element, Expr, Order, Query, Return, Step, When, print};
 use super::eval::Graph;
 use super::r#gen::Statement;
+use super::path::{Prefix, Rules};
+use super::path_gen::right;
 use crate::types::Value;
 
 /// The size of a statement, which every step makes smaller.
@@ -111,10 +113,37 @@ fn smaller(q: &Query) -> Vec<Query> {
         }
         match &q.clauses[i] {
             Clause::Match {
+                rules,
                 paths,
                 cond,
                 optional,
             } => {
+                if *rules != Rules::default() {
+                    let mut to = vec![Rules::default()];
+                    if rules.only.is_some() {
+                        to.push(Rules {
+                            only: None,
+                            ..rules.clone()
+                        });
+                    }
+                    if rules.repeatable.is_some() && rules.keep.is_some() {
+                        to.push(Rules {
+                            keep: None,
+                            ..rules.clone()
+                        });
+                        to.push(Rules {
+                            repeatable: None,
+                            ..rules.clone()
+                        });
+                    }
+                    for r in to {
+                        with(&|x| {
+                            if let Clause::Match { rules, .. } = &mut x.clauses[i] {
+                                rules.clone_from(&r);
+                            }
+                        });
+                    }
+                }
                 if cond.is_some() {
                     with(&|x| {
                         if let Clause::Match { cond, .. } = &mut x.clauses[i] {
@@ -140,6 +169,28 @@ fn smaller(q: &Query) -> Vec<Query> {
                     let mut more = Vec::new();
                     more.push(edit(&|p| p.select = None));
                     more.push(edit(&|p| p.var = None));
+                    if let Some(rich) = &paths[p].rich {
+                        for pat in rich.1.smaller() {
+                            more.push(edit(&|p| {
+                                if let Some(rich) = &mut p.rich {
+                                    rich.1.clone_from(&pat);
+                                }
+                            }));
+                        }
+                        let Prefix { select, mode, .. } = rich.0;
+                        let plain = |select, mode| Prefix {
+                            select,
+                            mode,
+                            noun: None,
+                        };
+                        for prefix in [plain(None, None), plain(select, None), plain(None, mode)] {
+                            more.push(edit(&|p| {
+                                if let Some(rich) = &mut p.rich {
+                                    rich.0.clone_from(&prefix);
+                                }
+                            }));
+                        }
+                    }
                     if !paths[p].steps.is_empty() {
                         more.push(edit(&|p| {
                             p.steps.pop();
@@ -203,6 +254,7 @@ fn smaller(q: &Query) -> Vec<Query> {
                 let mut more = vec![
                     edit(&|r| r.distinct = false),
                     edit(&|r| r.having = None),
+                    edit(&|r| r.group = None),
                     edit(&|r| r.page.keys.clear()),
                     edit(&|r| r.page.limit = None),
                     edit(&|r| r.page.offset = None),
@@ -214,7 +266,7 @@ fn smaller(q: &Query) -> Vec<Query> {
                     if r.items.len() > 1 {
                         more.push(edit(&|r| {
                             let (_, alias) = r.items.remove(n);
-                            r.page.keys.retain(|(k, _)| *k != alias);
+                            r.page.keys.retain(|k| k.name() != Some(alias.as_str()));
                         }));
                     }
                 }
@@ -222,9 +274,73 @@ fn smaller(q: &Query) -> Vec<Query> {
                     more.push(edit(&|r| {
                         r.page.keys.remove(k);
                     }));
+                    more.push(edit(&|r| r.page.keys[k].way = Order::default()));
                 }
                 for x in more {
                     with(&|q| q.clone_from(&x));
+                }
+            }
+            Clause::Order(p) => {
+                for k in 0..p.keys.len() {
+                    with(&|x| {
+                        if let Clause::Order(p) = &mut x.clauses[i] {
+                            p.keys.remove(k);
+                        }
+                    });
+                }
+            }
+            Clause::For(_, _, Some(_)) => with(&|x| {
+                if let Clause::For(_, _, count) = &mut x.clauses[i] {
+                    *count = None;
+                }
+            }),
+            // An operand of a set operator: the one before, or the one after.
+            Clause::Op(_) => {
+                let ends = |c: &Clause| matches!(c, Clause::Op(_) | Clause::Next(_));
+                let after = q.clauses[i + 1..].iter().position(ends);
+                let after = after.map_or(q.clauses.len(), |n| i + 1 + n);
+                with(&|x| {
+                    x.clauses.drain(i..after);
+                });
+                let before = q.clauses[..i].iter().rposition(ends).map_or(0, |n| n + 1);
+                with(&|x| {
+                    x.clauses.drain(before..=i);
+                });
+            }
+            Clause::Call {
+                optional,
+                scope,
+                body,
+            } => {
+                if *optional {
+                    with(&|x| {
+                        if let Clause::Call { optional, .. } = &mut x.clauses[i] {
+                            *optional = false;
+                        }
+                    });
+                }
+                if scope.is_some() {
+                    with(&|x| {
+                        if let Clause::Call { scope, .. } = &mut x.clauses[i] {
+                            *scope = None;
+                        }
+                    });
+                }
+                for b in smaller(body) {
+                    with(&|x| {
+                        if let Clause::Call { body, .. } = &mut x.clauses[i] {
+                            (**body).clone_from(&b);
+                        }
+                    });
+                }
+            }
+            Clause::Block(body) => {
+                for b in smaller(body) {
+                    with(&|x| {
+                        if let Clause::Block(body) = &mut x.clauses[i] {
+                            (**body).clone_from(&b);
+                        }
+                    });
                 }
             }
             Clause::Set(items) => {
@@ -326,12 +442,43 @@ fn smaller_graphs(g: &Graph) -> Vec<Graph> {
     out
 }
 
+/// Whether the path patterns of `q` keep the rules of the declarations. A
+/// condition that reads a variable that the shrinking removed is found when
+/// the reference runs the statement.
+fn declared(q: &Query, mut bound: Vec<String>) -> bool {
+    (q.clauses.iter()).all(|c| match c {
+        Clause::Match { rules, paths, .. } => {
+            let rich = paths.iter().any(|p| p.rich.is_some());
+            let is = !rich || right(rules, paths, &bound);
+            bound.extend(super::eval::pattern_variables(paths));
+            is
+        }
+        Clause::Return(_) => {
+            bound.clear();
+            true
+        }
+        Clause::Call { scope, body, .. } => {
+            let inner = match scope {
+                Some(vars) => vars.clone(),
+                None => bound.clone(),
+            };
+            declared(body, inner)
+        }
+        Clause::Block(body) => {
+            let is = declared(body, bound.clone());
+            bound.extend(super::eval::query_variables(body));
+            is
+        }
+        _ => true,
+    })
+}
+
 /// Whether a `FOR` runs over a constant that is not a list, which fails in
 /// GQL and is one row in Cypher.
 fn scalar(q: &Query) -> bool {
     let one = |v: &Value| !matches!(v, Value::List(_) | Value::Null);
     let here = |q: &Query| {
-        (q.clauses.iter()).any(|c| matches!(c, Clause::For(_, Expr::Lit(v, _)) if one(v)))
+        (q.clauses.iter()).any(|c| matches!(c, Clause::For(_, Expr::Lit(v, _), _) if one(v)))
     };
     let mut found = here(q);
     q.walk(&mut |e| {
@@ -356,7 +503,10 @@ pub(crate) fn shrink(
             for query in smaller(&s.query) {
                 // Some edits leave a statement that GQL cannot write, or a
                 // failure of another kind in the place of the one drawn.
-                if print(&query, Dialect::Gql).is_err() || (scalar(&query) && !scalar(&s.query)) {
+                if print(&query, Dialect::Gql).is_err()
+                    || (scalar(&query) && !scalar(&s.query))
+                    || !declared(&query, vec![])
+                {
                     continue;
                 }
                 if tries == 0 {

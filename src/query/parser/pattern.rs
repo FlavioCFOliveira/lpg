@@ -49,10 +49,14 @@ impl Parser<'_> {
     /// `graphPatternBindingTable: graphPattern graphPatternYieldClause?`.
     ///
     /// `graphPatternYieldItemList: graphPatternYieldItem (COMMA …)*`: a
-    /// comma continues the list unless what follows starts the next
-    /// `selectGraphMatch` (`graphExpression matchStatement`), whose
-    /// graph may be a lone name before `MATCH`/`OPTIONAL`, or a path.
-    pub(super) fn graph_pattern_binding_table(&mut self) -> PResult<GraphPatternBindingTable> {
+    /// comma continues the list unless the pattern is `listed` in a `SELECT`
+    /// and what follows starts the next `selectGraphMatch`
+    /// (`graphExpression matchStatement`), whose graph may be a lone name
+    /// before `MATCH`/`OPTIONAL`, or a path.
+    pub(super) fn graph_pattern_binding_table(
+        &mut self,
+        listed: bool,
+    ) -> PResult<GraphPatternBindingTable> {
         let start = self.start();
         let g = self.graph_pattern()?;
         let pattern = self.spanned(start, g);
@@ -67,10 +71,11 @@ impl Parser<'_> {
                 names.push(self.regular_identifier()?);
                 let more = self.peek() == T::Comma
                     && Self::is_regular_identifier(self.peek_nth(1))
-                    && !matches!(
-                        self.peek_nth(2),
-                        T::Keyword(K::Match | K::Optional) | T::Period | T::Solidus
-                    );
+                    && !(listed
+                        && matches!(
+                            self.peek_nth(2),
+                            T::Keyword(K::Match | K::Optional) | T::Period | T::Solidus
+                        ));
                 if !more {
                     break;
                 }

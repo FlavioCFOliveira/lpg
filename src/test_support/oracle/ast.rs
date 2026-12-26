@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use super::path::{Pat, Prefix, Rules};
 use crate::api::Parameters;
 use crate::test_support::r#gen::names::quote;
 use crate::types::Value;
@@ -155,6 +156,9 @@ pub(crate) enum Expr {
     PathOf(Vec<String>),
     /// An aggregate; only in the items and the `HAVING` of a result.
     Agg(Agg, bool, Box<Expr>),
+    /// A horizontal aggregate (GE09): over the elements of the group
+    /// variables, in step, that its operand reads.
+    Fold(Agg, bool, Vec<String>, Box<Expr>),
 }
 
 /// A label expression.
@@ -215,19 +219,94 @@ pub(crate) enum Select {
 }
 
 /// A path pattern.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Path {
     pub(crate) var: Option<String>,
     pub(crate) select: Option<Select>,
     pub(crate) start: Element,
     pub(crate) steps: Vec<Step>,
+    /// A path pattern that `start` and `steps` cannot say, in their place,
+    /// with the path mode of its prefix.
+    pub(crate) rich: Option<Box<(Prefix, Pat)>>,
 }
 
-/// The order and the page of a result or of a statement: variables, each
-/// ascending or descending.
+/// The direction of a sort key, and where NULL goes: by default it is the
+/// greatest value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Order {
+    pub(crate) desc: bool,
+    /// `NULLS FIRST` or `NULLS LAST`.
+    pub(crate) nulls_first: Option<bool>,
+}
+
+/// A sort key.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sort {
+    pub(crate) by: Expr,
+    pub(crate) way: Order,
+}
+
+impl Sort {
+    pub(crate) fn var(v: &str, desc: bool) -> Sort {
+        Sort {
+            by: Expr::Var(v.to_owned()),
+            way: Order {
+                desc,
+                nulls_first: None,
+            },
+        }
+    }
+
+    /// The variable, when the key is one.
+    pub(crate) fn name(&self) -> Option<&str> {
+        match &self.by {
+            Expr::Var(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// A set operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetOp {
+    /// `UNION`, `EXCEPT` and `INTERSECT`, each with `ALL` or `DISTINCT`.
+    Union(bool),
+    Except(bool),
+    Intersect(bool),
+    Otherwise,
+}
+
+impl SetOp {
+    fn text(self) -> &'static str {
+        match self {
+            SetOp::Union(true) => "UNION ALL",
+            SetOp::Union(false) => "UNION",
+            SetOp::Except(true) => "EXCEPT ALL",
+            SetOp::Except(false) => "EXCEPT DISTINCT",
+            SetOp::Intersect(true) => "INTERSECT ALL",
+            SetOp::Intersect(false) => "INTERSECT",
+            SetOp::Otherwise => "OTHERWISE",
+        }
+    }
+
+    /// Its feature codes; `UNION` is GQ03 in both forms.
+    fn code(self) -> &'static str {
+        match self {
+            SetOp::Union(true) => "GQ03 ALL",
+            SetOp::Union(false) => "GQ03 DISTINCT",
+            SetOp::Except(true) => "GQ05",
+            SetOp::Except(false) => "GQ04",
+            SetOp::Intersect(true) => "GQ07",
+            SetOp::Intersect(false) => "GQ06",
+            SetOp::Otherwise => "GQ02",
+        }
+    }
+}
+
+/// The order and the page of a result or of a statement.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Page {
-    pub(crate) keys: Vec<(String, bool)>,
+    pub(crate) keys: Vec<Sort>,
     pub(crate) offset: Option<u64>,
     pub(crate) limit: Option<u64>,
 }
@@ -237,6 +316,8 @@ pub(crate) struct Page {
 pub(crate) struct Return {
     pub(crate) distinct: bool,
     pub(crate) items: Vec<(Expr, String)>,
+    /// `GROUP BY` these variables: only they are read outside an aggregate.
+    pub(crate) group: Option<Vec<String>>,
     /// Only with `select`.
     pub(crate) having: Option<Expr>,
     /// Written as `SELECT … FROM CURRENT_GRAPH MATCH …`: the statement is
@@ -284,14 +365,31 @@ pub(crate) type NewEdge = (String, Vec<(String, Expr)>, NewEnd);
 pub(crate) enum Clause {
     Match {
         optional: bool,
+        /// The match mode and the `KEEP` clause.
+        rules: Rules,
         paths: Vec<Path>,
         cond: Option<Expr>,
     },
     Let(Vec<(String, Expr)>),
     Filter(Expr),
-    For(String, Expr),
+    /// With `WITH ORDINALITY`, or `WITH OFFSET` when the flag is set.
+    For(String, Expr, Option<(bool, String)>),
     Order(Page),
     Return(Return),
+    /// `VALUE v = e …`, first in a statement: the variables are in scope in
+    /// all of it.
+    Define(Vec<(String, Expr)>),
+    /// After a result: the result of another statement over the same
+    /// incoming table follows.
+    Op(SetOp),
+    /// `[OPTIONAL] CALL [(v, …)] { … }`.
+    Call {
+        optional: bool,
+        scope: Option<Vec<String>>,
+        body: Box<Query>,
+    },
+    /// `OPTIONAL { … }` of pattern statements.
+    Block(Box<Query>),
     /// `NEXT [YIELD name AS alias, …]`, after a result.
     Next(Option<Vec<(String, String)>>),
     /// A new node, or an edge between two ends: `(a)-[:T {…}]->(b)`.
@@ -344,12 +442,12 @@ fn string_literal(s: &str) -> String {
     out
 }
 
-struct Printer {
+pub(super) struct Printer {
     cypher: bool,
     params: Parameters,
 }
 
-type Text = Result<String, &'static str>;
+pub(super) type Text = Result<String, &'static str>;
 
 impl Printer {
     fn param(&mut self, v: &Value) -> Text {
@@ -419,7 +517,7 @@ impl Printer {
     /// The text of `e`, in parentheses unless it is atomic: the precedence
     /// of the two parsers is not what the oracles check here.
     #[allow(clippy::too_many_lines)]
-    fn expr(&mut self, e: &Expr) -> Text {
+    pub(super) fn expr(&mut self, e: &Expr) -> Text {
         Ok(match e {
             Expr::Lit(v, param) => match self.literal(v) {
                 Some(t) if !*param => t,
@@ -529,6 +627,10 @@ impl Printer {
                 format!("PATH[{}]", vars.join(", "))
             }
             Expr::Agg(Agg::CountStar, _, _) => "COUNT(*)".to_owned(),
+            Expr::Fold(..) if self.cypher => return Err("horizontal aggregation"),
+            Expr::Fold(kind, distinct, _, x) => {
+                self.expr(&Expr::Agg(*kind, *distinct, x.clone()))?
+            }
             Expr::Agg(kind, distinct, x) => {
                 let x = self.expr(x)?;
                 let d = if *distinct { "DISTINCT " } else { "" };
@@ -621,7 +723,7 @@ impl Printer {
         })
     }
 
-    fn element(&mut self, e: &Element) -> Text {
+    pub(super) fn element(&mut self, e: &Element) -> Text {
         let mut out = e.var.clone().unwrap_or_default();
         if let Some(l) = &e.label {
             out.push(':');
@@ -659,6 +761,14 @@ impl Printer {
         if let Some(v) = &p.var {
             out.push_str(&format!("{v} = "));
         }
+        if let Some(rich) = &p.rich {
+            if self.cypher {
+                return Err("a path pattern without a Cypher form");
+            }
+            out.push_str(&rich.0.text());
+            out.push_str(&self.pat(&rich.1, false)?);
+            return Ok(out);
+        }
         if let Some(s) = p.select {
             out.push_str(&match s {
                 Select::All => "ALL ".to_owned(),
@@ -691,27 +801,46 @@ impl Printer {
         Ok(out)
     }
 
-    fn matches(&mut self, paths: &[Path], cond: Option<&Expr>) -> Text {
+    fn matches(&mut self, rules: &Rules, paths: &[Path], cond: Option<&Expr>) -> Text {
         if self.cypher && paths.len() > 1 && paths.iter().any(|p| p.select.is_some()) {
             // Neo4j refuses a selective path pattern beside another one.
             return Err("a selective path pattern beside another");
         }
         let texts: Result<Vec<String>, _> = paths.iter().map(|p| self.path(p)).collect();
-        let mut out = format!("MATCH {}", texts?.join(", "));
+        if self.cypher && *rules != Rules::default() {
+            return Err("a match mode");
+        }
+        let (mode, keep) = rules.text();
+        let mut out = format!("MATCH {mode}{}{keep}", texts?.join(", "));
         if let Some(c) = cond {
             out.push_str(&format!(" WHERE {}", self.expr(c)?));
+        }
+        if let Some(only) = &rules.only {
+            out.push_str(&format!(" YIELD {}", only.join(", ")));
         }
         Ok(out)
     }
 
-    fn page(&mut self, p: &Page) -> String {
+    fn page(&mut self, p: &Page) -> Text {
         let mut out = String::new();
         if !p.keys.is_empty() {
-            let keys: Vec<String> = p
-                .keys
-                .iter()
-                .map(|(v, desc)| format!("{v}{}", if *desc { " DESC" } else { "" }))
-                .collect();
+            let mut keys = Vec::new();
+            for k in &p.keys {
+                let nulls = match k.way.nulls_first {
+                    // The equivalent key of Cypher, which has no `NULLS`.
+                    Some(first) if self.cypher => {
+                        let by = self.primary(&k.by)?;
+                        let desc = if first { " DESC" } else { "" };
+                        keys.push(format!("({by} IS NULL){desc}"));
+                        ""
+                    }
+                    Some(true) => " NULLS FIRST",
+                    Some(false) => " NULLS LAST",
+                    None => "",
+                };
+                let desc = if k.way.desc { " DESC" } else { "" };
+                keys.push(format!("{}{desc}{nulls}", self.expr(&k.by)?));
+            }
             out.push_str(&format!(" ORDER BY {}", keys.join(", ")));
         }
         if let Some(n) = p.offset {
@@ -720,7 +849,7 @@ impl Printer {
         if let Some(n) = p.limit {
             out.push_str(&format!(" LIMIT {n}"));
         }
-        out
+        Ok(out)
     }
 
     fn result(&mut self, r: &Return) -> Text {
@@ -729,7 +858,14 @@ impl Printer {
             items.push(format!("{} AS {alias}", self.expr(e)?));
         }
         let distinct = if r.distinct { "DISTINCT " } else { "" };
-        let page = self.page(&r.page);
+        let group = match &r.group {
+            // Cypher groups by the items alone.
+            Some(_) if self.cypher => return Err("GROUP BY"),
+            Some(keys) if keys.is_empty() => " GROUP BY ()".to_owned(),
+            Some(keys) => format!(" GROUP BY {}", keys.join(", ")),
+            None => String::new(),
+        };
+        let page = self.page(&r.page)?;
         if let Some(h) = &r.having {
             let aliases: Vec<&str> = r.items.iter().map(|(_, a)| a.as_str()).collect();
             return Ok(format!(
@@ -739,7 +875,10 @@ impl Printer {
                 aliases.join(", ")
             ));
         }
-        Ok(format!("RETURN {distinct}{}{page}", items.join(", ")))
+        Ok(format!(
+            "RETURN {distinct}{}{group}{page}",
+            items.join(", ")
+        ))
     }
 
     fn end(&mut self, e: &NewEnd) -> Text {
@@ -760,6 +899,7 @@ impl Printer {
     pub(crate) fn query(&mut self, q: &Query) -> Text {
         if let [
             Clause::Match {
+                rules,
                 paths,
                 cond,
                 optional: false,
@@ -777,12 +917,19 @@ impl Printer {
                 "SELECT {}{} FROM CURRENT_GRAPH {}",
                 if r.distinct { "DISTINCT " } else { "" },
                 items.join(", "),
-                self.matches(paths, cond.as_ref())?
+                self.matches(rules, paths, cond.as_ref())?
             );
+            if let Some(keys) = &r.group {
+                let keys = match keys.is_empty() {
+                    true => "()".to_owned(),
+                    false => keys.join(", "),
+                };
+                out.push_str(&format!(" GROUP BY {keys}"));
+            }
             if let Some(h) = &r.having {
                 out.push_str(&format!(" HAVING {}", self.expr(h)?));
             }
-            out.push_str(&self.page(&r.page));
+            out.push_str(&self.page(&r.page)?);
             return Ok(out);
         }
         let mut out = Vec::new();
@@ -790,12 +937,13 @@ impl Printer {
             out.push(match c {
                 Clause::Match {
                     optional,
+                    rules,
                     paths,
                     cond,
                 } => format!(
                     "{}{}",
                     if *optional { "OPTIONAL " } else { "" },
-                    self.matches(paths, cond.as_ref())?
+                    self.matches(rules, paths, cond.as_ref())?
                 ),
                 Clause::Let(defs) => {
                     let mut texts = Vec::new();
@@ -805,10 +953,47 @@ impl Printer {
                     format!("LET {}", texts.join(", "))
                 }
                 Clause::Filter(e) => format!("FILTER {}", self.expr(e)?),
-                Clause::For(v, e) if self.cypher => format!("UNWIND {} AS {v}", self.expr(e)?),
-                Clause::For(v, e) => format!("FOR {v} IN {}", self.expr(e)?),
-                Clause::Order(p) if self.cypher => format!("WITH *{}", self.page(p)),
-                Clause::Order(p) => self.page(p).trim_start().to_owned(),
+                Clause::For(_, _, Some(_)) if self.cypher => return Err("FOR with a counter"),
+                Clause::For(v, e, _) if self.cypher => format!("UNWIND {} AS {v}", self.expr(e)?),
+                Clause::For(v, e, count) => {
+                    let count = match count {
+                        Some((false, n)) => format!(" WITH ORDINALITY {n}"),
+                        Some((true, n)) => format!(" WITH OFFSET {n}"),
+                        None => String::new(),
+                    };
+                    format!("FOR {v} IN {}{count}", self.expr(e)?)
+                }
+                Clause::Define(_) if self.cypher => return Err("a value definition"),
+                Clause::Define(defs) => {
+                    let mut texts = Vec::new();
+                    for (v, e) in defs {
+                        texts.push(format!("VALUE {v} = {}", self.expr(e)?));
+                    }
+                    texts.join(" ")
+                }
+                Clause::Op(op) => match op {
+                    SetOp::Except(_) | SetOp::Intersect(_) | SetOp::Otherwise if self.cypher => {
+                        return Err("a set operator but UNION");
+                    }
+                    op => op.text().to_owned(),
+                },
+                Clause::Call {
+                    optional,
+                    scope,
+                    body,
+                } => {
+                    let scope = match scope {
+                        Some(vars) => format!("({}) ", vars.join(", ")),
+                        None if self.cypher => "(*) ".to_owned(),
+                        None => String::new(),
+                    };
+                    let optional = if *optional { "OPTIONAL " } else { "" };
+                    format!("{optional}CALL {scope}{{ {} }}", self.query(body)?)
+                }
+                Clause::Block(_) if self.cypher => return Err("OPTIONAL with a block"),
+                Clause::Block(q) => format!("OPTIONAL {{ {} }}", self.query(q)?),
+                Clause::Order(p) if self.cypher => format!("WITH *{}", self.page(p)?),
+                Clause::Order(p) => self.page(p)?.trim_start().to_owned(),
                 Clause::Return(r) => {
                     if r.having.is_some() && !self.cypher {
                         return Err("HAVING outside SELECT");
@@ -871,7 +1056,7 @@ impl Printer {
     }
 }
 
-fn quantifier(q: Quant) -> String {
+pub(super) fn quantifier(q: Quant) -> String {
     match (q.min, q.max) {
         (0, None) => "*".to_owned(),
         (1, None) => "+".to_owned(),
@@ -893,7 +1078,7 @@ pub(crate) fn quote_plain(name: &str) -> String {
     }
 }
 
-fn label(l: &Label) -> String {
+pub(super) fn label(l: &Label) -> String {
     match l {
         Label::Is(n) => quote_plain(n),
         Label::Not(x) => format!("!{}", label_atom(x)),
@@ -922,7 +1107,8 @@ impl Expr {
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, ..)
             | Expr::Neg(x)
-            | Expr::Agg(_, _, x) => vec![x],
+            | Expr::Agg(_, _, x)
+            | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Cmp(_, a, b)
@@ -949,7 +1135,7 @@ impl Expr {
         }
     }
 
-    fn children_mut(&mut self) -> Vec<&mut Expr> {
+    pub(super) fn children_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Expr::Lit(..) | Expr::Var(_) | Expr::Exists(_) | Expr::Scalar(_) | Expr::PathOf(_) => {
                 vec![]
@@ -960,7 +1146,8 @@ impl Expr {
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, ..)
             | Expr::Neg(x)
-            | Expr::Agg(_, _, x) => vec![x],
+            | Expr::Agg(_, _, x)
+            | Expr::Fold(_, _, _, x) => vec![x],
             Expr::And(a, b)
             | Expr::Or(a, b)
             | Expr::Cmp(_, a, b)
@@ -1012,7 +1199,7 @@ impl Expr {
 }
 
 impl Element {
-    fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+    pub(super) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         self.props
             .iter_mut()
             .map(|(_, e)| e)
@@ -1024,6 +1211,9 @@ impl Element {
 impl Path {
     /// The elements of the pattern, in order.
     pub(crate) fn elements_mut(&mut self) -> Vec<&mut Element> {
+        if let Some(rich) = &mut self.rich {
+            return rich.1.elements_mut();
+        }
         let mut out = vec![&mut self.start];
         for s in &mut self.steps {
             match s {
@@ -1041,24 +1231,41 @@ impl Path {
     }
 }
 
+impl Path {
+    /// The expressions of the pattern.
+    fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        if self.rich.is_none() {
+            let elements = self.elements_mut().into_iter();
+            return elements.flat_map(Element::exprs_mut).collect();
+        }
+        (self.rich.iter_mut())
+            .flat_map(|rich| rich.1.exprs_mut())
+            .collect()
+    }
+}
+
 impl Clause {
     /// The expressions of the clause.
     pub(crate) fn exprs_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             Clause::Match { paths, cond, .. } => paths
                 .iter_mut()
-                .flat_map(Path::elements_mut)
-                .flat_map(Element::exprs_mut)
+                .flat_map(Path::exprs_mut)
                 .chain(cond)
                 .collect(),
-            Clause::Let(ds) => ds.iter_mut().map(|(_, e)| e).collect(),
-            Clause::Filter(e) | Clause::For(_, e) => vec![e],
+            Clause::Let(ds) | Clause::Define(ds) => ds.iter_mut().map(|(_, e)| e).collect(),
+            Clause::Filter(e) | Clause::For(_, e, _) => vec![e],
             Clause::Return(r) => r
                 .items
                 .iter_mut()
                 .map(|(e, _)| e)
                 .chain(&mut r.having)
+                .chain(r.page.keys.iter_mut().map(|k| &mut k.by))
                 .collect(),
+            Clause::Order(p) => p.keys.iter_mut().map(|k| &mut k.by).collect(),
+            Clause::Call { body: q, .. } | Clause::Block(q) => {
+                q.clauses.iter_mut().flat_map(Clause::exprs_mut).collect()
+            }
             Clause::Insert(a, rest) => {
                 let mut out = Vec::new();
                 if let NewEnd::New(_, fs) = a {
@@ -1081,7 +1288,7 @@ impl Clause {
                 })
                 .collect(),
             Clause::Delete(_, items) => items.iter_mut().collect(),
-            Clause::Order(_) | Clause::Next(_) | Clause::Remove(_) => vec![],
+            Clause::Op(_) | Clause::Next(_) | Clause::Remove(_) => vec![],
         }
     }
 
@@ -1149,19 +1356,30 @@ impl Query {
                 Expr::PathOf(_) => "PATH".to_owned(),
                 Expr::Agg(k, true, _) => format!("aggregate {k:?} DISTINCT"),
                 Expr::Agg(k, false, _) => format!("aggregate {k:?}"),
+                Expr::Fold(k, ..) => format!("GE09 {k:?}"),
             });
         });
         out
+    }
+
+    /// The path patterns of each `MATCH`, those of nested blocks included.
+    fn patterns<'a>(&'a self, out: &mut Vec<&'a Vec<Path>>) {
+        for c in &self.clauses {
+            match c {
+                Clause::Match { paths, .. } => out.push(paths),
+                Clause::Call { body: q, .. } | Clause::Block(q) => q.patterns(out),
+                _ => {}
+            }
+        }
     }
 
     /// The most edges that a path of a pattern may have, subqueries
     /// included; a quantifier without a maximum counts as `u32::MAX`.
     pub(crate) fn longest_path(&self) -> u32 {
         let of = |q: &Query| {
-            let paths = q.clauses.iter().filter_map(|c| match c {
-                Clause::Match { paths, .. } => Some(paths),
-                _ => None,
-            });
+            let mut all = Vec::new();
+            q.patterns(&mut all);
+            let paths = all.into_iter();
             let edges = |s: &Step| {
                 let (each, quant) = match s {
                     Step::Edge(_, _, q, _) => (1, q.as_ref()),
@@ -1169,7 +1387,10 @@ impl Query {
                 };
                 each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or(u32::MAX)))
             };
-            let all = |p: &Path| p.steps.iter().map(edges).fold(0, u32::saturating_add);
+            let all = |p: &Path| match &p.rich {
+                Some(rich) => rich.1.longest(),
+                None => p.steps.iter().map(edges).fold(0, u32::saturating_add),
+            };
             paths.flatten().map(all).max().unwrap_or(0)
         };
         let mut longest = of(self);
@@ -1182,15 +1403,18 @@ impl Query {
     }
 
     fn clause_features(&self, out: &mut BTreeSet<String>) {
-        let mut add = |s: &str| {
-            out.insert(s.to_owned());
-        };
         let page = |p: &Page, add: &mut dyn FnMut(&str)| {
             if !p.keys.is_empty() {
                 add("ORDER BY");
             }
-            if p.keys.iter().any(|(_, d)| *d) {
+            if p.keys.iter().any(|k| k.way.desc) {
                 add("ORDER BY DESC");
+            }
+            if p.keys.iter().any(|k| k.way.nulls_first.is_some()) {
+                add("GA03");
+            }
+            if p.keys.iter().any(|k| k.name().is_none()) {
+                add("GQ14");
             }
             if p.offset.is_some() {
                 add("OFFSET");
@@ -1200,12 +1424,17 @@ impl Query {
             }
         };
         for c in &self.clauses {
+            let mut add = |s: &str| {
+                out.insert(s.to_owned());
+            };
             match c {
                 Clause::Match {
                     optional,
+                    rules,
                     paths,
                     cond,
                 } => {
+                    rules.features(paths, &mut add);
                     add(if *optional { "OPTIONAL MATCH" } else { "MATCH" });
                     if cond.is_some() {
                         add("WHERE");
@@ -1269,7 +1498,30 @@ impl Query {
                 }
                 Clause::Let(_) => add("LET"),
                 Clause::Filter(_) => add("FILTER"),
-                Clause::For(..) => add("FOR"),
+                Clause::For(_, _, count) => add(match count {
+                    None => "FOR",
+                    Some((false, _)) => "GQ11",
+                    Some((true, _)) => "GQ24",
+                }),
+                Clause::Define(_) => add("GP05"),
+                Clause::Op(op) => add(op.code()),
+                Clause::Call {
+                    optional,
+                    scope,
+                    body,
+                } => {
+                    add(if scope.is_some() { "GP03" } else { "GP02" });
+                    if *optional {
+                        add("OPTIONAL CALL");
+                    }
+                    body.clause_features(out);
+                    continue;
+                }
+                Clause::Block(q) => {
+                    add("GQ21");
+                    q.clause_features(out);
+                    continue;
+                }
                 Clause::Order(p) => {
                     add("ORDER BY statement");
                     page(p, &mut add);
@@ -1281,6 +1533,9 @@ impl Query {
                     }
                     if r.having.is_some() {
                         add("HAVING");
+                    }
+                    if r.group.is_some() {
+                        add("GQ15");
                     }
                     let grouped = r.items.iter().any(|(e, _)| e.aggregates());
                     if grouped && r.items.iter().any(|(e, _)| !e.aggregates()) {

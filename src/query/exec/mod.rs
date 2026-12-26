@@ -65,7 +65,11 @@ mod for_tests;
 #[cfg(test)]
 mod limit_tests;
 mod ops;
+#[cfg(test)]
+mod oracle_tests;
 mod path;
+#[cfg(test)]
+mod path_pattern_tests;
 #[cfg(test)]
 mod path_tests;
 mod product;
