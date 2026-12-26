@@ -1124,10 +1124,18 @@ impl Printer {
         }) else {
             return Err("a statement in braces");
         };
+        // The definitions are in scope in every operand.
+        let own = first.iter().take_while(|c| matches!(c, Clause::Define(_)));
+        let (defs, first) = first.split_at(own.count());
+        if !defs.is_empty() && (matches!(op, SetOp::Union(_)) || !rest.is_empty()) {
+            return Err("a value definition of several results");
+        }
+        let defined = self.clauses(defs, outer)?;
+        let inner = self.bound.clone();
         let mut names: Vec<String> = Vec::new();
         let mut operands = Vec::new();
         for operand in first.split(|c| matches!(c, Clause::Op(_))) {
-            self.bound.clone_from(outer);
+            self.bound.clone_from(&inner);
             let text = match operand {
                 [Clause::Braces(q)] => self.query(q)?,
                 operand => self.clauses(operand, outer)?,
@@ -1194,6 +1202,9 @@ impl Printer {
                 )
             }
         };
+        if !defs.is_empty() {
+            out = format!("{defined} {out}");
+        }
         self.bound.clone_from(outer);
         self.bound.extend(names);
         if !rest.is_empty() {

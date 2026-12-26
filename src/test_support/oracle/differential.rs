@@ -277,15 +277,22 @@ fn with_filters_turned(q: &Query) -> Query {
     q
 }
 
-/// For each result of `q` with `LIMIT 0` and an order or an offset, the
-/// statement that ends there and returns every row.
+/// For each result of `q` with `LIMIT 0`, and an order or an offset there or
+/// an order before it, the statement that ends there and returns every row.
 fn above_empty_pages(q: &Query) -> Vec<Query> {
+    let sorts = |c: &Clause| match c {
+        Clause::Return(r) => !r.page.keys.is_empty(),
+        Clause::Order(p) => !p.keys.is_empty(),
+        _ => false,
+    };
     let mut out = Vec::new();
     for i in 0..q.clauses.len() {
         let mut clauses = q.clauses[..=i].to_vec();
         if let Some(Clause::Return(r)) = clauses.last_mut()
             && r.page.limit == Some(0)
-            && (r.page.offset.is_some() || !r.page.keys.is_empty())
+            && (r.page.offset.is_some()
+                || !r.page.keys.is_empty()
+                || q.clauses[..i].iter().any(sorts))
         {
             (r.page.offset, r.page.limit) = (None, None);
             out.push(Query { clauses });

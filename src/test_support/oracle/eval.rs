@@ -2395,10 +2395,14 @@ impl Reference {
                 // Neo4j carries out consecutive items of one variable for
                 // every row before the items after them (an `Eager` between
                 // them, when one reads what the other writes), and reads
-                // the values of all of them before it writes the first.
+                // the values of all of them before it writes the first. An
+                // item `v = {…}` stands alone.
                 let groups: Vec<&[SetItem]> = if neo4j() {
                     items
-                        .chunk_by(|a, b| a.variable() == b.variable())
+                        .chunk_by(|a, b| {
+                            let all = |i: &SetItem| matches!(i, SetItem::All(..));
+                            a.variable() == b.variable() && !all(a) && !all(b)
+                        })
                         .collect()
                 } else {
                     vec![items.as_slice()]
