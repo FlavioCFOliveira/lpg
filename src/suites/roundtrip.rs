@@ -719,7 +719,8 @@ lpg_test! {
         let sink = Arc::new(RecordingSink::default());
         let db = ctx.new_database_with(Options::new(Arc::new(AllowAll)).with_metrics(sink.clone())).await;
         let s = db.session(OWNER, None, None).await.expect("a session");
-        let n = ctx.at_least(400);
+        // Enough rows to spill, whatever values are drawn.
+        let n = ctx.at_least(1000);
         let vs = nested_values(&mut ctx.stream("nested"), n);
         let mut wrong = Wrong::default();
         for v in &vs {
