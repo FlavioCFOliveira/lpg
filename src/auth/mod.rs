@@ -590,10 +590,13 @@ pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> (BTreeSet<u64>, 
                 for at in nodes.outwards(place) {
                     let before = given.len();
                     for n in nodes.list.iter().filter(|n| n.place == at) {
-                        if let Op::Project(items) | Op::Define(items) = &n.node.op {
-                            let of = items.iter().filter(|(t, _)| t == s);
-                            given.extend(of.map(|(_, x)| (x, at)));
-                        }
+                        let items: &[_] = match &n.node.op {
+                            Op::Project(items) => items,
+                            Op::Define(items) => items,
+                            _ => continue,
+                        };
+                        let of = items.iter().filter(|(t, _)| t == s);
+                        given.extend(of.map(|(_, x)| (x, at)));
                     }
                     if given.len() > before {
                         if !seen.insert((at, *s)) {
@@ -784,8 +787,11 @@ impl<'p> Origins<'p> {
                     bound.extend(yields.iter().map(|(_, s)| (*s, self.any())));
                 }
             }
-            Op::Project(items) | Op::Define(items) => {
-                bound.extend(items.iter().map(|(s, e)| (*s, self.of(place, e))))
+            Op::Project(items) => {
+                bound.extend(items.iter().map(|(s, e)| (*s, self.of(place, e))));
+            }
+            Op::Define(items) => {
+                bound.extend(items.iter().map(|(s, e)| (*s, self.of(place, e))));
             }
             Op::Aggregate {
                 keys, aggs, post, ..
@@ -912,7 +918,8 @@ fn each_expr(op: &Op, f: &mut dyn FnMut(&Expr)) {
         Op::Product(p) => p.exprs(f),
         Op::Filter(es) => es.iter().for_each(f),
         Op::Delete { items, .. } => items.iter().for_each(f),
-        Op::Project(items) | Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
             aggs,
