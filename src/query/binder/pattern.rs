@@ -481,36 +481,33 @@ impl Build<'_> {
 }
 
 /// The order in which path patterns matched on their own are matched: each
-/// after those that bind a slot its conditions read and it does not bind.
+/// once every slot that its conditions read is bound, by itself or by any
+/// path pattern before it.
 ///
 /// # Errors
 ///
 /// 42000 when the conditions of two read each other's variables.
 fn in_order(searches: &[Search<'_>], main: &BTreeSet<Slot>) -> Result<Vec<usize>, Error> {
+    let mut order: Vec<usize> = Vec::with_capacity(searches.len());
     let slots: Vec<BTreeSet<Slot>> = searches
         .iter()
         .map(|s| s.build.slots().into_iter().collect())
         .collect();
-    let mut order: Vec<usize> = Vec::with_capacity(searches.len());
+    // Those that no path pattern in `order` binds yet; a slot of the join plan
+    // or of an earlier statement is never one.
+    let mut unbound: BTreeSet<Slot> = slots.iter().flatten().copied().collect();
+    unbound.retain(|s| !main.contains(s));
     while order.len() < searches.len() {
         let ready = |i: &usize| {
-            !order.contains(i)
-                && searches[*i]
-                    .reads
-                    .iter()
-                    .filter(|s| !main.contains(s) && !slots[*i].contains(s))
-                    .all(|s| {
-                        slots
-                            .iter()
-                            .enumerate()
-                            .all(|(j, o)| !o.contains(s) || order.contains(&j))
-                    })
+            let has = |s: &Slot| slots[*i].contains(s) || !unbound.contains(s);
+            !order.contains(i) && searches[*i].reads.iter().all(has)
         };
         let Some(next) = (0..searches.len()).find(ready) else {
             return Err(rule(
                 "path patterns whose conditions read each other's variables",
             ));
         };
+        unbound.retain(|s| !slots[next].contains(s));
         order.push(next);
     }
     Ok(order)
@@ -586,6 +583,36 @@ struct Search<'a> {
     mode: Option<ast::PathMode>,
     /// The slots of the graph pattern its conditions read.
     reads: BTreeSet<Slot>,
+    /// Where it is written.
+    span: Span,
+}
+
+impl Search<'_> {
+    /// The slots it names, each once: those it binds, and those that a node
+    /// of two names must equal.
+    fn named(&self) -> BTreeSet<Slot> {
+        let equal = self.build.predicates.iter().flat_map(Expr::slots);
+        self.build.slots().into_iter().chain(equal).collect()
+    }
+
+    /// The slots of its two end nodes, under every name that they have.
+    fn end_names(&self) -> BTreeSet<Slot> {
+        let mut ends = BTreeSet::from([self.ends.0, self.ends.1]);
+        if let Some((e, ..)) = &self.product {
+            for first in [true, false] {
+                ends.extend(super::automaton::end_nodes(e, first).0);
+            }
+        }
+        for e in &self.build.predicates {
+            if let Expr::Cmp(CmpOp::Eq, a, b) = e
+                && let (Expr::Slot(a), Expr::Slot(b)) = (&**a, &**b)
+                && ends.contains(a)
+            {
+                ends.insert(*b);
+            }
+        }
+        ends
+    }
 }
 
 /// Whether a breadth-first search over nodes finds the paths of `items` that
@@ -830,6 +857,7 @@ impl Binder<'_> {
                 product,
                 mode: p.mode,
                 reads: BTreeSet::new(),
+                span,
             });
         }
         if different {
@@ -855,6 +883,7 @@ impl Binder<'_> {
                 }
             }
         }
+        self.isolated(&main, &searches, start_slot)?;
         for (name, slot) in &n.local {
             self.scope.push((name.clone(), *slot));
         }
@@ -881,9 +910,15 @@ impl Binder<'_> {
         let mut done: Vec<SearchPattern> = Vec::with_capacity(searches.len());
         let mut bound: Vec<Search<'_>> = Vec::with_capacity(searches.len());
         for mut s in searches {
-            for e in &s.build.predicates {
-                s.reads.extend(e.slots());
-            }
+            // The equality of a node with one that another of them binds
+            // waits for both.
+            let known: BTreeSet<Slot> = s.build.slots().into_iter().collect();
+            let here = |x: &Slot| known.contains(x) || !after.contains(x);
+            let (now, later): (Vec<Expr>, Vec<Expr>) = std::mem::take(&mut s.build.predicates)
+                .into_iter()
+                .partition(|e| e.slots().iter().all(here));
+            s.build.predicates = now;
+            post.extend(later);
             let plain = self.finish_search(&mut s, start_slot, different)?;
             bound.push(s);
             done.push(plain);
@@ -1050,6 +1085,58 @@ impl Binder<'_> {
             }));
         }
         first..self.scope.len()
+    }
+
+    /// Refuses a path pattern with a path search prefix that chooses among
+    /// paths (any but `ALL`) and that shares a variable other than those of
+    /// its end nodes, with another path pattern of the graph pattern or with
+    /// an earlier statement, whose slots are below `start`. Such a prefix
+    /// chooses among all the paths between two nodes; a shared element between
+    /// them would leave it only those that pass there (rmp #614).
+    ///
+    /// Neo4j refuses it between path patterns
+    /// (`Clause.checkStrictInteriorVariableOverlap`), not for a variable of an
+    /// earlier clause; frogql refuses both (`check_selective_isolation`,
+    /// citing ISO/IEC 39075 §16.6).
+    ///
+    /// # Errors
+    ///
+    /// 42000 for such a variable.
+    fn isolated(
+        &self,
+        main: &Build<'_>,
+        searches: &[Search<'_>],
+        start: Slot,
+    ) -> Result<(), Error> {
+        if searches.iter().all(|s| s.selector == Selector::All) {
+            return Ok(());
+        }
+        let names: Vec<BTreeSet<Slot>> = searches.iter().map(Search::named).collect();
+        let equal = main.predicates.iter().flat_map(Expr::slots);
+        let joined: BTreeSet<Slot> = main.slots().into_iter().chain(equal).collect();
+        let mut uses: BTreeMap<Slot, usize> = BTreeMap::new();
+        for s in names.iter().chain([&joined]).flatten() {
+            *uses.entry(*s).or_default() += 1;
+        }
+        for (s, names) in searches.iter().zip(&names) {
+            if s.selector == Selector::All {
+                continue;
+            }
+            let ends = s.end_names();
+            let shared = |x: &&Slot| !ends.contains(x) && (**x < start || uses[*x] > 1);
+            if let Some(x) = names.iter().find(shared) {
+                let name = &self.slots[*x].name;
+                return Err(self.locate(
+                    rule(&format!(
+                        "the variable '{name}' lies between the ends of a path pattern with a \
+                         path search prefix and is also bound outside it; such a path pattern \
+                         may share only the variables of its end nodes"
+                    )),
+                    s.span,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Counts the pairs of `n` elements, which grow with its square: a

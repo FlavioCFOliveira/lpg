@@ -657,3 +657,154 @@ fn a_selection_counts_matches_or_lengths() {
         ),
     ]);
 }
+
+#[test]
+fn path_patterns_that_read_each_other_have_an_order() {
+    check(&[
+        // Each names a node of the other one.
+        (
+            "MATCH REPEATABLE ELEMENTS ALL SHORTEST (x:A)-[]->{0,1}(p), \
+             ALL SHORTEST (y:A)-[]->{0,1}(q), ALL SHORTEST (x)(y)-[]->{0,1}(r), \
+             ALL SHORTEST (y)(x)-[]->{0,1}(s) RETURN COUNT(*)",
+            "81",
+        ),
+        // The second, the first, the third: `c` is node 3, and `d` and `h`
+        // are node 2 or 3.
+        (
+            "MATCH REPEATABLE ELEMENTS ANY (a)-[:Y]->(b WHERE b.k = c.k), ANY (c)~[]~{1}(d), \
+             ANY (c WHERE c.k > a.k)~[]~{1}(h) RETURN COUNT(*)",
+            "4",
+        ),
+        // The conditions read a variable of an earlier clause.
+        (
+            "MATCH (c:C) MATCH ANY (a)-[:Y]->(b WHERE b.k = c.k), \
+             ANY (d)-[:X]->(f WHERE f.k = c.k AND f.k = b.k) RETURN d.k",
+            "2",
+        ),
+        // No order exists.
+        (
+            "MATCH ANY (a)-[:Y]->(b WHERE b.k = c.k), ANY (c WHERE c.k > a.k)~[]~{1}(d) \
+             RETURN COUNT(*)",
+            "!42000",
+        ),
+    ]);
+}
+
+/// Rmp #614. The shortest path from node 1 to node 3 is edge 3, which does
+/// not pass node 2.
+#[test]
+fn a_selection_shares_only_its_end_nodes() {
+    let refused = [
+        // Another path pattern, in both orders.
+        "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(m)-[]->(b {k: 3}), (m:B) RETURN m.k",
+        "MATCH (m:B), ALL SHORTEST (a {k: 1})-[]->{0,1}(m)-[]->(b {k: 3}) RETURN m.k",
+        "MATCH ANY (a)-[]->(m)-[]->(b), (m:B) RETURN m.k",
+        "MATCH REPEATABLE ELEMENTS ANY (a)-[e]->(b), ()-[e]->(c) RETURN b.k",
+        "MATCH ANY (a)-[]->(m)-[]->(b), ANY (c)-[]->(m)-[]->(d) RETURN m.k",
+        "MATCH ANY (a)-[]->(m)-[]->(b), ANY (m)-[]->(d) RETURN m.k",
+        "MATCH (a)-[]->(m)-[]->(b), (m)-[]->(d) KEEP ANY SHORTEST RETURN m.k",
+        // The path matcher.
+        "MATCH ANY SHORTEST (a) (-[]-> | -[]->) (m) (-[]-> | -[]->) (b), (m:B) RETURN m.k",
+        "MATCH ANY SHORTEST ((x)-[]->() | ()-[]->(x)), (x:B) RETURN x.k",
+        // Another name of the shared node.
+        "MATCH (m:B) MATCH ANY SHORTEST (a)-[]->(q) (m)-[]->(b) RETURN m.k",
+        // A statement before.
+        "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(m)-[]->(b {k: 3}) RETURN m.k",
+        "MATCH (m:B) OPTIONAL MATCH ANY (a)-[]->(m)-[]->(b) RETURN m.k",
+        "MATCH ()-[e:Y]->() MATCH ANY (a)-[e]->(b) RETURN e.w",
+        "MATCH (n:B) RETURN COLLECT_LIST(n) AS l NEXT FOR m IN l \
+         MATCH ANY (a)-[]->(m)-[]->(b) RETURN m.k",
+        "MATCH (n:B) LET m = n MATCH ANY (a)-[]->(m)-[]->(b) RETURN m.k",
+        "MATCH (m) FILTER EXISTS {ANY (a)-[]->(m)-[]->(b)} RETURN m.k",
+        "MATCH (m) RETURN VALUE {MATCH ANY (a)-[]->(m)-[]->(b) RETURN COUNT(*)}",
+    ];
+    let (_d, e) = db();
+    for text in refused {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let error = rows_in(&mut tx, text, &Params::new()).expect_err(text);
+        assert_eq!(error.code(), "42000", "{text}");
+        let name = ["'m' ", "'x' ", "'e' ", "'q' "];
+        let error = error.to_string();
+        assert!(name.iter().any(|n| error.contains(n)), "{text}: {error}");
+        assert!(
+            error.contains("only the variables of its end nodes"),
+            "{text}: {error}"
+        );
+    }
+    check(&[
+        // Selected first, then joined: the shortest path is edge 3, and `x`
+        // is its first node.
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) MATCH (x:B) RETURN x.k",
+            "",
+        ),
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) MATCH (x:A) RETURN x.k",
+            "1",
+        ),
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}), (m:B) WHERE x = m \
+             RETURN m.k",
+            "",
+        ),
+        (
+            "MATCH (m:A) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
+             RETURN m.k",
+            "1",
+        ),
+        (
+            "MATCH (m:B) MATCH ALL SHORTEST (a {k: 1})-[]->{0,1}(x)-[]->(b {k: 3}) WHERE x = m \
+             RETURN m.k",
+            "",
+        ),
+        // The end nodes, in both orders, under every name and from before.
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[e]->{1,2}(b), (b:C) RETURN SIZE(e)",
+            "1",
+        ),
+        (
+            "MATCH (b:C), ALL SHORTEST (a {k: 1})-[e]->{1,2}(b) RETURN SIZE(e)",
+            "1",
+        ),
+        (
+            "MATCH (a:A), (c:C) MATCH ALL SHORTEST (a)-[e]->{1,2}(b) (c) RETURN SIZE(e)",
+            "1",
+        ),
+        (
+            "MATCH (a:A), (b:C), (c:C) MATCH ANY SHORTEST (a)-[e]->{1,2}(b) (c) RETURN SIZE(e)",
+            "1",
+        ),
+        (
+            "MATCH (c:C), ANY SHORTEST (a:A) (-[e]-> | -[e]->){1,2} (b) (c) RETURN SIZE(e)",
+            "1",
+        ),
+        // An end node that is also between the ends.
+        (
+            "MATCH (a:A) MATCH ANY SHORTEST (a)-[:X]->(a)-[:Y]->(b) RETURN a.k, b.k",
+            "1, 3",
+        ),
+        // A variable that nothing else uses, or that a later clause uses.
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[:X]->(m)-[:X]->(b {k: 3}) RETURN m.k",
+            "2",
+        ),
+        (
+            "MATCH ALL SHORTEST (a {k: 1})-[:X]->(m)-[:X]->(b {k: 3}) MATCH (m:B) RETURN m.k",
+            "2",
+        ),
+        // A prefix that chooses nothing.
+        (
+            "MATCH ALL (a {k: 1})-[:X]->(m)-[:X]->(b {k: 3}), (m:B) RETURN m.k",
+            "2",
+        ),
+        (
+            "MATCH (m:B) MATCH TRAIL (a {k: 1})-[]->(m)-[]->(b {k: 3}) RETURN m.k",
+            "2",
+        ),
+        (
+            "MATCH (m:B) MATCH ((a {k: 1})-[]->(m)-[]->(b {k: 3}) | (a {k: 2})-[]->(m)-[]->(b)) \
+             RETURN m.k",
+            "2",
+        ),
+    ]);
+}

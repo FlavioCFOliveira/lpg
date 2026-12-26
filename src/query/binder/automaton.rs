@@ -289,6 +289,42 @@ pub(super) fn end_node(e: &PathExpr, first: bool) -> Option<(Slot, Vec<Expr>)> {
     }
 }
 
+/// Every variable of the node at the start (`first`) or at the end of every
+/// match of `e`, and whether every match of `e` is that one node.
+pub(super) fn end_nodes(e: &PathExpr, first: bool) -> (BTreeSet<Slot>, bool) {
+    match e {
+        PathExpr::Node { slot, .. } => (slot.iter().copied().collect(), true),
+        PathExpr::Concat(xs) => {
+            let mut parts: Vec<&PathExpr> = xs.iter().collect();
+            if !first {
+                parts.reverse();
+            }
+            let mut all = BTreeSet::new();
+            for x in parts {
+                let (slots, node) = end_nodes(x, first);
+                all.extend(slots);
+                if !node {
+                    return (all, false);
+                }
+            }
+            (all, true)
+        }
+        PathExpr::Union { branches, .. } => {
+            let mut ends = branches.iter().map(|b| end_nodes(b, first));
+            let (mut all, mut node) = ends.next().unwrap_or_default();
+            for (slots, n) in ends {
+                all.retain(|s| slots.contains(s));
+                node &= n;
+            }
+            (all, node)
+        }
+        PathExpr::Group { body, .. } => end_nodes(body, first),
+        PathExpr::Edge { .. } | PathExpr::Optional(_) | PathExpr::Quant { .. } => {
+            (BTreeSet::new(), false)
+        }
+    }
+}
+
 impl Binder<'_> {
     /// The first pass (module documentation): `e` with its slots, and the
     /// variables it declares with their degrees.
