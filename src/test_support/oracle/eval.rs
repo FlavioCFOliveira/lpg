@@ -1054,8 +1054,18 @@ impl Reference {
                     }
                 }
                 Clause::Next(None) => {
-                    start = (rows.clone(), ordered);
                     out = rows;
+                    // A statement without a result, which only the shrinker
+                    // makes, hands on one row without a column (TS-20,
+                    // "Statement blocks with `NEXT`").
+                    let before = i.checked_sub(1).map(|i| &q.clauses[i]);
+                    if !matches!(before, Some(Clause::Return(_) | Clause::Braces(_))) {
+                        if out.iter().any(Result::is_err) {
+                            return Err(Fault::Skip("a failing statement without a result"));
+                        }
+                        out = vec![Ok(outer.clone())];
+                    }
+                    start = (out.clone(), ordered);
                 }
                 Clause::Next(Some(names)) => {
                     for row in rows {

@@ -470,6 +470,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             offset: offset.clone(),
             limit: limit.clone(),
             exhaustive: *exhaustive,
+            defines: definitions(n),
             ws: Workspace::default(),
             out: TopOut::Start,
         }),
@@ -500,6 +501,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             offset: offset.clone(),
             limit: limit.clone(),
             exhaustive: *exhaustive,
+            defines: definitions(n),
             window: None,
             done: false,
         }),
@@ -2835,13 +2837,17 @@ fn drain(child: &mut dyn Operator, cx: &mut Cx<'_>) -> Result<(), Error> {
 /// `OFFSET` and `LIMIT` (rmp #164; TS-20 Limit): skips `offset` rows,
 /// returns at most `limit`, then returns `None` without pulling its input
 /// again, so the operators below stop early (PostgreSQL `nodeLimit.c`
-/// `ExecLimit`, Memgraph `LimitCursor`). A limit of 0 pulls nothing. With
+/// `ExecLimit`, Memgraph `LimitCursor`). A limit of 0 pulls nothing, and
+/// evaluates the definitions below it itself (rmp #626). With
 /// `exhaustive` (its input writes) it reads its input to the end instead.
 struct Limit {
     child: Box<dyn Operator>,
     offset: Option<Expr>,
     limit: Option<Expr>,
     exhaustive: bool,
+    /// The definitions below it ([`definitions`]), which a limit of 0
+    /// evaluates in the place of its input.
+    defines: Vec<Definitions>,
     /// Rows still to skip and still to return (`None`: no limit),
     /// computed at the first call.
     window: Option<(u64, Option<u64>)>,
@@ -2864,6 +2870,9 @@ impl Operator for Limit {
                     Some(e) => Some(page_count(e, "LIMIT", cx)?),
                     None => None,
                 };
+                if left == Some(0) && !self.exhaustive {
+                    define(&self.defines, None, cx)?;
+                }
                 (skip, left)
             }
         };
@@ -3080,40 +3089,82 @@ impl Operator for Unwind {
 /// The binding variable definitions of a procedure body (GP17): evaluates them
 /// in order when the body starts and returns its rows. They read a row only in
 /// a body that runs for one row; one that runs for many, or for none, has its
-/// definitions all the same. Every other operator of the body gets its rows from this one, so none
-/// reads a definition before it has its value.
+/// definitions all the same.
+///
+/// An operator that returns rows without pulling its input would read a
+/// definition before it has its value. Only a page with a limit of 0 does, and
+/// it evaluates the definitions below it first ([`definitions`]).
 struct Define {
     child: Box<dyn Operator>,
-    items: Vec<(Slot, Expr)>,
+    items: Definitions,
     /// Whether this run of the body has evaluated them.
     done: bool,
+}
+
+/// The definitions of one body, which its operator and the pages above it share.
+type Definitions = Arc<[(Slot, Expr)]>;
+
+/// Evaluates the definitions `items` in order over `row`, or over the argument
+/// row without one.
+fn define(items: &[Definitions], row: Option<&[Value]>, cx: &mut Cx<'_>) -> Result<(), Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let own;
+    let row = match row {
+        Some(row) => row,
+        None => {
+            own = match cx.st.args.last() {
+                Some(a) => a.to_vec(),
+                None => vec![Value::Null; cx.st.width],
+            };
+            &own
+        }
+    };
+    for (slot, e) in items.iter().flat_map(|i| i.iter()) {
+        cx.st.constants.retain(|c| c.0 != *slot);
+        let mark = cx.mark();
+        let v = match eval(e, row, cx) {
+            Ok(v) => v,
+            Err(e) => {
+                cx.forget(mark);
+                return Err(e);
+            }
+        };
+        let charge = cx.claim(mark);
+        cx.st.constants.push((*slot, v, charge));
+    }
+    Ok(())
+}
+
+/// The definitions that the input of the page `n` evaluates, in their order,
+/// for the page that does not pull it. The input of an operator is its first
+/// child, and that of a composite query the last one, which fills the table of
+/// its operands; the other children are bodies of their own, whose definitions
+/// nothing above them reads.
+fn definitions(n: &Node) -> Vec<Definitions> {
+    let mut found = Vec::new();
+    let mut at = n.children.first();
+    while let Some(n) = at {
+        if let Op::Define(items) = &n.op {
+            found.push(items.clone());
+        }
+        at = match n.op {
+            Op::Combine { table: None, .. } => None,
+            Op::Combine { .. } => n.children.last(),
+            _ => n.children.first(),
+        };
+    }
+    found.reverse();
+    found
 }
 
 impl Operator for Define {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         let b = cx.pull(&mut *self.child)?;
         if !std::mem::replace(&mut self.done, true) {
-            let none;
-            let row = match &b {
-                Some(b) if !b.is_empty() => b.row(0),
-                _ => {
-                    none = vec![Value::Null; cx.st.width];
-                    &none
-                }
-            };
-            for (slot, e) in &self.items {
-                cx.st.constants.retain(|c| c.0 != *slot);
-                let mark = cx.mark();
-                let v = match eval(e, row, cx) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        cx.forget(mark);
-                        return Err(e);
-                    }
-                };
-                let charge = cx.claim(mark);
-                cx.st.constants.push((*slot, v, charge));
-            }
+            let row = b.as_ref().filter(|b| !b.is_empty()).map(|b| b.row(0));
+            define(std::slice::from_ref(&self.items), row, cx)?;
         }
         Ok(b)
     }
@@ -3188,13 +3239,15 @@ enum TopOut {
 /// rows and the rest of the input go to the external sorter, as `Sort`
 /// does (PostgreSQL keeps its tape sort, DuckDB its full sort), and the
 /// window is read from its output. A limit of 0 pulls nothing unless
-/// `exhaustive`.
+/// `exhaustive`, as that of a [`Limit`].
 struct Top {
     child: Box<dyn Operator>,
     keys: Vec<(Expr, bool)>,
     offset: Option<Expr>,
     limit: Expr,
     exhaustive: bool,
+    /// As [`Limit::defines`].
+    defines: Vec<Definitions>,
     ws: Workspace,
     out: TopOut,
 }
@@ -3349,6 +3402,8 @@ impl Operator for Top {
             } else {
                 if self.exhaustive {
                     drain(&mut *self.child, cx)?;
+                } else {
+                    define(&self.defines, None, cx)?;
                 }
                 TopOut::End
             };

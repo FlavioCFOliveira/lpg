@@ -65,6 +65,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State};
 use crate::storage::graph::{IN, OUT, UND};
+use crate::sync::Arc;
 use crate::tx::Transaction;
 use crate::types::Value;
 
@@ -88,7 +89,7 @@ pub(crate) enum Op {
     Argument,
     /// Evaluates the binding variable definitions of a procedure body, in
     /// order, once for each run of the body, and returns its rows (GP17).
-    Define(Vec<(Slot, Expr)>),
+    Define(Arc<[(Slot, Expr)]>),
     /// Every node of a graph.
     AllNodesScan { graph: usize, slot: Slot },
     /// The nodes of a label, through a label lookup index.
@@ -1317,7 +1318,7 @@ impl Planner<'_> {
                 }
                 Part::Define(items) => {
                     let est = cur.est;
-                    over(Op::Define(items.clone()), cur, est)
+                    over(Op::Define(items.as_slice().into()), cur, est)
                 }
                 Part::Filter(e) => {
                     let est = cur.est * OTHER_SELECTIVITY;
@@ -2369,7 +2370,8 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
         },
         Op::Product(p) => p.exprs(f),
-        Op::Project(items) | Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
             aggs,
