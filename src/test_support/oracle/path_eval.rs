@@ -737,7 +737,8 @@ fn by_ends(walks: Selected<'_>) -> BTreeMap<(u64, u64), Selected<'_>> {
 /// Whether the walks of at most `most` edges say what `prefix` keeps of all
 /// walks: each pair of end nodes has as many as it keeps, or none in the
 /// upper half of the lengths, where a longer walk without its loops would
-/// be.
+/// be. A pair whose shortest walk is in the upper half says that another pair
+/// may have only longer ones, as the ends of a chain.
 fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, most: usize) -> bool {
     let mut ends: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
     for (_, w) in walks {
@@ -752,7 +753,8 @@ fn decided(walks: &[(Found<'_>, Vec<u64>)], prefix: &Prefix, most: usize) -> boo
             Some(Select::AnyShortest | Select::AllShortest) => true,
             Some(Select::Groups(k)) => distinct.len() >= k as usize,
         };
-        enough || distinct.last().is_none_or(|n| *n <= most / 2)
+        let near = |n: Option<&usize>| n.is_none_or(|n| *n <= most / 2);
+        near(distinct.first()) && (enough || near(distinct.last()))
     })
 }
 

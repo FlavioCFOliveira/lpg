@@ -43,6 +43,34 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #578: an undirected edge is of no directed edge type, nor the
+    /// reverse; the ends of an undirected edge type have no order.
+    async fn an_edge_needs_a_type_of_its_kind(ctx) {
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let s = session(&db, OWNER).await;
+        rows(&s, "CREATE GRAPH TYPE /public/t AS {(:P), (:Q), (:P)-[:D]->(:Q), (:P)~[:U]~(:Q)}").await;
+        rows(&s, "CREATE GRAPH /public/g TYPED /public/t").await;
+        for (elements, want) in [
+            ("(:P)-[:D]->(:Q)", "ok"),
+            ("(:Q)-[:D]->(:P)", "G2000"),
+            ("(:P)~[:D]~(:Q)", "G2000"),
+            ("(:P)~[:U]~(:Q)", "ok"),
+            ("(:Q)~[:U]~(:P)", "ok"),
+            ("(:P)-[:U]->(:Q)", "G2000"),
+            ("(:P)<-[:U]-(:Q)", "G2000"),
+        ] {
+            let q = format!("USE /public/g INSERT {elements}");
+            assert_eq!(status(&s, &q).await, want, "{elements}");
+        }
+        let q = "USE /public/g MATCH -[e]- RETURN e IS DIRECTED AS d, COUNT(*) AS n GROUP BY d ORDER BY d";
+        // Each directed edge is matched from both ends, as is each undirected one.
+        let want = [[Value::Bool(false), Value::Int(4)], [Value::Bool(true), Value::Int(2)]];
+        assert_eq!(rows(&s, q).await, want);
+    }
+}
+
+lpg_test! {
     /// rmp #576: a node is of one of the types that share its label. One
     /// statement may move it from one to the other; one that ends in neither
     /// fails and changes nothing.
