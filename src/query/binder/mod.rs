@@ -54,7 +54,7 @@ mod types;
 
 pub(crate) use catalog::invalid_reference;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::ast;
 use super::bound::{
@@ -252,6 +252,8 @@ pub(crate) struct Binder<'a> {
     fixed: Vec<usize>,
     /// The slots that hold the same graph in every row.
     known_graphs: HashMap<Slot, u64>,
+    /// The slots of values that hold no node and no edge in any row.
+    plain: HashSet<Slot>,
     /// The paths that the catalog-modifying statements bound so far change,
     /// and whether each leaves an object there.
     touched: BTreeMap<Path, bool>,
@@ -395,6 +397,7 @@ impl<'a> Binder<'a> {
             given,
             fixed: Vec::new(),
             known_graphs: HashMap::new(),
+            plain: HashSet::new(),
             touched: BTreeMap::new(),
             late: Vec::new(),
             constants: Vec::new(),
@@ -468,6 +471,7 @@ impl<'a> Binder<'a> {
                 let slot = self.next + i;
                 self.slots[slot] = new;
                 self.known_graphs.remove(&slot);
+                self.plain.remove(&slot);
                 self.groups.remove(&slot);
                 slot
             }

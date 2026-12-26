@@ -96,7 +96,7 @@ impl Binder<'_> {
             ));
         }
         let slot = self.slot(name, VarKind::Value, Ty::Any, None);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         self.constants.push((name.clone(), slot));
         Ok((slot, e))
     }
@@ -161,7 +161,7 @@ impl Binder<'_> {
         }
         let column = self.session_values.len();
         let slot = self.slot(name, VarKind::Value, Ty::Any, None);
-        self.note_graph(slot, &e);
+        self.note(slot, &e);
         self.session_values.push((name.clone(), slot, e));
         Ok(Some(SessionCmd::Parameter {
             name: name.clone(),
