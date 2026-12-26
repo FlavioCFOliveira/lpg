@@ -1,46 +1,46 @@
 code	scenarios	test framework	benchmark
-G002	gql-compat:optional/g002/different-edges-match-mode; gql-compat:optional/g002/different-edge-bindings-match-mode	test_support::oracle::gen::pattern	G002_DifferentEdges
-G003	gql-compat:optional/g003/repeatable-elements-match-mode; gql-compat:optional/g003/repeatable-element-bindings-match-mode	test_support::oracle::gen::pattern	G003_RepeatableElements
-G004	gql-compat:optional/g004/path-variable; gql-compat:optional/g004/path-variable-in-a-yield-clause; opencypher:clauses/match/Match1.feature:Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	test_support::oracle::gen::pattern	G004_PathVariable
-G005	gql-compat:optional/g015/all-path-search; gql-compat:optional/g005/path-search-prefix-on-a-pattern	test_support::oracle::gen::pattern	- the form of a pattern that other categories measure: the plan is the same
-G006	gql-compat:optional/g006/keep-path-mode-prefix	test_support::oracle::gen::pattern	G006_KeepMode
-G007	gql-compat:optional/g007/keep-path-search-prefix; gql-compat:optional/g007/keep-reaches-every-pattern	test_support::oracle::gen::pattern	G007_KeepSearch
-G010	gql-compat:optional/g010/walk-path-mode; gql-compat:optional/g014/explicit-paths-keyword	test_support::oracle::gen::pattern	G010_Walk
-G011	gql-compat:optional/g049/parenthesized-path-mode-prefix; gql-compat:optional/g011/trail-path-mode	test_support::oracle::gen::pattern	G011_Trail
-G012	gql-compat:optional/g012/simple-path-mode	test_support::oracle::gen::pattern	G012_Simple
-G013	gql-compat:optional/g013/acyclic-path-mode; gql-compat:optional/g006/keep-path-mode-prefix	test_support::oracle::gen::pattern	G013_Acyclic
-G014	gql-compat:optional/g014/explicit-paths-keyword; gql-compat:optional/g015/all-path-search-over-several-lengths	test_support::oracle::gen::pattern	- the form of a pattern that other categories measure: the plan is the same
-G015	gql-compat:optional/g015/all-path-search; gql-compat:optional/g015/all-path-search-over-several-lengths	test_support::oracle::gen::pattern	G015_All
-G016	gql-compat:optional/g016/any-path-search; gql-compat:optional/g016/any-path-search-counted	test_support::oracle::gen::pattern	G016_Any, G016_AnyTwo
-G017	gql-compat:optional/g017/all-shortest-path-search	test_support::oracle::gen::pattern	G017_AllShortest
-G018	gql-compat:optional/g005/path-search-prefix-on-a-pattern; gql-compat:optional/g018/any-shortest-path-search	test_support::oracle::gen::pattern	G018_AnyShortest
-G019	gql-compat:condition/22g0f/zero-paths-requested; gql-compat:optional/g019/counted-shortest-path-search	test_support::oracle::gen::pattern	G019_ShortestThree
-G020	gql-compat:optional/g020/counted-shortest-group-search; gql-compat:optional/g007/keep-path-search-prefix	test_support::oracle::gen::pattern	G020_ShortestGroups
-G030	gql-compat:optional/g030/path-multiset-alternation; gql-compat:optional/g080/simplified-contents-multiset-alternation	test_support::oracle::gen::pattern	G030_MultisetAlternation
-G031	gql-compat:optional/g031/multiset-alternation-of-variable-length-operands	test_support::oracle::gen::pattern	G031_MultisetQuantified
-G032	gql-compat:optional/g032/path-pattern-union; gql-compat:optional/g080/simplified-contents-union	test_support::oracle::gen::pattern	G032_PathUnion
-G033	gql-compat:optional/g033/path-union-of-variable-length-operands	test_support::oracle::gen::pattern	G033_PathUnionQuantified
-G035	gql-compat:optional/g035/quantified-path; gql-compat:optional/ge09/horizontal-aggregation	test_support::oracle::gen::pattern	G035_QuantifiedPath
-G036	gql-compat:optional/g036/quantified-edge-fixed; gql-compat:optional/g061/quantified-edge-unbounded	test_support::oracle::gen::pattern	G036_QuantifiedEdge
-G037	gql-compat:optional/g037/questioned-path; gql-compat:optional/g080/simplified-contents-questioned	test_support::oracle::gen::pattern	G037_QuestionedPath
-G038	gql-compat:optional/g038/parenthesized-path-pattern; gql-compat:optional/g037/questioned-path	test_support::oracle::gen::pattern	- the form of a pattern that other categories measure: the plan is the same
-G039	gql-compat:optional/g039/simplified-defaulting-left-or-right; gql-compat:optional/g039/simplified-pattern-full-defaulting	test_support::oracle::gen::pattern	G039_SimplifiedDefault
-G041	gql-compat:optional/g041/non-local-element-predicate	test_support::oracle::gen::pattern	G041_NonLocalPredicate
-G043	gql-compat:optional/g043/full-edge-pointing-left; gql-compat:optional/g043/full-edge-any-direction; opencypher:clauses/match/Match1.feature:Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	test_support::oracle::gen::pattern	G043_FullEdge
-G044	gql-compat:optional/g044/abbreviated-edge-right; gql-compat:optional/g044/abbreviated-edge-left	test_support::oracle::gen::pattern	G044_AbbreviatedEdge
-G045	gql-compat:optional/g045/abbreviated-edge-left-or-right; gql-compat:optional/g045/abbreviated-edge-any-direction	test_support::oracle::gen::pattern	G045_CompleteAbbreviated
-G046	gql-compat:optional/g046/adjacent-vertex-patterns	test_support::oracle::gen::pattern	G046_AdjacentNodes
-G047	gql-compat:optional/g047/concise-edge-patterns	test_support::oracle::gen::pattern	G047_ConciseEdges
-G048	gql-compat:optional/g048/subpath-variable-declaration	test_support::oracle::gen::pattern	G048_SubpathVariable
-G049	gql-compat:optional/g049/parenthesized-path-mode-prefix	test_support::oracle::gen::pattern	G049_InnerMode
-G050	gql-compat:optional/g050/parenthesized-where-clause; gql-compat:optional/g051/parenthesized-non-local-predicate	test_support::oracle::gen::pattern	G050_InnerPredicate
-G051	gql-compat:optional/g051/parenthesized-non-local-predicate	test_support::oracle::gen::pattern	G051_InnerNonLocal
-G060	gql-compat:optional/g036/quantified-edge-fixed; gql-compat:optional/g060/quantified-edge-bounded	test_support::oracle::gen::pattern	- the bounds of the quantifiers of G035 to G037, G010 to G020
-G061	gql-compat:optional/g061/quantified-edge-unbounded; gql-compat:optional/g011/trail-path-mode	test_support::oracle::gen::pattern	- the bounds of the quantifiers of G035 to G037, G010 to G020
-G074	gql-compat:optional/g074/wildcard-label	test_support::oracle::gen::pattern	G074_WildcardLabel
-G080	gql-compat:optional/g080/simplified-defaulting-left; gql-compat:optional/g080/simplified-path-pattern	test_support::oracle::gen::pattern	G080_Simplified
-G081	gql-compat:optional/g081/simplified-pattern-full-override; gql-compat:optional/g081/simplified-override-left-or-right	test_support::oracle::gen::pattern	G081_SimplifiedOverrides
-G082	gql-compat:optional/g082/simplified-pattern-basic-override	test_support::oracle::gen::pattern	- the form of a pattern that other categories measure: the plan is the same
+G002	gql-compat:optional/g002/different-edges-match-mode; gql-compat:optional/g002/different-edge-bindings-match-mode	test_support::oracle::path_gen::statement	G002_DifferentEdges
+G003	gql-compat:optional/g003/repeatable-elements-match-mode; gql-compat:optional/g003/repeatable-element-bindings-match-mode	test_support::oracle::path_gen::statement	G003_RepeatableElements
+G004	gql-compat:optional/g004/path-variable; gql-compat:optional/g004/path-variable-in-a-yield-clause; opencypher:clauses/match/Match1.feature:Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	test_support::oracle::path_gen::statement	G004_PathVariable
+G005	gql-compat:optional/g015/all-path-search; gql-compat:optional/g005/path-search-prefix-on-a-pattern	test_support::oracle::path_gen::statement	- the form of a pattern that other categories measure: the plan is the same
+G006	gql-compat:optional/g006/keep-path-mode-prefix	test_support::oracle::path_gen::statement	G006_KeepMode
+G007	gql-compat:optional/g007/keep-path-search-prefix; gql-compat:optional/g007/keep-reaches-every-pattern	test_support::oracle::path_gen::statement	G007_KeepSearch
+G010	gql-compat:optional/g010/walk-path-mode; gql-compat:optional/g014/explicit-paths-keyword	test_support::oracle::path_gen::statement	G010_Walk
+G011	gql-compat:optional/g049/parenthesized-path-mode-prefix; gql-compat:optional/g011/trail-path-mode	test_support::oracle::path_gen::statement	G011_Trail
+G012	gql-compat:optional/g012/simple-path-mode	test_support::oracle::path_gen::statement	G012_Simple
+G013	gql-compat:optional/g013/acyclic-path-mode; gql-compat:optional/g006/keep-path-mode-prefix	test_support::oracle::path_gen::statement	G013_Acyclic
+G014	gql-compat:optional/g014/explicit-paths-keyword; gql-compat:optional/g015/all-path-search-over-several-lengths	test_support::oracle::path_gen::statement	- the form of a pattern that other categories measure: the plan is the same
+G015	gql-compat:optional/g015/all-path-search; gql-compat:optional/g015/all-path-search-over-several-lengths	test_support::oracle::path_gen::statement	G015_All
+G016	gql-compat:optional/g016/any-path-search; gql-compat:optional/g016/any-path-search-counted	test_support::oracle::path_gen::statement	G016_Any, G016_AnyTwo
+G017	gql-compat:optional/g017/all-shortest-path-search	test_support::oracle::path_gen::statement	G017_AllShortest
+G018	gql-compat:optional/g005/path-search-prefix-on-a-pattern; gql-compat:optional/g018/any-shortest-path-search	test_support::oracle::path_gen::statement	G018_AnyShortest
+G019	gql-compat:condition/22g0f/zero-paths-requested; gql-compat:optional/g019/counted-shortest-path-search	test_support::oracle::path_gen::statement	G019_ShortestThree
+G020	gql-compat:optional/g020/counted-shortest-group-search; gql-compat:optional/g007/keep-path-search-prefix	test_support::oracle::path_gen::statement	G020_ShortestGroups
+G030	gql-compat:optional/g030/path-multiset-alternation; gql-compat:optional/g080/simplified-contents-multiset-alternation	test_support::oracle::path_gen::statement	G030_MultisetAlternation
+G031	gql-compat:optional/g031/multiset-alternation-of-variable-length-operands	test_support::oracle::path_gen::statement	G031_MultisetQuantified
+G032	gql-compat:optional/g032/path-pattern-union; gql-compat:optional/g080/simplified-contents-union	test_support::oracle::path_gen::statement	G032_PathUnion
+G033	gql-compat:optional/g033/path-union-of-variable-length-operands	test_support::oracle::path_gen::statement	G033_PathUnionQuantified
+G035	gql-compat:optional/g035/quantified-path; gql-compat:optional/ge09/horizontal-aggregation	test_support::oracle::path_gen::statement	G035_QuantifiedPath
+G036	gql-compat:optional/g036/quantified-edge-fixed; gql-compat:optional/g061/quantified-edge-unbounded	test_support::oracle::path_gen::statement	G036_QuantifiedEdge
+G037	gql-compat:optional/g037/questioned-path; gql-compat:optional/g080/simplified-contents-questioned	test_support::oracle::path_gen::statement	G037_QuestionedPath
+G038	gql-compat:optional/g038/parenthesized-path-pattern; gql-compat:optional/g037/questioned-path	test_support::oracle::path_gen::statement	- the form of a pattern that other categories measure: the plan is the same
+G039	gql-compat:optional/g039/simplified-defaulting-left-or-right; gql-compat:optional/g039/simplified-pattern-full-defaulting	test_support::oracle::path_gen::statement	G039_SimplifiedDefault
+G041	gql-compat:optional/g041/non-local-element-predicate	test_support::oracle::path_gen::statement	G041_NonLocalPredicate
+G043	gql-compat:optional/g043/full-edge-pointing-left; gql-compat:optional/g043/full-edge-any-direction; opencypher:clauses/match/Match1.feature:Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	test_support::oracle::path_gen::statement	G043_FullEdge
+G044	gql-compat:optional/g044/abbreviated-edge-right; gql-compat:optional/g044/abbreviated-edge-left	test_support::oracle::path_gen::statement	G044_AbbreviatedEdge
+G045	gql-compat:optional/g045/abbreviated-edge-left-or-right; gql-compat:optional/g045/abbreviated-edge-any-direction	test_support::oracle::path_gen::statement	G045_CompleteAbbreviated
+G046	gql-compat:optional/g046/adjacent-vertex-patterns	test_support::oracle::path_gen::statement	G046_AdjacentNodes
+G047	gql-compat:optional/g047/concise-edge-patterns	test_support::oracle::path_gen::statement	G047_ConciseEdges
+G048	gql-compat:optional/g048/subpath-variable-declaration	test_support::oracle::path_gen::statement	G048_SubpathVariable
+G049	gql-compat:optional/g049/parenthesized-path-mode-prefix	test_support::oracle::path_gen::statement	G049_InnerMode
+G050	gql-compat:optional/g050/parenthesized-where-clause; gql-compat:optional/g051/parenthesized-non-local-predicate	test_support::oracle::path_gen::statement	G050_InnerPredicate
+G051	gql-compat:optional/g051/parenthesized-non-local-predicate	test_support::oracle::path_gen::statement	G051_InnerNonLocal
+G060	gql-compat:optional/g036/quantified-edge-fixed; gql-compat:optional/g060/quantified-edge-bounded	test_support::oracle::path_gen::statement	- the bounds of the quantifiers of G035 to G037, G010 to G020
+G061	gql-compat:optional/g061/quantified-edge-unbounded; gql-compat:optional/g011/trail-path-mode	test_support::oracle::path_gen::statement	- the bounds of the quantifiers of G035 to G037, G010 to G020
+G074	gql-compat:optional/g074/wildcard-label	test_support::oracle::path_gen::statement	G074_WildcardLabel
+G080	gql-compat:optional/g080/simplified-defaulting-left; gql-compat:optional/g080/simplified-path-pattern	test_support::oracle::path_gen::statement	G080_Simplified
+G081	gql-compat:optional/g081/simplified-pattern-full-override; gql-compat:optional/g081/simplified-override-left-or-right	test_support::oracle::path_gen::statement	G081_SimplifiedOverrides
+G082	gql-compat:optional/g082/simplified-pattern-basic-override	test_support::oracle::path_gen::statement	- the form of a pattern that other categories measure: the plan is the same
 G100	gql-compat:optional/g100/element-id	- the value is an identifier that no model can know: the test compares it with that of the same element	G100_ElementId
 G110	gql-compat:optional/g110/is-directed-predicate	- a truth table of few cases, which the scenarios and `element_predicates_and_paths` hold whole	G110_IsDirected
 G111	gql-compat:optional/g111/is-labeled-predicate; gql-compat:optional/g111/labeled-predicate-written-with-a-colon; opencypher:clauses/delete/Delete1.feature:Scenario: [8] Failing when deleting a label	- a truth table of few cases, which the scenarios and `element_predicates_and_paths` hold whole	G111_IsLabeled, G111_LabelDisjunction
@@ -73,10 +73,10 @@ GE02	gql-compat:optional/ge02/binding-table-value-from-a-subquery	- a table hold
 GE03	gql-compat:optional/ge03/let-value-expression	test_support::oracle::gen::sub	GE03_LetInExpression
 GE04	gql-compat:optional/ge04/graph-parameter	- a reference to one object has no random domain: the scenarios hold each form of it	- resolved once for a statement: GQ01 and GP12 measure the use of a graph
 GE05	test:api::tests::values::references::graph_and_table_parameters	- a table holds the rows of a query, which the oracle generates; the scenarios hold each place of a table	- the table of GE02, given by the caller
-GE06	gql-compat:condition/22g0z/path-whose-edge-joins-other-nodes; gql-compat:optional/ge06/path-value-construction	test_support::oracle::gen::aggregate	GE06_PathConstruction
+GE06	gql-compat:condition/22g0z/path-whose-edge-joins-other-nodes; gql-compat:optional/ge06/path-value-construction	test_support::oracle::gen::fold	GE06_PathConstruction
 GE07	gql-compat:optional/ge07/boolean-xor; opengql-tck:expressions/boolean/Boolean3.feature:Scenario: [1] Exclusive disjunction of two truth values; opencypher:expressions/precedence/Precedence1.feature:Scenario: [1] Exclusive disjunction takes precedence over inclusive disjunction	- a truth table of few cases, which the scenarios and `element_predicates_and_paths` hold whole	GE07_Xor
 GE08	gql-compat:optional/ge04/graph-parameter	- a reference to one object has no random domain: the scenarios hold each form of it	- resolved once for a statement: GQ01 and GP12 measure the use of a graph
-GE09	gql-compat:optional/ge09/horizontal-aggregation	test_support::oracle::gen::aggregate	GE09_HorizontalAggregation
+GE09	gql-compat:optional/ge09/horizontal-aggregation	test_support::oracle::gen::fold	GE09_HorizontalAggregation
 GF01	gql-compat:optional/gf01/floor-ceiling-absolute; gql-compat:condition/22012/modulus-by-zero; opencypher:expressions/mathematical/Mathematical11.feature:Scenario: [1] Absolute function	- a table of values computed with 60 digits (`numeric_functions`) is stricter than an oracle that calls the same library	GF01_DeepParentheses, GF01_LongSum, GF01_Numeric, GF01_PowerAndRoot
 GF02	gql-compat:optional/gf02/trigonometric-functions	- a table of values computed with 60 digits (`numeric_functions`) is stricter than an oracle that calls the same library	GF02_Trigonometric
 GF03	gql-compat:optional/gf03/logarithmic-functions; gql-compat:condition/2201e/logarithm-of-zero	- a table of values computed with 60 digits (`numeric_functions`) is stricter than an oracle that calls the same library	GF03_Logarithmic
@@ -102,7 +102,7 @@ GG24	gql-compat:optional/gg24/two-node-types-with-one-label	- a rule of the decl
 GG25	gql-compat:optional/gg25/two-edge-types-with-one-key-label	- a rule of the declaration of a graph type, decided when the statement is bound	- a rule checked when a graph type is made: GC03 and GG02 measure its creation and use
 GG26	gql-compat:optional/gg26/one-property-name-two-types	- a rule of the declaration of a graph type, decided when the statement is bound	- a rule checked when a graph type is made: GC03 and GG02 measure its creation and use
 GH01	test:api::tests::external::the_application_gives_the_type	- a reference to one object has no random domain: the scenarios hold each form of it	- its time is that of the application, which answers for the object
-GH02	gql-compat:optional/gh02/undirected-edge-pattern; gql-compat:optional/gd01/insert-undirected-edge	test_support::oracle::gen::pattern	GH02_UndirectedEdges
+GH02	gql-compat:optional/gh02/undirected-edge-pattern; gql-compat:optional/gd01/insert-undirected-edge	test_support::oracle::path_gen::statement	GH02_UndirectedEdges
 GL01	gql-compat:optional/gl01/hexadecimal-literal; opencypher:expressions/literals/Literals3.feature:Scenario: [1] Return a short positive hexadecimal integer	- another spelling of a literal: a table of texts and values holds every form	- the spelling of a literal, which GL05 measures
 GL02	gql-compat:optional/gl02/octal-literal; opencypher:expressions/literals/Literals4.feature:Scenario: [1] Return a short positive octal integer	- another spelling of a literal: a table of texts and values holds every form	- the spelling of a literal, which GL05 measures
 GL03	gql-compat:optional/gl03/binary-literal	- another spelling of a literal: a table of texts and values holds every form	- the spelling of a literal, which GL05 measures
@@ -149,7 +149,7 @@ GQ13	gql-compat:optional/gq13/limit; gql-compat:optional/gq13/offset-and-limit; 
 GQ14	gql-compat:optional/gq14/complex-sort-key	test_support::oracle::gen::page	GQ14_ComplexSortKey
 GQ15	gql-compat:optional/gq15/empty-grouping-set; gql-compat:optional/gq15/group-by-a-bound-variable	query::exec::feature_tests::percentiles_of_random_groups	GQ15_DistinctAggregates, GQ15_GroupByEdge, GQ15_GroupByNode, GQ15_GroupByNothing
 GQ16	gql-compat:optional/gq16/pre-projection-sort-key	test_support::oracle::gen::page	GQ16_PreProjectionSortKey
-GQ17	gql-compat:optional/gq17/group-variable-element-wise	test_support::oracle::gen::aggregate	GQ17_GroupVariable
+GQ17	gql-compat:optional/gq17/group-variable-element-wise	test_support::oracle::gen::fold	GQ17_GroupVariable
 GQ18	gql-compat:optional/gq18/scalar-subquery; gql-compat:optional/gq18/correlated-scalar-subquery	test_support::oracle::gen::scalar_query	GQ18_ScalarSubquery
 GQ19	gql-compat:optional/gq19/graph-pattern-yield; gql-compat:optional/gq19/graph-pattern-yield-two-items	test_support::oracle::gen::reading	GQ19_Yield
 GQ20	gql-compat:optional/gq20/next-composition; gql-compat:optional/gq20/next-yield; opengql-tck:statements/catalog-modifying/create/schemas/Create1.feature:Scenario: [9] Create schema statement fails, if combined with other statements	test_support::oracle::gen::query	GQ20_Next, GQ20_NextChain, GQ20_NextJoin
