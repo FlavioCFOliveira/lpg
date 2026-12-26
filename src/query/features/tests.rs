@@ -164,3 +164,138 @@ fn published_feature_list_matches_the_gate_table() {
         "LPG_UPDATE_FEATURE_LIST",
     );
 }
+
+/// Whether the function that `path` names (`module::function`) is in the
+/// sources.
+fn function_exists(path: &str) -> bool {
+    let Some((module, name)) = path.rsplit_once("::") else {
+        return false;
+    };
+    let base = format!(
+        "{}/src/{}",
+        env!("CARGO_MANIFEST_DIR"),
+        module.replace("::", "/")
+    );
+    [format!("{base}.rs"), format!("{base}/mod.rs")]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .any(|text| text.contains(&format!("fn {name}(")) || text.contains(&format!("fn {name}<")))
+}
+
+/// What is wrong with the coverage table `table` (rmp #597; TS-30), given
+/// the lines of `tests/tck/selection.tsv`.
+fn coverage_faults(table: &str, selection: &str) -> Vec<String> {
+    // The codes of each selected scenario, by its name in the table.
+    let mut selected = std::collections::HashMap::<String, String>::new();
+    for line in selection.lines().skip(1) {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.get(4) == Some(&"selected") {
+            let name = match f[0] {
+                "gql-compat" => format!("gql-compat:{}", f[2]),
+                artefact => format!("{artefact}:{}:{}", f[1], f[2]),
+            };
+            let codes = selected.entry(name).or_default();
+            *codes += " ";
+            *codes += f.get(5).unwrap_or(&"");
+        }
+    }
+    let mut faults = Vec::new();
+    let mut lines = table.lines();
+    if lines.next() != Some("code\tscenarios\ttest framework\tbenchmark") {
+        faults.push("the first line does not name the columns".to_string());
+    }
+    let mut codes = Vec::new();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let &[code, scenarios, framework, benchmark] = &f[..] else {
+            faults.push(format!("{line}: not four columns"));
+            continue;
+        };
+        codes.push(code);
+        for (column, cell) in [
+            ("scenarios", scenarios),
+            ("test framework", framework),
+            ("benchmark", benchmark),
+        ] {
+            if cell == "pending" && is_supported(code) {
+                faults.push(format!(
+                    "{code}: the column {column} of a supported feature is pending"
+                ));
+            } else if cell.is_empty() || cell == "-" {
+                faults.push(format!(
+                    "{code}: the column {column} has neither a name nor a reason"
+                ));
+            }
+        }
+        for s in scenarios.split("; ").filter(|s| *s != "pending") {
+            match s.strip_prefix("test:") {
+                Some(path) if function_exists(path) => {}
+                Some(path) => faults.push(format!("{code}: no test {path}")),
+                None => match selected.get(s) {
+                    None => faults.push(format!("{code}: no selected scenario {s}")),
+                    Some(of) if of.split([' ', ',']).any(|c| c == code) => {}
+                    Some(_) => faults.push(format!("{code}: the scenario {s} does not need it")),
+                },
+            }
+        }
+        if framework != "pending" && !framework.starts_with("- ") && !function_exists(framework) {
+            faults.push(format!("{code}: no function {framework}"));
+        }
+    }
+    let all: Vec<&str> = features().iter().map(|f| f.code).collect();
+    if codes != all {
+        faults.push("the codes are not those of the insert, once each and in order".to_string());
+    }
+    faults
+}
+
+/// rmp #597: every supported feature names the scenarios that run it, and
+/// the function of the test framework that generates or judges it, or the
+/// reason why there is none.
+#[test]
+fn the_coverage_table_names_the_tests_of_every_feature() {
+    let read = |file: &str| {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+            .unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let table = read("tests/features/coverage.tsv");
+    let selection = read("tests/tck/selection.tsv");
+    let faults = coverage_faults(&table, &selection);
+    assert!(faults.is_empty(), "{faults:#?}");
+
+    // Each way in which the table can be wrong is found.
+    let line = |code: &str| {
+        let start = table.find(&format!("\n{code}\t")).unwrap() + 1;
+        let end = start + table[start..].find('\n').unwrap() + 1;
+        &table[start..end]
+    };
+    let ga05 = line("GA05");
+    let cells: Vec<&str> = ga05.trim_end().split('\t').collect();
+    for (wrong, fault) in [
+        (String::new(), "once each"),
+        (ga05.repeat(2), "once each"),
+        (
+            "GA05\tpending\tpending\tpending\n".to_string(),
+            "is pending",
+        ),
+        (
+            ga05.replacen("gql-compat:", "gql-compat:x", 1),
+            "no selected scenario",
+        ),
+        (
+            ga05.replace(cells[2], &format!("{}x", cells[2])),
+            "no function",
+        ),
+        (ga05.replace(cells[2], "-"), "nor a reason"),
+        (
+            ga05.replace(cells[1], line("GF01").split('\t').nth(1).unwrap()),
+            "does not need it",
+        ),
+    ] {
+        let faults = coverage_faults(&table.replace(ga05, &wrong), &selection);
+        assert!(
+            faults.iter().any(|f| f.contains(fault)),
+            "{wrong}: {faults:?}"
+        );
+    }
+}

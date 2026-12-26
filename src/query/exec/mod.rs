@@ -66,6 +66,8 @@ mod flight_tests;
 mod for_tests;
 #[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod number_tests;
 mod ops;
 mod path;
 #[cfg(test)]

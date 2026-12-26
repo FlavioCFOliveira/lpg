@@ -738,7 +738,7 @@ impl Binder<'_> {
             )
             .map(|n| &**n)
             .collect();
-        let start_slot = self.slots.len();
+        let start_slot = self.next;
         let mut plans = Vec::with_capacity(gp.patterns.len());
         for (Spanned(p, span), expr) in gp.patterns.iter().zip(&exprs) {
             plans.push(self.at(*span, |b| {
