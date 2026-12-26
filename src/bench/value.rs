@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use crate::error::Error;
 use crate::query::expr::{self, ArithOp, CmpOp};
+use crate::types::temporal::Zone;
 use crate::types::value_type::{DecimalType, Elements, IntType, Length, TypeKind, ValueType};
 use crate::types::{Value, cast, key, record};
 
@@ -167,7 +168,7 @@ impl cast::Site for Alone {
     fn now(&self) -> jiff::Timestamp {
         jiff::Timestamp::now()
     }
-    fn zone(&self) -> Result<jiff::tz::TimeZone, Error> {
+    fn zone(&self) -> Result<Zone, Error> {
         Err(crate::api::internal("a time zone read without a session"))
     }
 }
