@@ -77,6 +77,8 @@ mod ops;
 mod oracle_tests;
 mod path;
 #[cfg(test)]
+mod path_join_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_tests;

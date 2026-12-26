@@ -8,6 +8,7 @@
 //! the second row: the four must give those rows.
 
 use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::bounds_tests::isolated;
 use super::spill_ops_tests::support_spill::{MEMORY, Mode, at, install, quota, spied, tmp_names};
@@ -139,17 +140,22 @@ fn composite_queries() {
             ),
             ("RETURN 1 AS a UNION RETURN 1 AS b", "42000"),
             ("RETURN 1 AS a UNION RETURN 1 AS a, 2 AS b", "42000"),
-            // Equal precedence, from the left.
+            // From the left: from the right it would give 1.
             (
-                "RETURN 1 AS a UNION ALL RETURN 1 AS a EXCEPT RETURN 1 AS a",
+                "RETURN 1 AS a EXCEPT RETURN 1 AS a EXCEPT RETURN 1 AS a",
+                "",
+            ),
+            // Another operator needs braces.
+            (
+                "{ RETURN 1 AS a UNION ALL RETURN 1 AS a } EXCEPT RETURN 1 AS a",
                 "",
             ),
             (
-                "RETURN 1 AS a EXCEPT RETURN 1 AS a UNION ALL RETURN 1 AS a",
+                "RETURN 1 AS a UNION ALL { RETURN 1 AS a EXCEPT RETURN 1 AS a }",
                 "1",
             ),
             (
-                "RETURN 1 AS a UNION RETURN 1 AS a UNION ALL RETURN 1 AS a",
+                "{ RETURN 1 AS a UNION RETURN 1 AS a } UNION ALL RETURN 1 AS a",
                 "1; 1",
             ),
             // Not distinct: null is null, and 1 is 1.0.
@@ -199,47 +205,74 @@ fn composite_queries() {
     );
 }
 
+/// A chain of 2 to 6 operands, and how often each of the five rows is in its
+/// result.
+fn drawn_chain(rng: &mut ChaCha8Rng, depth: u32) -> (String, [u32; 5]) {
+    // The rows of one place are not distinct.
+    const TEXTS: [&[&str]; 5] = [
+        &["NULL"],
+        &["1", "1E0", "1.0"],
+        &["2", "2E0"],
+        &["'a'"],
+        &["[1]", "[1E0]"],
+    ];
+    const OPS: [&str; 7] = [
+        " UNION ",
+        " UNION ALL ",
+        " EXCEPT ",
+        " EXCEPT ALL ",
+        " INTERSECT ",
+        " INTERSECT ALL ",
+        " OTHERWISE ",
+    ];
+    let op = rng.random_range(0..7);
+    let mut text = String::new();
+    let mut have = [0u32; 5];
+    for i in 0..rng.random_range(2..7) {
+        let mut right = [0u32; 5];
+        let operand = if depth < 2 && rng.random_range(0..4) == 0 {
+            let (t, rows) = drawn_chain(rng, depth + 1);
+            right = rows;
+            format!("{{ {t} }}")
+        } else {
+            let mut list = Vec::new();
+            for _ in 0..rng.random_range(0..7) {
+                let k = rng.random_range(0..5);
+                right[k] += 1;
+                list.push(TEXTS[k][rng.random_range(0..TEXTS[k].len())]);
+            }
+            format!("FOR x IN [{}] RETURN x", list.join(", "))
+        };
+        if i > 0 {
+            text += OPS[op];
+        }
+        text += &operand;
+        let empty = have == [0; 5];
+        for (m, n) in have.iter_mut().zip(right) {
+            *m = match op {
+                _ if i == 0 => n,
+                0 => (*m + n).min(1),
+                1 => *m + n,
+                2 => u32::from(*m > 0 && n == 0),
+                3 => m.saturating_sub(n),
+                4 => u32::from(*m > 0 && n > 0),
+                5 => (*m).min(n),
+                _ if empty => n,
+                _ => *m,
+            };
+        }
+    }
+    (text, have)
+}
+
 lpg_test! {
-    /// rmp #552: chains of any set operators, against counts of each row.
+    /// rmp #552: chains of each set operator, and chains of them in braces as
+    /// operands, against counts of each row.
     fn chains_of_set_operators_follow_the_counts(ctx) {
         let (_d, e) = db();
         let mut rng = ctx.stream("chains");
-        // The rows of one place are not distinct.
-        let texts = [&["NULL"][..], &["1", "1E0", "1.0"], &["2", "2E0"], &["'a'"], &["[1]", "[1E0]"]];
         for _ in 0..150 {
-            let mut text = String::new();
-            let mut have = [0u32; 5];
-            for i in 0..rng.random_range(2..7) {
-                let mut right = [0u32; 5];
-                let mut list = Vec::new();
-                for _ in 0..rng.random_range(0..7) {
-                    let k = rng.random_range(0..5);
-                    right[k] += 1;
-                    list.push(texts[k][rng.random_range(0..texts[k].len())]);
-                }
-                let op = rng.random_range(0..7);
-                if i > 0 {
-                    text += [
-                        " UNION ", " UNION ALL ", " EXCEPT ", " EXCEPT ALL ", " INTERSECT ",
-                        " INTERSECT ALL ", " OTHERWISE ",
-                    ][op];
-                }
-                text += &format!("FOR x IN [{}] RETURN x", list.join(", "));
-                let empty = have == [0; 5];
-                for (m, n) in have.iter_mut().zip(right) {
-                    *m = match op {
-                        _ if i == 0 => n,
-                        0 => (*m + n).min(1),
-                        1 => *m + n,
-                        2 => u32::from(*m > 0 && n == 0),
-                        3 => m.saturating_sub(n),
-                        4 => u32::from(*m > 0 && n > 0),
-                        5 => (*m).min(n),
-                        _ if empty => n,
-                        _ => *m,
-                    };
-                }
-            }
+            let (text, have) = drawn_chain(&mut rng, 0);
             for mode in [MEMORY, quota(0), at(1), at(3)] {
                 let got = outcome(&e, &text, &Params::new(), mode, false);
                 let mut counts = [0u32; 5];
@@ -259,23 +292,72 @@ lpg_test! {
     }
 }
 
-/// rmp #552: a chain of 1 000 operands of each operator, and of all of them,
-/// in memory and spilled, on the stack of a request; the limit of a chain.
+/// rmp #552: one composite query has one operator (`clauses/union/Union3.feature`
+/// of the openCypher TCK). `NEXT`, braces and a subquery start another one.
+#[test]
+fn different_operators_need_braces() {
+    let (_d, e) = db();
+    let ops = [
+        "UNION",
+        "UNION ALL",
+        "EXCEPT",
+        "EXCEPT ALL",
+        "INTERSECT",
+        "INTERSECT ALL",
+        "OTHERWISE",
+    ];
+    let one = "RETURN 1 AS a";
+    let fails = |text: &str| {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        match explain(text, &mut tx, &session(), &Params::new()) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{} {}", e.code(), e.position().map_or(0, |p| p.column)),
+        }
+    };
+    for a in ops {
+        for b in ops {
+            // At the operator that differs.
+            let at = format!("{one} {a} {one} {a} {one} ");
+            let want = match a == b {
+                true => String::new(),
+                false => format!("42000 {}", at.len() + 1),
+            };
+            assert_eq!(fails(&format!("{at}{b} {one}")), want);
+            for text in [
+                format!("{{ {one} {a} {one} }} {b} {one}"),
+                format!("{one} {a} {{ {one} {b} {one} }}"),
+                format!("{one} {a} {one} NEXT RETURN a {b} {one}"),
+                format!("{one} {a} RETURN VALUE {{ {one} {b} {one} LIMIT 1 }} AS a"),
+                format!("{one} {a} CALL {{ {one} {b} {one} }} RETURN a"),
+            ] {
+                assert_eq!(fails(&text), "", "{text}");
+            }
+        }
+    }
+    // Without a quantifier it is `DISTINCT`.
+    for op in ["UNION", "EXCEPT", "INTERSECT"] {
+        let text = format!("{one} {op} {one} {op} DISTINCT {one} {op} {one}");
+        assert_eq!(fails(&text), "", "{text}");
+    }
+}
+
+/// rmp #552: a chain of 1 000 operands of each operator, and of operands that
+/// are composite queries of another one, in memory and spilled, on the stack of
+/// a request; the limit of a chain.
 #[test]
 fn chains_of_a_thousand_operands() {
     let test = child::test_path(module_path!(), "chains_of_a_thousand_operands");
     isolated(&test, || {
         let (_d, e) = db();
-        let chain = |ops: &[&str], first: &str, next: &str, n: usize| {
-            let mut t = first.to_string();
-            for i in 1..n {
-                t += &format!(" {} {next}", ops[i % ops.len()]);
-            }
-            t
+        let chain = |op: &str, first: &str, next: &str, n: usize| {
+            first.to_string() + &format!(" {op} {next}").repeat(n - 1)
         };
         let one = "RETURN 1 AS x";
         let many = "FOR x IN $many RETURN 1 AS x";
         let none = "FOR x IN [] RETURN x";
+        let one_of_two = "{ FOR x IN [1, 2] RETURN 1 AS x EXCEPT ALL RETURN 1 AS x }";
+        let none_of_two = "{ RETURN 1 AS x EXCEPT ALL RETURN 1 AS x }";
+        let many_and_one = "{ FOR x IN $many RETURN 1 AS x UNION ALL RETURN 1 AS x }";
         let mut params = Params::new();
         params.insert("many".into(), ints(0..40));
         let count = |text: &str, mode| {
@@ -285,32 +367,32 @@ fn chains_of_a_thousand_operands() {
             rows.len()
         };
         for mode in [MEMORY, quota(0), at(1)] {
-            for (ops, first, next, operands, want) in [
-                (&["UNION ALL"][..], one, one, 1_000, 1_000),
-                (&["UNION"], one, one, 1_000, 1),
-                (&["EXCEPT ALL"], many, one, 40, 1),
-                (&["EXCEPT ALL"], many, one, 1_000, 0),
-                (&["EXCEPT ALL"], many, none, 1_000, 40),
-                (&["EXCEPT"], many, none, 1_000, 1),
-                (&["INTERSECT ALL"], many, many, 1_000, 40),
-                (&["INTERSECT"], many, one, 1_000, 1),
-                (&["OTHERWISE"], none, none, 1_000, 0),
-                // 500 of EXCEPT ALL take turns with 499 of UNION ALL.
-                (&["UNION ALL", "EXCEPT ALL"], many, one, 1_000, 39),
-                (&["OTHERWISE", "UNION ALL"], one, one, 1_000, 501),
+            for (op, first, next, operands, want) in [
+                ("UNION ALL", one, one, 1_000, 1_000),
+                ("UNION", one, one, 1_000, 1),
+                ("EXCEPT ALL", many, one, 40, 1),
+                ("EXCEPT ALL", many, one, 1_000, 0),
+                ("EXCEPT ALL", many, none, 1_000, 40),
+                ("EXCEPT", many, none, 1_000, 1),
+                ("INTERSECT ALL", many, many, 1_000, 40),
+                ("INTERSECT", many, one, 1_000, 1),
+                ("OTHERWISE", none, none, 1_000, 0),
+                ("OTHERWISE", none, one, 1_000, 1),
+                // 500 of EXCEPT ALL, and 499 of UNION ALL between them.
+                ("UNION ALL", one_of_two, one_of_two, 500, 500),
+                ("OTHERWISE", none_of_two, one_of_two, 500, 1),
+                ("INTERSECT ALL", many_and_one, many, 500, 40),
+                ("EXCEPT ALL", many_and_one, one_of_two, 40, 2),
             ] {
                 assert_eq!(
-                    count(&chain(ops, first, next, operands), mode),
+                    count(&chain(op, first, next, operands), mode),
                     want,
-                    "{ops:?} {mode:?}"
+                    "{op} {first} {mode:?}"
                 );
             }
         }
-        assert_eq!(
-            count(&chain(&["UNION ALL"], one, one, 4_096), MEMORY),
-            4_096
-        );
-        let over = chain(&["UNION ALL"], one, one, 4_097);
+        assert_eq!(count(&chain("UNION ALL", one, one, 4_096), MEMORY), 4_096);
+        let over = chain("UNION ALL", one, one, 4_097);
         assert_eq!(outcome(&e, &over, &params, MEMORY, false), "42001");
     });
 }
@@ -352,7 +434,8 @@ fn a_row_of_a_long_chain_has_the_columns_of_a_short_one() {
     assert_eq!(width(&e, &named(300)), width(&e, &named(3)));
     // Two kinds of operand in turn.
     let two = |n: usize| {
-        vec!["MATCH (a:P) RETURN a.x AS x EXCEPT ALL FOR i IN [1] RETURN i AS x"; n].join(" UNION ")
+        vec!["{ MATCH (a:P) RETURN a.x AS x EXCEPT ALL FOR i IN [1] RETURN i AS x }"; n]
+            .join(" UNION ")
     };
     assert_eq!(width(&e, &two(150)), width(&e, &two(20)));
 }
@@ -521,7 +604,6 @@ fn explain_names_the_set_operators() {
         ("INTERSECT", "Intersect"),
         ("INTERSECT ALL", "IntersectAll"),
         ("OTHERWISE", "Otherwise"),
-        ("EXCEPT RETURN 1 AS a UNION ALL", "Composite"),
     ] {
         let names = operators(&e, &format!("RETURN 1 AS a {op} RETURN 2 AS a"));
         assert!(names.iter().any(|n| n == name), "{op}: {names:?}");

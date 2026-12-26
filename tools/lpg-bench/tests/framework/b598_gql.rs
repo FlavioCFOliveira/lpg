@@ -209,6 +209,104 @@ fn a_wrong_reference_fails_the_run() {
     }
 }
 
+/// The statement of `category` in `area`, with `from` replaced by `to`, run
+/// alone in the smoke round of `area` under the expected result of the file.
+fn altered(area: &str, category: &str, from: &str, to: &str, more: &[(&str, &str)]) -> Benchmark {
+    let of = entries(area);
+    let e = of.iter().find(|e| e.category == category).unwrap();
+    assert!(e.gql.contains(from), "{category}: {from}");
+    let dir = Scratch::results("gql-altered");
+    let gql = e.gql.replacen(from, to, 1);
+    let line = format!("{category}: {gql} # expected: computed\n");
+    let file = dir.path().join("q.tasks");
+    std::fs::write(&file, line).unwrap();
+    let work = Scratch::ram("gql-altered");
+    let mut all = vec![("tasks.file", file.to_str().unwrap())];
+    all.extend(more);
+    let mut b = bench(area, work.path(), &all);
+    if let Err(e) = b.execute() {
+        panic!("{e}");
+    }
+    // A statement that fails does not end the run, and checks nothing.
+    let stats = b.run_data().points().task_stats();
+    let bad = stats.iter().find(|s| s.outcome != Outcome::Ok);
+    assert!(bad.is_none(), "{category} with {to}: {bad:?}");
+    b
+}
+
+/// rmp #589: the check of `GA09_PathOrder` is one of the order: the same
+/// rows in another order fail the run.
+#[test]
+fn paths_in_another_order_fail_the_run() {
+    let run = |to: &str| {
+        let to = to.to_owned();
+        std::panic::catch_unwind(move || {
+            altered("paths", "GA09_PathOrder", "ORDER BY p", &to, &[]);
+        })
+        .map_err(|e| e.downcast_ref::<String>().cloned().unwrap_or_default())
+    };
+    run("ORDER BY p").unwrap();
+    for wrong in [
+        "ORDER BY p DESC",
+        // By the numbers of the nodes, not by identifier.
+        "ORDER BY a, b, c, e, f",
+        "ORDER BY p LIMIT 100",
+        "ORDER BY p OFFSET 1",
+    ] {
+        let e = run(wrong).unwrap_err();
+        assert!(e.contains("expected rows="), "{wrong}: {e}");
+    }
+}
+
+/// rmp #581: `GE02_SpilledTable` writes its table to a file at each of its
+/// runs, and stays in memory under a cap that holds it, so the counter tells
+/// the two apart; a row lost, doubled or both fails the run.
+#[test]
+fn the_large_table_spills_and_a_wrong_row_fails_the_run() {
+    let written = |cap: &str| -> Vec<u64> {
+        let cap = [("memory.cap", cap)];
+        let b = altered(
+            "composition",
+            "GE02_SpilledTable",
+            "FOR r IN t",
+            "FOR r IN t",
+            &cap,
+        );
+        b.run_data()
+            .points()
+            .task_stats()
+            .iter()
+            .filter(|s| ["QueryAll", "Profile"].contains(&s.name.as_str()))
+            .map(|s| {
+                let m = s.resources.metrics.get("store.spill_bytes");
+                m.map_or(0, |d| d.value())
+            })
+            .collect()
+    };
+    let spilled = written("256M");
+    assert_eq!(spilled.len(), 4, "{spilled:?}");
+    assert!(spilled.iter().all(|n| *n > 20_000 * 1024), "{spilled:?}");
+    assert_eq!(written("2G"), [0; 4]);
+    for (from, to) in [
+        ("FOR r IN t RETURN", "FOR r IN t FILTER r.k <> 7 RETURN"),
+        (
+            "FOR r IN t RETURN",
+            "FOR r IN t FOR z IN CASE r.k WHEN 7 THEN [1, 2] ELSE [1] END RETURN",
+        ),
+        (
+            "RETURN r.k AS k",
+            "RETURN CASE r.k WHEN 7 THEN 8 ELSE r.k END AS k",
+        ),
+    ] {
+        let e = std::panic::catch_unwind(|| {
+            altered("composition", "GE02_SpilledTable", from, to, &[]);
+        })
+        .unwrap_err();
+        let e = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(e.contains("expected rows="), "{to}: {e}");
+    }
+}
+
 /// Without `synthetic.props`, the graph that `BulkImport` loads has the
 /// digest recorded at `c362683`, whose generator is that of `8037bce`; with
 /// it, the same nodes and edges carry the properties.
