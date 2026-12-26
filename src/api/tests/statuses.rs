@@ -57,6 +57,8 @@ lpg_test! {
                 assert_eq!(checked(&q, &x, QUERY, "/public"), want, "{q}");
             }
         }
+        // The warning does not change the result: the sum of 6, 7 and 8.
+        assert_eq!(int(&s, "MATCH (p:P) RETURN SUM(p.x) AS s").await, 21);
         // Two warnings of one statement: both, before success and after no data.
         for (end, first, last) in [("", None, Some("00000")), (" NEXT FILTER s < 0 RETURN s", Some("02000"), None)] {
             let q = format!("MATCH (p:P) RETURN SUM(p.x) AS s, MAX({cut}) AS c{end}");

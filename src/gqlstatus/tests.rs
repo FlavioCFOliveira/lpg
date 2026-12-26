@@ -266,6 +266,11 @@ fn every_iso_class_and_subclass_is_present_once_with_its_category() {
         let status = GqlStatus::from_code(&row.code).expect("constructible");
         assert!(status.is_iso());
         assert_eq!(status.code(), row.code);
+        let text = match &row.subclass {
+            Some(s) => format!("{}: {s}", row.class),
+            None => row.class.clone(),
+        };
+        assert_eq!(status.description(), text, "{}", row.code);
     }
     // Self-closing classes do not take the next class's subclasses (the
     // regression zu pins): 08007 and 40003 keep their classes.
