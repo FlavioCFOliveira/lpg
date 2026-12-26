@@ -146,7 +146,7 @@ pub(super) fn reads(e: &Expr, vars: impl Fn(&str) -> bool) -> bool {
         Expr::Var(v) => found |= vars(v),
         Expr::PathOf(vs) => found |= vs.iter().any(|v| vars(v)),
         // What its patterns join.
-        Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => {
+        Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) => {
             found |= super::eval::query_variables(q).iter().any(|v| vars(v));
         }
         _ => {}
@@ -272,7 +272,7 @@ fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal
         }
         for e in c.clone().exprs_mut() {
             e.walk(&mut |e| {
-                if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
+                if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
                     refusals_after(q, &mut bound.clone(), out);
                 }
             });

@@ -76,6 +76,41 @@ impl Form {
     }
 }
 
+/// The ends of a value that `TRIM` takes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Leading,
+    Trailing,
+    Both,
+}
+
+/// A numeric function (GF01 to GF03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Math {
+    Abs,
+    Mod,
+    Floor,
+    Ceil,
+    Sqrt,
+    Power,
+    Exp,
+    Ln,
+    Log10,
+    Log,
+    Sin,
+    Cos,
+    Tan,
+    Cot,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asin,
+    Acos,
+    Atan,
+    Degrees,
+    Radians,
+}
+
 /// A built-in function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fun {
@@ -102,6 +137,22 @@ pub(crate) enum Fun {
     /// `DURATION_BETWEEN … DAY TO SECOND`.
     BetweenSeconds,
     AbsDuration,
+    Math(Math),
+    /// `TRIM([side] [character] FROM string)`; a byte string too.
+    TrimOne(Side),
+    /// `LTRIM`, `RTRIM` and `BTRIM`.
+    TrimSet(Side),
+    Xor,
+    /// `IS [NOT] DIRECTED`.
+    Directed(bool),
+    /// `IS [NOT] SOURCE OF`.
+    SourceOf(bool),
+    /// `IS [NOT] DESTINATION OF`.
+    DestinationOf(bool),
+    AllDifferent,
+    Same,
+    /// `ELEMENT_ID(a) = ELEMENT_ID(b)`.
+    SameId,
 }
 
 /// An aggregate function.
@@ -116,6 +167,9 @@ pub(crate) enum Agg {
     StddevSamp,
     StddevPop,
     Collect,
+    /// `PERCENTILE_CONT` when the flag is set, else `PERCENTILE_DISC`, of a
+    /// number of hundredths.
+    Percentile(bool, u8),
 }
 
 /// A test of a simple `CASE`.
@@ -159,6 +213,14 @@ pub(crate) enum Expr {
     Scalar(Box<Query>),
     /// `CARDINALITY(TABLE { … })`: the number of rows.
     Rows(Box<Query>),
+    /// `{ … }` as a binding table: a record for each row.
+    Table(Box<Query>),
+    /// What a definition gives: the graph in use, or the graph (with the
+    /// flag) or the table of another variable.
+    Object(bool, Option<String>),
+    /// `x IS [NOT] LABELED label`.
+    IsLabeled(Box<Expr>, bool, Label),
+    HasProperty(Box<Expr>, String),
     /// `PATH [n, e, n, …]` of variables.
     PathOf(Vec<String>),
     /// An aggregate; only in the items and the `HAVING` of a result.
@@ -407,6 +469,8 @@ pub(crate) enum Clause {
     },
     Let(Vec<(String, Expr)>),
     Filter(Expr),
+    /// `USE` of the graph in use, or of a variable that holds it.
+    Use(Option<String>),
     /// With `WITH ORDINALITY`, or `WITH OFFSET` when the flag is set.
     For(String, Expr, Option<(bool, String)>),
     Order(Page),
@@ -701,6 +765,22 @@ impl Printer {
             }
             Expr::Rows(q) if self.cypher => format!("COUNT {{ {} }}", self.query(q)?),
             Expr::Rows(q) => format!("CARDINALITY(TABLE {{ {} }})", self.query(q)?),
+            Expr::Table(_) | Expr::Object(..) | Expr::IsLabeled(..) | Expr::HasProperty(..)
+                if self.cypher =>
+            {
+                return Err("a construct of GQL only");
+            }
+            Expr::Table(q) => format!("{{ {} }}", self.query(q)?),
+            Expr::Object(_, v) => v.clone().unwrap_or_else(|| "CURRENT_GRAPH".to_owned()),
+            Expr::IsLabeled(x, not, l) => format!(
+                "({} IS {}LABELED {})",
+                self.expr(x)?,
+                if *not { "NOT " } else { "" },
+                label(l)
+            ),
+            Expr::HasProperty(x, k) => {
+                format!("PROPERTY_EXISTS({}, {})", self.expr(x)?, quote_plain(k))
+            }
             Expr::PathOf(vars) => {
                 if self.cypher {
                     return Err("path value constructor");
@@ -774,7 +854,13 @@ impl Printer {
                     Agg::StddevSamp => ("STDDEV_SAMP", "stDev"),
                     Agg::StddevPop => ("STDDEV_POP", "stDevP"),
                     Agg::Collect => ("COLLECT_LIST", "collect"),
+                    Agg::Percentile(true, _) => ("PERCENTILE_CONT", "percentileCont"),
+                    Agg::Percentile(false, _) => ("PERCENTILE_DISC", "percentileDisc"),
                 };
+                if let Agg::Percentile(_, p) = kind {
+                    let name = if self.cypher { cypher } else { gql };
+                    return Ok(format!("{name}({d}{x}, {}.{:02})", p / 100, p % 100));
+                }
                 if !self.cypher {
                     return Ok(format!("{gql}({d}{x})"));
                 }
@@ -817,6 +903,16 @@ impl Printer {
         if self.cypher {
             let args = self.list(xs)?;
             return Ok(match f {
+                Fun::Xor => format!("({} XOR {})", self.expr(&xs[0])?, self.expr(&xs[1])?),
+                Fun::Math(_)
+                | Fun::TrimOne(_)
+                | Fun::TrimSet(_)
+                | Fun::Directed(_)
+                | Fun::SourceOf(_)
+                | Fun::DestinationOf(_)
+                | Fun::AllDifferent
+                | Fun::Same
+                | Fun::SameId => return Err("a function of GQL only"),
                 Fun::CharLength => format!("char_length({args})"),
                 Fun::Upper => format!("upper({args})"),
                 Fun::Lower => format!("lower({args})"),
@@ -857,6 +953,36 @@ impl Printer {
             Fun::BetweenMonths => format!("DURATION_BETWEEN({args}) YEAR TO MONTH"),
             Fun::BetweenSeconds => format!("DURATION_BETWEEN({args}) DAY TO SECOND"),
             Fun::AbsDuration => format!("ABS({args})"),
+            Fun::Math(m) => format!("{}({args})", format!("{m:?}").to_uppercase()),
+            Fun::TrimOne(side) => {
+                let side = format!("{side:?}").to_uppercase();
+                match xs {
+                    [c, s] => format!("TRIM({side} {} FROM {})", self.expr(c)?, self.expr(s)?),
+                    _ => format!("TRIM({side} FROM {args})"),
+                }
+            }
+            Fun::TrimSet(Side::Leading) => format!("LTRIM({args})"),
+            Fun::TrimSet(Side::Trailing) => format!("RTRIM({args})"),
+            Fun::TrimSet(Side::Both) => format!("BTRIM({args})"),
+            Fun::Xor => format!("({} XOR {})", self.expr(&xs[0])?, self.expr(&xs[1])?),
+            Fun::Directed(not) => format!("({args} IS {}DIRECTED)", if not { "NOT " } else { "" }),
+            Fun::SourceOf(not) | Fun::DestinationOf(not) => format!(
+                "({} IS {}{} OF {})",
+                self.expr(&xs[0])?,
+                if not { "NOT " } else { "" },
+                match f {
+                    Fun::SourceOf(_) => "SOURCE",
+                    _ => "DESTINATION",
+                },
+                self.expr(&xs[1])?
+            ),
+            Fun::AllDifferent => format!("ALL_DIFFERENT({args})"),
+            Fun::Same => format!("SAME({args})"),
+            Fun::SameId => format!(
+                "(ELEMENT_ID({}) = ELEMENT_ID({}))",
+                self.expr(&xs[0])?,
+                self.expr(&xs[1])?
+            ),
         })
     }
 
@@ -1289,6 +1415,8 @@ impl Printer {
                     format!("LET {}", texts.join(", "))
                 }
                 Clause::Filter(e) => format!("FILTER {}", self.expr(e)?),
+                Clause::Use(_) if self.cypher => return Err("USE"),
+                Clause::Use(g) => format!("USE {}", g.as_deref().unwrap_or("CURRENT_GRAPH")),
                 Clause::For(v, e, Some((offset, n))) if self.cypher => {
                     self.hidden += 1;
                     let (h, e) = (self.hidden, self.expr(e)?);
@@ -1327,7 +1455,12 @@ impl Printer {
                 Clause::Define(defs) => {
                     let mut texts = Vec::new();
                     for (v, e) in defs {
-                        texts.push(format!("VALUE {v} = {}", self.expr(e)?));
+                        let kind = match e {
+                            Expr::Object(true, _) => "GRAPH",
+                            Expr::Table(_) | Expr::Object(false, _) => "TABLE",
+                            _ => "VALUE",
+                        };
+                        texts.push(format!("{kind} {v} = {}", self.expr(e)?));
                     }
                     texts.join(" ")
                 }
@@ -1488,6 +1621,8 @@ impl Expr {
             | Expr::Exists(_)
             | Expr::Scalar(_)
             | Expr::Rows(_)
+            | Expr::Table(_)
+            | Expr::Object(..)
             | Expr::PathOf(_) => {
                 vec![]
             }
@@ -1496,6 +1631,8 @@ impl Expr {
             | Expr::IsTruth(x, ..)
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, ..)
+            | Expr::IsLabeled(x, ..)
+            | Expr::HasProperty(x, _)
             | Expr::Neg(x)
             | Expr::Agg(_, _, x)
             | Expr::Cast(x, _)
@@ -1537,6 +1674,8 @@ impl Expr {
             | Expr::Exists(_)
             | Expr::Scalar(_)
             | Expr::Rows(_)
+            | Expr::Table(_)
+            | Expr::Object(..)
             | Expr::PathOf(_) => {
                 vec![]
             }
@@ -1545,6 +1684,8 @@ impl Expr {
             | Expr::IsTruth(x, ..)
             | Expr::IsNull(x, _)
             | Expr::IsNormalized(x, ..)
+            | Expr::IsLabeled(x, ..)
+            | Expr::HasProperty(x, _)
             | Expr::Neg(x)
             | Expr::Agg(_, _, x)
             | Expr::Cast(x, _)
@@ -1584,7 +1725,7 @@ impl Expr {
     pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.walk(f),
+            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) => q.walk(f),
             _ => self.children().into_iter().for_each(|x| x.walk(f)),
         }
     }
@@ -1592,7 +1733,7 @@ impl Expr {
     pub(crate) fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
         f(self);
         match self {
-            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.walk_mut(f),
+            Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) => q.walk_mut(f),
             _ => self.children_mut().into_iter().for_each(|x| x.walk_mut(f)),
         }
     }
@@ -1608,6 +1749,13 @@ impl Expr {
 const CODES: &[(&str, &str)] = &[
     ("path variable", "G004"),
     ("GQ16", "GA07"),
+    ("GQ03 ALL", "GQ03"),
+    ("GQ03 DISTINCT", "GQ03"),
+    ("INSERT", "GD01"),
+    ("SET", "GD01"),
+    ("REMOVE", "GD01"),
+    ("DELETE", "GD01"),
+    ("DETACH DELETE", "GD01"),
     ("fold Count", "GE09"),
     ("fold Max", "GE09"),
     ("fold Min", "GE09"),
@@ -1629,7 +1777,6 @@ const CODES: &[(&str, &str)] = &[
     ("function Size", "GF13"),
     ("GP02", "GP01"),
     ("GP03", "GP01"),
-    ("GP05", "GP17"),
     ("FILTER", "GQ08"),
     ("LET", "GQ09"),
     ("FOR", "GQ10"),
@@ -1698,6 +1845,7 @@ impl Clause {
                 .chain(cond)
                 .collect(),
             Clause::Let(ds) | Clause::Define(ds) => ds.iter_mut().map(|(_, e)| e).collect(),
+            Clause::Use(_) => vec![],
             Clause::Filter(e) | Clause::For(_, e, _) => vec![e],
             Clause::Return(r) => r
                 .items
@@ -1791,14 +1939,30 @@ impl Query {
             if matches!(e, Expr::Exists(q) if several(q) > 1) {
                 out.insert("GQ22".to_owned());
             }
+            // A comparison of the property `m`, which holds a value of any type,
+            // or of two paths; an operation on a float.
+            let of = |x: &Expr, keys: &[&str]| matches!(x, Expr::Prop(_, k) if keys.contains(&k.as_str()));
+            let path = |x: &Expr| matches!(x, Expr::Var(v) if v.starts_with('p'));
             match e {
-                Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) => q.clause_features(&mut out),
+                Expr::Cmp(_, a, b) if of(a, &["m"]) || of(b, &["m"]) => {
+                    out.insert("GA04".to_owned());
+                }
+                Expr::Cmp(_, a, b) if path(a) && path(b) => {
+                    out.insert("GA09".to_owned());
+                }
+                Expr::Arith(_, a, b) if of(a, &["f", "g"]) || of(b, &["f", "g"]) => {
+                    out.insert("GA01".to_owned());
+                }
+                _ => {}
+            }
+            match e {
+                Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) => q.clause_features(&mut out),
                 Expr::Cast(_, t) | Expr::IsTyped(_, _, t) => t.features(&mut |s| {
                     out.insert(s.to_owned());
                 }),
                 _ => {}
             }
-            out.insert(match e {
+            let name = match e {
                 Expr::Lit(_, true) => "parameter".to_owned(),
                 Expr::Lit(..) => "literal".to_owned(),
                 Expr::Var(_) => "variable".to_owned(),
@@ -1810,6 +1974,36 @@ impl Query {
                 Expr::IsTruth(_, _, t) => format!("IS {t:?}"),
                 Expr::IsNull(..) => "IS NULL".to_owned(),
                 Expr::IsNormalized(..) => "IS NORMALIZED".to_owned(),
+                Expr::Table(_) => "GP10".to_owned(),
+                Expr::Object(true, _) => "GP12".to_owned(),
+                Expr::Object(false, _) => "GP09".to_owned(),
+                Expr::IsLabeled(..) => "G111".to_owned(),
+                Expr::HasProperty(..) => "G115".to_owned(),
+                Expr::Call(Fun::Math(m), _) => {
+                    out.insert(format!("function {m:?}"));
+                    use Math::{Abs, Ceil, Exp, Floor, Ln, Log, Log10, Mod, Power, Sqrt};
+                    match m {
+                        Abs | Mod | Floor | Ceil | Sqrt | Power | Exp => "GF01",
+                        Ln | Log10 | Log => "GF03",
+                        _ => "GF02",
+                    }
+                    .to_owned()
+                }
+                Expr::Call(Fun::TrimOne(_), xs)
+                    if matches!(xs.last(), Some(Expr::Lit(Value::Bytes(_), _)))
+                        || matches!(xs.last(), Some(Expr::Prop(_, k)) if k == "bs") =>
+                {
+                    "GF07".to_owned()
+                }
+                Expr::Call(Fun::TrimOne(_), _) => "GF06".to_owned(),
+                Expr::Call(Fun::TrimSet(_), _) => "GF05".to_owned(),
+                Expr::Call(Fun::Xor, _) => "GE07".to_owned(),
+                Expr::Call(Fun::Directed(_), _) => "G110".to_owned(),
+                Expr::Call(Fun::SourceOf(_) | Fun::DestinationOf(_), _) => "G112".to_owned(),
+                Expr::Call(Fun::AllDifferent, _) => "G113".to_owned(),
+                Expr::Call(Fun::Same, _) => "G114".to_owned(),
+                Expr::Call(Fun::SameId, _) => "G100".to_owned(),
+                Expr::Agg(Agg::Percentile(..), ..) => "GF11".to_owned(),
                 Expr::Cmp(op, ..) => format!("compare {op:?}"),
                 Expr::Arith(op, ..) => format!("arithmetic {op:?}"),
                 Expr::Neg(_) => "unary minus".to_owned(),
@@ -1834,7 +2028,8 @@ impl Query {
                 Expr::Cast(..) => "GA05".to_owned(),
                 Expr::IsTyped(..) => "GA06".to_owned(),
                 Expr::Record(_) => "record".to_owned(),
-            });
+            };
+            out.insert(name);
         });
         let codes = CODES.iter().filter(|(name, _)| out.contains(*name));
         let codes: Vec<String> = codes.map(|(_, code)| (*code).to_owned()).collect();
@@ -1893,7 +2088,7 @@ impl Query {
         };
         let mut longest = of(self);
         self.walk(&mut |e| {
-            if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
+            if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
                 longest = longest.max(of(q));
             }
         });
@@ -1997,14 +2192,27 @@ impl Query {
                 }
                 Clause::Let(_) => add("LET"),
                 Clause::Filter(_) => add("FILTER"),
+                Clause::Use(_) => add("GQ01"),
+                Clause::For(_, Expr::Object(..), _) => add("GQ23"),
                 Clause::For(_, _, count) => add(match count {
                     None => "FOR",
                     Some((false, _)) => "GQ11",
                     Some((true, _)) => "GQ24",
                 }),
                 Clause::Define(defs) => {
-                    add("GP05");
+                    add("GP17");
                     for (_, e) in defs {
+                        match e {
+                            Expr::Object(true, _) => {
+                                add("GP11");
+                                continue;
+                            }
+                            Expr::Object(false, _) | Expr::Table(_) => {
+                                add("GP08");
+                                continue;
+                            }
+                            _ => add("GP05"),
+                        }
                         let mut subquery = false;
                         e.walk(&mut |e| {
                             subquery |=
@@ -2082,8 +2290,18 @@ impl Query {
                 Clause::Next(None) => add("NEXT"),
                 Clause::Next(Some(_)) => add("NEXT YIELD"),
                 Clause::Insert(..) => add("INSERT"),
-                Clause::Set(_) => add("SET"),
-                Clause::Remove(_) => add("REMOVE"),
+                Clause::Set(items) => {
+                    add("SET");
+                    if items.iter().any(|i| matches!(i, SetItem::Label(..))) {
+                        add("GD02");
+                    }
+                }
+                Clause::Remove(items) => {
+                    add("REMOVE");
+                    if items.iter().any(|i| matches!(i, RemoveItem::Label(..))) {
+                        add("GD02");
+                    }
+                }
                 Clause::Delete(detach, items) => {
                     add(if *detach { "DETACH DELETE" } else { "DELETE" });
                     if items.iter().any(|x| matches!(x, Expr::Scalar(_))) {

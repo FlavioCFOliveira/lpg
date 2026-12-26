@@ -13,7 +13,7 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
 use num_bigint::BigInt;
 
-use super::ast::{Cmp, Form, Fun, Op};
+use super::ast::{Cmp, Form, Fun, Math, Op, Side};
 use crate::types::numeric::{Num, Numeric};
 use crate::types::{Decimal, IsoDuration, Value, ZonedDateTime, ZonedTime};
 
@@ -1171,6 +1171,40 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             ),
             _ => return Err(TYPE),
         },
+        Fun::Xor => match (&xs[0], &xs[1]) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
+            _ => return Err(TYPE),
+        },
+        Fun::Math(m) => return math(m, xs),
+        Fun::TrimOne(side) => match xs {
+            [Value::Bytes(c), Value::Bytes(s)] => match **c {
+                [c] => Value::Bytes(trimmed(s, side, |x| *x == c).to_vec().into()),
+                _ => return Err(Fault::Code("22027")),
+            },
+            [Value::Bytes(s)] => Value::Bytes(trimmed(s, side, |x| *x == 0).to_vec().into()),
+            _ => {
+                let c: Vec<char> = match xs {
+                    [_] => vec![' '],
+                    _ => text(&xs[0])?.unwrap().chars().collect(),
+                };
+                let s: Vec<char> = text(&xs[xs.len() - 1])?.unwrap().chars().collect();
+                if c.len() != 1 {
+                    return Err(Fault::Code("22027"));
+                }
+                string(trimmed(&s, side, |x| *x == c[0]).iter().collect())
+            }
+        },
+        Fun::TrimSet(side) => {
+            let s: Vec<char> = text(&xs[0])?.unwrap().chars().collect();
+            let set = xs.get(1).map_or(Ok(Some(" ")), text)?.unwrap();
+            string(trimmed(&s, side, |x| set.contains(*x)).iter().collect())
+        }
+        Fun::Directed(_)
+        | Fun::SourceOf(_)
+        | Fun::DestinationOf(_)
+        | Fun::AllDifferent
+        | Fun::Same
+        | Fun::SameId => return Err(Fault::Skip("a predicate of elements without a graph")),
         Fun::AbsDuration => match &xs[0] {
             Value::Duration(d) if duration_key(d).0 < 0 => return negate(&xs[0]),
             Value::Duration(_) => xs[0].clone(),
@@ -1180,6 +1214,83 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             return span(f, &xs[0], &xs[1]);
         }
     })
+}
+
+/// `s` without the elements at its ends that `takes` accepts.
+fn trimmed<T>(mut s: &[T], side: Side, takes: impl Fn(&T) -> bool) -> &[T] {
+    while let Some((first, rest)) = s.split_first().filter(|_| side != Side::Trailing) {
+        if !takes(first) {
+            break;
+        }
+        s = rest;
+    }
+    while let Some((last, rest)) = s.split_last().filter(|_| side != Side::Leading) {
+        if !takes(last) {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+/// A numeric function of numbers. `ABS`, `MOD`, `FLOOR` and `CEIL` of an
+/// integer are exact, as in ISO/IEC 9075-2 6.30; the others are of FLOAT64
+/// (ID069). `SQRT(x)` is `POWER(x, 0.5)` there. Infinity and NaN are results
+/// (GA01), but not of an argument that a function excludes.
+fn math(m: Math, xs: &[Value]) -> Eval<Value> {
+    match (m, &xs[0], xs.get(1)) {
+        (Math::Abs, Value::Int(x), _) => return x.checked_abs().map(Value::Int).ok_or(OVERFLOW),
+        (Math::Floor | Math::Ceil, x @ Value::Int(_), _) => return Ok(x.clone()),
+        (Math::Mod, Value::Int(_), Some(Value::Int(0))) => return Err(DIVISION),
+        (Math::Mod, Value::Int(x), Some(Value::Int(y))) => {
+            return Ok(Value::Int(x.checked_rem(*y).unwrap_or(0)));
+        }
+        _ => {}
+    }
+    let x = as_float(&xs[0]).ok_or(TYPE)?;
+    let y = xs.get(1).map_or(Some(0.0), as_float).ok_or(TYPE)?;
+    let logarithm = |x: f64| match x <= 0.0 {
+        true => Err(Fault::Code("2201E")),
+        false => Ok(x.ln()),
+    };
+    let power = |x: f64, y: f64| {
+        if x == 0.0 && y < 0.0 || x < 0.0 && x.is_finite() && y.is_finite() && y.fract() != 0.0 {
+            return Err(Fault::Code("2201F"));
+        }
+        Ok(x.powf(y))
+    };
+    Ok(Value::Float(match m {
+        Math::Abs => x.abs(),
+        Math::Mod => x % y,
+        Math::Floor => x.floor(),
+        Math::Ceil => x.ceil(),
+        Math::Sqrt if x < 0.0 => return Err(Fault::Code("2201F")),
+        Math::Sqrt => x.sqrt(),
+        Math::Power => power(x, y)?,
+        Math::Exp => x.exp(),
+        Math::Ln => logarithm(x)?,
+        Math::Log10 => {
+            logarithm(x)?;
+            x.log10()
+        }
+        // The base first.
+        Math::Log => {
+            let base = logarithm(x)?;
+            logarithm(y)? / base
+        }
+        Math::Sin => x.sin(),
+        Math::Cos => x.cos(),
+        Math::Tan => x.tan(),
+        Math::Cot => 1.0 / x.tan(),
+        Math::Sinh => x.sinh(),
+        Math::Cosh => x.cosh(),
+        Math::Tanh => x.tanh(),
+        Math::Asin => x.asin(),
+        Math::Acos => x.acos(),
+        Math::Atan => x.atan(),
+        Math::Degrees => x.to_degrees(),
+        Math::Radians => x.to_radians(),
+    }))
 }
 
 /// The duration from `a` to `b` of the function `f` (TS-21).

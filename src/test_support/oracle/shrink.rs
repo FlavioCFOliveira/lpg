@@ -83,6 +83,7 @@ fn simpler(e: &Expr) -> Vec<Expr> {
         // Its expressions are reached by the walk over the statement.
         Expr::Exists(q) => out.extend(edits(q).into_iter().map(|q| Expr::Exists(Box::new(q)))),
         Expr::Scalar(q) => out.extend(edits(q).into_iter().map(|q| Expr::Scalar(Box::new(q)))),
+        Expr::Table(q) => out.extend(edits(q).into_iter().map(|q| Expr::Table(Box::new(q)))),
         Expr::Rows(q) => out.extend(edits(q).into_iter().map(|q| Expr::Rows(Box::new(q)))),
         _ => {}
     }

@@ -1010,6 +1010,39 @@ pub(super) const COMBINED: [&[&str]; 10] = [
     &["ORDER BY"],
 ];
 
+/// The optional features that no generated statement has, and why (rmp
+/// #594).
+const LEFT_OUT: &[(&[&str], &str)] = &[
+    (
+        &[
+            "GA08", "GC01", "GC02", "GC03", "GC04", "GC05", "GG01", "GG02", "GG03", "GG04", "GG05",
+            "GG20", "GG21", "GG22", "GG23", "GG24", "GG25", "GG26", "GP16", "GP18", "GS01", "GS02",
+            "GS03", "GS04", "GS05", "GS06", "GS07", "GS08", "GS10", "GS11", "GS12", "GS13", "GS14",
+            "GS15", "GS16", "GT01", "GT02", "GT03",
+        ],
+        "not a query: the catalog, a session, a transaction or a status object",
+    ),
+    (
+        &[
+            "GB01", "GB02", "GB03", "GL01", "GL02", "GL03", "GL04", "GL05", "GL06", "GL07", "GL08",
+            "GL09", "GL10", "GL11", "GL12",
+        ],
+        "a lexical form, which changes no plan",
+    ),
+    (
+        &[],
+        "a type of values, which the property tests of the types cover",
+    ),
+    (
+        &["GP04", "GP14", "GP15"],
+        "a named procedure: the algorithms have oracles of their own",
+    ),
+    (
+        &["GE01", "GE02", "GE04", "GE05", "GE08", "GH01", "GP13"],
+        "a reference to one of several objects: a generated database has one graph",
+    ),
+];
+
 lpg_test! {
     /// Every construct and every pair of [`COMBINED`] is drawn often: in a
     /// million statements, those of a nightly run, at least 100 and 1 000
@@ -1039,13 +1072,14 @@ lpg_test! {
                 rare.push(format!("{c}: {n}"));
             }
         }
-        // Every optional feature that the coverage table gives to a generator.
+        // Every feature of the coverage table is drawn, or left out by name.
         let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/features/coverage.tsv");
-        for line in std::fs::read_to_string(table).unwrap().lines() {
-            let cells: Vec<&str> = line.split('\t').collect();
-            let n = alone.get(cells[0]).copied().unwrap_or(0);
-            if cells[2].starts_with("test_support::oracle::") && n < 100 / share {
-                rare.push(format!("{}: {n}", cells[0]));
+        for line in std::fs::read_to_string(table).unwrap().lines().skip(1) {
+            let code = line.split('\t').next().unwrap();
+            let out = LEFT_OUT.iter().any(|(codes, _)| codes.contains(&code));
+            let n = alone.get(code).copied().unwrap_or(0);
+            if out == (n >= 100 / share) {
+                rare.push(format!("{code}: {n}, left out: {out}"));
             }
         }
         for inner in SetOp::ALL {

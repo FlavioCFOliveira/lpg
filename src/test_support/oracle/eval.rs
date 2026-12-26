@@ -936,7 +936,10 @@ impl Reference {
                         }
                     }
                 }
+                Clause::Use(_) => out = rows,
                 Clause::For(v, e, count) => {
+                    // The rows of a table have no order.
+                    ordered &= !matches!(e, Expr::Object(..));
                     for row in rows {
                         let env = match row {
                             Ok(env) => env,
@@ -1612,6 +1615,53 @@ impl Reference {
         Ok(props.get(k).cloned().unwrap_or(Value::Null))
     }
 
+    /// The labels, or the label of an edge, and the properties of an element.
+    #[allow(clippy::type_complexity)]
+    fn stored(&self, v: &Value) -> Eval<(BTreeSet<String>, &BTreeMap<String, Value>)> {
+        let gone = Fault::Skip("a predicate of a deleted element");
+        match v {
+            Value::Node(id) => {
+                let n = self.graph.nodes.get(id).ok_or(gone)?;
+                Ok((n.labels.clone(), &n.props))
+            }
+            Value::Edge(id) => {
+                let e = self.graph.edges.get(id).ok_or(gone)?;
+                Ok((BTreeSet::from([e.label.clone()]), &e.props))
+            }
+            _ => Err(TYPE),
+        }
+    }
+
+    /// A call of a function, which a NULL argument makes NULL. An undirected
+    /// edge has no source and no destination (rmp #578).
+    fn of_elements(&self, f: Fun, xs: &[Value]) -> Eval<Value> {
+        if xs.iter().any(|x| matches!(x, Value::Null)) {
+            return Ok(Value::Null);
+        }
+        let edge = |v: &Value| match v {
+            Value::Edge(id) => {
+                (self.graph.edges.get(id)).ok_or(Fault::Skip("a predicate of a deleted element"))
+            }
+            _ => Err(TYPE),
+        };
+        Ok(Value::Bool(match f {
+            Fun::Directed(not) => edge(&xs[0])?.directed != not,
+            Fun::SourceOf(not) | Fun::DestinationOf(not) => {
+                let (Value::Node(n), e) = (&xs[0], edge(&xs[1])?) else {
+                    return Err(TYPE);
+                };
+                let end = match f {
+                    Fun::SourceOf(_) => e.from,
+                    _ => e.to,
+                };
+                (e.directed && end == *n) != not
+            }
+            Fun::AllDifferent => (0..xs.len()).all(|i| !xs[..i].iter().any(|x| same(x, &xs[i]))),
+            Fun::Same | Fun::SameId => xs.iter().all(|x| same(x, &xs[0])),
+            _ => return call(f, xs),
+        }))
+    }
+
     // Expressions.
 
     #[allow(clippy::too_many_lines)]
@@ -1722,7 +1772,7 @@ impl Reference {
                 for x in xs {
                     args.push(self.expr(x, env)?);
                 }
-                call(*f, &args)?
+                self.of_elements(*f, &args)?
             }
             Expr::List(xs) => {
                 let mut out = Vec::new();
@@ -1816,6 +1866,36 @@ impl Reference {
                 }
                 Value::Int(rows.len() as i64)
             }
+            Expr::Table(q) => {
+                let group = self.group.take();
+                let mut env = env.clone();
+                env.remove(TAINT);
+                let answer = self.query(q, env);
+                self.group = group;
+                let answer = answer?;
+                let rows = settled(&answer)?.0;
+                let codes = all_codes(&rows);
+                if !codes.is_empty() {
+                    return Err(self.fault(codes));
+                }
+                let names = || answer.columns.iter().map(|c| c.as_str().into());
+                let record = |row: Vec<Value>| Value::Record(names().zip(row).collect());
+                list(rows.into_iter().flatten().map(record).collect())
+            }
+            // No expression reads the variable of a graph.
+            Expr::Object(true, _) | Expr::Object(false, None) => Value::Null,
+            Expr::Object(false, Some(v)) => get(env, v)?,
+            Expr::IsLabeled(x, not, l) => {
+                let labels = match self.expr(x, env)? {
+                    Value::Null => return Ok(Value::Null),
+                    v => self.stored(&v)?.0,
+                };
+                Value::Bool(has(l, &labels) != *not)
+            }
+            Expr::HasProperty(x, k) => match self.expr(x, env)? {
+                Value::Null => Value::Null,
+                v => Value::Bool(self.stored(&v)?.1.contains_key(k)),
+            },
             Expr::PathOf(vars) => {
                 let mut walk = Vec::new();
                 for v in vars {
@@ -2018,6 +2098,7 @@ impl Reference {
             Agg::Collect if all.len() < 2 && !open => Cell::Exact(list(all)),
             Agg::Collect => Cell::Bag(values),
             _ if all.is_empty() => Cell::Exact(Value::Null),
+            Agg::Percentile(cont, p) => percentile(cont, p, values)?,
             Agg::Min | Agg::Max => {
                 let better = |a: &Value, b: &Value| match kind {
                     Agg::Min => total(a, b).is_lt(),
@@ -3063,6 +3144,44 @@ fn distinct<E>(rows: Vec<Result<Vec<Cell>, E>>) -> Eval<Vec<Result<Vec<Cell>, E>
 }
 
 /// `SUM`, `AVG` and the standard deviations of non-null values.
+/// The percentile `p`, in hundredths, of numbers, the equal ones of a
+/// `DISTINCT` together. ISO/IEC 9075-2 defines the two functions: the first
+/// value whose share of the values up to it is at least `p`, and the number at
+/// the row `p * (n - 1)` between two values.
+fn percentile(cont: bool, p: u8, values: Vec<Vec<Value>>) -> Eval<Cell> {
+    if values.iter().flatten().any(|v| as_float(v).is_none()) {
+        return Err(TYPE);
+    }
+    let (n, p) = (values.len(), usize::from(p));
+    let mut sorted = values;
+    sorted.sort_by(|a, b| total(&a[0], &b[0]));
+    if !cont {
+        let at = &sorted[(p * n).div_ceil(100).max(1) - 1][0];
+        let mut found: Vec<Value> = Vec::new();
+        for v in sorted.iter().flatten().filter(|v| total(v, at).is_eq()) {
+            if !found.iter().any(|f| same(f, v)) {
+                found.push(v.clone());
+            }
+        }
+        return Ok(match found.len() {
+            1 => Cell::Exact(found.remove(0)),
+            _ => Cell::OneOf(found),
+        });
+    }
+    let row = p * (n - 1);
+    let float = |at: usize| as_float(&sorted[at][0]).unwrap();
+    let (a, b) = (float(row / 100), float(row.div_ceil(100)));
+    if !a.is_finite() || !b.is_finite() {
+        return Err(Fault::Skip("a percentile of NaN or infinity"));
+    }
+    if row % 100 == 0 {
+        return Ok(Cell::Exact(Value::Float(a)));
+    }
+    let share = (row % 100) as f64 / 100.0;
+    let bound = 4.0 * f64::EPSILON * a.abs().max(b.abs());
+    Ok(Cell::Near(a * (1.0 - share) + b * share, bound, None))
+}
+
 fn numeric(kind: Agg, all: &[Value]) -> Eval<Cell> {
     let n = all.len();
     if all.iter().any(|v| matches!(v, Value::Duration(_))) {
@@ -3226,6 +3345,8 @@ fn risks(e: &Expr, out: &mut Codes) {
             }
             Expr::Call(Fun::Left | Fun::Right, _) => &["22011"],
             Expr::Call(Fun::TrimList, _) => &["22G0C"],
+            Expr::Call(Fun::TrimOne(_), _) => &["22027"],
+            Expr::Call(Fun::Math(_), _) => &["22003", "22012", "2201E", "2201F"],
             Expr::Call(Fun::AbsDuration, _) => &["22015"],
             Expr::Call(Fun::Between | Fun::BetweenMonths | Fun::BetweenSeconds, _) => {
                 &["22G14", "22008"]
@@ -3311,7 +3432,7 @@ pub(crate) fn pushed(q: &Query) -> Codes {
     }
     // The predicates of the subqueries.
     q.walk(&mut |e| {
-        if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) = e {
+        if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
             out.extend(pushed(q));
         }
     });
