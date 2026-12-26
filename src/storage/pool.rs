@@ -1934,7 +1934,7 @@ impl Pool {
     /// buffer above its floor: an upper bound of what [`Pool::shrink_one`]
     /// can free, since pinned frames and a frame credit keep some. Bytes
     /// other users release meanwhile are seen by the next call.
-    fn could_fit(&self, bytes: u64) -> bool {
+    pub(crate) fn could_fit(&self, bytes: u64) -> bool {
         let above_floor = self.lock_growth().buffers.saturating_sub(self.floor_frames);
         let free = self.accountant.cap().saturating_sub(self.accountant.used());
         free.saturating_add(above_floor.saturating_mul(PAGE_BYTES)) >= bytes
