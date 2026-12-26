@@ -83,6 +83,8 @@ mod path;
 #[cfg(test)]
 mod path_join_tests;
 #[cfg(test)]
+mod path_order_tests;
+#[cfg(test)]
 mod path_pattern_tests;
 #[cfg(test)]
 mod path_split_tests;
@@ -105,6 +107,8 @@ mod statement_tests;
 pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod unread_tests;
 #[cfg(test)]
 mod value_query_tests;
 pub(crate) mod write;

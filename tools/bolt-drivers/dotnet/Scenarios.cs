@@ -352,6 +352,7 @@ static class Scenarios
             }
         });
         On("summary.notification", s => Summarise(s, "unknown_label"));
+        On("summary.warning", s => Summarise(s, "sum_with_null"));
         On("summary.cartesian", async s =>
         {
             await s.Numbers(2);
@@ -414,6 +415,18 @@ static class Scenarios
         {
             await s.Run("insert_element_values");
             return await Attempt(() => s.Run("delete_n"));
+        });
+        On("error.in_schema", async s =>
+        {
+            if (s.Q("create_schema") != "") await s.Run("create_schema");
+            try
+            {
+                return await Attempt(() => s.Run("unknown_variable_in_schema"));
+            }
+            finally
+            {
+                if (s.Q("drop_schema") != "") await s.Run("drop_schema");
+            }
         });
         On("error.empty_text", async s =>
         {

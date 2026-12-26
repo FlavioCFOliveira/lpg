@@ -85,7 +85,7 @@ The statement is about ISO/IEC 39075:2024, edition 1, **without** Technical Corr
 | GA05 | Cast specification | `gql-compat:optional/ga05/cast-string-to-integer`; `gql-compat:optional/ga05/cast-integer-to-string` | `GA05_CastDate`; `GA05_CastToString` |
 | GA06 | Value type predicate | `gql-compat:optional/ga06/value-type-predicate`; `gql-compat:optional/ga06/node-reference-value-type` | `GA06_IsTyped` |
 | GA07 | Ordering by discarded binding variables | `gql-compat:optional/ga07/order-by-discarded-variable` | `GA07_DiscardedSortKey` |
-| GA08 | GQL-status objects with diagnostic records | `gql-compat:condition/42002/diagnostic-record-names-the-subject`; `gql-compat:condition/42001/diagnostic-record-points-at-the-place` | None: built once for a statement, beside its execution |
+| GA08 | GQL-status objects with diagnostic records | `gql-compat:condition/42002/diagnostic-record-names-the-subject`; `gql-compat:condition/42001/diagnostic-record-points-at-the-place` | `GA08_SkippedNulls` |
 | GA09 | Comparison of paths | `gql-compat:optional/ga09/comparing-two-paths`; `gql-compat:optional/ge06/path-value-construction` | `GA09_PathOrder` |
 | GB01 | Long identifiers | `gql-compat:optional/gb01/long-identifier` | `GB01_LongIdentifiers` |
 | GB02 | Double minus sign comments | `gql-compat:optional/gb02/double-minus-comment` | None: the comments of GB03, with another start |
@@ -443,6 +443,7 @@ The standard leaves 20 more items to the implementation without asking it to doc
   - `SET`, `REMOVE` and `DELETE` of an element of another graph than the one in use fail with 22G03.
   - A pattern that names a variable to which `FOR`, `LET` or an earlier statement gave an element joins with that element. One of another graph matches nothing.
   - A path pattern with `ANY` or `SHORTEST` shares only the variables of its end nodes with other patterns and earlier statements. Any other shared variable fails with 42000.
+  - A condition inside a path pattern with `ANY` or `SHORTEST` may read a variable of another path pattern: the paths are then chosen for each value of it. Two such path patterns that read each other's variables fail with 42000, because each choice would need the other first. The source is the same paper as below, which solves each path pattern on its own before the join.
   - Two operands of `|` that give the same path with the same variables give one row; those of `|+|` give a row each, and so does one operand of `|+|` taken at different places of the path. The source is the paper of the designers of the pattern language, not the standard.
   - A path pattern gives one row for each path and each binding of its variables, and not one for each way to divide the path among its quantifiers: `->{1,2}->{1,2}` matches a path of three edges once, although it is one edge and then two, and two and then one (section 6 of "Graph Pattern Matching in GQL and SQL/PGQ", SIGMOD 2022). Neo4j gives a row for each way. The variable of a quantifier in a quantifier is a list of lists, so two divisions that give different lists are two rows: `((-[e]->){1,2}){2}` matches three edges twice.
   - Two record constructors with different fields fail with 22G0U when they are compared directly. Records that variables or parameters hold are compared by field: the answer is FALSE.

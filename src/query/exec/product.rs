@@ -22,6 +22,9 @@
 //! * **Path modes** are checked at each edge for every open scope: TRAIL
 //!   refuses an edge of the scope, ACYCLIC a node of it, SIMPLE a node of it
 //!   but the first, after which it allows no edge.
+//! * **A match again** ([`ProductOp::again`]): the search goes along the path
+//!   of the input row and nowhere else, until the program gives the match that
+//!   the row holds.
 //! * **Matches found twice** (a union, a questioned path or nested
 //!   quantifiers): the path, the variables and the operands of multiset
 //!   alternations of each match returned are kept in a [`SpillMap`].
@@ -537,7 +540,17 @@ pub(super) struct Match {
     active: Option<Box<Active>>,
     out: Queue,
     store: Store,
+    /// The match to give again, with its bytes.
+    goal: Option<(Goal, u64)>,
     done: bool,
+}
+
+/// A match that the input row holds: its edges in the order of the search,
+/// each with the directions it can be crossed in, its places, and the row.
+struct Goal {
+    steps: Vec<(Adj, Dirs)>,
+    tags: Vec<u64>,
+    row: Vec<Value>,
 }
 
 /// Whether condition `e` is TRUE for `row`.
@@ -577,6 +590,7 @@ impl Match {
             active: None,
             out: Queue::default(),
             store: Store::default(),
+            goal: None,
             done: false,
         }
     }
@@ -762,27 +776,11 @@ impl Match {
                     };
                     while let Some(a) = self.next_edge(cx, &mut run.frames, c)? {
                         cx.st.tick()?;
-                        if let Some(s) = slot
-                            && (*joined || !run.row[*s].is_null())
-                            && run.row[*s] != Value::Edge(a.edge)
-                        {
-                            continue;
-                        }
-                        let outer = spec.modes.iter().map(|m| (*m, 0));
-                        let open = run
-                            .scopes
-                            .iter()
-                            .filter_map(|s| s.mode.map(|m| (m, s.start)));
-                        if !outer.chain(open).all(|(m, start)| run.legal(m, start, &a)) {
+                        if !self.fits(run, *slot, *joined, &a) {
                             continue;
                         }
                         run.frames.push(f);
-                        self.cross(cx, run, &a)?;
-                        if let Some(s) = slot
-                            && run.row[*s].is_null()
-                        {
-                            self.set(cx, run, *s, Value::Edge(a.edge), 0)?;
-                        }
+                        self.cross(cx, run, *slot, &a)?;
                         run.pc = pc + 1;
                         return Ok(true);
                     }
@@ -793,8 +791,30 @@ impl Match {
         Ok(false)
     }
 
-    /// Takes the edge `a`.
-    fn cross(&mut self, cx: &mut Cx<'_>, run: &mut Run, a: &Adj) -> Result<(), Error> {
+    /// Whether the walk may take the edge `a` for the variable `slot`.
+    fn fits(&self, run: &Run, slot: Option<Slot>, joined: bool, a: &Adj) -> bool {
+        if let Some(s) = slot
+            && (joined || !run.row[s].is_null())
+            && run.row[s] != Value::Edge(a.edge)
+        {
+            return false;
+        }
+        let outer = self.spec.modes.iter().map(|m| (*m, 0));
+        let open = run
+            .scopes
+            .iter()
+            .filter_map(|s| s.mode.map(|m| (m, s.start)));
+        outer.chain(open).all(|(m, start)| run.legal(m, start, a))
+    }
+
+    /// Takes the edge `a` for the variable `slot`.
+    fn cross(
+        &mut self,
+        cx: &mut Cx<'_>,
+        run: &mut Run,
+        slot: Option<Slot>,
+        a: &Adj,
+    ) -> Result<(), Error> {
         run.edges.push(a.edge);
         run.nodes.push(a.nbr);
         let mut bytes = 32;
@@ -807,7 +827,13 @@ impl Match {
             last.1 = run.node_at.insert(a.nbr, run.nodes.len() - 1);
             bytes += 48;
         }
-        self.log(cx, run, Undo::Step(last.0, last.1), bytes)
+        self.log(cx, run, Undo::Step(last.0, last.1), bytes)?;
+        if let Some(s) = slot
+            && run.row[s].is_null()
+        {
+            self.set(cx, run, s, Value::Edge(a.edge), 0)?;
+        }
+        Ok(())
     }
 
     /// Starts an iteration of the quantified path whose head is `head`.
@@ -854,6 +880,25 @@ impl Match {
                         true
                     } else {
                         run.row[*slot] == node
+                    }
+                }
+                Inst::Edge {
+                    slot,
+                    joined,
+                    dirs,
+                    ty,
+                } if spec.again => {
+                    let step = self.goal.as_ref().and_then(|(g, _)| {
+                        let (a, ways) = g.steps.get(run.edges.len())?;
+                        let meets = dirs.meets(*ways) && ty.is_none_or(|t| t == a.ty);
+                        meets.then_some(*a)
+                    });
+                    match step {
+                        Some(a) if self.fits(run, *slot, *joined, &a) => {
+                            self.cross(cx, run, *slot, &a)?;
+                            true
+                        }
+                        _ => false,
                     }
                 }
                 Inst::Edge { dirs, ty, .. } => {
@@ -1298,6 +1343,17 @@ impl Match {
         if a.target.is_some_and(|t| t != end) {
             return Ok(true);
         }
+        if let Some((goal, _)) = &self.goal {
+            let named = spec.distinct.as_deref().unwrap_or_default();
+            let same = a.run.edges.len() == goal.steps.len()
+                && (a.run.tags.iter().map(|t| u64::from(*t))).eq(goal.tags.iter().copied())
+                && named.iter().all(|s| a.run.row[*s] == goal.row[*s]);
+            if same {
+                // Its values are those of the input row.
+                self.out.push(goal.row.clone());
+            }
+            return Ok(!same);
+        }
         let mark = cx.mark();
         self.store.build(cx, 8 * (2 * a.run.nodes.len()) as u64)?;
         let ids = a.run.ids(0, spec.forward);
@@ -1325,6 +1381,10 @@ impl Match {
         }
         cx.forget(mark);
         let mut bytes = 8 * ids.len() as u64;
+        let places = spec.mark.map(|m| {
+            bytes += 8 * a.run.tags.len() as u64;
+            (m, a.run.tags.iter().map(|t| u64::from(*t)).collect())
+        });
         for s in &spec.slots {
             if let v @ (Value::List(_) | Value::Path(_)) = &a.run.row[*s] {
                 bytes += value_bytes(v) as u64;
@@ -1334,8 +1394,59 @@ impl Match {
         let mut row = a.run.row.clone();
         row[spec.to] = Value::Node(end);
         row[spec.path] = Value::Path(ids.into());
+        if let Some((m, places)) = places {
+            row[m] = Value::Path(places);
+        }
         self.out.push_charged(bytes, row);
         Ok(more)
+    }
+
+    /// The match that the input row `row` holds, and the bytes charged for it.
+    fn read_goal(&mut self, cx: &mut Cx<'_>, row: &[Value]) -> Result<(Goal, u64), Error> {
+        let mark = self.spec.mark.and_then(|m| row.get(m));
+        let (Some(Value::Path(ids)), Some(Value::Path(tags))) = (row.get(self.spec.path), mark)
+        else {
+            return Err(internal("a path match without its path"));
+        };
+        let mut ids = ids.to_vec();
+        if !self.spec.forward {
+            ids.reverse();
+        }
+        let bytes = ((size_of::<(Adj, Dirs)>() + 16) * (ids.len() / 2)
+            + 8 * tags.len()
+            + size_of_val(row)) as u64;
+        self.store.must_grow(cx, bytes)?;
+        let mut steps = Vec::with_capacity(ids.len() / 2);
+        for at in (1..ids.len()).step_by(2) {
+            let (node, edge) = (ids[at - 1], ids[at]);
+            let nbr = *ids.get(at + 1).ok_or_else(corrupt)?;
+            cx.st.tick()?;
+            self.store.leave_room(cx)?;
+            let g = cx.st.graph(self.spec.graph)?;
+            let r = cx.tx.edge(&g, edge)?.ok_or_else(corrupt)?;
+            let mut ways = Dirs::NONE;
+            if !r.directed {
+                ways = Dirs::UNDIRECTED;
+            } else {
+                if (r.src, r.dst) == (node, nbr) {
+                    ways = ways.or(Dirs::RIGHT);
+                }
+                if (r.dst, r.src) == (node, nbr) {
+                    ways = ways.or(Dirs::LEFT);
+                }
+            }
+            let step = Adj {
+                node,
+                dir: OUT,
+                ty: r.ty,
+                nbr,
+                edge,
+            };
+            steps.push((step, ways));
+        }
+        let tags = tags.to_vec();
+        let row = row.to_vec();
+        Ok((Goal { steps, tags, row }, bytes))
     }
 
     /// Starts the search of input row `base`.
@@ -1362,6 +1473,9 @@ impl Match {
                 q
             }
         };
+        if self.spec.again {
+            self.goal = Some(self.read_goal(cx, base)?);
+        }
         let mut base = base.to_vec();
         for s in &self.spec.slots {
             base[*s] = Value::Null;
@@ -1409,6 +1523,9 @@ impl Match {
                 self.store.ws.give_back(c.bytes);
             }
             self.store.ws.give_back(frame_bytes(&f.choice));
+        }
+        if let Some((_, bytes)) = self.goal.take() {
+            self.store.ws.give_back(bytes);
         }
         self.store.close();
     }
@@ -1529,6 +1646,7 @@ impl Operator for Match {
         self.input = None;
         self.row = 0;
         self.active = None;
+        self.goal = None;
         self.out.clear();
         self.store.levels = None;
         self.store.table = None;

@@ -571,6 +571,12 @@ fn bookmarks(map: &Map, outer: usize, uuid: &str) -> Result<Bookmarks, Fault> {
 /// notification for 01G11 has them.
 const SEVERITY: &str = "WARNING";
 const CLASSIFICATION: &str = "UNRECOGNIZED";
+/// Neo4j's code for 01G11, and the text that is its title and description
+/// (Status Codes, "Aggregation skipped null"). The Java driver gives the
+/// severity and the classification only of a status that has a code.
+const SKIPPED_NULL: &str = "Neo.ClientNotification.Statement.AggregationSkippedNull";
+const SKIPPED_NULL_TEXT: &str =
+    "The query contains an aggregation function that skips null values.";
 
 /// Whether the client asks for warnings, by `notifications_minimum_severity`
 /// and `notifications_disabled_classifications`; `None` if it gives neither.
@@ -710,11 +716,17 @@ pub(super) fn statuses(all: &[StatusObject], warnings: bool) -> Value {
             (_, Some(sub)) => format!("note: {} - {sub}", c.class),
             (_, None) => format!("note: {}", c.class),
         };
-        record(vec![
+        let mut fields = vec![
             ("gql_status", Value::string(s.status().code())),
             ("status_description", Value::string(&text)),
-            ("diagnostic_record", record(diagnostics)),
-        ])
+        ];
+        if s.status().code() == "01G11" {
+            fields.push(("neo4j_code", Value::string(SKIPPED_NULL)));
+            fields.push(("title", Value::string(SKIPPED_NULL_TEXT)));
+            fields.push(("description", Value::string(SKIPPED_NULL_TEXT)));
+        }
+        fields.push(("diagnostic_record", record(diagnostics)));
+        record(fields)
     };
     Value::List(
         all.iter()

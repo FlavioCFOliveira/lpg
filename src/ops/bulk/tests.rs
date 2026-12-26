@@ -17,6 +17,7 @@ use crate::types::lexical::bit_eq;
 
 mod audit;
 mod csv_split;
+mod edge_type;
 mod fast;
 mod formats;
 mod framework;

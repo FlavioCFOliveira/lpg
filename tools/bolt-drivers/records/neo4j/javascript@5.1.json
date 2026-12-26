@@ -428,6 +428,23 @@
    "retryable": false
   }
  },
+ "error.in_schema": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Neo.ClientError.Statement.SyntaxError",
+   "description": "error: general processing exception - unexpected error. Variable `nope` not defined (line 1, column 8 (offset: 7))\n\"RETURN nope AS x\"\n        ^",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Variable `nope` not defined (line 1, column 8 (offset: 7))\n\"RETURN nope AS x\"\n        ^",
+   "retryable": false
+  }
+ },
  "error.mid_stream": {
   "at": "stream",
   "error": {

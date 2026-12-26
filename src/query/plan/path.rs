@@ -29,7 +29,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, filter, leaf, over, prop_cmp};
+use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, ProductOp, filter, leaf, over, prop_cmp};
 use crate::error::Error;
 use crate::query::bound::{Dirs, Pattern, Repeat, SearchPattern, Selector};
 use crate::query::expr::{CmpOp, Expr, Slot};
@@ -59,6 +59,10 @@ pub(crate) struct RepeatOp {
     pub(crate) groups: Vec<(Slot, Slot)>,
     /// `Some(all)`: a shortest-path search ([`Repeat::shortest`]).
     pub(crate) shortest: Option<bool>,
+    /// The edges and walks bound before, whose edges the walk may not take
+    /// (ID086): an iteration over one is not followed, so that the walks that
+    /// repeat it later are not enumerated.
+    pub(crate) apart: Vec<Slot>,
 }
 
 impl Planner<'_> {
@@ -118,6 +122,7 @@ impl Planner<'_> {
         forward: bool,
         outer: &BTreeSet<Slot>,
         est: f64,
+        apart: Vec<Slot>,
     ) -> Result<Node, Error> {
         let mut fb = outer.clone();
         fb.insert(rep.entry);
@@ -139,6 +144,7 @@ impl Planner<'_> {
             body_walk: rep.walk.clone(),
             groups: rep.groups.clone(),
             shortest: rep.shortest,
+            apart,
         }));
         Node::new(op, vec![cur, fwd, bwd], est).bounded()
     }
@@ -227,12 +233,28 @@ impl Planner<'_> {
         p: &Pattern,
         bound: &mut BTreeSet<Slot>,
     ) -> Result<Node, Error> {
-        for sp in &p.searches {
+        // The checks that wait for a path pattern after theirs.
+        let mut waiting: Vec<(&[Slot], ProductOp)> = Vec::new();
+        for (i, sp) in p.searches.iter().enumerate() {
             cur = match (&sp.product, Self::bfs_shape(sp)) {
-                (Some(p), _) => self.product(cur, g, sp, p, bound)?,
+                (Some(p), _) => {
+                    let (cur, check) = self.product(cur, g, sp, p, bound)?;
+                    let reads = p.later.as_ref().map_or(&[][..], |l| l.reads.as_slice());
+                    waiting.extend(check.map(|c| (reads, c)));
+                    cur
+                }
                 (None, Some(all)) => self.search_bfs(cur, g, sp, all, bound)?,
                 (None, None) => self.search_select(cur, g, sp, bound)?,
             };
+            let last = i + 1 == p.searches.len();
+            let (now, rest): (Vec<_>, Vec<_>) = waiting
+                .into_iter()
+                .partition(|(reads, _)| last || reads.iter().all(|s| bound.contains(s)));
+            waiting = rest;
+            for (_, check) in now {
+                let est = cur.est * OTHER_SELECTIVITY;
+                cur = Node::new(Op::Product(Box::new(check)), vec![cur], est).bounded()?;
+            }
         }
         Ok(cur)
     }
@@ -280,7 +302,19 @@ impl Planner<'_> {
         let rep = e.rep.as_ref().expect("a quantified step");
         let (src, dst) = (pat.nodes[e.src].slot, pat.nodes[e.dst].slot);
         let est = cur.est * self.rep_probability(g, rep).max(f64::MIN_POSITIVE);
-        cur = self.repeat_node(cur, g, rep, e.slot, (src, dst), true, true, &outer, est)?;
+        let apart = Vec::new();
+        cur = self.repeat_node(
+            cur,
+            g,
+            rep,
+            e.slot,
+            (src, dst),
+            true,
+            true,
+            &outer,
+            est,
+            apart,
+        )?;
         bound.insert(e.slot);
         bound.extend(rep.groups.iter().map(|(_, s)| *s));
         cur = Self::path_values(cur, &pat.paths, bound, None);

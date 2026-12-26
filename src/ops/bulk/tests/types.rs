@@ -295,6 +295,45 @@ fn a_database_dump_is_checked_against_the_types_it_brings() {
     }
 }
 
+/// The dump of a database is checked and not adjusted, while that of a graph is
+/// (rmp #557): a value that `INSERT` pads is refused, by a dump whose graph has
+/// the type.
+#[test]
+fn a_database_dump_does_not_adjust_its_values() {
+    let (sd, src) = crate::tx::tests::db();
+    rows(
+        &src,
+        "CREATE GRAPH TYPE /public/t {(a:A {uid INT, s CHAR(3)})}",
+    );
+    rows(&src, "CREATE GRAPH /public/g ANY");
+    rows(
+        &src,
+        "USE /public/g INSERT (:A {uid: 1, s: 'abc'}), (:A {uid: 2, s: 'a'})",
+    );
+    let dir = files_dir(&sd, "x");
+    export::stored(&src, Stored::Database, Format::Dump, &dir, &["db"], &allow).unwrap();
+    let file = Memory(std::fs::read(dir.join("db")).unwrap());
+    let dump = verify(&file, "open", None, &|| Ok(())).unwrap();
+    let mut c = dump.catalog.clone();
+    let t = c.objects.iter().find(|o| o.name == "t").unwrap().id;
+    c.objects
+        .iter_mut()
+        .find(|o| o.name == "g")
+        .unwrap()
+        .graph_type = t;
+    let (d, e) = crate::tx::tests::db();
+    let to = files_dir(&d, "x");
+    std::fs::write(to.join("m"), with_catalog(&file.0, &c, &dump.definitions)).unwrap();
+    let mut req = ImportRequest::new(Format::Dump, ImportTarget::Database, &to, "m", "r");
+    req.on_invalid = OnInvalid::Skip;
+    assert_eq!(import(&e, &req).unwrap().invalid, 1);
+    assert_eq!(statuses(&to), ["G2000"]);
+    let g = graph_at(&e, "/public/g").unwrap().0;
+    let nodes = content(&e, g).nodes;
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].2[0].1, Value::string("abc"));
+}
+
 /// rmp #430: a graph of a closed type, some of whose elements lack declared
 /// properties, reads back equal from each format, by each mode, into a graph
 /// of its type, which then still checks its statements.

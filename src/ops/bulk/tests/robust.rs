@@ -890,7 +890,8 @@ fn a_stop_is_seen_inside_a_long_record() {
             Ok(())
         };
         let storage = crate::storage::FsStorage;
-        let mut input = super::super::graphml::Input::new(&storage, &dir, "in", pool, &check);
+        let file = InputFile::new("in");
+        let mut input = super::super::graphml::Input::new(&storage, &dir, &file, pool, &check);
         let mut given = 0;
         let r = input.nodes(&mut |_| {
             given += 1;
