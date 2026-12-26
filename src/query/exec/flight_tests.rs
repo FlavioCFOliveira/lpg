@@ -624,9 +624,20 @@ fn an_item_on_another_kind_of_variable_is_refused() {
         "MATCH ()-[t:K]->() SET t:Missing",
         "MATCH (n:Z) LET v = n.i REMOVE v.missing",
         "MATCH (n:Z) LET v = n.i SET v.missing = 1",
+        "MATCH (n:Z) LET v = n.i INSERT (v)-[:K]->(:Z)",
+        "MATCH (n:Z) LET v = n.i LET w = v REMOVE w.missing",
+        "MATCH (n:Z) LET v = n.i + 1 SET v.missing = 1",
+        "MATCH (n:Z) LET v = n.i > 0 SET v.missing = 1",
     ] {
         assert_eq!(error(&e, text).code(), "42000", "{text}");
     }
+    // A field of a record may hold one, so the row decides.
+    let field = "MATCH (n:Z) LET r = {n: n, i: 1} LET v = r.i SET v.missing = 1";
+    assert_eq!(error(&e, field).code(), "22G03");
+    rows(
+        &e,
+        "MATCH (n:Z) LET r = {n: n, i: 1} LET v = r.n REMOVE v.missing",
+    );
     // On an element, an unknown name changes nothing.
     rows(
         &e,
