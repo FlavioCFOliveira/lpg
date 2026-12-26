@@ -1271,6 +1271,13 @@ impl Reference {
             codes.extend(self.others(&parts.iter().collect::<Vec<_>>(), env)?);
         }
         match c {
+            // An edge with a NULL end.
+            Clause::Insert(a, Some((_, _, b))) => {
+                let null = |e: &NewEnd, env: &Env| matches!(e, NewEnd::Bound(v) if env.get(v).is_some_and(Value::is_null));
+                if envs.iter().any(|env| null(&a, env) || null(&b, env)) {
+                    codes.insert("22004");
+                }
+            }
             Clause::Set(_) => codes.extend(["22G0M"]),
             Clause::Delete(detach, _) => {
                 codes.extend(["22G11"]);
@@ -1320,7 +1327,25 @@ impl Reference {
         cond: Option<&Expr>,
         env: &Env,
     ) -> Eval<Vec<Row<Env>>> {
-        if self.brute || *rules != Rules::default() || paths.iter().any(|p| p.rich.is_some()) {
+        // Several quantified parts may match one path in several ways, which
+        // are one match except in Neo4j.
+        let ways = |p: &Path| {
+            let parts = (p.steps.iter())
+                .filter(|s| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..)));
+            parts.count() > 1 && !neo4j()
+        };
+        // A condition of a quantified part that reads another path pattern may
+        // be refused (TS-20, `in_order`): `graph_pattern` finds out.
+        let reads = |p: &Path| {
+            let part = |s: &Step| matches!(s, Step::Edge(_, _, Some(_), _) | Step::Group(..));
+            paths.len() > 1 && p.steps.iter().any(part) && !p.clone().exprs_mut().is_empty()
+        };
+        if self.brute
+            || *rules != Rules::default()
+            || paths
+                .iter()
+                .any(|p| p.rich.is_some() || ways(p) || reads(p))
+        {
             return self.graph_pattern(rules, paths, cond, env);
         }
         let mut found: Vec<(Env, Used)> = vec![(env.clone(), Used::new())];
@@ -2371,7 +2396,7 @@ impl Reference {
                     if let Some((ty, props, to)) = edge {
                         let to = self.insert(to);
                         let (Some(from), Some(to)) = (from, to) else {
-                            return Err(Fault::Skip("an edge with a null end"));
+                            return Err(Fault::Code("22004"));
                         };
                         self.next += 1;
                         self.graph.edges.insert(

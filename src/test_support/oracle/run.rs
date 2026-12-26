@@ -328,12 +328,21 @@ impl Lpg {
         let Some(rows) = ended else {
             // Slow, or without an end: only a statement that has to visit
             // very many walks may be slow.
-            let mut left = MANY_WALKS;
-            let repeats = q.repeats();
-            let most = if repeats { q.reach() } else { q.longest_path() };
-            for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
-                walks(&self.ends, at, most, 0, repeats, &mut left);
-            }
+            // One pattern may repeat elements while another does not: the
+            // larger of the two counts is taken.
+            let count = |repeats: bool| {
+                let mut left = MANY_WALKS;
+                let most = if repeats { q.reach() } else { q.longest_path() };
+                for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
+                    walks(&self.ends, at, most, 0, repeats, &mut left);
+                }
+                left
+            };
+            let left = if q.repeats() {
+                count(true).min(count(false))
+            } else {
+                count(false)
+            };
             // The walks of several path patterns of one `MATCH` are joined.
             let mut patterns = Vec::new();
             q.patterns(&mut patterns);
