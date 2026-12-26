@@ -10,9 +10,10 @@ use super::eval::{Graph, Reference};
 use super::r#gen::{Gen, Statement, graph};
 use super::path::Prefix;
 use super::path_gen::{small_graph, statement};
-use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, judge, refused, resident};
+use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, execute, judge, refused, resident};
 use super::tests::{Through, against, rounds};
 use super::value::Fault;
+use crate::Parameters;
 use crate::test_support::lpg_test;
 use crate::types::Value;
 use tokio::runtime::Runtime;
@@ -247,4 +248,43 @@ fn the_brute_force_agrees_with_the_nested_loops() {
         compared += 1;
     }
     assert!(compared > 500, "{compared} statements are compared");
+}
+
+lpg_test! {
+    /// Two matches are one only with the same path and the same names at the
+    /// same places. The numbers are worked out by hand from "Graph Pattern
+    /// Matching in GQL and SQL/PGQ" (arXiv 2112.06217), sections 6.3 to 6.5
+    /// (decisions of rmp #572).
+    async fn a_reduced_path_binding_is_one_match(ctx) {
+        const LOOP: &str = "INSERT (n)-[:R]->(n)";
+        const CHAIN: &str = "INSERT (a)-[:R]->(b)-[:R]->(c)";
+        let db = ctx.new_database().await;
+        let s = db.session("owner", None, None).await.unwrap();
+        for (graph, patterns) in [
+            (LOOP, &[
+                ("(x)-[]->() | ()-[]->(x)", 2),
+                ("(x)-[]->(x) | (x)-[]->()", 2),
+                ("()-[]->() | ()-[]->()", 1),
+                ("()-[]->() |+| ()-[]->()", 2),
+                // The name after no edge, before one or after it.
+                ("()-[]->*(x)-[]->*()", 3),
+            ][..]),
+            (CHAIN, &[
+                // Three paths of no edge, two of one, one of two.
+                ("()-[]->*()-[]->*()", 6),
+                ("(()-[]->()){1,2}(()-[]->()){0,1}", 3),
+                // Their splits: one, two and three.
+                ("()-[]->*(x)-[]->*()", 10),
+                ("()-[e]->*()-[f]->*()", 10),
+            ]),
+        ] {
+            execute(&s, "MATCH (n) DETACH DELETE n", Parameters::new()).await.unwrap();
+            execute(&s, graph, Parameters::new()).await.unwrap();
+            for (pattern, rows) in patterns {
+                let text = format!("MATCH {pattern} RETURN 1 AS one");
+                let got = execute(&s, &text, Parameters::new()).await.unwrap();
+                assert_eq!(got.len(), *rows, "{graph}: {text}");
+            }
+        }
+    }
 }
