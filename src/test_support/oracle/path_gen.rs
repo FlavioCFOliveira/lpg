@@ -14,6 +14,7 @@ use super::ast::{
 use super::eval::{Edge, Graph, Node};
 use super::r#gen::{LABELS, Statement, TYPES, Ty};
 use super::path::{Decls, Degree, Kind, Mode, Pat, Prefix, Rules, Short, Way};
+use super::path_eval::isolated;
 use crate::types::Value;
 
 fn pick<'a, T>(rng: &mut ChaCha8Rng, xs: &'a [T]) -> &'a T {
@@ -85,11 +86,18 @@ struct Place {
 struct Draw<'a> {
     rng: &'a mut ChaCha8Rng,
     names: &'a mut u32,
+    /// Whether a selection may share a variable between its end nodes, which
+    /// GQL refuses.
+    shared: bool,
 }
 
 /// A graph pattern in which the nodes `bound` may stand.
 pub(crate) fn draw(rng: &mut ChaCha8Rng, names: &mut u32, bound: &[String]) -> Drawn {
-    let mut d = Draw { rng, names };
+    let mut d = Draw {
+        rng,
+        names,
+        shared: false,
+    };
     loop {
         if let Some(out) = d.pattern(bound) {
             return out;
@@ -100,7 +108,11 @@ pub(crate) fn draw(rng: &mut ChaCha8Rng, names: &mut u32, bound: &[String]) -> D
 /// `MATCH …` with every form, and all of its variables.
 pub(crate) fn statement(rng: &mut ChaCha8Rng) -> Statement {
     let mut names = 0;
-    let mut drawn = draw(rng, &mut names, &[]);
+    let (before, mut drawn) = if rng.random_range(0..100) < 4 {
+        refused(rng, &mut names)
+    } else {
+        (None, draw(rng, &mut names, &[]))
+    };
     let mut items = Vec::new();
     let mut add = |v: &str| {
         let alias = format!("c{}", items.len());
@@ -117,27 +129,57 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng) -> Statement {
             add(v);
         }
     }
+    let mut clauses: Vec<Clause> = before.into_iter().collect();
+    clauses.push(Clause::Match {
+        optional: rng.random_range(0..100) < 8,
+        rules: drawn.rules,
+        paths: drawn.paths,
+        cond: drawn.cond,
+    });
+    clauses.push(Clause::Return(Return {
+        distinct: false,
+        items,
+        group: None,
+        having: None,
+        select: false,
+        page: Page::default(),
+    }));
     Statement {
-        query: Query {
-            clauses: vec![
-                Clause::Match {
-                    optional: rng.random_range(0..100) < 8,
-                    rules: drawn.rules,
-                    paths: drawn.paths,
-                    cond: drawn.cond,
-                },
-                Clause::Return(Return {
-                    distinct: false,
-                    items,
-                    group: None,
-                    having: None,
-                    select: false,
-                    page: Page::default(),
-                }),
-            ],
-        },
+        query: Query { clauses },
         risky: false,
     }
+}
+
+/// A graph pattern with a selection that shares a variable between its end
+/// nodes (rmp #614), with the earlier clause that binds it when there is one.
+fn refused(rng: &mut ChaCha8Rng, names: &mut u32) -> (Option<Clause>, Drawn) {
+    let before = rng.random_range(0..2) == 0;
+    let bound: Vec<String> = before.then(|| "n0".to_owned()).into_iter().collect();
+    let drawn = loop {
+        let mut d = Draw {
+            rng,
+            names,
+            shared: true,
+        };
+        if let Some(out) = d.pattern(&bound)
+            && !isolated(&out.rules, &out.paths, |v| bound.iter().any(|b| b == v))
+        {
+            break out;
+        }
+    };
+    let clause = before.then(|| Clause::Match {
+        optional: false,
+        rules: Rules::default(),
+        paths: vec![Path {
+            start: Element {
+                var: Some("n0".to_owned()),
+                ..Element::default()
+            },
+            ..Path::default()
+        }],
+        cond: None,
+    });
+    (clause, drawn)
 }
 
 impl Draw<'_> {
@@ -368,7 +410,8 @@ impl Draw<'_> {
                     p.var = Some(to.clone());
                 }
             }
-            if right(&rules, &renamed, bound) {
+            let apart = || isolated(&rules, &renamed, |v| bound.iter().any(|b| b == v));
+            if right(&rules, &renamed, bound) && (self.shared || apart()) {
                 paths = renamed;
             }
         }
@@ -602,22 +645,41 @@ fn rename(p: &mut Pat, from: &str, to: &str) {
     p.parts_mut().into_iter().for_each(|p| rename(p, from, to));
 }
 
-/// The variables of the node patterns at the ends of `p`.
+/// The variables that name an end node of every walk that `p` matches:
+/// node patterns side by side match one node.
 pub(super) fn ends(p: &Pat) -> BTreeSet<&String> {
-    fn node<'p>(p: Option<&&'p Pat>) -> Option<&'p String> {
+    /// Those of the first or the last node, and whether `p` matches walks of
+    /// that node alone.
+    fn side(p: &Pat, last: bool) -> (BTreeSet<&String>, bool) {
         match p {
-            Some(Pat::Node(e)) => e.var.as_ref(),
-            _ => None,
+            Pat::Node(e) => (e.var.iter().collect(), true),
+            Pat::Group { body, .. } => side(body, last),
+            Pat::Concat(xs) => {
+                let mut names = BTreeSet::new();
+                for i in 0..xs.len() {
+                    let x = &xs[if last { xs.len() - 1 - i } else { i }];
+                    let (more, node) = side(x, last);
+                    names.extend(more);
+                    if !node {
+                        return (names, false);
+                    }
+                }
+                (names, true)
+            }
+            Pat::Union(_, xs) => {
+                let sides: Vec<_> = xs.iter().map(|x| side(x, last)).collect();
+                let in_all = |v: &&String| sides.iter().all(|(names, _)| names.contains(*v));
+                let names = sides[0].0.iter().copied().filter(in_all).collect();
+                (names, sides.iter().all(|(_, node)| *node))
+            }
+            Pat::Edge(..) | Pat::Opt(_) | Pat::Quant(..) | Pat::Simplified(..) => {
+                (BTreeSet::new(), false)
+            }
         }
     }
-    let parts = match p {
-        Pat::Concat(_) => p.parts(),
-        p => vec![p],
-    };
-    [node(parts.first()), node(parts.last())]
-        .into_iter()
-        .flatten()
-        .collect()
+    let (mut names, _) = side(p, false);
+    names.extend(side(p, true).0);
+    names
 }
 
 /// Whether the path patterns keep the rules of the declarations, and match a
@@ -626,7 +688,6 @@ pub(super) fn ends(p: &Pat) -> BTreeSet<&String> {
 pub(crate) fn right(rules: &Rules, paths: &[Path], bound: &[String]) -> bool {
     let repeats = rules.repeats();
     let mut seen = Decls::new();
-    let mut inner: BTreeSet<String> = BTreeSet::new();
     let bound_nodes = bound.iter().map(|v| (v.clone(), (Kind::Node, Degree::One)));
     seen.extend(bound_nodes);
     for p in paths {
@@ -648,20 +709,12 @@ pub(crate) fn right(rules: &Rules, paths: &[Path], bound: &[String]) -> bool {
         {
             return false;
         }
-        let ends = ends(pat);
         for (v, d) in decls {
             if let Some(before) = seen.get(&v) {
                 let element = d.0 == Kind::Node || d.0 == Kind::Edge && repeats;
-                if !element || d.1 != Degree::One || *before != d || inner.contains(&v) {
+                if !element || d.1 != Degree::One || *before != d {
                     return false;
                 }
-                // What is inside a selection is not joined.
-                if own.selective() && !ends.contains(&v) {
-                    return false;
-                }
-            }
-            if own.selective() && !ends.contains(&v) {
-                inner.insert(v.clone());
             }
             seen.insert(v, d);
         }

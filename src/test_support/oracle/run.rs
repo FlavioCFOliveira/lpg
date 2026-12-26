@@ -8,6 +8,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Dialect, Query, print, quote_plain};
 use super::eval::{Answer, Codes, Edge, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
+use super::path_eval::apart;
 use super::value::Eval;
 use crate::api::{Database, Parameters, Session, Transaction};
 use crate::test_support::OWNER;
@@ -513,6 +514,24 @@ pub(crate) fn extra(s: &Statement) -> Codes {
     }
 }
 
+/// What the refusal of a selection that shares an inner variable says.
+const SHARES: &str = "only the variables of its end nodes";
+
+/// Judges a statement that GQL refuses for a selection that shares a variable
+/// between its end nodes ([`apart`]; rmp #614); `None` for any other.
+pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Verdict> {
+    if apart(&s.query) {
+        return None;
+    }
+    Some(match run() {
+        Err(e) if e.code == "42000" && e.text.contains(SHARES) => Verdict::Failed,
+        got => Verdict::Wrong(
+            "a shared inner variable is not refused".to_owned(),
+            format!("{got:?}"),
+        ),
+    })
+}
+
 /// Judges what lpg returned for `s` against the reference's answer.
 pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
     let (what, text) = match got {
@@ -617,6 +636,9 @@ pub(crate) fn graph_difference(is: &Graph, must: &Graph) -> Option<String> {
 /// Runs `s` on lpg and judges its rows, and for a statement that writes the
 /// graph it leaves, which is rolled back.
 pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
+    }
     let (want, after) = match expected(g, s) {
         Ok(want) => want,
         Err(Fault::Skip(why)) => return Verdict::Skipped(why),

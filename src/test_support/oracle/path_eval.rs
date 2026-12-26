@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ast::{Element, Expr, Label, Path, Select, Step};
+use super::ast::{Clause, Element, Expr, Label, Path, Query, Select, Step};
 use super::eval::{Codes, Env, Reference, Row, has, taint, tainted};
 use super::path::{Decls, Degree, Mode, Pat, Prefix, Rules, Way};
 use super::value::{Eval, Fault, equal, same};
@@ -174,6 +174,58 @@ pub(super) fn isolated(rules: &Rules, paths: &[Path], bound: impl Fn(&str) -> bo
                 let mut others = all.iter().enumerate().filter(|(j, _)| *j != i);
                 !bound(v) && !others.any(|(_, names)| names.contains(v))
             })
+    })
+}
+
+/// Whether no selection of `q` shares an inner variable ([`isolated`]): GQL
+/// refuses the statement otherwise.
+pub(super) fn apart(q: &Query) -> bool {
+    apart_after(q, &mut BTreeSet::new())
+}
+
+/// [`apart`] for `q` after the variables `bound`.
+fn apart_after(q: &Query, bound: &mut BTreeSet<String>) -> bool {
+    let outer = bound.clone();
+    // The variables that every operand of a set operator starts with.
+    let mut start = bound.clone();
+    q.clauses.iter().all(|c| {
+        let before = bound.clone();
+        let nested = |q: &Query| apart_after(q, &mut before.clone());
+        let here = match c {
+            Clause::Match { rules, paths, .. } => {
+                bound.extend(super::eval::pattern_variables(paths));
+                isolated(rules, paths, |v| before.contains(v))
+            }
+            Clause::Call { body, .. } | Clause::Braces(body) => nested(body),
+            Clause::Block(body) => apart_after(body, bound),
+            Clause::Return(r) => {
+                bound.clone_from(&outer);
+                bound.extend(r.items.iter().map(|(_, v)| v.clone()));
+                true
+            }
+            Clause::Op(_) => {
+                bound.clone_from(&start);
+                true
+            }
+            Clause::Next(names) => {
+                if let Some(names) = names {
+                    bound.clone_from(&outer);
+                    bound.extend(names.iter().map(|(_, v)| v.clone()));
+                }
+                start.clone_from(bound);
+                true
+            }
+            _ => true,
+        };
+        let mut inside = true;
+        for e in c.clone().exprs_mut() {
+            e.walk(&mut |e| {
+                if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                    inside &= apart_after(q, &mut bound.clone());
+                }
+            });
+        }
+        here && inside
     })
 }
 

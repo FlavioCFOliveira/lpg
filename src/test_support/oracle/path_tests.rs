@@ -10,7 +10,7 @@ use super::eval::{Graph, Reference};
 use super::r#gen::{Gen, Statement, graph};
 use super::path::Prefix;
 use super::path_gen::{small_graph, statement};
-use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, judge, resident};
+use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, judge, refused, resident};
 use super::tests::{Through, against, rounds};
 use super::value::Fault;
 use crate::test_support::lpg_test;
@@ -19,6 +19,9 @@ use tokio::runtime::Runtime;
 
 /// Compares lpg with every match of the pattern of `s`.
 fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
+    }
     let small = |before: u64| {
         let now = resident();
         assert!(

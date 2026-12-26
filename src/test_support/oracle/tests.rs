@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -975,53 +975,6 @@ lpg_test! {
     }
 }
 
-/// Whether no selection of `q` shares an inner variable; `bound`: the
-/// variables before it.
-fn isolated(q: &Query, bound: &mut BTreeSet<String>) -> bool {
-    let outer = bound.clone();
-    // The variables that every operand of a set operator starts with.
-    let mut start = bound.clone();
-    q.clauses.iter().all(|c| {
-        let before = bound.clone();
-        let nested = |q: &Query| isolated(q, &mut before.clone());
-        let here = match c {
-            Clause::Match { rules, paths, .. } => {
-                bound.extend(super::eval::pattern_variables(paths));
-                super::path_eval::isolated(rules, paths, |v| before.contains(v))
-            }
-            Clause::Call { body, .. } | Clause::Braces(body) => nested(body),
-            Clause::Block(body) => isolated(body, bound),
-            Clause::Return(r) => {
-                bound.clone_from(&outer);
-                bound.extend(r.items.iter().map(|(_, v)| v.clone()));
-                true
-            }
-            Clause::Op(_) => {
-                bound.clone_from(&start);
-                true
-            }
-            Clause::Next(names) => {
-                if let Some(names) = names {
-                    bound.clone_from(&outer);
-                    bound.extend(names.iter().map(|(_, v)| v.clone()));
-                }
-                start.clone_from(bound);
-                true
-            }
-            _ => true,
-        };
-        let mut inside = true;
-        for e in c.clone().exprs_mut() {
-            e.walk(&mut |e| {
-                if let Expr::Exists(q) | Expr::Scalar(q) = e {
-                    inside &= isolated(q, &mut bound.clone());
-                }
-            });
-        }
-        here && inside
-    })
-}
-
 /// Ten constructs that have an operator of their own, each by one of its
 /// names in [`Query::features`].
 pub(super) const COMBINED: [&[&str]; 10] = [
@@ -1062,7 +1015,7 @@ lpg_test! {
         let mut shared = 0;
         for _ in 0..1_000_000 / share {
             let s = any(ctx.rng());
-            shared += usize::from(!isolated(&s.query, &mut BTreeSet::new()));
+            shared += usize::from(!super::path_eval::apart(&s.query));
             let seen = s.query.features();
             for pair in tally::pairs(|n| seen.contains(n)) {
                 *pairs.entry(pair).or_default() += 1;
