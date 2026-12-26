@@ -1304,8 +1304,10 @@ impl Call {
                 .get()
                 .invoke(cx, &mut self.held, self.graph, &args);
             // A statement of the routine may have dropped a graph that this
-            // one has open.
-            if cx.tx.dropped_graphs.len() != graphs {
+            // one has open, or created a late one.
+            let late =
+                !cx.st.late.is_empty() && self.routine.get().mode() == crate::proc::Mode::ReadWrite;
+            if late || cx.tx.dropped_graphs.len() != graphs {
                 cx.reopen_graphs()?;
             }
             if args.iter().any(|v| matches!(v, Value::Table(_))) {

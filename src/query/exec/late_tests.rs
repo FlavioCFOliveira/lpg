@@ -112,6 +112,54 @@ fn a_replaced_or_dropped_graph_is_not_read() {
     assert_eq!(error(&e, q).code(), "22G11");
 }
 
+/// The elements of a graph live on when the program drops or replaces
+/// another one.
+#[test]
+fn the_elements_of_another_graph_stay() {
+    let (_d, e) = db();
+    for drop in [
+        "DROP GRAPH /public/a",
+        "CREATE OR REPLACE GRAPH /public/a ANY",
+    ] {
+        for g in ["a", "b"] {
+            rows(&e, &format!("CREATE OR REPLACE GRAPH /public/{g} ANY"));
+            let q = format!("USE /public/{g} INSERT (:N {{k: 7}})-[:R {{w: 5}}]->(:M)");
+            rows(&e, &q);
+        }
+        let start = format!("USE /public/a MATCH (n) RETURN COUNT(*) AS n NEXT {drop}");
+        let q = format!("{start} NEXT USE /public/b MATCH (n:N) RETURN n");
+        assert!(matches!(rows(&e, &q)[0][0], Value::Node(_)), "{drop}");
+        rows(&e, "CREATE OR REPLACE GRAPH /public/a ANY");
+        // SAME and the properties read, a missing one too, then writes.
+        let q = format!(
+            "{start} NEXT USE /public/b MATCH (n:N)-[r]->(m) \
+             RETURN n.k AS k, n.none IS NULL AS no, r.w AS w, SAME(n, n) AS one_n, \
+                    SAME(r, r) AS one_r, n IS SOURCE OF r AS source"
+        );
+        let yes = Value::Bool(true);
+        let want = [int(7), yes.clone(), int(5), yes.clone(), yes.clone(), yes];
+        assert_eq!(rows(&e, &q), vec![want.to_vec()], "{drop}");
+        rows(&e, "CREATE OR REPLACE GRAPH /public/a ANY");
+        let q = format!(
+            "{start} NEXT USE /public/b MATCH (n:N) SET n.k = 8 INSERT (n)-[:S]->(:New {{k: 1}}) \
+             NEXT USE /public/b MATCH (n:N)-[:S]->(x:New) RETURN n.k + x.k AS k"
+        );
+        assert_eq!(rows(&e, &q), vec![vec![int(9)]], "{drop}");
+        // Elements held while the other graph goes, and those that go.
+        rows(&e, "CREATE OR REPLACE GRAPH /public/a ANY");
+        rows(&e, "USE /public/a INSERT (:N {k: 1})");
+        let held = |g: &str, x: &str| {
+            format!("USE /public/{g} MATCH (n:N) CALL {{ {drop} }} RETURN {x} AS x")
+        };
+        assert_eq!(rows(&e, &held("b", "n.k")), vec![vec![int(8)]], "{drop}");
+        for x in ["n.k", "SAME(n, n)"] {
+            rows(&e, "CREATE OR REPLACE GRAPH /public/a ANY");
+            rows(&e, "USE /public/a INSERT (:N {k: 1})");
+            assert_eq!(error(&e, &held("a", x)).code(), "22G11", "{drop}: {x}");
+        }
+    }
+}
+
 /// A statement of the block runs once, whatever the rows before it.
 #[test]
 fn a_catalog_statement_after_next_runs_once() {

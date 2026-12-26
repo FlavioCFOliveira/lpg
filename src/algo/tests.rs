@@ -352,14 +352,14 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     p
 }
 
-/// The second column of `gql`, whose first is a node, in node order.
+/// The second column of `gql`, whose first is a `nodeId`, in its order.
 async fn by_node(s: &Session, gql: &str) -> Vec<String> {
     let mut rows = rows(s, gql, Parameters::new())
         .await
         .unwrap_or_else(|e| panic!("{gql}: {e}"));
     rows.sort_by_key(|r| match r[0] {
-        Value::Node(id) => id,
-        ref v => panic!("{gql}: {v:?} is no node"),
+        Value::Int(id) => id,
+        ref v => panic!("{gql}: {v:?} is no nodeId"),
     });
     rows.iter().map(|r| format!("{:?}", r[1])).collect()
 }

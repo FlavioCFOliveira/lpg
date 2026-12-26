@@ -1298,8 +1298,9 @@ impl Cx<'_> {
     /// `element` is a node or edge that this transaction deleted in a graph
     /// of the statement: a statement that reads or writes an element after
     /// a `DELETE` of it (gql-compat `condition/22g11/property-of-a-node-just-deleted`,
-    /// ISO subclauses 13.5 and 20.11). Called only for an element no graph
-    /// of the statement holds.
+    /// ISO subclauses 13.5 and 20.11), or when no graph of the statement
+    /// holds it any more, after the statement dropped one: an element does
+    /// not say which graph it was in.
     ///
     /// # Errors
     ///
@@ -1310,11 +1311,19 @@ impl Cx<'_> {
             Value::Edge(id) => (false, id),
             _ => return Ok(()),
         };
-        // With a graph the statement dropped went its elements.
-        let mut gone = self.st.dropped;
+        let mut gone = false;
+        let mut held = false;
         for g in self.st.graphs.iter().flatten() {
             gone = gone || self.tx.deleted_here(g, node, id)?;
+            held = held
+                || self.st.dropped
+                    && if node {
+                        self.tx.node_bytes(g, id)?.is_some()
+                    } else {
+                        self.tx.edge(g, id)?.is_some()
+                    };
         }
+        gone = gone || self.st.dropped && !held;
         if gone {
             return Err(Error::new(
                 codes::C22G11,
@@ -2214,7 +2223,17 @@ fn authorise_arguments(
         return Ok(());
     };
     let mut reqs = Vec::new();
-    for id in crate::auth::graph_arguments(&p.plan, &p.params) {
+    let (ids, late) = crate::auth::graph_arguments(&p.plan, &p.params);
+    for path in late {
+        let read = crate::auth::Action::Read;
+        reqs.extend(crate::auth::on_late_graph(
+            tx,
+            read,
+            &path,
+            &session.principal,
+        )?);
+    }
+    for id in ids {
         if tx.object(id)?.is_some_and(|o| o.kind == Kind::Graph) {
             reqs.push(crate::auth::on_graph(tx, crate::auth::Action::Read, id)?);
         }

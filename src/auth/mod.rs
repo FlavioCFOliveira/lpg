@@ -69,9 +69,11 @@ use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
-    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, RemoveItem, Selector, SetItem, late_index,
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, Path, RemoveItem, Selector, SetItem,
+    late_index,
 };
 use crate::query::exec::write::inline_type_name;
+use crate::query::expr::graph::GraphOp;
 use crate::query::expr::{Expr, Slot, When};
 use crate::query::functions::Func;
 use crate::query::plan::{Node, Op, Plan, Seek};
@@ -401,12 +403,18 @@ pub(crate) fn requests(
     let mut acts: BTreeSet<(Action, usize)> = BTreeSet::new();
     let mut out: Vec<Request> = Vec::new();
     let nodes = nodes(plan);
-    let mut created: BTreeMap<&[Box<str>], usize> = BTreeMap::new();
+    let mut created = Created::default();
     for n in &nodes {
-        if let Op::Catalog(ops) = &n.op {
-            for (path, _) in ops.iter().map(CatalogOp::changes).filter(|c| c.1) {
-                *created.entry(path).or_default() += 1;
+        match &n.op {
+            Op::Catalog(ops) => {
+                for (path, _) in ops.iter().map(CatalogOp::changes).filter(|c| c.1) {
+                    *created.paths.entry(path).or_default() += 1;
+                }
             }
+            Op::ProcedureCall { routine, .. } => {
+                created.anywhere |= routine.get().mode() == crate::proc::Mode::ReadWrite;
+            }
+            _ => {}
         }
     }
     for n in &nodes {
@@ -502,26 +510,42 @@ pub(crate) fn requests(
             out.push(on_graph(tx, action, id)?);
             continue;
         };
-        // The graph that is there now, which the statement may leave there,
-        // and the one that the statement creates.
-        let names: Vec<&str> = path.iter().map(|s| &**s).collect();
-        let now = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph);
-        let mine = created.contains_key(path.as_slice()).then_some(principal);
-        for owner in owners(now.as_ref().map(|o| &*o.owner), mine) {
-            let object = Object::Catalog(format!("/{}", names.join("/")));
-            out.push((action, object, owner.to_string()));
-        }
+        out.extend(on_late_graph(tx, action, path, principal)?);
     }
     Ok(out)
 }
 
+/// The requests for `action` on a late graph ([`Plan::late`]): with the
+/// owner of the graph that is at `path` now, which the statement may leave
+/// there, and with `principal`, who owns the graph that the statement, or a
+/// procedure that it calls, creates there.
+///
+/// # Errors
+///
+/// Storage errors of the catalog reads.
+pub(crate) fn on_late_graph(
+    tx: &mut Transaction,
+    action: Action,
+    path: &[Box<str>],
+    principal: &str,
+) -> Result<Vec<Request>, Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    let now = tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph);
+    let object = Object::Catalog(format!("/{}", names.join("/")));
+    Ok(owners(now.as_ref().map(|o| &*o.owner), Some(principal))
+        .map(|owner| (action, object.clone(), owner.to_string()))
+        .collect())
+}
+
 /// The graphs that `plan` gives to a parameter of a routine that is a graph,
 /// as far as they are known before it runs: a graph by name or of a
-/// parameter, or a variable that is one in every row. The call asks for
+/// parameter, or a variable that is one in every row; then the paths of the
+/// late ones. The call asks for
 /// `READ` on them, and on those that depend on a row
 /// ([`crate::proc::argument::accept`]).
-pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> BTreeSet<u64> {
+pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> (BTreeSet<u64>, BTreeSet<Path>) {
     let nodes = nodes(plan);
+    let mut late = BTreeSet::new();
     let mut out = BTreeSet::new();
     let mut given: Vec<&Expr> = Vec::new();
     for n in &nodes {
@@ -547,6 +571,9 @@ pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> BTreeSet<u64> {
                     out.insert(*id);
                 }
             }
+            Expr::Graph(GraphOp::Named(path), _) => {
+                late.insert(path.clone());
+            }
             Expr::Call(Func::GraphRef, args) => given.extend(args),
             Expr::Convert(x, _, _) => given.push(x),
             Expr::Slot(s) | Expr::Const(s) | Expr::ValueQuery(_, s) if seen.insert(*s) => {
@@ -559,7 +586,7 @@ pub(crate) fn graph_arguments(plan: &Plan, params: &[Value]) -> BTreeSet<u64> {
             _ => {}
         }
     }
-    out
+    (out, late)
 }
 
 /// Every node of `plan`, its subplans included, each before its inputs.
@@ -862,6 +889,16 @@ fn owners<'a>(now: Option<&'a str>, mine: Option<&'a str>) -> impl Iterator<Item
     now.into_iter().chain(mine.filter(|m| now != Some(m)))
 }
 
+/// What a statement may create.
+#[derive(Default)]
+struct Created<'a> {
+    /// How many of its catalog statements create an object at each path.
+    paths: BTreeMap<&'a [Box<str>], usize>,
+    /// Whether it calls a procedure that writes, which can create an object
+    /// at any path.
+    anywhere: bool,
+}
+
 /// Who creates an object that a catalog statement reads.
 #[derive(Clone, Copy)]
 enum Creator<'a> {
@@ -870,7 +907,8 @@ enum Creator<'a> {
     /// The principal, always: the object read is its own.
     Always(&'a str),
     /// The principal, perhaps: `IF NOT EXISTS` keeps the object that is
-    /// there now, and a statement in the body of a `CALL` may not run.
+    /// there now, a statement in the body of a `CALL` may not run, and a
+    /// procedure may create the object.
     Perhaps(&'a str),
 }
 
@@ -883,13 +921,13 @@ enum Creator<'a> {
 /// statement of the list creates is `principal`'s. The graph type a
 /// statement reads is asked about too ([`type_requests`]). `IF EXISTS` and
 /// `IF NOT EXISTS` change no request: a principal that may not create or
-/// drop the object does not learn whether it exists. `anywhere` counts the
-/// statements of every list that create an object at a path.
+/// drop the object does not learn whether it exists. `all` is what the
+/// whole statement may create.
 fn catalog_requests(
     tx: &mut Transaction,
     ops: &[CatalogOp],
     principal: &str,
-    anywhere: &BTreeMap<&[Box<str>], usize>,
+    all: &Created<'_>,
 ) -> Result<Vec<Request>, Error> {
     let mut out = Vec::new();
     // What the list has created so far, unless it keeps what was there.
@@ -897,7 +935,7 @@ fn catalog_requests(
     // Whether a statement other than `op` creates an object at `path`.
     let others = |op: &CatalogOp, path: &[Box<str>]| {
         let own = op.changes() == (path, true);
-        anywhere.get(path).is_some_and(|&n| n > usize::from(own))
+        all.anywhere || all.paths.get(path).is_some_and(|&n| n > usize::from(own))
     };
     let creator = |created: &BTreeMap<_, _>, op: &CatalogOp, path: &[Box<str>], kind: Kind| {
         if created.get(path) == Some(&kind) {
