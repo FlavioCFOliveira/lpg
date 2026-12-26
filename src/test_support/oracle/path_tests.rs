@@ -10,7 +10,7 @@ use super::eval::{Graph, Reference};
 use super::r#gen::{Gen, Statement, graph};
 use super::path::Prefix;
 use super::path_gen::{small_graph, statement};
-use super::run::{Lpg, Outcome, Verdict, judge};
+use super::run::{Lpg, MOST_MEMORY, Outcome, Verdict, describe, judge, refused, resident};
 use super::tests::{Through, against, rounds};
 use super::value::Fault;
 use crate::test_support::lpg_test;
@@ -19,6 +19,18 @@ use tokio::runtime::Runtime;
 
 /// Compares lpg with every match of the pattern of `s`.
 fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
+    }
+    let small = |before: u64| {
+        let now = resident();
+        assert!(
+            now.saturating_sub(before) < MOST_MEMORY,
+            "the evaluator takes {now} MiB, after {before} MiB before: {}",
+            describe(g, s)
+        );
+    };
+    let before = resident();
     let mut r = Reference::new(g.clone());
     r.fuel = 1_500_000;
     let want = match r.run(&s.query) {
@@ -26,6 +38,7 @@ fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
         Err(Fault::Skip(why)) => return Verdict::Skipped(why),
         Err(e) => unreachable!("an error outside its row: {e:?}"),
     };
+    small(before);
     let got = lpg.run(rt, &s.query);
     if !r.open {
         return judge(s, &want, &got);
@@ -34,8 +47,11 @@ fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
         return Verdict::Skipped("a choice among paths");
     };
     let mut all = Reference::new(g.clone());
-    (all.fuel, all.unselected) = (2_000_000, true);
-    match all.run(&s.query) {
+    (all.fuel, all.unselected) = (3_000_000, true);
+    let before = resident();
+    let all_rows = all.run(&s.query);
+    small(before);
+    match all_rows {
         Ok(all_rows) => chosen(s, &want, &all_rows, &got, all.most, &prefix),
         Err(_) => Verdict::Skipped("a choice among very many paths"),
     }

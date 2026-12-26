@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::obs::names::plan_cache;
-use crate::test_support::{graph_dir, lpg_test};
+use crate::storage::engine::Engine;
+use crate::storage::page::PAGE_BYTES;
+use crate::test_support::{graph_dir, lpg_test, wait_until};
 use crate::{IndexKind, Limits};
 
 const NONE: Parameters = Parameters::new();
@@ -395,42 +397,66 @@ lpg_test! {
     }
 }
 
+/// The accounted bytes besides the buffers of the pool above its floor (a page
+/// read once stays in the pool) and the plan cache, which it empties: what the
+/// database holds from its open on, and the parameters of its sessions.
+fn accounted(e: &Engine) -> u64 {
+    let core = e.core();
+    while core.plans.evict_one() {}
+    let above = |n: u64| n.saturating_sub(core.pool.floor_frames());
+    core.accountant.used() - above(core.pool.buffer_frames()) * PAGE_BYTES
+}
+
+/// Ends the parameter `$p` of `s` in the way `end`. Returns the session, unless
+/// it is dropped: its drop would release what the command left.
+async fn end_parameter(s: Session, end: &str) -> Option<Session> {
+    match end {
+        "reset" => drop(rows(&s, "SESSION RESET").await),
+        "one" => drop(rows(&s, "SESSION RESET $p").await),
+        "replace" => {
+            rows(&s, "SESSION SET VALUE $p = 1").await;
+            rows(&s, "SESSION RESET $p").await;
+        }
+        "close" => drop(rows(&s, "SESSION CLOSE").await),
+        "drop" => return None,
+        _ => unreachable!("{end}"),
+    }
+    Some(s)
+}
+
+const ENDS: [&str; 5] = ["reset", "one", "replace", "close", "drop"];
+
 lpg_test! {
     /// The memory of parameters counts against the cap from the time they are
-    /// set, and comes back when they are replaced or reset and when the
-    /// session is closed or dropped. One that the cap refuses changes
+    /// set, and comes back to the byte when they are replaced or reset and
+    /// when the session is closed or dropped. One that the cap refuses changes
     /// nothing.
     async fn parameters_are_charged_and_given_back(ctx) {
         let db = create(ctx.temp_dir(), &TestAuth::new()).await;
         let e = db.engine_handle();
-        let held = || e.core().accountant.guarded();
         let s = session(&db, OWNER).await;
-        rows(&s, "RETURN 1 AS x").await;
         let set = "SESSION SET VALUE $p = $big";
         const BYTES: usize = 3 << 20;
-        let big = || param("big", string(&"a".repeat(BYTES)));
-        for end in ["reset", "one", "replace", "close", "drop"] {
+        let text = string(&"a".repeat(BYTES));
+        let charge = crate::query::exec::value_bytes(&text) as u64;
+        assert!(charge >= BYTES as u64);
+        let big = || param("big", text.clone());
+        let start = accounted(&e);
+        for end in ENDS {
             let s = session(&db, OWNER).await;
             rows_with(&s, set, NONE).await.unwrap_err();
-            let start = held();
-            rows_with(&s, set, big()).await.unwrap();
-            assert!(held() >= start + BYTES as u64, "{end}: {start} {}", held());
-            rows_with(&s, set, big()).await.unwrap();
-            assert!(held() < start + 2 * BYTES as u64, "{end}: a value replaces the other");
+            wait_until("no parameter is charged", || accounted(&e) == start);
+            // The second value replaces the first.
+            for _ in 0..2 {
+                rows_with(&s, set, big()).await.unwrap();
+                wait_until("one value is charged", || accounted(&e) == start + charge);
+            }
             assert_eq!(int(&s, "RETURN CHAR_LENGTH($p) AS n").await, BYTES as i64);
-            match end {
-                "reset" => drop(rows(&s, "SESSION RESET").await),
-                "one" => drop(rows(&s, "SESSION RESET $p").await),
-                "replace" => drop(rows(&s, "SESSION SET VALUE $p = 1").await),
-                "close" => drop(rows(&s, "SESSION CLOSE").await),
-                _ => {}
-            }
-            if end == "drop" {
-                drop(s);
-            } else if end != "close" {
-                rows(&s, "SESSION RESET").await;
-            }
-            crate::test_support::wait_until("the memory comes back", || held() < start + (1 << 20));
+            let ended = end_parameter(s, end).await;
+            // The plan of the query above is all that is left besides.
+            assert_eq!(e.core().plans.len(), 1, "{end}");
+            wait_until(end, || accounted(&e) == start);
+            drop(ended);
         }
         // More than the cap holds.
         let huge = || param("big", string(&"a".repeat(20 << 20)));
@@ -441,6 +467,29 @@ lpg_test! {
         };
         assert!(["51N72", "51N73"].contains(&e2.code()), "{e2}");
         assert_eq!(int(&s, "RETURN $p AS p").await, 1);
+        drop(e);
+        db.close().await.unwrap();
+    }
+}
+
+lpg_test! {
+    /// After each of 200 sessions with a parameter of 64 KiB, however it
+    /// ends, the accounted memory is that of the start, to the byte.
+    async fn sessions_in_a_row_leave_no_memory(ctx) {
+        let db = create(ctx.temp_dir(), &TestAuth::new()).await;
+        let e = db.engine_handle();
+        let text = string(&"a".repeat(64 << 10));
+        let charge = crate::query::exec::value_bytes(&text) as u64;
+        let start = accounted(&e);
+        for i in 0..200 {
+            let end = ENDS[i % ENDS.len()];
+            let s = session(&db, OWNER).await;
+            rows_with(&s, "SESSION SET VALUE $p = $big", param("big", text.clone())).await.unwrap();
+            wait_until("the value is charged", || accounted(&e) == start + charge);
+            let ended = end_parameter(s, end).await;
+            wait_until(end, || accounted(&e) == start);
+            drop(ended);
+        }
         drop(e);
         db.close().await.unwrap();
     }

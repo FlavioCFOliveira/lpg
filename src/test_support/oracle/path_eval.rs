@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ast::{Element, Expr, Label, Path, Select, Step};
+use super::ast::{Clause, Element, Expr, Label, Path, Query, Select, Step};
 use super::eval::{Codes, Env, Reference, Row, has, taint, tainted};
 use super::path::{Decls, Degree, Mode, Pat, Prefix, Rules, Way};
 use super::value::{Eval, Fault, equal, same};
@@ -68,6 +68,13 @@ impl Walk<'_> {
 
     fn edges(&self) -> usize {
         self.elements.len() / 2
+    }
+
+    /// The fuel of one more walk like this one. The fuel bounds the memory
+    /// too, and what a walk holds is mostly its variables and conditions.
+    fn cost(&self) -> usize {
+        let asks = self.asks.iter().map(|a| 1 + a.env.len() / 4);
+        1 + self.env.len() / 4 + self.operands.len() / 8 + asks.sum::<usize>()
     }
 }
 
@@ -148,6 +155,80 @@ pub(super) fn group_variables(paths: &[Path]) -> Vec<String> {
         .collect()
 }
 
+/// Whether no path pattern that chooses among paths shares a variable, but
+/// those of its end nodes, with another path pattern or with what is `bound`
+/// before: a selection is made before the join, so such a variable must not
+/// say which paths it chooses among ("Graph Pattern Matching in GQL and
+/// SQL/PGQ", arXiv 2112.06217, section 6.5; rmp #614).
+pub(super) fn isolated(rules: &Rules, paths: &[Path], bound: impl Fn(&str) -> bool) -> bool {
+    let pats: Vec<Pat> = paths.iter().map(expression).collect();
+    let names = |i: usize| -> Vec<String> {
+        let decls = pats[i].decls(true).unwrap_or_default();
+        decls.into_keys().chain(paths[i].var.clone()).collect()
+    };
+    let all: Vec<Vec<String>> = (0..paths.len()).map(names).collect();
+    (0..paths.len()).all(|i| {
+        let ends = super::path_gen::ends(&pats[i]);
+        !rules.prefix(&paths[i]).selective()
+            || all[i].iter().filter(|v| !ends.contains(v)).all(|v| {
+                let mut others = all.iter().enumerate().filter(|(j, _)| *j != i);
+                !bound(v) && !others.any(|(_, names)| names.contains(v))
+            })
+    })
+}
+
+/// Whether no selection of `q` shares an inner variable ([`isolated`]): GQL
+/// refuses the statement otherwise.
+pub(super) fn apart(q: &Query) -> bool {
+    apart_after(q, &mut BTreeSet::new())
+}
+
+/// [`apart`] for `q` after the variables `bound`.
+fn apart_after(q: &Query, bound: &mut BTreeSet<String>) -> bool {
+    let outer = bound.clone();
+    // The variables that every operand of a set operator starts with.
+    let mut start = bound.clone();
+    q.clauses.iter().all(|c| {
+        let before = bound.clone();
+        let nested = |q: &Query| apart_after(q, &mut before.clone());
+        let here = match c {
+            Clause::Match { rules, paths, .. } => {
+                bound.extend(super::eval::pattern_variables(paths));
+                isolated(rules, paths, |v| before.contains(v))
+            }
+            Clause::Call { body, .. } | Clause::Braces(body) => nested(body),
+            Clause::Block(body) => apart_after(body, bound),
+            Clause::Return(r) => {
+                bound.clone_from(&outer);
+                bound.extend(r.items.iter().map(|(_, v)| v.clone()));
+                true
+            }
+            Clause::Op(_) => {
+                bound.clone_from(&start);
+                true
+            }
+            Clause::Next(names) => {
+                if let Some(names) = names {
+                    bound.clone_from(&outer);
+                    bound.extend(names.iter().map(|(_, v)| v.clone()));
+                }
+                start.clone_from(bound);
+                true
+            }
+            _ => true,
+        };
+        let mut inside = true;
+        for e in c.clone().exprs_mut() {
+            e.walk(&mut |e| {
+                if let Expr::Exists(q) | Expr::Scalar(q) = e {
+                    inside &= apart_after(q, &mut bound.clone());
+                }
+            });
+        }
+        here && inside
+    })
+}
+
 /// The scopes of path modes that a walk is in, each with its first place.
 type Scopes = Vec<(Mode, usize)>;
 
@@ -182,6 +263,9 @@ impl Reference {
         cond: Option<&Expr>,
         env: &Env,
     ) -> Eval<Vec<Row<Env>>> {
+        if !isolated(rules, paths, |v| env.contains_key(v)) {
+            return Err(Fault::Skip("a selection that shares an inner variable"));
+        }
         let mut parts = Vec::new();
         for path in paths {
             let pat = expression(path);
@@ -373,7 +457,7 @@ impl Reference {
         // One of each set of equal matches.
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for mut w in all {
-            self.burn()?;
+            self.burn_by(w.cost() + p.decls.len() / 4)?;
             for v in p.decls.keys() {
                 w.env.entry(v.clone()).or_insert(Value::Null);
             }
@@ -453,7 +537,7 @@ impl Reference {
         most: usize,
         outer: &Env,
     ) -> Eval<Vec<Walk<'a>>> {
-        self.burn()?;
+        self.burn_by(walk.cost())?;
         Ok(match p {
             Pat::Node(e) => {
                 let labels = self.graph.nodes[&walk.end()].labels.clone();
@@ -489,7 +573,7 @@ impl Reference {
                     if !type_is(e.label.as_ref(), &edge.label) {
                         continue;
                     }
-                    self.burn()?;
+                    self.burn_by(walk.cost())?;
                     let mut walk = walk.clone();
                     walk.elements.extend([id, other]);
                     if scopes
@@ -567,6 +651,7 @@ impl Reference {
                 while !level.is_empty() {
                     if count >= q.min {
                         for (walk, lists) in &level {
+                            self.burn_by(walk.cost() + 2 * lists.len())?;
                             let mut walk = walk.clone();
                             for (v, l) in lists {
                                 walk.env.insert(v.clone(), Value::List(l.clone().into()));
@@ -609,6 +694,7 @@ impl Reference {
                                 asks,
                                 operands: w.operands,
                             };
+                            self.burn_by(walk.cost() + 2 * lists.len())?;
                             next.push((walk, lists));
                         }
                     }
