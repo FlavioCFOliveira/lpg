@@ -8,12 +8,14 @@
 
 mod compare;
 mod definitions;
+mod imports;
 mod literals;
 mod names;
 mod procedures;
 mod records;
 mod references;
 mod stored;
+mod unions;
 
 use super::*;
 use crate::TransactionOptions;

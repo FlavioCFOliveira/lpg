@@ -18,7 +18,7 @@ lpg_test! {
             ("LET r = {a: 1}, q = {b: 1} RETURN r = q, r <> q", "FALSE, TRUE"),
             ("RETURN {`a b`: 1, `é`: 2}.`a b`", "1"),
             ("LET r = NULL RETURN r.a", "NULL"),
-            ("LET r = {a: 1} RETURN r.a.b", "!22G03"),
+            ("LET r = {a: 1} RETURN r.a.b", "!22G03<22N27"),
             // Types.
             ("RETURN {a: 1} IS TYPED RECORD {a INT}, {a: 1, b: 2} IS TYPED RECORD {a INT}, {a: 1, b: 2} IS TYPED RECORD, {a: 1} IS TYPED ANY RECORD", "TRUE, FALSE, TRUE, TRUE"),
             ("RETURN {a: 1, b: 'x'} IS TYPED {b :: STRING, a INT}, {a: 'x'} IS TYPED {a INT}, {} IS TYPED RECORD {}, {a: 1} IS TYPED RECORD {}", "TRUE, FALSE, TRUE, FALSE"),
@@ -40,9 +40,9 @@ lpg_test! {
             ("MATCH (p:P) LET r = {x: p.x, d: {y: p.x * 2}} FILTER r.d.y > 2 RETURN r.x ORDER BY r.x", "2; 3"),
             ("MATCH (p:P) ORDER BY {k: -p.x} LIMIT 1 RETURN p.x", "3"),
             // Not a value of a property (IV011).
-            ("INSERT (:P {x: {a: 1}})", "!22G03"),
-            ("INSERT (:P {x: [{a: 1}]})", "!22G03"),
-            ("MATCH (p:P) SET p.x = {a: 1}", "!22G03"),
+            ("INSERT (:P {x: {a: 1}})", "!22G03<22N27"),
+            ("INSERT (:P {x: [{a: 1}]})", "!22G03<22N27"),
+            ("MATCH (p:P) SET p.x = {a: 1}", "!22G03<22N27"),
             // As the properties of an element.
             ("INSERT (n:Q) SET n = {a: 1, b: 'x'} RETURN n.a, n.b", "1, 'x'"),
         ]).await;
@@ -51,7 +51,11 @@ lpg_test! {
         check_with(&s, &p, &[
             ("RETURN $r.a, $r.b, $r.z, $r = {b: 'x', a: 1}", "1, 'x', NULL, TRUE"),
             ("RETURN $r IS TYPED RECORD {a INT, b STRING}, $r = {a: 1}", "TRUE, FALSE"),
-            ("RETURN DATE($t), DATE({year: 2024, month: 2, day: 29})", "2024-02-29, 2024-02-29"),
+            (r#"RETURN DATE({"year": 2024, "month": 2, "day": 29}) = DATE('2024-02-29')"#, "TRUE"),
+            // YEAR is a reserved word.
+            ("RETURN DATE({year: 2024})", "!42001<42I06"),
+            // GQL.g4 `dateFunctionParameters`: a literal or a record constructor.
+            ("RETURN DATE($t)", "!42001<42I06"),
         ]).await;
     }
 }
@@ -89,7 +93,7 @@ lpg_test! {
             ("LET VALUE x :: INT | STRING(2) = 'ab  ' RETURN x", "'ab'"),
             ("LET VALUE x :: INT | STRING = TRUE RETURN x", "!22G03"),
             // The types in either order, and what one contains.
-            ("RETURN 1 IS TYPED STRING | INT, 1 IS TYPED INT | INT, 1 IS TYPED INT | (STRING | BOOL)", "!42001"),
+            ("RETURN 1 IS TYPED STRING | INT, 1 IS TYPED INT | INT, 1 IS TYPED INT | (STRING | BOOL)", "!42001<42I06"),
             ("RETURN 1 IS TYPED STRING | INT, 1 IS TYPED INT | INT, 1 IS TYPED INT | ANY<STRING | BOOL>", "TRUE, TRUE, TRUE"),
             ("RETURN CAST('1' AS STRING | INT), CAST(1 AS BOOL | STRING), CAST(NULL AS INT | STRING)", "'1', '1', NULL"),
         ]).await;

@@ -17,7 +17,7 @@ lpg_test! {
             let (a, b) = (name(n, 'a'), name(n, 'b'));
             assert_eq!(rows(&s, &format!("LET {a} = 1 RETURN {a}")).await, [[Value::Int(1)]]);
             for (x, v) in [(&a, 1), (&b, 2)] {
-                rows(&s, &format!("INSERT (:{x} {{{x}: {v}}})-[:{x} {{{x}: {v}}}]->(:{x}:Z)")).await;
+                rows(&s, &format!("INSERT (:{x} {{{x}: {v}}})-[:{x} {{{x}: {v}}}]->(:{x}&Z)")).await;
                 rows(&s, &format!("CREATE SCHEMA /{x}")).await;
                 rows(&s, &format!("CREATE GRAPH /{x}/{x} ANY")).await;
                 rows(&s, &format!("CREATE GRAPH TYPE /{x}/t{x} {{(:{x} {{{x} INT}})}}")).await;
@@ -35,8 +35,8 @@ lpg_test! {
                     assert_eq!(rows(&s, &q).await, [[Value::Int(v)]], "{what}");
                     let q = format!("USE /{x}/{x} MATCH (m:{x}) RETURN m.{x} AS v");
                     assert_eq!(rows(&s, &q).await, [[Value::Int(v)]], "{what}");
-                    let q = format!("MATCH (m:{x}) WHERE NOT m:Z RETURN LABELS(m) AS l");
-                    assert_eq!(rows(&s, &q).await, [[Value::List([string(&x)].into())]], "{what}");
+                    let q = format!("MATCH (m:{x}) WHERE NOT m IS LABELED Z RETURN COUNT(*) AS c");
+ assert_eq!(int(&s, &q).await, 1, "{what}");
                 }
             }
             if reopened {

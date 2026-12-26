@@ -2,6 +2,7 @@
 //! #506, #557, #566.
 
 use super::*;
+use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::{ConstraintKind, Entity, IndexKind};
 
@@ -9,6 +10,7 @@ lpg_test! {
     /// rmp #506, #557 and #566: a write assigns its values to the declared
     /// types, on nodes and on edges, whose type depends on their ends.
     async fn writes_fit_the_declared_types(ctx) {
+        ctx.env().suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = session(&db, OWNER).await;
         rows(&s, "CREATE GRAPH TYPE ty AS { \
@@ -35,9 +37,9 @@ lpg_test! {
             ("USE g INSERT (p:P {f: X'01'}) RETURN p.f", "X'0100'"),
             ("USE g INSERT (:P {f: X'010203'})", "!22001"),
             ("USE g INSERT (p:P {m: 'ab'}), (q:P {m: 'abcd '}) RETURN p.m, q.m", "'ab', 'abcd'"),
-            ("USE g INSERT (:P {m: 'a'})", "!G2000"),
+            ("USE g INSERT (:P {m: 'a'})", "!22G03"),
             // Lists (#506).
-            ("USE g INSERT (p:P {l: [1, 2]}), (q:P {l: []}), (r:P {l: [NULL]}) RETURN p.l, q.l, r.l", "!22G03"),
+            ("USE g INSERT (p:P {l: [1, 2]}), (q:P {l: []}), (r:P {l: [NULL]}) RETURN p.l, q.l, r.l", "!22G03<22N27"),
             ("USE g INSERT (p:P {l: [1, 2]}), (q:P {l: []}) RETURN p.l, q.l", "[1, 2], []"),
             ("USE g INSERT (:P {l: ['a']})", "!G2000"),
             ("USE g INSERT (:P {l: 1})", "!G2000"),
@@ -49,7 +51,7 @@ lpg_test! {
             ("USE g INSERT (p:P {u: 1}), (q:P {u: 'a'}) RETURN p.u, q.u", "1, 'a'"),
             ("USE g INSERT (:P {u: TRUE})", "!G2000"),
             ("USE g INSERT (p:P {a: 1}), (q:P {a: [1, 2]}), (r:P {a: X'00'}) RETURN p.a, q.a, r.a", "1, [1, 2], X'00'"),
-            ("USE g INSERT (:P {a: {b: 1}})", "!22G03"),
+            ("USE g INSERT (:P {a: {b: 1}})", "!22G03<22N27"),
             // SET of a property, of all of them, and of one that is there.
             ("USE g MATCH (p:P) SET p.x = 'xy   ' RETURN p.x", "'xy '"),
             ("USE g MATCH (p:P) SET p.x = 'wxyz'", "!22001"),

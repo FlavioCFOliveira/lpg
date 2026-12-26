@@ -20,9 +20,9 @@ lpg_test! {
                 "115792089237316195423570985008687907853269984665640564039457584007913129639935",
             ),
             ("RETURN 0x10000000000000000000000000000000000000000000000000000000000000000", "!22003"),
-            ("RETURN 0xG", "!42001"),
-            ("RETURN 0b12", "!42001"),
-            ("RETURN 0o8", "!42001"),
+            ("RETURN 0xG", "!42001<42I06"),
+            ("RETURN 0b12", "!42001<42I06"),
+            ("RETURN 0o8", "!42001<42I06"),
             ("MATCH (n:R) RETURN n.x ORDER BY n.x LIMIT 0x2", "1; 2"),
             ("MATCH (n:R) RETURN n.x ORDER BY n.x OFFSET 0b1 LIMIT 0o2", "2; 3"),
             ("MATCH (n:R) RETURN n.x LIMIT 0x8000000000000000", "!22003"),
@@ -31,7 +31,9 @@ lpg_test! {
             ("RETURN CAST('0xFF' AS INT)", "!22018"),
             // GL11.
             (r"RETURN @'a\nb' = 'a\\nb', CHAR_LENGTH(@'a\nb')", "TRUE, 4"),
-            (r#"RETURN @"a\" = 'a\\'"#, "TRUE"),
+            // GQL.g4 reads `\"` as one character of the string, raw or not.
+            (r#"RETURN CHAR_LENGTH(@"a\"b"), CHAR_LENGTH("a\"b")"#, "4, 3"),
+            (r#"RETURN @"a\" = 'a\\'"#, "!42001<42I06"),
             (r"RETURN @'it''s' = 'it\'s'", "TRUE"),
             // GB02 and GB03: to U+000A or U+000D.
             ("RETURN 1 -- x", "1"),
@@ -42,7 +44,8 @@ lpg_test! {
             ("RETURN 1 /* -- */ + 1 // /*", "2"),
             ("-- first\nRETURN '-- x', '// y'", "'-- x', '// y'"),
             ("RETURN 3 - -1, 3 --1", "4, 3"),
-            ("MATCH (a)--(b) RETURN 1", "!42001"),
+            // Not an edge: the comment takes the rest of the line.
+            ("MATCH (a)--(b) RETURN 1\nRETURN COUNT(*) AS c", "4"),
         ]).await;
     }
 }
@@ -55,14 +58,14 @@ lpg_test! {
         check(&s, &[
             ("RETURN X'0a FF' = X'0AFF', OCTET_LENGTH('é'), BYTE_LENGTH(X'0AFF')", "TRUE, 2, 2"),
             ("RETURN x' 0 a  f F ', X'', X'  '", "X'0AFF', X'', X''"),
-            ("RETURN X'0A' \n 'FF'", "!42001"),
-            ("RETURN X'0AF'", "!42001"),
-            ("RETURN X'0G'", "!42001"),
+            ("RETURN X'0A' \n 'FF'", "!42001<42I06"),
+            ("RETURN X'0AF'", "!42001<42I06"),
+            ("RETURN X'0G'", "!42001<42I06"),
             ("RETURN BYTE_LENGTH(X''), OCTET_LENGTH(X'00'), OCTET_LENGTH(''), BYTE_LENGTH('😀')", "0, 1, 0, 4"),
             ("RETURN BYTE_LENGTH(NULL), OCTET_LENGTH(NULL)", "NULL, NULL"),
-            ("RETURN BYTE_LENGTH(1)", "!22G03"),
+            ("RETURN BYTE_LENGTH(1)", "!22G03<22N27"),
             ("RETURN X'0A' || X'FF', X'' || X'', X'0A' || NULL", "X'0AFF', X'', NULL"),
-            ("RETURN X'0A' || 'a'", "!22G03"),
+            ("RETURN X'0A' || 'a'", "!22G03<22N27"),
             ("RETURN LEFT(X'010203', 2), RIGHT(X'010203', 2), LEFT(X'01', 5), RIGHT(X'01', 0)", "X'0102', X'0203', X'01', X''"),
             ("RETURN LEFT(X'01', -1)", "!22011"),
             ("RETURN X'0A' < X'0A00', X'0A00' = X'0A', X'FF' > X'0A', X'61' = 'a', X'61' < 'a'", "TRUE, FALSE, TRUE, FALSE, NULL"),
@@ -107,8 +110,8 @@ lpg_test! {
             ("RETURN TRIM('ab' FROM 'abc')", "!22027"),
             ("RETURN TRIM('' FROM 'abc')", "!22027"),
             ("RETURN TRIM(X'0001' FROM X'00')", "!22027"),
-            ("RETURN TRIM(X'00' FROM 'a')", "!22G03"),
-            ("RETURN TRIM('a' FROM X'00')", "!22G03"),
+            ("RETURN TRIM(X'00' FROM 'a')", "!22G03<22N27"),
+            ("RETURN TRIM('a' FROM X'00')", "!22G03<22N27"),
             ("RETURN BTRIM('abc', '')", "'abc'"),
             ("RETURN TRIM(''), TRIM('x' FROM ''), TRIM('x' FROM 'xxx'), BTRIM('xyx', 'xy'), TRIM(X'')", "'', '', '', '', X''"),
             ("RETURN TRIM('😀' FROM '😀a😀b😀'), BTRIM('é😀a😀é', '😀é')", "'a😀b', 'a'"),
@@ -166,8 +169,8 @@ lpg_test! {
             ("RETURN INTERVAL '1.5' DAY", "!22G0H"),
             ("RETURN INTERVAL '' DAY", "!22G0H"),
             ("RETURN INTERVAL 'x' DAY", "!22G0H"),
-            ("RETURN INTERVAL '1' DAY TO MONTH", "!42001"),
-            ("RETURN INTERVAL '1' MONTH TO DAY", "!42001"),
+            ("RETURN INTERVAL '1' DAY TO MONTH", "!42001<42I06"),
+            ("RETURN INTERVAL '1' MONTH TO DAY", "!42001<42I06"),
             ("RETURN INTERVAL '99999999999999999999' DAY", "!22015"),
             ("RETURN DATE '2024-01-31' + INTERVAL '1' MONTH", "2024-02-29"),
         ]).await;
