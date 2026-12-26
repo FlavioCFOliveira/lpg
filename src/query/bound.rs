@@ -219,10 +219,8 @@ pub(crate) enum Part {
     /// A composite query (GQ02 to GQ07, rmp #552): the rows of the operands,
     /// each over the whole incoming table, combined from the left.
     Combine {
-        /// The operator before each operand after the first, and whether equal
-        /// rows of its result are kept once ([`Combination::Except`] and
-        /// [`Combination::Intersect`] hold it themselves).
-        ops: Vec<(Combination, bool)>,
+        /// The operator between the operands: one for all of them.
+        op: Combination,
         /// Per operand, its parts and the slots of its columns.
         operands: Vec<(Vec<Part>, Vec<Slot>)>,
         /// Per operand, the names of its variables, for plan descriptions.
@@ -279,8 +277,9 @@ pub(crate) type SlotNames = (Slot, Vec<Box<str>>);
 /// when no column distinguishes them, as for `DISTINCT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Combination {
-    /// The rows of the left operand, then those of the right one.
-    Union,
+    /// The rows of the left operand, then those of the right one: with `true`
+    /// (`ALL`) every one of them, else equal ones once.
+    Union(bool),
     /// The rows of the left operand, or those of the right one when it has
     /// none.
     Otherwise,
