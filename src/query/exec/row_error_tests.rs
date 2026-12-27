@@ -419,6 +419,13 @@ fn a_row_outside_the_page_cannot_fail_the_statement() {
         ("FOR x IN $l RETURN 1 / x AS y OFFSET 2", vec![], false),
         ("FOR x IN $l RETURN 1 / x AS y OFFSET 1", vec![], true),
         ("FOR x IN $l RETURN 1 / x AS y LIMIT 0", vec![], false),
+        // The operands share the rows before them, which are read whole.
+        (
+            "FOR x IN $l RETURN 1 / x AS y NEXT LIMIT 0 RETURN 1 AS a \
+             UNION LIMIT 0 RETURN 1 AS a",
+            vec![],
+            true,
+        ),
         // The sort key is read, the other item is not.
         (
             "FOR x IN $l RETURN 1 / x AS y, x AS k ORDER BY k DESC LIMIT 1 NEXT RETURN y",

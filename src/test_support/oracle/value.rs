@@ -45,6 +45,8 @@ fn date_range() -> Fault {
 
 thread_local! {
     static NEO4J: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Under [`as_neo4j_by_row`].
+    static BY_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why Neo4j's answer is not determined, once a comparison met such a
     /// case.
     static NEO4J_OPEN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
@@ -63,6 +65,20 @@ pub(crate) fn as_neo4j<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
         return Err(Fault::Skip(why));
     }
     r
+}
+
+/// [`as_neo4j`] for a plan without an `Eager` between the items of a `SET`:
+/// each row carries out all of them before the next row (rmp #664).
+pub(crate) fn as_neo4j_by_row<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
+    BY_ROW.set(true);
+    let r = as_neo4j(f);
+    BY_ROW.set(false);
+    r
+}
+
+/// Whether [`as_neo4j_by_row`] runs.
+pub(super) fn by_row() -> bool {
+    BY_ROW.get()
 }
 
 /// Neo4j does not compute the columns of an `EXISTS` (observed), so an error
