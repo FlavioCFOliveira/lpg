@@ -114,6 +114,13 @@ pub(crate) const RESERVED: [u8; 1] = [25];
 const GRAPH: u8 = 28;
 const TABLE: u8 = 29;
 
+/// A slot of a row that shares the value of an earlier slot, whose number
+/// follows as a varint: only [`encode_shared_row`] writes it, never inside a
+/// value or a stored record.
+const SAME: u8 = 30;
+/// The fewest bytes of a value for which a row looks for an earlier slot.
+const SHARED_BYTES: usize = 64;
+
 /// Why a record cannot be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TooLarge {
@@ -925,6 +932,17 @@ impl Reader<'_> {
         Some(items)
     }
 
+    /// The earlier slot that slot `i` of a row shares, when [`SAME`] is next;
+    /// `None` for a slot that is not before it.
+    fn same(&mut self, i: usize) -> Option<Option<usize>> {
+        if self.b.get(self.at) != Some(&(SAME << 3)) {
+            return Some(None);
+        }
+        self.at += 1;
+        let j = usize::try_from(self.varint()?).ok()?;
+        (j < i).then_some(Some(j))
+    }
+
     /// Skips the value whose header byte `h` was just read and adds to `s`
     /// what [`Reader::payload`] would build for it.
     fn built(&mut self, h: u8, depth: u32, s: &mut Built) -> Option<()> {
@@ -1213,6 +1231,55 @@ pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarg
     Ok(())
 }
 
+/// The first slot of `row` before slot `i` whose value slot `i` shares:
+/// the same memory, of [`SHARED_BYTES`] or more.
+fn shared_slot(row: &[Value], i: usize) -> Option<usize> {
+    fn at<T>(v: &Arc<[T]>) -> Option<*const u8> {
+        (size_of_val::<[T]>(v) >= SHARED_BYTES).then(|| Arc::as_ptr(v).cast())
+    }
+    let of = |v: &Value| match v {
+        Value::String(s) => (s.len() >= SHARED_BYTES).then(|| Arc::as_ptr(s).cast::<u8>()),
+        Value::Bytes(b) => at(b),
+        Value::List(l) => at(l),
+        Value::Record(r) => at(r),
+        Value::Path(p) => at(p),
+        _ => None,
+    };
+    let p = of(&row[i])?;
+    row[..i].iter().position(|v| of(v) == Some(p))
+}
+
+/// As [`encode_row`], but a large value that several slots share is written
+/// once, and [`decode_row`] shares it again. Equal rows may give different
+/// bytes, so this is only for rows that are read back.
+///
+/// # Errors
+///
+/// As [`encode`].
+pub(crate) fn encode_shared_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarge> {
+    u32::try_from(row.len()).map_err(|_| TooLarge::Size)?;
+    put_varint(out, row.len() as u64);
+    for (i, v) in row.iter().enumerate() {
+        match shared_slot(row, i) {
+            Some(j) => {
+                out.push(SAME << 3);
+                put_varint(out, j as u64);
+            }
+            None => put_value(out, v)?,
+        }
+    }
+    Ok(())
+}
+
+/// The bytes [`encode_shared_row`] writes for `row`.
+pub(crate) fn shared_row_size(row: &[Value]) -> u64 {
+    let slot = |(i, v)| match shared_slot(row, i) {
+        Some(j) => 1 + node::varint_len(j as u64) as u64,
+        None => value_size(v),
+    };
+    node::varint_len(row.len() as u64) as u64 + row.iter().enumerate().map(slot).sum::<u64>()
+}
+
 /// The slots a decoded row has room for before any is read: a damaged count
 /// allocates no more.
 const ROW_SLOTS: usize = 1024;
@@ -1236,14 +1303,16 @@ pub(crate) fn row_built(b: &[u8]) -> Option<Built> {
     if n > ROW_SLOTS {
         s.copied = size_of::<Value>() as u64 * n as u64;
     }
-    for _ in 0..n {
-        let h = r.byte()?;
-        r.built(h, 0, &mut s)?;
+    for i in 0..n {
+        if r.same(i)?.is_none() {
+            let h = r.byte()?;
+            r.built(h, 0, &mut s)?;
+        }
     }
     Some(s)
 }
 
-/// Decodes a row [`encode_row`] wrote, which must take all of `b`. `None`
+/// Decodes a row [`encode_row`] or [`encode_shared_row`] wrote, which must take all of `b`. `None`
 /// for malformed bytes.
 pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
     let mut r = Reader {
@@ -1253,8 +1322,12 @@ pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
     };
     let n = usize::try_from(r.varint()?).ok()?;
     let mut row = Vec::with_capacity(n.min(ROW_SLOTS));
-    for _ in 0..n {
-        row.push(r.value(0)?);
+    for i in 0..n {
+        let v = match r.same(i)? {
+            Some(j) => Value::clone(&row[j]),
+            None => r.value(0)?,
+        };
+        row.push(v);
     }
     (r.at == b.len()).then_some(row)
 }

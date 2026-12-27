@@ -941,3 +941,34 @@ fn a_byte_sum_past_u64_is_refused() {
     let r = held.grow(&mut cx, u64::MAX - 1_000);
     assert_eq!(r.unwrap_err().code(), "51N72");
 }
+
+/// The operands of a set operator run one after the other, so the memory of
+/// one is enough for any number of them: also below a `LIMIT`, which stops an
+/// operand before its end, and below an operator that has read it whole (rmp
+/// #656).
+#[test]
+fn an_operand_that_has_ended_holds_no_memory() {
+    let (_d, e) = db_with_cap(4 << 20);
+    rows(
+        &e,
+        "INSERT (a:A {i: 1}), (b:A {i: 2}), (a)-[:R]->(b), (b)-[:R]->(a), (a)-[:R]->(a)",
+    );
+    for one in [
+        "MATCH ANY (a)-[]->{1,3}(b) RETURN a.i AS i",
+        "MATCH SHORTEST 1 GROUPS (a)-[e]-{1,2}(b) RETURN a.i AS i LIMIT 1",
+        "MATCH TRAIL (a)-[]->{1,3}(b) RETURN a.i AS i LIMIT 1",
+        "MATCH ANY (a)-[]->{1,3}(b) RETURN SUM(a.i) AS i",
+    ] {
+        let n = rows(&e, one).len();
+        assert!(n > 0, "{one}");
+        for op in ["UNION ALL", "INTERSECT ALL", "EXCEPT ALL"] {
+            let text = vec![format!("{{ {one} }}"); 60].join(&format!(" {op} "));
+            let want = match op {
+                "UNION ALL" => 60 * n,
+                "INTERSECT ALL" => n,
+                _ => 0,
+            };
+            assert_eq!(rows(&e, &text).len(), want, "{op}: {one}");
+        }
+    }
+}

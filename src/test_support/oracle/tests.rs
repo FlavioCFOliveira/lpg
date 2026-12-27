@@ -172,10 +172,13 @@ pub(super) fn against(
                 continue;
             }
             tally.add(&s, [&v]);
-            if let Verdict::Wrong(class, _) = v {
-                if keep_going() > 1 {
-                    println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
-                }
+            if let Verdict::Wrong(class, why) = v {
+                // What the shrinking may lose: a difference that only the
+                // state of this database gives.
+                println!(
+                    "drawn: graph {n}, statement {i}: {class}: {why}\n{}",
+                    describe(&g, &s)
+                );
                 wrong.push(report(
                     &rt,
                     &mut lpg,
@@ -1172,4 +1175,54 @@ lpg_test! {
         println!("{judged} judged, {spilled} spilled");
         assert!(spilled > 0, "no statement spilled");
     }
+}
+
+/// rmp #651: an instant plus or minus a duration whose components are at the
+/// ends of `i64` gives in lpg and in the reference the same value or the same
+/// error; the reference overflowed.
+#[test]
+fn durations_at_the_ends_of_their_range_are_added_as_the_reference_adds_them() {
+    use crate::query::expr::{ArithOp, arith};
+    let dt = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+    let time = |offset| {
+        Value::ZonedTime(crate::types::ZonedTime {
+            time: dt.time(),
+            offset,
+        })
+    };
+    let instants = [
+        Value::Date(dt.date()),
+        Value::LocalDateTime(dt),
+        Value::LocalTime(dt.time()),
+        time(3_600),
+        Value::ZonedDateTime(Box::new(crate::types::ZonedDateTime::new(
+            dt.to_zoned(jiff::tz::TimeZone::UTC).unwrap(),
+        ))),
+    ];
+    let ends = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX];
+    let mut failed = 0;
+    for months in ends {
+        for days in ends {
+            for seconds in ends {
+                for nanos in [0, 1, 999_999_999] {
+                    let Some(d) = IsoDuration::new(months, days, seconds, nanos) else {
+                        continue;
+                    };
+                    for x in &instants {
+                        for (op, ours) in [(Op::Add, ArithOp::Add), (Op::Sub, ArithOp::Sub)] {
+                            let d = Value::from(d);
+                            let got = arith(ours, x, &d).map_err(|e| e.code().to_owned());
+                            let want = super::value::arithmetic(op, x, &d).map_err(|f| match f {
+                                super::value::Fault::Code(c) => c.to_owned(),
+                                f => panic!("{f:?}"),
+                            });
+                            failed += usize::from(want.is_err());
+                            assert_eq!(got, want, "{x:?} {op:?} {d:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed > 0);
 }

@@ -152,6 +152,56 @@ lpg_test! {
     }
 }
 
+/// Two selections that need each other are refused in a subquery of a result,
+/// but not when a variable of one is bound before the result (rmp #655).
+#[test]
+fn a_subquery_of_a_result_knows_the_variables_before_it() {
+    let var = |v: &str| Expr::Var(v.to_owned());
+    let path = |select, name: &str, cond| Path {
+        select,
+        start: Element {
+            var: Some(name.to_owned()),
+            cond,
+            ..Element::default()
+        },
+        ..Path::default()
+    };
+    let matching = |paths| Clause::Match {
+        optional: false,
+        rules: Rules::default(),
+        paths,
+        cond: None,
+    };
+    let returning = |e| {
+        Clause::Return(Return {
+            distinct: false,
+            items: vec![(e, "c".to_owned())],
+            group: None,
+            having: None,
+            select: false,
+            page: Page::default(),
+        })
+    };
+    let subquery = Query {
+        clauses: vec![
+            matching(vec![
+                path(Some(Select::AllShortest), "n", Some(var("m"))),
+                path(Some(Select::Any(1)), "m", Some(var("n"))),
+            ]),
+            returning(var("m")),
+        ],
+    };
+    let result = returning(Expr::Scalar(Box::new(subquery)));
+    let alone = Query {
+        clauses: vec![result.clone()],
+    };
+    assert_eq!(refusals(&alone), [Refusal::Circle]);
+    let after = Query {
+        clauses: vec![matching(vec![path(None, "n", None)]), result],
+    };
+    assert_eq!(refusals(&after), []);
+}
+
 /// Every feature of the path patterns is drawn.
 #[test]
 fn every_form_of_a_path_pattern_is_drawn() {

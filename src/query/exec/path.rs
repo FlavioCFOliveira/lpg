@@ -658,7 +658,6 @@ impl Repeat {
         arg[if rev { spec.exit } else { spec.entry }] = Value::Node(node);
         let body = if rev { &mut self.bwd } else { &mut self.fwd };
         let at = cx.push_row(arg);
-        body.reset();
         let mut out = Vec::new();
         let mut error = None;
         let r = loop {
@@ -700,6 +699,8 @@ impl Repeat {
             }
         };
         cx.pop_row(at);
+        // What it holds does not wait for the next node (rmp #656).
+        body.reset();
         r?;
         Ok(Hops {
             list: out,
@@ -1521,6 +1522,9 @@ impl Repeat {
                         self.row = 0;
                     }
                     None => {
+                        // The operators above may run long after this one
+                        // (rmp #656).
+                        self.ws.release();
                         self.done = true;
                         break;
                     }

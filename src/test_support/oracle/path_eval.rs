@@ -270,10 +270,13 @@ fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal
             }
             _ => {}
         }
+        // A result leaves only its columns, but its own expressions read what
+        // was bound before it (rmp #655).
+        let known: BTreeSet<String> = before.union(bound).cloned().collect();
         for e in c.clone().exprs_mut() {
             e.walk(&mut |e| {
                 if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
-                    refusals_after(q, &mut bound.clone(), out);
+                    refusals_after(q, &mut known.clone(), out);
                 }
             });
         }

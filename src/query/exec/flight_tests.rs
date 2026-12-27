@@ -387,7 +387,7 @@ impl ReadProcedure for Reserving {
 /// rmp #415: what a routine reserves stays charged until the rows of its
 /// call end, over all their batches. It was released when the second batch
 /// was asked for, while the routine still held the rows. The end of the
-/// rows, an error, and dropping the cursor, also after a `LIMIT`, release
+/// rows, an error, the last row of a `LIMIT` and dropping the cursor release
 /// it, and the calls of several input rows do not add up.
 #[test]
 fn what_a_routine_reserves_is_charged_until_its_rows_end() {
@@ -422,13 +422,14 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     assert!(batches >= 3, "{batches} batches");
     drop(c);
 
-    // A LIMIT leaves the routine's rows unread: they go with the cursor.
+    // A LIMIT leaves the routine's rows unread: they go with its last row.
     let text = "CALL test.held() YIELD i RETURN i LIMIT 1500";
     let mut c = run(text, &mut tx, &session, &params).unwrap();
     let mut n = 0;
     while let Some(b) = c.next_batch(&mut tx).unwrap() {
         n += b.len();
-        assert!(tx.memory_held() >= RESERVED, "after {n} rows");
+        let held = tx.memory_held();
+        assert_eq!(held >= RESERVED, n < 1_500, "{held} B after {n} rows");
     }
     assert_eq!(n, 1_500);
     drop(c);

@@ -738,7 +738,7 @@ fn add_days(d: Date, days: i64) -> Eval<Date> {
     let (y, m, d) = civil_from_days(
         epoch_day(d)
             .checked_add(days)
-            .filter(|x| x.abs() < 10_000_000)
+            .filter(|x| x.unsigned_abs() < 10_000_000)
             .ok_or_else(date_range)?,
     );
     date_of(y, m, d)
@@ -798,6 +798,17 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
     }))
 }
 
+fn instant(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Date(_)
+            | Value::LocalDateTime(_)
+            | Value::LocalTime(_)
+            | Value::ZonedTime(_)
+            | Value::ZonedDateTime(_)
+    )
+}
+
 /// A temporal instant plus a duration (TS-21, "Temporal value ±
 /// duration"); `None` when `v` is no instant.
 ///
@@ -805,8 +816,18 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
 /// and −999 999 999 ns that `d - PT23H59M59.999999999S` adds holds no whole
 /// day (observed on Neo4j 2026.09.0).
 fn plus(v: &Value, d: &IsoDuration, sign: i64) -> Option<Eval<Value>> {
-    let [months, days, seconds, nanos] =
-        [d.months(), d.days(), d.seconds(), d.nanos().into()].map(|x| x * sign);
+    let (Some(months), Some(days)) = (d.months().checked_mul(sign), d.days().checked_mul(sign))
+    else {
+        return instant(v).then_some(Err(DURATION_RANGE));
+    };
+    let nanos = i64::from(d.nanos());
+    // The nanoseconds count up from the seconds: with some, the negation of
+    // the least number of seconds is in range (rmp #651).
+    let (seconds, nanos) = match d.seconds().checked_mul(sign) {
+        Some(s) => (s, nanos * sign),
+        None if nanos > 0 => (i64::MAX, BILLION - nanos),
+        None => return instant(v).then_some(Err(DURATION_RANGE)),
+    };
     let dated = |x: Date| add_months(x, months).and_then(|x| add_days(x, days));
     Some(match v {
         Value::Date(x) => dated(*x)

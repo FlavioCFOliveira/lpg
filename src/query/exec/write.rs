@@ -89,7 +89,7 @@ use crate::storage::error::{Error as StorageError, Missing};
 use crate::storage::graph::{Graph, IN, OUT, UND};
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
-use crate::types::record::encode_row;
+use crate::types::record::encode_shared_row;
 use crate::types::value_type::ValueType;
 
 /// What a write operator writes.
@@ -217,6 +217,13 @@ fn key_token(cx: &mut Cx<'_>, k: &Name) -> Result<u64, Error> {
         Some(t) => Ok(t),
         None => Ok(cx.tx.token(TokenKind::PropertyKey, &k.name)?),
     }
+}
+
+/// The token of `n`, if there is one now. An earlier part of the statement,
+/// such as `SET n:New` before `REMOVE n:New`, may have created it after the
+/// statement was bound (rmp #650).
+fn current(cx: &Cx<'_>, kind: TokenKind, n: &Name) -> Option<u64> {
+    n.token.or_else(|| cx.tx.engine().token_id(kind, &n.name))
 }
 
 /// The properties `props` evaluated over `row`: NULLs dropped, the others
@@ -513,11 +520,11 @@ fn apply(
                 cx.st.tick()?;
                 let (RemoveItem::Prop(s, _) | RemoveItem::Label(s, _)) = item;
                 // No element has a property or a label the token table
-                // lacks; a deleted referent still fails.
+                // lacks now; a deleted referent still fails.
                 match item {
                     RemoveItem::Prop(_, k) => {
                         if let Some(c) = changes.of(cx, g, &row[*s])?
-                            && let Some(key) = k.token
+                            && let Some(key) = current(cx, TokenKind::PropertyKey, k)
                         {
                             if c.props.remove(&key).is_some() {
                                 cx.st.counters.properties_set += 1;
@@ -527,7 +534,7 @@ fn apply(
                     }
                     RemoveItem::Label(_, l) => {
                         if let Some(c) = changes.of_node(cx, g, &row[*s])?
-                            && l.token.is_some_and(|t| c.labels.remove(&t))
+                            && current(cx, TokenKind::Label, l).is_some_and(|t| c.labels.remove(&t))
                         {
                             c.dirty = true;
                             cx.st.counters.labels_removed += 1;
@@ -1345,12 +1352,14 @@ impl Write {
                 cx.forget(mark);
                 cx.scratch(row)?;
                 self.buf.clear();
-                encode_row(row, &mut self.buf).map_err(too_large)?;
+                encode_shared_row(row, &mut self.buf).map_err(too_large)?;
                 input.push(&self.buf, &mut self.wi.budget(cx))?;
             }
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
+        // The input is at its end: nothing below keeps its memory (rmp #656).
+        self.child.reset();
         // A failure from here on may leave writes behind. It ends the
         // transaction now, so that it cannot wait behind the rows of an
         // operator above ([`super::deferred`]) and an application that stops
@@ -1397,7 +1406,7 @@ impl Write {
             )?;
             self.buf.clear();
             cx.scratch(&r)?;
-            encode_row(&r, &mut self.buf).map_err(too_large)?;
+            encode_shared_row(&r, &mut self.buf).map_err(too_large)?;
             out.push(&self.buf, &mut self.wo.budget(cx))?;
         }
         cx.forget(mark);

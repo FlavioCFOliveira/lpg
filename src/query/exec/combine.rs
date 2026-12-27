@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use super::deferred::Deferred;
 use super::ops::{
-    corrupt, emit_sorted, end_row, entered_sorted_mode, finish_sort, forced, group_key,
-    half_sorter, keep_key, split_off,
+    corrupt, emit_sorted, end_row, entered_sorted_mode, finish_output, finish_sort, forced,
+    group_key, half_sorter, keep_key, split_off,
 };
 use super::{Batch, Cx, Operator, Workspace, take};
 use crate::error::Error;
@@ -19,6 +19,7 @@ use crate::query::bound::Combination;
 use crate::query::expr::Slot;
 use crate::storage::sort::{Sorted, Sorter};
 use crate::storage::spill::{OP_KIND, RowSpool};
+use crate::sync::{Arc, Mutex, PoisonError, Weak};
 use crate::types::Value;
 
 /// Rows kept in the order they came, in memory or in a spill file.
@@ -96,6 +97,8 @@ impl Operator for Eager {
         if self.table.is_none() {
             let mut t = Table::new(cx);
             t.fill(cx, &mut *self.child)?;
+            // As in [`Combine::start`].
+            self.child.reset();
             self.table = Some(t);
         }
         let Some(t) = &mut self.table else {
@@ -142,19 +145,18 @@ pub(super) fn table(table: usize) -> Box<dyn Operator> {
 
 impl Operator for ReadTable {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        let mut t = cx
+        let t = cx
             .st
             .tables
-            .get_mut(self.table)
-            .and_then(Option::take)
+            .get(self.table)
+            .and_then(Weak::upgrade)
             .expect("the composite query above fills the table first");
+        let mut t = t.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.started {
             self.started = true;
             t.rows.rewind();
         }
-        let r = t.next(cx);
-        cx.st.tables[self.table] = Some(t);
-        r
+        t.next(cx)
     }
 
     fn reset(&mut self) {
@@ -245,6 +247,9 @@ struct Combine {
     columns: Vec<Slot>,
     /// The operands' input, and the table it fills.
     input: Option<(usize, Box<dyn Operator>)>,
+    /// That table, which [`State::tables`](super::State::tables) refers to: a
+    /// `reset` drops it, wherever the operator stopped.
+    table: Option<Arc<Mutex<Table>>>,
     phase: Phase,
     counts: HashMap<Vec<u8>, u64>,
     ws: Workspace,
@@ -268,6 +273,7 @@ pub(super) fn combine(
         operands,
         columns,
         input,
+        table: None,
         phase: Phase::Start,
         counts: HashMap::new(),
         ws: Workspace::default(),
@@ -309,26 +315,31 @@ impl Combine {
     fn start(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         if let Some((t, input)) = &mut self.input {
             if cx.st.tables.len() <= *t {
-                cx.st.tables.resize_with(*t + 1, || None);
+                cx.st.tables.resize_with(*t + 1, Weak::new);
             }
-            // The table of an earlier run gives its memory back first.
-            cx.st.tables[*t] = None;
             let mut table = Table::new(cx);
             table.fill(cx, &mut **input)?;
+            input.reset();
             self.peak = self.peak.max(table.ws.peak());
-            cx.st.tables[*t] = Some(table);
+            let table = Arc::new(Mutex::new(table));
+            cx.st.tables[*t] = Arc::downgrade(&table);
+            self.table = Some(table);
         }
         Ok(())
     }
 
-    /// Ends the operator: nothing reads the table any more.
-    fn end(&mut self, cx: &mut Cx<'_>) {
+    /// Gives back what operand `i` holds after its last row: a `LIMIT` stops
+    /// the operators below it before their end, and what they keep would leave
+    /// no room for the next operands (rmp #656).
+    fn leave(&mut self, i: usize) {
+        self.operands[i].0.reset();
+    }
+
+    /// Ends the operator.
+    fn end(&mut self) {
         self.phase = Phase::Done;
         self.counts = HashMap::new();
         self.ws.release();
-        if let Some((t, _)) = &self.input {
-            cx.st.tables[*t] = None;
-        }
     }
 
     /// Changes to the sorted mode. The reservation of the counts is given
@@ -465,8 +476,10 @@ impl Combine {
     /// rows that wait in sorter A, of which those kept go to sorter B.
     #[inline(never)]
     fn finish(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        // No operand reads it any more.
+        self.table = None;
         let Some(s) = self.spill.take() else {
-            self.end(cx);
+            self.end();
             return Ok(());
         };
         let Spill {
@@ -507,7 +520,7 @@ impl Combine {
         self.peak = self.peak.max(wa.reserved() + wb.reserved());
         drop(sa);
         wa.release();
-        let sorted = finish_sort(b, &mut wb, cx)?;
+        let sorted = finish_output(b, &mut wb, cx)?;
         self.peak = self.peak.max(wb.reserved());
         self.phase = Phase::Emit(Box::new((sorted, wb)));
         Ok(())
@@ -538,6 +551,7 @@ impl Operator for Combine {
                         self.rename(&mut b, i);
                         self.count(cx, &b, i)?;
                     }
+                    self.leave(i);
                     self.phase = Phase::Count(i - 1);
                 }
                 Phase::Read(i) => {
@@ -555,6 +569,7 @@ impl Operator for Combine {
                             }
                         }
                         Ok(None) => {
+                            self.leave(i);
                             let last = i + 1 == self.operands.len()
                                 || match self.op {
                                     Combination::Union(_) => false,
@@ -576,10 +591,12 @@ impl Operator for Combine {
                 }
                 Phase::Emit(e) => {
                     let r = emit_sorted(&mut e.0, None, cx)?;
+                    if r.is_none() || e.0.ended() {
+                        self.end();
+                    }
                     if r.is_some() {
                         return Ok(r);
                     }
-                    self.end(cx);
                 }
                 Phase::Done => {
                     self.after.due()?;
@@ -596,6 +613,7 @@ impl Operator for Combine {
         if let Some((_, input)) = &mut self.input {
             input.reset();
         }
+        self.table = None;
         self.phase = Phase::Start;
         self.any = false;
         self.counts.clear();
