@@ -97,6 +97,10 @@ pub(crate) mod profile;
 #[cfg(test)]
 mod read_set_tests;
 #[cfg(test)]
+mod release_tests;
+#[cfg(test)]
+mod reset_tests;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod row_error_tests;
@@ -329,11 +333,12 @@ pub(crate) struct State {
     /// Emptied argument rows of `EXISTS` and value queries, for the next
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
-    /// The tables that operands of composite queries read, by index.
-    pub(crate) tables: Vec<Option<combine::Table>>,
-    /// The values of the binding variable definitions in force, by slot, with
-    /// their charges.
-    pub(crate) constants: Vec<(Slot, Value, Option<charge::Charge>)>,
+    /// The tables that operands of composite queries read, by index: each is
+    /// held by the operator that filled it.
+    pub(crate) tables: Vec<crate::sync::Weak<crate::sync::Mutex<combine::Table>>>,
+    /// The binding variable definitions, by slot: each is in force while the
+    /// run of its body holds it ([`ops::Constant`]).
+    pub(crate) constants: Vec<(Slot, crate::sync::Weak<ops::Constant>)>,
     /// The binding tables that the statement's spilled rows hold.
     pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
@@ -436,7 +441,8 @@ enum ElementRecord {
 /// record is not kept when nothing is left to drop. A record larger
 /// than [`ElementCache::MAX_RECORD_BYTES`] is never kept. A refusal never
 /// fails the statement: a record not kept is read again, as without the
-/// cache.
+/// cache. For the same reason the cache gives all its memory back when an
+/// operator is refused what it cannot work without (rmp #656).
 ///
 /// It holds records only for a statement that cannot write (a read
 /// statement, [`StatementKind::Read`]): the snapshot and the
@@ -540,6 +546,13 @@ impl ElementCache {
             self.ws.give_back(bytes);
         }
         true
+    }
+
+    /// Drops every record and gives the memory back; whether it held any.
+    fn empty(&mut self) -> bool {
+        let had = self.ws.reserved() > 0;
+        *self = ElementCache::default();
+        had
     }
 
     /// Keeps `rec`, charging it to the workspace (type documentation).
@@ -712,7 +725,11 @@ impl Held {
     /// 51N72 when the memory cap refuses the reservation after the merges;
     /// 51N73 when the memory limit refuses it after the spill.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
-        if self.grow_in(cx.tx, bytes)? {
+        let grown = match self.grow_in(cx.tx, bytes) {
+            Err(e) if is_refusal(&e) && cx.drop_elements() => self.grow_in(cx.tx, bytes),
+            r => r,
+        };
+        if grown? {
             cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
         }
         Ok(())
@@ -794,6 +811,12 @@ impl Drop for Held {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// Whether `e` is a refusal of memory, by the cap or by the transaction's
+/// limit.
+fn is_refusal(e: &Error) -> bool {
+    matches!(e.code(), "51N72" | "51N73")
 }
 
 /// The largest quota of an operator workspace: 64 MiB (TS-08 Quotas).
@@ -954,7 +977,11 @@ impl Workspace {
             return Ok(false);
         }
         let need = (want - have).max(CHUNK).min(quota - have);
-        match self.reserve(cx, need, false) {
+        let mut r = self.reserve(cx, need, false);
+        if r.is_err() && cx.drop_elements() {
+            r = self.reserve(cx, need, false);
+        }
+        match r {
             Ok(()) => {
                 self.used = want;
                 Ok(true)
@@ -993,6 +1020,13 @@ impl Workspace {
     /// `Top`, rmp #164).
     pub(crate) fn give_back(&mut self, bytes: u64) {
         self.used = self.used.saturating_sub(bytes);
+    }
+
+    /// Keeps at most `bytes` of what was granted and reserved: for an operator
+    /// whose buffers no longer need more.
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        self.used = self.used.min(bytes);
+        self.trim();
     }
 
     /// Gives back what the reservation holds past the bytes granted: for an
@@ -1082,6 +1116,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether less than half of the memory cap, or of the transaction's memory
+    /// limit, is left for the operators still to run.
+    fn memory_is_short(&self) -> bool {
+        let pool = &self.tx.engine().core().pool;
+        !pool.could_fit(self.tx.engine().core().accountant.cap() / 2)
+            || self
+                .tx
+                .memory_limit
+                .is_some_and(|l| self.tx.memory_held() > l / 2)
+    }
+
+    /// Empties the element cache; whether that gave memory back.
+    fn drop_elements(&mut self) -> bool {
+        self.st.elements.as_mut().is_some_and(ElementCache::empty)
+    }
+
+    /// Puts back subplan `sub`, taken out to run, ready to run again. What it
+    /// holds ends here, not at its next run: it may have stopped before its
+    /// end, and the rest of the statement needs the memory (rmp #656).
+    fn put_back(&mut self, sub: usize, mut op: Tree) {
+        op.0.reset();
+        self.st.subs[sub] = Some(op);
+    }
+
     /// Pushes `row` as the argument row and returns its place.
     fn push_row(&mut self, row: Vec<Value>) -> usize {
         self.st.args.push(row);
@@ -1145,7 +1203,6 @@ impl Env for Cx<'_> {
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
         let at = self.push_arg(row);
-        op.0.reset();
         let r = loop {
             match self.pull(&mut *op.0) {
                 Ok(Some(b)) if !b.is_empty() => break Ok(true),
@@ -1155,7 +1212,7 @@ impl Env for Cx<'_> {
             }
         };
         self.pop_arg(at);
-        self.st.subs[sub] = Some(op);
+        self.put_back(sub, op);
         if let (Some(p), Ok(found)) = (&mut self.st.profile, &r) {
             p.evaluated(sub, *found);
         }
@@ -1181,7 +1238,6 @@ impl Env for Cx<'_> {
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
         let at = self.push_arg(row);
-        op.0.reset();
         let mut value: Option<Value> = None;
         let r = loop {
             match self.pull(&mut *op.0) {
@@ -1216,7 +1272,7 @@ impl Env for Cx<'_> {
             }
         };
         self.pop_arg(at);
-        self.st.subs[sub] = Some(op);
+        self.put_back(sub, op);
         r?;
         if let Some(p) = &mut self.st.profile {
             p.evaluated(sub, value.is_some());
@@ -1261,7 +1317,7 @@ impl Env for Cx<'_> {
             .constants
             .iter()
             .find(|c| c.0 == slot)
-            .map(|c| c.1.clone())
+            .and_then(|c| Some(c.1.upgrade()?.1.clone()))
             .ok_or_else(|| super::expr::internal("a binding variable read before its definition"))
     }
 

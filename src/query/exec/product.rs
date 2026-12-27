@@ -51,7 +51,9 @@ use std::hash::{DefaultHasher, Hasher};
 use super::charge::Charge;
 use super::ops::{Queue, corrupt};
 use super::path::{Sink, counted, path_count};
-use super::{BATCH, Batch, CHUNK, Cx, MIN_WORKSPACE, Operator, Workspace, take, value_bytes};
+use super::{
+    BATCH, Batch, CHUNK, Cx, MIN_WORKSPACE, Operator, Workspace, is_refusal, take, value_bytes,
+};
 use crate::error::Error;
 use crate::query::ast::PathMode;
 use crate::query::bound::{Dirs, Selector};
@@ -527,12 +529,6 @@ struct Store {
     table: Option<Table>,
 }
 
-/// Whether `e` is a refusal of memory, by the cap or by the transaction's
-/// limit.
-fn refused(e: &Error) -> bool {
-    matches!(e.code(), "51N72" | "51N73")
-}
-
 impl Store {
     /// Writes out what the search keeps in memory and gives the memory back;
     /// whether there was any.
@@ -584,7 +580,7 @@ impl Store {
     ) -> Result<T, Error> {
         let mark = cx.mark();
         match f(self, cx) {
-            Err(e) if refused(&e) && cx.tx.is_active() => {
+            Err(e) if is_refusal(&e) && cx.tx.is_active() => {
                 cx.forget(mark);
                 if !self.write_out(cx)? {
                     return Err(e);
@@ -610,7 +606,7 @@ impl Store {
         self.retry(cx, |_, cx| {
             let mark = cx.mark();
             let mut out = Vec::new();
-            cx.encode(row, &mut out)?;
+            cx.encode_key(row, &mut out)?;
             cx.forget(mark);
             Ok(out)
         })
@@ -1480,7 +1476,7 @@ impl Match {
             let mark = cx.mark();
             if let Some(rec) = l.now.next(ws, cx)? {
                 let row = match cx.decode_row(rec) {
-                    Err(e) if refused(&e) => {
+                    Err(e) if is_refusal(&e) => {
                         // The record leaves the buffer that is written out.
                         let rec = rec.to_vec();
                         cx.forget(mark);
@@ -1744,6 +1740,9 @@ impl Match {
                         self.row = 0;
                     }
                     None => {
+                        // The operators above may run long after this one
+                        // (rmp #656).
+                        self.store.ws.release();
                         self.done = true;
                         break;
                     }

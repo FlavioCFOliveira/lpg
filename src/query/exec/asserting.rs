@@ -277,7 +277,10 @@ impl Operator for AssertingOperator {
     }
 
     fn reset(&mut self) {
-        self.previous = self.run.take().filter(|r| r.complete);
+        // An operator may be reset twice between two runs (rmp #656).
+        if let Some(run) = self.run.take() {
+            self.previous = Some(run).filter(|r| r.complete);
+        }
         self.started = false;
         self.failed = false;
         self.inner.reset();

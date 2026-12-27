@@ -1585,7 +1585,16 @@ impl<'a> Gen<'a> {
                 Expr::Call(f, vec![*self.sub(&ty, depth), *self.sub(&ty, depth)])
             }
             5 => Expr::Call(Fun::AbsDuration, vec![*self.sub(&Dur, depth)]),
-            6 => Expr::Arith(Op::Mul, self.sub(&Dur, depth), Box::new(self.leaf(&Float))),
+            6 => {
+                // A variable may hold what `math` made, as large as 1e30,
+                // and a planner may compute the product on a row that the
+                // rest of the pattern drops (rmp #652).
+                let by = match self.risky {
+                    true => self.leaf(&Float),
+                    false => self.literal(&Float),
+                };
+                Expr::Arith(Op::Mul, self.sub(&Dur, depth), Box::new(by))
+            }
             _ => self.leaf(&Dur),
         }
     }

@@ -37,7 +37,9 @@ use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::deferred::Deferred;
 use super::profile::{Profiled, Profiler};
 use super::write;
-use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_bytes};
+use super::{
+    BATCH, Batch, Cx, Held, MIN_WORKSPACE, Operator, Workspace, row_bytes, take, value_bytes,
+};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind, same_percentile, varying_percentile};
@@ -47,7 +49,7 @@ use crate::query::plan::{Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
-use crate::sync::Arc;
+use crate::sync::{Arc, Mutex, PoisonError};
 use crate::types::record::{
     TooLarge, decode_value, encode_row, encode_value, value_built, value_size,
 };
@@ -260,12 +262,34 @@ impl Queue {
 /// (tests only), each operator is first wrapped in an `AssertingOperator`
 /// ([`super::asserting`]).
 pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> Box<dyn Operator> {
+    // The plan of the statement, or of a subquery: a body of its own.
+    build_in(n, prof, asserting, None)
+}
+
+/// [`build`], within the body whose definitions go to `scope`; `None` for the
+/// root of a body.
+fn build_in(
+    n: &Node,
+    prof: &mut Option<Profiler>,
+    asserting: bool,
+    scope: Option<&Scope>,
+) -> Box<dyn Operator> {
+    let Some(scope) = scope else {
+        let scope = Scope::default();
+        let child = build_in(n, prof, asserting, Some(&scope));
+        return if defines(n) {
+            Box::new(Body { child, scope })
+        } else {
+            child
+        };
+    };
     let id = prof.as_mut().map(Profiler::register);
     let mut kids: Vec<Box<dyn Operator>> = Vec::with_capacity(n.children.len());
-    for c in &n.children {
-        kids.push(build(c, prof, asserting));
+    for (i, c) in n.children.iter().enumerate() {
+        let scope = (!is_body(n, i)).then_some(scope);
+        kids.push(build_in(c, prof, asserting, scope));
     }
-    let op = operator(n, kids);
+    let op = operator(n, kids, scope);
     let op = if matches!(n.op, Op::Produce(_)) {
         op
     } else {
@@ -281,7 +305,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
 /// recursion of [`build`] takes a frame per level of the plan, which this
 /// one, with room for every operator, would make several times larger.
 #[inline(never)]
-fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
+fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dyn Operator> {
     let mut child = || kids.remove(0);
     match &n.op {
         Op::Argument => Box::new(Argument { done: false }),
@@ -401,6 +425,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
         Op::Define(items) => Box::new(Define {
             child: child(),
             items: items.clone(),
+            scope: scope.clone(),
             done: false,
         }),
         Op::Table(t) => super::combine::table(*t),
@@ -471,6 +496,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             limit: limit.clone(),
             exhaustive: *exhaustive,
             defines: definitions(n),
+            scope: scope.clone(),
             ws: Workspace::default(),
             out: TopOut::Start,
         }),
@@ -502,6 +528,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             limit: limit.clone(),
             exhaustive: *exhaustive,
             defines: definitions(n),
+            scope: scope.clone(),
             window: None,
             done: false,
         }),
@@ -1109,6 +1136,9 @@ impl Apply {
                         let left = cx.pop_row(at).expect("the argument of this Apply");
                         self.active = None;
                         self.kept = None;
+                        // What it holds does not wait for the next left row
+                        // (rmp #656).
+                        self.right.reset();
                         if self.optional && !self.matched {
                             let mut row = left;
                             for s in &self.nulls {
@@ -1154,7 +1184,6 @@ impl Apply {
             cx.st.tick()?;
             self.kept = cx.keep_row()?;
             self.active = Some(cx.push_row(row));
-            self.right.reset();
             self.matched = false;
         }
         Ok(())
@@ -1603,6 +1632,25 @@ pub(super) fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Res
     s.finish_in(&mut ws.budget(cx))
 }
 
+/// As [`finish_sort`], for a sort whose rows the operator returns, over any
+/// number of calls: while memory is short its rows go to a file and it keeps
+/// only the minimum workspace, since the operators that run meanwhile need
+/// theirs (rmp #662).
+pub(super) fn finish_output(
+    s: Sorter,
+    ws: &mut Workspace,
+    cx: &mut Cx<'_>,
+) -> Result<Sorted, Error> {
+    if s.granted() <= MIN_WORKSPACE || !cx.memory_is_short() {
+        return finish_sort(s, ws, cx);
+    }
+    #[cfg(test)]
+    spy::RUNS.with(|c| c.set(c.get() + s.runs() as u64 + 1));
+    let sorted = s.finish_within(MIN_WORKSPACE, &mut ws.budget(cx))?;
+    ws.shrink_to(sorted.granted());
+    Ok(sorted)
+}
+
 /// Decodes the rows of one batch of `sorted`, whose values are rows of the
 /// row codec, into a batch; `None` when it has no record left, or none
 /// before `end`, for records keyed by a row number.
@@ -1977,6 +2025,8 @@ impl Aggregate {
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
+        // The input is at its end: nothing below keeps its memory (rmp #656).
+        self.child.reset();
         match spill {
             Some(s) => self.finish_sorted(cx, s),
             None => {
@@ -2031,7 +2081,13 @@ impl Aggregate {
                 }
             }
         }
-        self.out = Some((groups, base));
+        if groups.len() == 0 {
+            // The operators above may run long before they ask again (rmp
+            // #656).
+            self.ws.release();
+        } else {
+            self.out = Some((groups, base));
+        }
         Ok(Some(b))
     }
 
@@ -2438,7 +2494,7 @@ impl Aggregate {
         self.sample(wb.reserved() + wc.reserved());
         drop(sb);
         wb.release();
-        let sc = finish_sort(c, &mut wc, cx)?;
+        let sc = finish_output(c, &mut wc, cx)?;
         self.sample(wc.reserved());
         self.sorted = Some((sc, wc));
         Ok(())
@@ -2491,6 +2547,8 @@ impl Operator for Aggregate {
                 self.sorted = None;
                 let r = self.failed.take().map_or(Ok(()), |(_, e)| Err(e));
                 self.after.meet(cx, false, r)?;
+            } else if c.ended() && self.failed.is_none() {
+                self.sorted = None;
             }
             return Ok(b);
         }
@@ -2613,7 +2671,7 @@ impl Distinct {
         self.peak = self.peak.max(wa.reserved() + wb.reserved());
         drop(sa);
         wa.release();
-        let sb = finish_sort(b, &mut wb, cx)?;
+        let sb = finish_output(b, &mut wb, cx)?;
         self.peak = self.peak.max(wb.reserved());
         self.phase = DistinctPhase::Emit(Box::new((sb, wb)));
         Ok(())
@@ -2668,10 +2726,12 @@ impl Operator for Distinct {
             match &mut self.phase {
                 DistinctPhase::Emit(e) => {
                     let r = emit_sorted(&mut e.0, None, cx)?;
+                    if r.is_none() || e.0.ended() {
+                        self.phase = DistinctPhase::Done;
+                    }
                     if r.is_some() {
                         return Ok(r);
                     }
-                    self.phase = DistinctPhase::Done;
                     continue;
                 }
                 DistinctPhase::Done => {
@@ -2695,7 +2755,11 @@ impl Operator for Distinct {
                         self.finish((a, wa), (b, wb), cx)?;
                         continue;
                     }
-                    _ => return Ok(None),
+                    _ => {
+                        self.seen = std::collections::HashSet::new();
+                        self.ws.release();
+                        return Ok(None);
+                    }
                 }
             };
             let out = self.first_of(cx, &b)?;
@@ -2764,7 +2828,9 @@ impl Sort {
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
-        self.sorted = Some(finish_sort(sorter, &mut self.ws, cx)?);
+        // The input is at its end: nothing below keeps its memory (rmp #656).
+        self.child.reset();
+        self.sorted = Some(finish_output(sorter, &mut self.ws, cx)?);
         Ok(())
     }
 }
@@ -2780,7 +2846,7 @@ impl Operator for Sort {
             return Ok(None);
         };
         let b = emit_sorted(s, None, cx)?;
-        if b.is_none() {
+        if b.is_none() || s.ended() {
             self.sorted = None;
             self.ws.release();
         }
@@ -2848,6 +2914,7 @@ struct Limit {
     /// The definitions below it ([`definitions`]), which a limit of 0
     /// evaluates in the place of its input.
     defines: Vec<Definitions>,
+    scope: Scope,
     /// Rows still to skip and still to return (`None`: no limit),
     /// computed at the first call.
     window: Option<(u64, Option<u64>)>,
@@ -2871,7 +2938,7 @@ impl Operator for Limit {
                     None => None,
                 };
                 if left == Some(0) && !self.exhaustive {
-                    define(&self.defines, None, cx)?;
+                    define(&self.defines, None, &self.scope, cx)?;
                 }
                 (skip, left)
             }
@@ -2904,6 +2971,11 @@ impl Operator for Limit {
             skip = 0;
             break Some(part);
         };
+        if left == Some(0) && !self.exhaustive {
+            // The operators below stopped before their end: what they hold
+            // must not wait for the end of those above (rmp #656).
+            self.child.reset();
+        }
         self.window = Some((skip, left));
         self.done = out.is_none();
         Ok(out)
@@ -3097,6 +3169,7 @@ impl Operator for Unwind {
 struct Define {
     child: Box<dyn Operator>,
     items: Definitions,
+    scope: Scope,
     /// Whether this run of the body has evaluated them.
     done: bool,
 }
@@ -3104,9 +3177,50 @@ struct Define {
 /// The definitions of one body, which its operator and the pages above it share.
 type Definitions = Arc<[(Slot, Expr)]>;
 
+/// A definition in force: its slot, its value and the value's charge.
+pub(crate) type Constant = (Slot, Value, Option<Charge>);
+
+/// The definitions in force of one run of a body. They outlive the operators
+/// that evaluated them, which a `LIMIT` may reset while the rest of the body
+/// still reads them, and end with the run ([`Body`]).
+type Scope = Arc<Mutex<Vec<Arc<Constant>>>>;
+
+/// The root of a body that has definitions: its `reset`, which follows each run
+/// of an operand, of the right side of an [`Apply`] and of a subquery, ends
+/// them (rmp #661).
+struct Body {
+    child: Box<dyn Operator>,
+    scope: Scope,
+}
+
+impl Operator for Body {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        self.child.next_batch(cx)
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
+        let mut scope = self.scope.lock().unwrap_or_else(PoisonError::into_inner);
+        *scope = Vec::new();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+
+    fn held(&self) -> u64 {
+        self.child.held()
+    }
+}
+
 /// Evaluates the definitions `items` in order over `row`, or over the argument
-/// row without one.
-fn define(items: &[Definitions], row: Option<&[Value]>, cx: &mut Cx<'_>) -> Result<(), Error> {
+/// row without one, and keeps them in `scope`.
+fn define(
+    items: &[Definitions],
+    row: Option<&[Value]>,
+    scope: &Scope,
+    cx: &mut Cx<'_>,
+) -> Result<(), Error> {
     if items.is_empty() {
         return Ok(());
     }
@@ -3122,7 +3236,10 @@ fn define(items: &[Definitions], row: Option<&[Value]>, cx: &mut Cx<'_>) -> Resu
         }
     };
     for (slot, e) in items.iter().flat_map(|i| i.iter()) {
-        cx.st.constants.retain(|c| c.0 != *slot);
+        scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|c| c.0 != *slot);
         let mark = cx.mark();
         let v = match eval(e, row, cx) {
             Ok(v) => v,
@@ -3132,29 +3249,50 @@ fn define(items: &[Definitions], row: Option<&[Value]>, cx: &mut Cx<'_>) -> Resu
             }
         };
         let charge = cx.claim(mark);
-        cx.st.constants.push((*slot, v, charge));
+        let c = Arc::new((*slot, v, charge));
+        cx.st.constants.retain(|(s, _)| s != slot);
+        cx.st.constants.push((*slot, Arc::downgrade(&c)));
+        scope.lock().unwrap_or_else(PoisonError::into_inner).push(c);
     }
     Ok(())
 }
 
-/// The definitions that the input of the page `n` evaluates, in their order,
-/// for the page that does not pull it. The input of an operator is its first
-/// child, and that of a composite query the last one, which fills the table of
-/// its operands; the other children are bodies of their own, whose definitions
+/// The input of `n`, in the same body as `n`: its first child, or, for a
+/// composite query, the last one, which fills the table of its operands. The
+/// other children are bodies of their own ([`is_body`]), whose definitions
 /// nothing above them reads.
-fn definitions(n: &Node) -> Vec<Definitions> {
-    let mut found = Vec::new();
-    let mut at = n.children.first();
-    while let Some(n) = at {
-        if let Op::Define(items) = &n.op {
-            found.push(items.clone());
-        }
-        at = match n.op {
-            Op::Combine { table: None, .. } => None,
-            Op::Combine { .. } => n.children.last(),
-            _ => n.children.first(),
-        };
+fn input(n: &Node) -> Option<&Node> {
+    match n.op {
+        Op::Combine { table: None, .. } => None,
+        Op::Combine { .. } => n.children.last(),
+        _ => n.children.first(),
     }
+}
+
+/// Whether child `i` of `n` is a body of its own: the right side of an
+/// `Apply`, or an operand.
+fn is_body(n: &Node, i: usize) -> bool {
+    match n.op {
+        Op::Apply { .. } => i > 0,
+        Op::Combine { table, .. } => table.is_none() || i + 1 < n.children.len(),
+        _ => false,
+    }
+}
+
+/// Whether the body whose root is `n` has definitions.
+fn defines(n: &Node) -> bool {
+    std::iter::successors(Some(n), |n| input(n)).any(|n| matches!(n.op, Op::Define(_)))
+}
+
+/// The definitions that the input of the page `n` evaluates, in their order,
+/// for the page that does not pull it.
+fn definitions(n: &Node) -> Vec<Definitions> {
+    let mut found: Vec<_> = std::iter::successors(input(n), |n| input(n))
+        .filter_map(|n| match &n.op {
+            Op::Define(items) => Some(items.clone()),
+            _ => None,
+        })
+        .collect();
     found.reverse();
     found
 }
@@ -3164,7 +3302,7 @@ impl Operator for Define {
         let b = cx.pull(&mut *self.child)?;
         if !std::mem::replace(&mut self.done, true) {
             let row = b.as_ref().filter(|b| !b.is_empty()).map(|b| b.row(0));
-            define(std::slice::from_ref(&self.items), row, cx)?;
+            define(std::slice::from_ref(&self.items), row, &self.scope, cx)?;
         }
         Ok(b)
     }
@@ -3248,6 +3386,7 @@ struct Top {
     exhaustive: bool,
     /// As [`Limit::defines`].
     defines: Vec<Definitions>,
+    scope: Scope,
     ws: Workspace,
     out: TopOut,
 }
@@ -3331,8 +3470,10 @@ impl Top {
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
+        // The input is at its end: nothing below keeps its memory (rmp #656).
+        self.child.reset();
         if let Some(s) = sorter {
-            let sorted = finish_sort(s, &mut self.ws, cx)?;
+            let sorted = finish_output(s, &mut self.ws, cx)?;
             return Ok(TopOut::Sorted(Box::new(sorted), skip, limit));
         }
         let mut rows = heap.into_vec();
@@ -3350,8 +3491,8 @@ impl Top {
     fn emit(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         let mark = cx.mark();
         let mut b = Batch::new(cx.st.width);
-        match &mut self.out {
-            TopOut::Start | TopOut::End => {}
+        let ended = match &mut self.out {
+            TopOut::Start | TopOut::End => true,
             TopOut::Memory(it) => {
                 for r in it.by_ref() {
                     b.push_owned(r.row);
@@ -3360,6 +3501,7 @@ impl Top {
                         break;
                     }
                 }
+                it.len() == 0
             }
             TopOut::Sorted(sorted, skip, left) => {
                 while *skip > 0 {
@@ -3381,14 +3523,14 @@ impl Top {
                     *left -= 1;
                     cx.st.tick()?;
                 }
+                *left == 0 || sorted.ended()
             }
-        }
-        if b.is_empty() {
+        };
+        if ended || b.is_empty() {
             self.out = TopOut::End;
             self.ws.release();
-            return Ok(None);
         }
-        Ok(Some(b))
+        Ok((!b.is_empty()).then_some(b))
     }
 }
 
@@ -3403,7 +3545,7 @@ impl Operator for Top {
                 if self.exhaustive {
                     drain(&mut *self.child, cx)?;
                 } else {
-                    define(&self.defines, None, cx)?;
+                    define(&self.defines, None, &self.scope, cx)?;
                 }
                 TopOut::End
             };

@@ -1460,6 +1460,65 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #659: a large value that several slots of a row share is written
+    /// once and shared again when it is read, a small or an equal one that is
+    /// not shared is written each time, and the size and what the row takes
+    /// are measured so. Every proper prefix is rejected, and so is a slot that
+    /// refers to itself or to a later one.
+    fn a_shared_value_of_a_row_is_written_once(_ctx) {
+        let text = Value::string(&"x".repeat(100));
+        let large = [
+            text.clone(),
+            Value::Bytes(vec![7; 64].into()),
+            Value::List(vec![text.clone(); 5].into()),
+            Value::Record(vec![(Arc::from("a"), text.clone()); 2].into()),
+            Value::Path(vec![1; 9].into()),
+        ];
+        let write = |row: &[Value]| {
+            let mut b = Vec::new();
+            record::encode_shared_row(row, &mut b).unwrap();
+            assert_eq!(record::shared_row_size(row), b.len() as u64);
+            let back = record::decode_row(&b).unwrap();
+            assert_eq!(back.len(), row.len());
+            assert!(row.iter().zip(&back).all(|(a, b)| identical(a, b)), "{row:?}: {back:?}");
+            for n in 0..b.len() {
+                assert!(record::decode_row(&b[..n]).is_none(), "prefix {n}");
+            }
+            (b, back)
+        };
+        for v in &large {
+            let (one, _) = write(&[Value::Null, v.clone()]);
+            let (b, back) = write(&[Value::Null, v.clone(), Value::Int(3), v.clone(), v.clone()]);
+            assert_eq!(b.len(), one.len() + 2 + 2 * 2, "{v:?}");
+            assert_eq!(record::row_built(&b), record::row_built(&one));
+            let at = |i: usize| match &back[i] {
+                Value::String(s) => Arc::as_ptr(s).cast::<u8>(),
+                Value::Bytes(s) => Arc::as_ptr(s).cast(),
+                Value::List(s) => Arc::as_ptr(s).cast(),
+                Value::Record(s) => Arc::as_ptr(s).cast(),
+                Value::Path(s) => Arc::as_ptr(s).cast(),
+                v => panic!("{v:?}"),
+            };
+            assert_eq!((at(1), at(1)), (at(3), at(4)), "{v:?}");
+        }
+        let equal = [text, Value::string(&"x".repeat(100))];
+        let short = Value::string("abc");
+        for row in [&equal[..], &[short.clone(), short], &codec_edge_values()] {
+            let mut plain = Vec::new();
+            record::encode_row(row, &mut plain).unwrap();
+            assert_eq!(write(row).0, plain);
+        }
+        for bad in [&[1, 30 << 3, 0][..], &[2, 0, 30 << 3, 1], &[2, 30 << 3, 1, 0]] {
+            assert!(record::decode_row(bad).is_none(), "{bad:?}");
+            assert!(record::row_built(bad).is_none(), "{bad:?}");
+        }
+        // No value holds such a slot.
+        assert!(record::decode_value(&[30 << 3, 0]).is_none());
+        assert!(record::decode_row(&[2, 0, 6 << 3 | 1, 1, 30 << 3, 0]).is_none());
+    }
+}
+
+lpg_test! {
     /// rmp #411, #415: the size of a value's encoding, computed without it,
     /// is the length of what the encoder writes, and what a decoded value
     /// takes, computed from its encoding, is what the value holds: for every

@@ -118,10 +118,17 @@ fn an_unread_expression_fails_the_statement_unless_its_row_is_off_the_page() {
             "LIMIT 0 RETURN 1 AS a",
             "ORDER BY x OFFSET 3 LIMIT 4 RETURN 1 AS a",
         ] {
-            let text = format!("{head}LET y = {x} {tail}");
-            let got = ask(&text);
-            if got != Ok(0) {
-                wrong.push(format!("{text}: {got:?}, not no rows"));
+            // Every definition of the `LET` waits for the page (rmp #653).
+            for made in [
+                format!("y = {x}"),
+                format!("y = {x}, z = 2"),
+                format!("z = 2, y = {x}"),
+            ] {
+                let text = format!("{head}LET {made} {tail}");
+                let got = ask(&text);
+                if got != Ok(0) {
+                    wrong.push(format!("{text}: {got:?}, not no rows"));
+                }
             }
         }
     }

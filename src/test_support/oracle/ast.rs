@@ -2088,7 +2088,8 @@ impl Query {
     /// The path patterns that are joined with each other in the statement or
     /// in one of its subqueries, those of consecutive `MATCH`es included. Of
     /// each, the most edges that a search visits, and whether it may repeat
-    /// them.
+    /// them. A subquery may run for each row of the statement around it, so
+    /// the patterns of the statement count with its own (rmp #657).
     pub(super) fn joins(&self) -> Vec<Vec<(u32, bool)>> {
         fn block(q: &Query, out: &mut Vec<(u32, bool)>) {
             for c in &q.clauses {
@@ -2111,10 +2112,11 @@ impl Query {
             block(q, &mut out);
             out
         };
-        let mut all = vec![of(self)];
+        let around = of(self);
+        let mut all = vec![around.clone()];
         self.walk(&mut |e| {
             if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
-                all.push(of(q));
+                all.push([&around[..], &of(q)].concat());
             }
         });
         all

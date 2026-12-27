@@ -8,7 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Agg, Clause, Dialect, Expr, Page, Query, Return, holds_numeric, print};
+use super::ast::{
+    Agg, Clause, Dialect, Dir, Element, Expr, Op, Page, Path, Query, Return, SetItem, Step,
+    holds_numeric, print,
+};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
@@ -18,7 +21,7 @@ use super::run::{
 };
 use super::shrink::shrink;
 use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
-use super::value::{COLUMNS, as_neo4j};
+use super::value::{COLUMNS, arithmetic, as_neo4j, as_neo4j_by_row};
 use crate::api::Parameters;
 use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::gql::{self, Effect, GqlSchema};
@@ -178,6 +181,13 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         Finding::Known(why) => return Finding::Known(why),
         _ => {}
     }
+    if writes(s) {
+        match verdict(as_neo4j_by_row(|| expected(g, s)), &got) {
+            Finding::Agree => return Finding::Recorded,
+            Finding::Known(why) => return Finding::Known(why),
+            _ => {}
+        }
+    }
     // Two defects of Neo4j 2026.09.0, each absent from another of its own
     // plans: a selective path pattern planned from one pair of end nodes to
     // the other loses the paths that end where they start, and a pattern
@@ -246,6 +256,15 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Known("Neo4j counts the edges, not their properties");
     }
+    // It joins the literal factors of a product, `(d * 2.5) * 2.7` into
+    // `d * 6.75`: a duration then has other days (observed; rmp #665).
+    let joined = Statement {
+        query: with_factors_joined(&s.query),
+        risky: s.risky,
+    };
+    if joined.query != s.query && matches!(verdict(expected(g, &joined), &got), Finding::Agree) {
+        return Finding::Known("Neo4j joins the literal factors of a product");
+    }
     // It evaluates adjacent filters in an order of its own, so a row that
     // one of them removes may not fail in another.
     let turned = Statement {
@@ -276,6 +295,72 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         return Finding::Known("Neo4j reads the rows below a LIMIT 0 with an order or an offset");
     }
     found
+}
+
+/// `q` with one literal factor, the last, in each product of one value and
+/// several literals. A literal that is written as a parameter is a value.
+fn with_factors_joined(q: &Query) -> Query {
+    fn literal(e: &Expr) -> Option<&Value> {
+        match e {
+            Expr::Lit(v @ (Value::Int(_) | Value::Float(_)), false) => Some(v),
+            _ => None,
+        }
+    }
+    /// The value and the literal of the product of these two.
+    fn split(e: &Expr) -> Option<(&Expr, &Value)> {
+        let Expr::Arith(Op::Mul, a, b) = e else {
+            return None;
+        };
+        literal(b)
+            .map(|v| (&**a, v))
+            .or_else(|| literal(a).map(|v| (&**b, v)))
+    }
+    fn joined(e: &Expr) -> Option<Expr> {
+        let Expr::Arith(Op::Mul, a, b) = e else {
+            return None;
+        };
+        let ((x, first), second) = match (literal(a), literal(b)) {
+            (_, Some(v)) => (split(a)?, v),
+            (Some(v), _) => (split(b)?, v),
+            _ => return None,
+        };
+        let v = arithmetic(Op::Mul, first, second).ok()?;
+        let by = Box::new(Expr::Lit(v, false));
+        Some(Expr::Arith(Op::Mul, Box::new(x.clone()), by))
+    }
+    let mut q = q.clone();
+    loop {
+        let mut again = false;
+        q.walk_mut(&mut |e| {
+            if let Some(new) = joined(e) {
+                *e = new;
+                again = true;
+            }
+        });
+        if !again {
+            return q;
+        }
+    }
+}
+
+#[test]
+fn the_literal_factors_of_a_product_are_joined() {
+    let lit = |f| Expr::Lit(Value::Float(f), false);
+    let times = |a, b| Expr::Arith(Op::Mul, Box::new(a), Box::new(b));
+    let x = || Expr::Var("x".to_owned());
+    let of = |e| {
+        let clauses = vec![Clause::Filter(e)];
+        with_factors_joined(&Query { clauses }).clauses
+    };
+    let one = [Clause::Filter(times(x(), lit(6.75)))];
+    assert_eq!(of(times(times(x(), lit(2.5)), lit(2.7))), one);
+    assert_eq!(of(times(lit(2.7), times(lit(2.5), x()))), one);
+    let three = times(times(times(x(), lit(2.0)), lit(3.0)), lit(4.0));
+    assert_eq!(of(three), [Clause::Filter(times(x(), lit(24.0)))]);
+    // A parameter is a value.
+    let param = Expr::Lit(Value::Float(2.5), true);
+    let kept = times(times(x(), param), lit(2.7));
+    assert_eq!(of(kept.clone()), [Clause::Filter(kept)]);
 }
 
 /// `q` with `COUNT(v)` in the place of each `COUNT(v.k)`.
@@ -757,4 +842,55 @@ lpg_test! {
         neo.run_text("MATCH (n) DETACH DELETE n", &Parameters::new()).unwrap();
         println!("{counts:#?}");
     }
+}
+
+/// rmp #664: Neo4j carries out the items of a `SET` item by item or row by
+/// row. In the seed 3683C2309B7E6541, node 2 is the end of one row and the
+/// start of another, so only the second way depends on the order of the rows.
+#[test]
+fn the_items_of_a_set_have_two_orders_in_neo4j() {
+    let mut g = Graph::default();
+    for id in [2, 4, 6] {
+        g.nodes.insert(id, Default::default());
+    }
+    for (id, from, to) in [(101, 4, 2), (102, 4, 4), (104, 2, 6)] {
+        let edge = super::eval::Edge {
+            from,
+            to,
+            directed: true,
+            label: "R".to_owned(),
+            props: BTreeMap::new(),
+        };
+        g.edges.insert(id, edge);
+    }
+    let node = |v: &str| Element {
+        var: Some(v.to_owned()),
+        ..Element::default()
+    };
+    let edge = Step::Edge(Element::default(), Dir::Right, None, node("n2"));
+    let item = |v: &str, x| SetItem::Prop(v.to_owned(), "j".to_owned(), Expr::Lit(x, false));
+    let s = Statement {
+        query: Query {
+            clauses: vec![
+                Clause::Match {
+                    optional: false,
+                    rules: Rules::default(),
+                    paths: vec![Path {
+                        start: node("n1"),
+                        steps: vec![edge],
+                        ..Path::default()
+                    }],
+                    cond: None,
+                },
+                Clause::Set(vec![item("n1", Value::Null), item("n2", Value::Int(1))]),
+            ],
+        },
+        risky: false,
+    };
+    // GQL: the row of the loop assigns the property twice.
+    assert!(expected(&g, &s).unwrap().0.fails());
+    let (_, after) = as_neo4j(|| expected(&g, &s)).unwrap();
+    assert!(after.nodes.values().all(|n| n.props["j"] == Value::Int(1)));
+    let by_row = as_neo4j_by_row(|| expected(&g, &s));
+    assert!(matches!(by_row, Err(Fault::Skip(_))), "{by_row:?}");
 }

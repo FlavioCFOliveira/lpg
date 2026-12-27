@@ -45,6 +45,8 @@ fn date_range() -> Fault {
 
 thread_local! {
     static NEO4J: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Under [`as_neo4j_by_row`].
+    static BY_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why Neo4j's answer is not determined, once a comparison met such a
     /// case.
     static NEO4J_OPEN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
@@ -63,6 +65,20 @@ pub(crate) fn as_neo4j<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
         return Err(Fault::Skip(why));
     }
     r
+}
+
+/// [`as_neo4j`] for a plan without an `Eager` between the items of a `SET`:
+/// each row carries out all of them before the next row (rmp #664).
+pub(crate) fn as_neo4j_by_row<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
+    BY_ROW.set(true);
+    let r = as_neo4j(f);
+    BY_ROW.set(false);
+    r
+}
+
+/// Whether [`as_neo4j_by_row`] runs.
+pub(super) fn by_row() -> bool {
+    BY_ROW.get()
 }
 
 /// Neo4j does not compute the columns of an `EXISTS` (observed), so an error
@@ -738,7 +754,7 @@ fn add_days(d: Date, days: i64) -> Eval<Date> {
     let (y, m, d) = civil_from_days(
         epoch_day(d)
             .checked_add(days)
-            .filter(|x| x.abs() < 10_000_000)
+            .filter(|x| x.unsigned_abs() < 10_000_000)
             .ok_or_else(date_range)?,
     );
     date_of(y, m, d)
@@ -798,6 +814,17 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
     }))
 }
 
+fn instant(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Date(_)
+            | Value::LocalDateTime(_)
+            | Value::LocalTime(_)
+            | Value::ZonedTime(_)
+            | Value::ZonedDateTime(_)
+    )
+}
+
 /// A temporal instant plus a duration (TS-21, "Temporal value ±
 /// duration"); `None` when `v` is no instant.
 ///
@@ -805,8 +832,18 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
 /// and −999 999 999 ns that `d - PT23H59M59.999999999S` adds holds no whole
 /// day (observed on Neo4j 2026.09.0).
 fn plus(v: &Value, d: &IsoDuration, sign: i64) -> Option<Eval<Value>> {
-    let [months, days, seconds, nanos] =
-        [d.months(), d.days(), d.seconds(), d.nanos().into()].map(|x| x * sign);
+    let (Some(months), Some(days)) = (d.months().checked_mul(sign), d.days().checked_mul(sign))
+    else {
+        return instant(v).then_some(Err(DURATION_RANGE));
+    };
+    let nanos = i64::from(d.nanos());
+    // The nanoseconds count up from the seconds: with some, the negation of
+    // the least number of seconds is in range (rmp #651).
+    let (seconds, nanos) = match d.seconds().checked_mul(sign) {
+        Some(s) => (s, nanos * sign),
+        None if nanos > 0 => (i64::MAX, BILLION - nanos),
+        None => return instant(v).then_some(Err(DURATION_RANGE)),
+    };
     let dated = |x: Date| add_months(x, months).and_then(|x| add_days(x, days));
     Some(match v {
         Value::Date(x) => dated(*x)

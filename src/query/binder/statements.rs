@@ -395,21 +395,25 @@ impl Binder<'_> {
     fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
         gate("GQ09")?;
         let mut new: Vec<(Box<str>, Slot)> = Vec::new();
+        let mut items = Vec::with_capacity(defs.len());
         for Spanned(d, span) in defs {
             self.at(*span, |b| {
                 let (name, slot, e) = b.let_definition(d, &new, &mut ExprCtx::plain())?;
                 new.push((name, slot));
-                b.parts.push(Part::Project(Project {
-                    items: vec![(slot, e.fold())],
-                    aggregates: Vec::new(),
-                    post: Vec::new(),
-                    distinct: false,
-                    having: None,
-                    output: vec![slot],
-                }));
+                items.push((slot, e.fold()));
                 Ok(())
             })?;
         }
+        // One projection, since no definition reads another: a page after it
+        // then keeps all of them from the rows it leaves out (rmp #653).
+        self.parts.push(Part::Project(Project {
+            output: items.iter().map(|(s, _)| *s).collect(),
+            items,
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: None,
+        }));
         self.scope.extend(new);
         Ok(())
     }

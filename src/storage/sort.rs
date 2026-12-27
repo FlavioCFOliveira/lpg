@@ -1121,11 +1121,24 @@ impl Sorter {
     /// `InvalidData` error for a block that fails its CRC-32C; the budget's
     /// errors, among them its refusal of two read buffers for the longest
     /// record, and its status check's.
-    pub(crate) fn finish_in<B: Budget>(
+    pub(crate) fn finish_in<B: Budget>(self, b: &mut B) -> std::result::Result<Sorted, B::Error> {
+        self.finish_within(u64::MAX, b)
+    }
+
+    /// As [`Sorter::finish_in`], but a sort that was granted more than `most`
+    /// bytes writes its records out and then holds no more than them, or than
+    /// the two read buffers of its longest record: the caller takes back what
+    /// it granted past [`Sorted::granted`] (rmp #662).
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorter::finish_in`].
+    pub(crate) fn finish_within<B: Budget>(
         mut self,
+        most: u64,
         b: &mut B,
     ) -> std::result::Result<Sorted, B::Error> {
-        if self.runs.is_empty() {
+        if self.runs.is_empty() && self.granted <= most {
             self.sort_index(b)?;
             let parts = PartMerge::new(&self.parts, &self.arena, &self.index);
             return Ok(Sorted {
@@ -1133,7 +1146,9 @@ impl Sorter {
                 arena: self.arena,
                 index: self.index,
                 own: None,
+                granted: self.granted,
                 records: self.records,
+                read: 0,
             });
         }
         self.spill(b)?;
@@ -1150,6 +1165,7 @@ impl Sorter {
         let per_run = read + heap;
         // Two runs, the spare key of the heap and one block of output.
         let least = 2 * per_run + heap + BLOCK;
+        self.granted = self.granted.min(most.max(least as u64));
         if (self.granted as usize) < least {
             grow(b, (least - self.granted as usize) as u64)?;
             self.granted = least as u64;
@@ -1193,7 +1209,9 @@ impl Sorter {
             arena: Vec::new(),
             index: Vec::new(),
             own: None,
+            granted: self.granted,
             records: self.records,
+            read: 0,
         })
     }
 }
@@ -1367,13 +1385,27 @@ pub(crate) struct Sorted {
     index: Vec<Entry>,
     /// The budget of a sort that owned one, released when this is dropped.
     own: Option<Fixed>,
+    /// The bytes of the budget that its buffers are sized from.
+    granted: u64,
     records: u64,
+    /// The calls of [`Sorted::next_record`].
+    read: u64,
 }
 
 impl Sorted {
     /// Records sorted.
     pub(crate) fn len(&self) -> u64 {
         self.records
+    }
+
+    /// The bytes of the caller's budget that it still needs.
+    pub(crate) fn granted(&self) -> u64 {
+        self.granted
+    }
+
+    /// Whether [`Sorted::next_record`] has returned the last record.
+    pub(crate) fn ended(&self) -> bool {
+        self.read >= self.records
     }
 
     /// The next record, or `None` after the last.
@@ -1383,6 +1415,7 @@ impl Sorted {
     /// [`Error::Io`] if a run cannot be read, including an `InvalidData`
     /// error for a block that fails its CRC-32C.
     pub(crate) fn next_record(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        self.read = self.read.saturating_add(1);
         match &mut self.inner {
             Inner::Memory { parts, last } => {
                 let Some(off) = parts.next(&self.arena, &self.index) else {

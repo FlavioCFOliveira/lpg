@@ -218,10 +218,9 @@ impl Cx<'_> {
             .take()
             .ok_or_else(|| crate::query::expr::internal("a subquery that runs inside itself"))?;
         let at = self.push_arg(row);
-        op.0.reset();
         let r = self.collect_table(&mut *op.0, columns);
         self.pop_arg(at);
-        self.st.subs[sub] = Some(op);
+        self.put_back(sub, op);
         let t = r?;
         if let Some(p) = &mut self.st.profile {
             p.evaluated(sub, !t.is_empty());

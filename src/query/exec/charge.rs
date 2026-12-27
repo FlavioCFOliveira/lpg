@@ -211,9 +211,9 @@ pub(crate) fn shallow_bytes(v: &Value) -> u64 {
     }) as u64
 }
 
-/// The bytes [`record::encode_row`] writes for `row`.
+/// The bytes [`record::encode_shared_row`] writes for `row`.
 pub(super) fn row_size(row: &[Value]) -> u64 {
-    varint_len(row.len() as u64) as u64 + row.iter().map(record::value_size).sum::<u64>()
+    record::shared_row_size(row)
 }
 
 impl super::State {
@@ -333,7 +333,7 @@ impl Cx<'_> {
         Ok(Some(c))
     }
 
-    /// Encodes `row` into `buf`, which gets the exact size of the encoding,
+    /// Encodes `row`, to be read back, into `buf`, which gets the exact size of the encoding,
     /// charged first when it is large ([`Cx::room`]).
     ///
     /// # Errors
@@ -342,6 +342,18 @@ impl Cx<'_> {
     /// that the row codec cannot encode.
     pub(super) fn encode(&mut self, row: &[Value], buf: &mut Vec<u8>) -> Result<(), Error> {
         self.room(buf, row_size(row))?;
+        record::encode_shared_row(row, buf).map_err(too_large)
+    }
+
+    /// As [`Cx::encode`], for a record that is compared: equal rows give the
+    /// same bytes, whatever values they share.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cx::encode`].
+    pub(super) fn encode_key(&mut self, row: &[Value], buf: &mut Vec<u8>) -> Result<(), Error> {
+        let slots = row.iter().map(record::value_size).sum::<u64>();
+        self.room(buf, varint_len(row.len() as u64) as u64 + slots)?;
         record::encode_row(row, buf).map_err(too_large)
     }
 
@@ -487,8 +499,9 @@ impl Cx<'_> {
     }
 
     /// Gives back what the reservation holds past the charges: those that
-    /// ended since it last grew.
+    /// ended since it last grew; and the element cache.
     pub(super) fn trim(&mut self) {
+        self.drop_elements();
         let l = &mut self.st.ledger;
         let total = l.total();
         if l.held.reserved() > total {

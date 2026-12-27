@@ -152,6 +152,94 @@ lpg_test! {
     }
 }
 
+/// Two selections that need each other, `ALL SHORTEST (n WHERE m), ANY 1 (m WHERE n)`,
+/// are refused, but not after a clause that binds the variable of one of them
+/// (rmp #655, #666).
+#[test]
+fn selections_need_no_variable_that_is_bound_before_them() {
+    let var = |v: &str| Expr::Var(v.to_owned());
+    let path = |select, name: &str, cond| Path {
+        select,
+        start: Element {
+            var: Some(name.to_owned()),
+            cond,
+            ..Element::default()
+        },
+        ..Path::default()
+    };
+    let matching = |only: Option<&str>, paths| Clause::Match {
+        optional: false,
+        rules: Rules {
+            only: only.map(|v| vec![v.to_owned()]),
+            ..Rules::default()
+        },
+        paths,
+        cond: None,
+    };
+    let returning = |e, name: &str| {
+        Clause::Return(Return {
+            distinct: false,
+            items: vec![(e, name.to_owned())],
+            group: None,
+            having: None,
+            select: false,
+            page: Page::default(),
+        })
+    };
+    let query = |clauses| Query { clauses };
+    let circle = matching(
+        None,
+        vec![
+            path(Some(Select::AllShortest), "n", Some(var("m"))),
+            path(Some(Select::Any(1)), "m", Some(var("n"))),
+        ],
+    );
+    let block = Clause::Block(Box::new(query(vec![circle.clone()])));
+    let subquery = query(vec![circle.clone(), returning(var("m"), "c")]);
+    let result = returning(Expr::Scalar(Box::new(subquery.clone())), "c");
+    let nodes = |only| matching(only, vec![path(None, "n", None), path(None, "k", None)]);
+    let call = |scope: &[&str], body| Clause::Call {
+        optional: false,
+        scope: Some(scope.iter().map(|v| (*v).to_owned()).collect()),
+        body: Box::new(body),
+    };
+    let n = || vec![("n".to_owned(), var("k"))];
+    let gives_n = query(vec![returning(var("k"), "n")]);
+    let circles = |clauses| refusals(&query(clauses));
+    for refused in [
+        vec![block.clone()],
+        vec![result.clone()],
+        vec![nodes(Some("k")), block.clone()],
+        vec![nodes(None), call(&["k"], subquery.clone())],
+        vec![returning(var("k"), "k"), Clause::Next(None), block.clone()],
+    ] {
+        assert_eq!(circles(refused), [Refusal::Circle]);
+    }
+    for right in [
+        vec![nodes(None), block.clone()],
+        vec![nodes(None), result.clone()],
+        vec![nodes(Some("n")), block.clone()],
+        vec![Clause::Let(n()), block.clone()],
+        vec![Clause::For("n".to_owned(), var("k"), None), block.clone()],
+        vec![
+            Clause::For("k".to_owned(), var("k"), Some((true, "n".to_owned()))),
+            block.clone(),
+        ],
+        // A definition is in scope also after a result.
+        vec![
+            Clause::Define(n()),
+            returning(var("k"), "k"),
+            Clause::Next(None),
+            block.clone(),
+        ],
+        vec![nodes(None), call(&["n"], subquery)],
+        vec![call(&[], gives_n.clone()), block.clone()],
+        vec![Clause::Braces(Box::new(gives_n)), Clause::Next(None), block],
+    ] {
+        assert_eq!(circles(right), []);
+    }
+}
+
 /// Every feature of the path patterns is drawn.
 #[test]
 fn every_form_of_a_path_pattern_is_drawn() {

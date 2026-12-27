@@ -109,8 +109,8 @@ fn walks_of(ends: &[(u64, u64)], most: u32, repeats: bool) -> u32 {
 }
 
 /// The most combinations of one walk for each path pattern of a block of `q`,
-/// a subquery included: what a join of the patterns may enumerate each time
-/// that the block runs.
+/// those of a subquery together with the statement around it: what a join of
+/// the patterns may enumerate.
 fn combinations(ends: &[(u64, u64)], q: &Query) -> u32 {
     let of = |(most, repeats): (u32, bool)| walks_of(ends, most, repeats).max(1);
     let block = |b: Vec<_>| b.into_iter().map(of).fold(1, u32::saturating_mul);
@@ -353,7 +353,9 @@ impl Lpg {
     pub(crate) fn run(&self, rt: &Runtime, q: &Query) -> Outcome {
         let (text, params) = print(q, Dialect::Gql).unwrap();
         let shown = format!("{text}\n  with {params:?}");
-        let before = resident();
+        // What the storage of the test keeps is no memory of lpg.
+        let kept = || crate::storage::fault::kept() >> 20;
+        let (before, kept_before) = (resident(), kept());
         let run = self.send(&text, params);
         let ended = rt.block_on(async {
             tokio::pin!(run);
@@ -363,16 +365,23 @@ impl Lpg {
                 if let Ok(r) = tokio::time::timeout(step, &mut run).await {
                     return Some(r);
                 }
-                let now = resident();
+                let (now, kept) = (resident(), kept().saturating_sub(kept_before));
                 assert!(
-                    now.saturating_sub(before) < MOST_MEMORY,
-                    "lpg takes {} MiB, after {before} MiB before: {shown}\n  edges: {:?}",
-                    now,
+                    now.saturating_sub(before + kept) < MOST_MEMORY,
+                    "the process takes {now} MiB, {kept} of them for the storage of the test, \
+                     after {before} MiB before: {shown}\n  edges: {:?}",
                     self.ends
                 );
             }
             None
         });
+        if resident().saturating_sub(before) >= MOST_MEMORY / 2 {
+            println!(
+                "memory: {} MiB, {} of them for the storage of the test, after {before}: {shown}",
+                resident(),
+                kept().saturating_sub(kept_before)
+            );
+        }
         let Some(rows) = ended else {
             let why = match too_many(&self.ends, q) {
                 Some(why) => why.to_owned(),
@@ -836,6 +845,8 @@ fn the_patterns_of_a_subquery_are_counted_together() {
     let first = find(None, &[(None, 3), (None, 1)]);
     let second = find(Some(true), &[(None, 3), (Some(Mode::Acyclic), 4)]);
     let three = walks_of(&ends, 3, false);
+    // The pattern around the subquery, for each of whose rows it runs.
+    let outer = walks_of(&ends, 2, false);
     for (q, count, why) in [
         // The seed: two patterns in each of the two `MATCH`es.
         (
@@ -846,13 +857,18 @@ fn the_patterns_of_a_subquery_are_counted_together() {
         // Neither of two consecutive `MATCH`es alone has too many.
         (
             exists(vec![first.clone(), first.clone()]),
-            (three * 15).pow(2),
+            u32::MAX,
             Some(TOO_MANY_COMBINATIONS),
         ),
-        (exists(vec![first.clone()]), three * 15, None),
+        // The subquery alone has few, but it runs for each row around it.
+        (
+            exists(vec![first.clone()]),
+            outer * three * 15,
+            Some(TOO_MANY_COMBINATIONS),
+        ),
         (
             exists(vec![find(None, &[(None, 1), (None, 1)])]),
-            15 * 15,
+            outer * 15 * 15,
             None,
         ),
     ] {

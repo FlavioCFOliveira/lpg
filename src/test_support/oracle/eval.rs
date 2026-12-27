@@ -20,8 +20,8 @@ use super::ast::{
 use super::path::Rules;
 pub(crate) use super::value::Fault;
 use super::value::{
-    COLUMNS, Eval, ExactSum, TYPE, arithmetic, as_float, call, compare, component, concat, equal,
-    list, negate, negated_order, neo4j, normal, not_distinct, open_in_neo4j, same, total,
+    COLUMNS, Eval, ExactSum, TYPE, arithmetic, as_float, by_row, call, compare, component, concat,
+    equal, list, negate, negated_order, neo4j, normal, not_distinct, open_in_neo4j, same, total,
 };
 use crate::types::{IsoDuration, Value};
 
@@ -1054,6 +1054,9 @@ impl Reference {
                     }
                     self.groups.clone_from(groups);
                     if let Some(Clause::Op(op)) = q.clauses.get(i + 1) {
+                        // A page may leave a failing row of that table out;
+                        // an engine that keeps it for the operands meets it.
+                        self.hidden.extend(all_codes(&start.0));
                         left = Some((std::mem::take(&mut answer), *op));
                         (out, ordered) = start.clone();
                     } else if i + 1 < q.clauses.len() {
@@ -2548,9 +2551,10 @@ impl Reference {
                 }
                 // Neo4j carries out consecutive items `v.k = …` of one variable for
                 // every row before the items after them (an `Eager` between
-                // them, when one reads what the other writes), and reads
-                // the values of all of them before it writes the first. Any
-                // other item stands alone.
+                // them, when one reads what the other writes; without one,
+                // each row carries out all items: `by_row`), and reads the
+                // values of all of them before it writes the first. Any other
+                // item stands alone.
                 let groups: Vec<&[SetItem]> = if neo4j() {
                     items
                         .chunk_by(|a, b| {
@@ -2567,10 +2571,20 @@ impl Reference {
                         before.push_back(self.item_values(items, env)?);
                     }
                 }
-                for (items, env) in groups
-                    .iter()
-                    .flat_map(|g| rows.iter().map(move |r| (*g, *r)))
-                {
+                let mut turns: Vec<(&[SetItem], &Env)> = Vec::new();
+                if by_row() {
+                    turns.extend(
+                        rows.iter()
+                            .flat_map(|r| groups.iter().map(move |g| (*g, *r))),
+                    );
+                } else {
+                    turns.extend(
+                        groups
+                            .iter()
+                            .flat_map(|g| rows.iter().map(move |r| (*g, *r))),
+                    );
+                }
+                for (items, env) in turns {
                     let mut assigned: Vec<(Value, Option<String>)> = Vec::new();
                     let values = match before.pop_front() {
                         Some(v) => v,
@@ -3234,18 +3248,23 @@ fn percentile(cont: bool, p: u8, values: Vec<Vec<Value>>) -> Eval<Cell> {
     let (n, p) = (values.len(), usize::from(p));
     let mut sorted = values;
     sorted.sort_by(|a, b| total(&a[0], &b[0]));
-    if !cont {
-        let at = &sorted[(p * n).div_ceil(100).max(1) - 1][0];
+    // The values equal to the one at `at`, each as `of` gives it: which of
+    // them stands there is open, such as a zero of either sign (rmp #652).
+    let equal = |at: usize, of: &dyn Fn(&Value) -> Value| {
         let mut found: Vec<Value> = Vec::new();
-        for v in sorted.iter().flatten().filter(|v| total(v, at).is_eq()) {
-            if !found.iter().any(|f| same(f, v)) {
-                found.push(v.clone());
+        let ties = |v: &&Value| total(v, &sorted[at][0]).is_eq();
+        for v in sorted.iter().flatten().filter(ties).map(of) {
+            if !found.iter().any(|f| same(f, &v)) {
+                found.push(v);
             }
         }
-        return Ok(match found.len() {
+        match found.len() {
             1 => Cell::Exact(found.remove(0)),
             _ => Cell::OneOf(found),
-        });
+        }
+    };
+    if !cont {
+        return Ok(equal((p * n).div_ceil(100).max(1) - 1, &Value::clone));
     }
     let row = p * (n - 1);
     let float = |at: usize| as_float(&sorted[at][0]).unwrap();
@@ -3258,10 +3277,12 @@ fn percentile(cont: bool, p: u8, values: Vec<Vec<Value>>) -> Eval<Cell> {
             // It gives the value of the input, an integer too.
             return Ok(Cell::Exact(sorted[row / 100][0].clone()));
         }
-        return Ok(Cell::Exact(Value::Float(a)));
+        return Ok(equal(row / 100, &|v| Value::Float(as_float(v).unwrap())));
     }
     let share = (row % 100) as f64 / 100.0;
-    let bound = 4.0 * f64::EPSILON * a.abs().max(b.abs());
+    // Each of the two products may also lose one step of the smallest float,
+    // which the relative part does not see (rmp #658).
+    let bound = 4.0 * f64::EPSILON * a.abs().max(b.abs()) + 2.0 * f64::from_bits(1);
     Ok(Cell::Near(a * (1.0 - share) + b * share, bound, None))
 }
 
@@ -3520,4 +3541,76 @@ pub(crate) fn pushed(q: &Query) -> Codes {
         }
     });
     out
+}
+
+/// rmp #652: a zero that stands for zeros of both signs has either sign; a
+/// zero alone has its own.
+#[test]
+fn a_percentile_takes_either_of_two_equal_zeros() {
+    let zeros = [0.0, -0.0].map(Value::Float);
+    let set = vec![zeros.to_vec()];
+    for cont in [false, true] {
+        let Ok(Cell::OneOf(v)) = percentile(cont, 45, set.clone()) else {
+            panic!("one zero is asked for");
+        };
+        assert!(zeros.iter().all(|z| v.iter().any(|x| same(x, z))));
+        for z in &zeros {
+            let Ok(Cell::Exact(v)) = percentile(cont, 45, vec![vec![z.clone()]]) else {
+                panic!("a zero alone is open");
+            };
+            assert!(same(&v, z));
+        }
+    }
+}
+
+/// rmp #658: between two values of the smallest float lies that float, and
+/// nothing much larger.
+#[test]
+fn a_percentile_of_the_smallest_floats_is_near_them() {
+    let least = Value::Float(f64::from_bits(1));
+    let got = percentile(true, 10, vec![vec![least.clone()]; 6]).unwrap();
+    assert!(matches!(got, Cell::Near(..)), "{got:?}");
+    assert!(got.accepts(&least, 1.0));
+    assert!(!got.accepts(&Value::Float(1e-300), 1.0));
+}
+
+/// rmp #663: the operands of a composite query share the rows before it, and
+/// an engine that keeps those meets the error of one that no operand reads.
+#[test]
+fn an_error_before_a_composite_query_may_be_given() {
+    use super::ast::Op;
+
+    let int = |n| Expr::Lit(Value::Int(n), false);
+    let result = |e, name: &str| {
+        Clause::Return(Return {
+            distinct: false,
+            items: vec![(e, name.to_owned())],
+            group: None,
+            having: None,
+            select: false,
+            page: Page::default(),
+        })
+    };
+    let none = Clause::Order(Page {
+        limit: Some(0),
+        ..Page::default()
+    });
+    // `RETURN 1 / by AS y NEXT LIMIT 0 RETURN 1 AS a [INTERSECT LIMIT 0 RETURN 1 AS a]`.
+    let ruling = |by, composite| {
+        let quotient = Expr::Arith(Op::Div, Box::new(int(1)), Box::new(int(by)));
+        let operand = [none.clone(), result(int(1), "a")];
+        let mut clauses = vec![result(quotient, "y"), Clause::Next(None)];
+        clauses.extend(operand.clone());
+        if composite {
+            clauses.push(Clause::Op(SetOp::Intersect(false)));
+            clauses.extend(operand);
+        }
+        let mut reference = Reference::new(Graph::default());
+        let want = reference.run(&Query { clauses }).unwrap();
+        let got = Got::Error(Some("22012"), None);
+        want.judge(&got, 1.0, &Codes::new(), false)
+    };
+    assert!(matches!(ruling(0, true), Ruling::Free(EARLY)));
+    assert!(matches!(ruling(1, true), Ruling::Wrong(..)));
+    assert!(matches!(ruling(0, false), Ruling::Wrong(..)));
 }
