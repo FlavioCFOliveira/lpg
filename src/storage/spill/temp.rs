@@ -562,17 +562,24 @@ impl Tiers {
     /// space of a removed file is free once its owner drops its handle. A
     /// removal that fails leaves a file the next open removes. A file at rest
     /// is opened first, so that its owner reads it all the same; one that
-    /// cannot be opened, as past the limit of open files, is lost to it.
+    /// cannot be opened, as past the limit of open files, is lost to it. The
+    /// folders are listed before that: a list needs a descriptor, which the
+    /// files opened may have used up, and a removal none (rmp #642).
     pub(crate) fn retire(&self) {
         let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
         *retired = true;
+        let names: Vec<_> = self
+            .tiers
+            .iter()
+            .map(|t| t.storage.list(&t.dir).unwrap_or_default())
+            .collect();
         for (path, (tier, file)) in self.resting().iter_mut() {
             if file.is_none() {
                 *file = self.tiers[*tier].storage.open(path).ok().map(Arc::from);
             }
         }
-        for t in &self.tiers {
-            for name in t.storage.list(&t.dir).unwrap_or_default() {
+        for (t, names) in self.tiers.iter().zip(names) {
+            for name in names {
                 let _ = t.storage.remove(&t.dir.join(name));
             }
             if t.own {

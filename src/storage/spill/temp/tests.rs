@@ -14,7 +14,7 @@ use crate::storage::FsStorage;
 use crate::storage::StorageFile;
 use crate::storage::engine::{Engine, Tuning};
 use crate::storage::fault::{Fault, FaultStorage, Kind};
-use crate::storage::spill::{OP_KIND, Quota, RowSpool, SpillDir, SpillWriter, WRITE_BUFFER};
+use crate::storage::spill::{OP_KIND, Quota, RowSpool, SpillDir, SpillWriter, TMP, WRITE_BUFFER};
 use crate::test_support::{OWNER, TestContext, graph_dir, lpg_test};
 
 const CAP: u64 = 16 << 20;
@@ -428,8 +428,12 @@ lpg_test! {
 
 /// A wrapper of `FsStorage` that forwards `allows_temp_locations` and
 /// counts the bytes written through it, by path.
+#[derive(Default)]
 struct Counting {
     written: Arc<std::sync::Mutex<Vec<(PathBuf, u64)>>>,
+    /// The opens still allowed under a `tmp/`; none left, no folder is
+    /// listed either, as at the limit of open files. `None` without a limit.
+    opens: std::sync::Mutex<Option<usize>>,
 }
 
 struct CountingFile {
@@ -450,6 +454,13 @@ impl Counting {
 
 impl Storage for Counting {
     fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        if path.parent().is_some_and(|d| d.ends_with(TMP))
+            && let Some(left) = self.opens.lock().unwrap().as_mut()
+        {
+            *left = left
+                .checked_sub(1)
+                .ok_or(io::Error::from(rustix::io::Errno::MFILE))?;
+        }
         Ok(self.wrap(path, FsStorage.open(path)?))
     }
     fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
@@ -462,6 +473,9 @@ impl Storage for Counting {
         FsStorage.rename(from, to)
     }
     fn list(&self, dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+        if *self.opens.lock().unwrap() == Some(0) {
+            return Err(rustix::io::Errno::MFILE.into());
+        }
         FsStorage.list(dir)
     }
     fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -518,6 +532,7 @@ lpg_test! {
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let storage = Arc::new(Counting {
             written: written.clone(),
+            ..Counting::default()
         });
         let e = Engine::create_with(
             &db,
@@ -551,6 +566,52 @@ lpg_test! {
             .sum();
         assert_eq!(through, segs[0].1, "every byte of the file went through the wrapper");
         e.close().unwrap();
+    }
+}
+
+lpg_test! {
+    /// rmp #642: a close that opens the files at rest up to the limit of open
+    /// files removes them all; those that it opened are still read.
+    fn a_close_at_the_limit_of_open_files_removes_the_spill_files(ctx) {
+        let g = graph_dir();
+        let db = g.path().join("db");
+        std::fs::create_dir_all(&db).unwrap();
+        let storage = Arc::new(Counting::default());
+        let e = Engine::create_with(
+            &db,
+            storage.clone(),
+            CAP,
+            OWNER,
+            Arc::new(RecordingSink::default()),
+            Tuning::default(),
+            &TempPlan::default(),
+        )
+        .unwrap();
+        let bytes = records(ctx, 200).concat();
+        let files: Vec<_> = (0..5)
+            .map(|_| {
+                let file = e.spill_dir(OP_KIND).create().unwrap();
+                let mut w = SpillWriter::new(file, Vec::with_capacity(WRITE_BUFFER)).unwrap();
+                w.write(&bytes).unwrap();
+                let mut file = w.finish().unwrap().0;
+                file.rest();
+                file
+            })
+            .collect();
+        let tmp = db.join(TMP);
+        assert_eq!(names(&tmp).len(), 5);
+        *storage.opens.lock().unwrap() = Some(3);
+        e.close().unwrap();
+        assert_eq!(*storage.opens.lock().unwrap(), Some(0), "the limit is reached");
+        assert_eq!(names(&tmp), [""; 0]);
+        let read = files
+            .iter()
+            .filter(|f| {
+                let mut out = Vec::new();
+                f.read_blocks(0, f.blocks(), &mut out).is_ok() && out == bytes
+            })
+            .count();
+        assert_eq!(read, 3, "the files opened before the limit");
     }
 }
 
