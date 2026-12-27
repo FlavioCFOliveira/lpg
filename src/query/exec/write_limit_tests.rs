@@ -43,7 +43,12 @@ const PAIRS: &str = "FOR i IN $ids INSERT (:B {i: i, p: $p})-[:E {i: i}]->(:C {i
 
 /// Runs `text` to its end; the transaction holds at most `limit` bytes at
 /// every batch.
-fn exec(tx: &mut Transaction, text: &str, p: &Params, limit: u64) -> Result<usize, Error> {
+pub(super) fn exec(
+    tx: &mut Transaction,
+    text: &str,
+    p: &Params,
+    limit: u64,
+) -> Result<usize, Error> {
     let mut c = run(text, tx, &session(), p)?;
     let mut n = 0;
     while let Some(b) = c.next_batch(tx)? {
@@ -55,7 +60,7 @@ fn exec(tx: &mut Transaction, text: &str, p: &Params, limit: u64) -> Result<usiz
     Ok(n)
 }
 
-fn count(e: &Engine, pattern: &str) -> i64 {
+pub(super) fn count(e: &Engine, pattern: &str) -> i64 {
     match rows(e, &format!("MATCH {pattern} RETURN COUNT(*) AS n"))[..] {
         [ref r] => match r[..] {
             [Value::Int(n)] => n,
@@ -66,7 +71,7 @@ fn count(e: &Engine, pattern: &str) -> i64 {
 }
 
 /// Reopens the database at `dir` after `e` and checks its integrity.
-fn reopened(e: Engine, dir: &Path) -> Engine {
+pub(super) fn reopened(e: Engine, dir: &Path) -> Engine {
     drop(e);
     let e = reopen(dir);
     let problems = e.check_integrity().unwrap();

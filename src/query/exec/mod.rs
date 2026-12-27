@@ -95,6 +95,8 @@ mod path_tests;
 mod product;
 pub(crate) mod profile;
 #[cfg(test)]
+mod read_set_tests;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod row_error_tests;

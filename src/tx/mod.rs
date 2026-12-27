@@ -149,6 +149,8 @@ pub(crate) fn ws_quota(cap: u64) -> u64 {
 /// at the transaction's memory limit, 51N73).
 struct WsBudget<'a> {
     pool: &'a crate::storage::pool::Pool,
+    /// Merged when the pool refuses what a spill cannot do without.
+    reads: &'a mut ReadSet,
     charge: &'a mut Option<Reservation>,
     granted: &'a mut u64,
     /// The charge of the key locks and write keys that the first spill
@@ -200,10 +202,41 @@ impl Budget for WsBudget<'_> {
                 limit: self.limit.unwrap_or(0),
             });
         }
-        let r = self.pool.reserve(bytes)?;
+        let r = reserve_merging(self.pool, self.reads, bytes)?;
         self.take(r, bytes);
         Ok(())
     }
+}
+
+/// Reserves `bytes` from `pool` for a holder that cannot do without them: a
+/// refusal first merges the intervals of `reads` tree by tree, which frees
+/// their memory and only widens them (TS-15 Merging).
+///
+/// # Errors
+///
+/// [`Error::MemoryLimit`] when the pool still refuses with every tree at one
+/// interval; other errors of the pool.
+fn reserve_merging(
+    pool: &crate::storage::pool::Pool,
+    reads: &mut ReadSet,
+    bytes: u64,
+) -> Result<Reservation> {
+    loop {
+        match pool.reserve(bytes) {
+            Err(Error::MemoryLimit { .. }) if reads.merge_largest() => {
+                #[cfg(test)]
+                MERGES.with(|m| m.set(m.get() + 1));
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The merges of read intervals that this thread made for a reservation
+    /// other than a new interval's or a cursor's.
+    pub(crate) static MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a transaction knows of a tree it used.
@@ -546,22 +579,18 @@ impl Transaction {
     /// [`Error::MemoryLimit`] when the pool still refuses with every tree
     /// at one interval; other errors of the pool.
     pub(crate) fn reserve_merging_reads(&mut self, bytes: u64) -> Result<Reservation> {
-        loop {
-            match self.engine.core().pool.reserve(bytes) {
-                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {}
-                r => return r,
-            }
-        }
+        reserve_merging(&self.engine.core().pool, &mut self.reads, bytes)
     }
 
     /// Reserves `bytes` for this transaction through the buffer pool,
-    /// which evicts before it refuses (TS-14, TS-08); a refusal, or a
-    /// reservation beyond the transaction's memory limit, aborts it.
+    /// which evicts before it refuses (TS-14, TS-08); a refusal, once the
+    /// read intervals are merged ([`Transaction::reserve_merging_reads`]), or
+    /// a reservation beyond the transaction's memory limit, aborts it.
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         if let Err(e) = self.check_memory(bytes) {
             return Err(self.fail(e));
         }
-        match self.engine.core().pool.reserve(bytes) {
+        match self.reserve_merging_reads(bytes) {
             Ok(r) => {
                 self.charge
                     .as_mut()
@@ -994,6 +1023,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
@@ -1029,6 +1059,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
@@ -1089,6 +1120,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
