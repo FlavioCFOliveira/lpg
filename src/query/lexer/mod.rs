@@ -30,6 +30,7 @@ mod tests;
 mod unicode;
 
 use super::span::{Location, Span};
+use crate::tx::status::{Reason, Status};
 pub(crate) use keywords::Keyword;
 
 /// Whether a byte is a digit of a prefixed integer's radix.
@@ -301,19 +302,27 @@ impl Token {
     }
 }
 
-/// A character no token rule matches, at `at`.
+/// Why a text has no tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LexError {
-    /// Where the character is.
-    pub(crate) at: Location,
+pub(crate) enum LexError {
+    /// No token rule matches the character there.
+    Character(Location),
+    /// The request that the text belongs to was stopped.
+    Stopped(Reason),
 }
 
-/// Splits `text` into tokens, the last one [`TokenKind::Eof`].
+/// How many tokens, comments and stretches of white space are read between
+/// two looks at the request's status.
+const CHECK_EVERY: usize = 4096;
+
+/// Splits `text` into tokens, the last one [`TokenKind::Eof`], unless the
+/// request of `status` is stopped first.
 ///
 /// # Errors
 ///
-/// [`LexError`] at the first character no token rule matches.
-pub(crate) fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
+/// [`LexError::Character`] at the first character no token rule matches;
+/// [`LexError::Stopped`].
+pub(crate) fn tokenize(text: &str, status: Option<&Status>) -> Result<Vec<Token>, LexError> {
     let mut lexer = Lexer {
         text,
         bytes: text.as_bytes(),
@@ -323,14 +332,19 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
     };
     // A token averages several bytes; this avoids most regrowth.
     let mut out = Vec::with_capacity(text.len() / 4 + 1);
-    loop {
+    for read in 1_usize.. {
+        if read.is_multiple_of(CHECK_EVERY)
+            && let Some(r) = status.and_then(Status::reason)
+        {
+            return Err(LexError::Stopped(r));
+        }
         let start = lexer.location();
         let Some((len, kind)) = lexer.next_match()? else {
             out.push(Token {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start),
             });
-            return Ok(out);
+            break;
         };
         lexer.advance(len);
         if let Some(kind) = kind {
@@ -340,6 +354,7 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
             });
         }
     }
+    Ok(out)
 }
 
 /// Whether `text` is nothing but `COMMIT` or `ROLLBACK`, whatever comments
@@ -366,39 +381,6 @@ pub(crate) fn only_ends_transaction(text: &str) -> bool {
             _ => return false,
         }
     }
-}
-
-/// The comment kinds `text` uses that are optional features: `--`
-/// comments (GB02) and `//` comments (GB03). Lexically valid text only;
-/// a lexical error stops the scan.
-pub(crate) fn comment_features(text: &str) -> Vec<&'static str> {
-    let mut lexer = Lexer {
-        text,
-        bytes: text.as_bytes(),
-        pos: 0,
-        line: 1,
-        column: 1,
-    };
-    let mut out = Vec::new();
-    while let Ok(Some((len, kind))) = lexer.next_match() {
-        if kind.is_none() {
-            let rest = &text[lexer.pos..];
-            let code = if rest.starts_with("--") {
-                Some("GB02")
-            } else if rest.starts_with("//") {
-                Some("GB03")
-            } else {
-                None
-            };
-            if let Some(c) = code
-                && !out.contains(&c)
-            {
-                out.push(c);
-            }
-        }
-        lexer.advance(len);
-    }
-    out
 }
 
 struct Lexer<'a> {
@@ -446,6 +428,13 @@ fn keyword(word: &str) -> Option<Keyword> {
         .binary_search_by(|(text, _, _)| text.as_bytes().cmp(upper))
         .ok()
         .map(|i| keywords::KEYWORDS[i].1)
+}
+
+/// Whether `s` is one `REGULAR_IDENTIFIER` token that no keyword spells.
+pub(crate) fn is_regular_identifier(s: &str) -> bool {
+    s.chars().next().is_some_and(is_identifier_start)
+        && s.chars().all(is_identifier_extend)
+        && keyword(s).is_none()
 }
 
 /// Whether `c` can start a `REGULAR_IDENTIFIER`: `ID_Start` or `Pc`.
@@ -513,9 +502,7 @@ impl Lexer<'_> {
         } else {
             self.other(p, c)
         };
-        found.map(Some).ok_or(LexError {
-            at: self.location(),
-        })
+        found.map(Some).ok_or(LexError::Character(self.location()))
     }
 
     /// A word: a keyword, a boolean literal, `IMPLIES`, a regular

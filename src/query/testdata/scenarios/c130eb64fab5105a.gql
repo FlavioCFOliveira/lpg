@@ -1,0 +1,2 @@
+MATCH (x:Person)-[:KNOWS]->(y:Person)
+RETURN x.name AS tail, y.name AS head

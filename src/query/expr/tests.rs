@@ -8,7 +8,7 @@ use jiff::{SignedDuration, Span, Timestamp};
 
 use super::*;
 use crate::query::aggregate::{Accumulator, AggKind};
-use crate::query::functions::{Func, TABLE};
+use crate::query::functions::{Func, Math, TABLE};
 use crate::test_support::r#gen::values::point;
 use crate::types::Srid;
 use crate::types::duration::tests::dur;
@@ -20,7 +20,15 @@ fn now() -> Timestamp {
 }
 
 fn ev(e: &Expr) -> Result<Value, Error> {
-    eval(e, &[], &mut NoEnv { now: now() })
+    eval(
+        e,
+        &[],
+        &mut NoEnv {
+            now: now(),
+            zone: Some(crate::types::temporal::Zone::UTC),
+            ..NoEnv::default()
+        },
+    )
 }
 
 fn tok(kind: TokenKind) -> Tok {
@@ -110,6 +118,12 @@ fn sample(f: Func) -> Vec<Value> {
             Value::Int(1),
         ],
         Func::Cardinality | Func::Size => vec![Value::List(vec![Value::Int(1)].into())],
+        Func::Math(Math::Mod | Math::Power | Math::Log) => vec![Value::Int(2), Value::Int(3)],
+        Func::Math(_) => vec![Value::Float(0.5)],
+        Func::GraphRef => vec![Value::Graph(1)],
+        Func::TableRef => vec![Value::Table(
+            crate::types::Table::new(["a"], [vec![Value::Int(1)]]).unwrap(),
+        )],
         _ => vec![Value::string("a b")],
     }
 }
@@ -316,18 +330,27 @@ fn integer_overflow_and_division_by_zero_fail_with_class_22_codes() {
     );
     assert_eq!(code(ev(&Expr::Neg(lit(Value::Int(i64::MIN))))), "22003");
     assert_eq!(code(a(ArithOp::Div, Value::Int(1), Value::Int(0))), "22012");
-    assert_eq!(
-        code(a(ArithOp::Div, Value::Float(1.0), Value::Float(0.0))),
-        "22012"
-    );
-    assert_eq!(
-        code(a(ArithOp::Div, Value::Int(1), Value::Float(0.0))),
-        "22012"
-    );
-    assert_eq!(
-        code(a(ArithOp::Mul, Value::Float(1e308), Value::Int(10))),
-        "22003"
-    );
+    assert_eq!(code(a(ArithOp::Div, Value::Int(0), Value::Int(0))), "22012");
+    // GA01 (rmp #565): arithmetic with a FLOAT64 follows IEEE 754.
+    let inf = f64::INFINITY;
+    for (op, x, y, want) in [
+        (ArithOp::Div, Value::Float(1.0), Value::Float(0.0), inf),
+        (ArithOp::Div, Value::Int(1), Value::Float(0.0), inf),
+        (ArithOp::Div, Value::Int(1), Value::Float(-0.0), -inf),
+        (ArithOp::Div, Value::Int(-1), Value::Float(0.0), -inf),
+        (ArithOp::Mul, Value::Float(1e308), Value::Int(10), inf),
+        (ArithOp::Sub, Value::Float(-inf), Value::Float(1.0), -inf),
+    ] {
+        assert_eq!(a(op, x, y).unwrap(), Value::Float(want));
+    }
+    for (op, x, y) in [
+        (ArithOp::Div, 0.0, 0.0),
+        (ArithOp::Sub, inf, inf),
+        (ArithOp::Mul, inf, 0.0),
+    ] {
+        let got = a(op, Value::Float(x), Value::Float(y)).unwrap();
+        assert!(matches!(got, Value::Float(f) if f.is_nan()), "{got:?}");
+    }
     assert_eq!(
         code(a(ArithOp::Add, Value::Int(1), Value::string("a"))),
         "22G03"
@@ -594,8 +617,6 @@ fn string_functions_follow_the_approved_choices() {
     ))
     .unwrap_err();
     assert_eq!(e.code(), "22011");
-    let e = ev(&Expr::Call(Func::Abs, vec![Expr::Lit(Value::Int(-1))])).unwrap_err();
-    assert_eq!(e.cause().unwrap().code(), "51N26");
     assert_eq!(
         ev(&Expr::IsNormalized(
             lit(Value::string("e\u{301}")),

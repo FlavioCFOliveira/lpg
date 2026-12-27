@@ -24,6 +24,8 @@ mod isolation;
 #[cfg(not(any(loom, shuttle)))]
 mod large;
 #[cfg(not(any(loom, shuttle)))]
+mod merging;
+#[cfg(not(any(loom, shuttle)))]
 mod mvcc;
 #[cfg(not(any(loom, shuttle)))]
 mod prelatch;

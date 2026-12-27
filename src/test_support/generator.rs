@@ -23,11 +23,12 @@ pub(crate) struct GenNode {
 }
 
 /// An edge of a generated property graph: endpoints by node position,
-/// type and properties.
+/// type and properties. An undirected edge is between them, in either order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GenEdge {
     pub(crate) src: usize,
     pub(crate) dst: usize,
+    pub(crate) directed: bool,
     pub(crate) ty: String,
     pub(crate) props: Vec<(String, crate::types::Value)>,
 }
@@ -40,7 +41,7 @@ pub(crate) const EDGE_TYPES_NAMED: [&str; 3] = ["R", "S:T", "U;V"];
 
 /// A property graph of `nodes` nodes and `edges` edges from `seed` (rmp
 /// #54): uniform endpoints, each node with a random subset of [`LABELS`]
-/// and each edge a type of [`EDGE_TYPES_NAMED`]; property `p<k>` holds
+/// and each edge a type of [`EDGE_TYPES_NAMED`], three of ten undirected; property `p<k>` holds
 /// values of kind `k` ([`crate::test_support::r#gen::values::property_value`],
 /// every kind of IV011) on about half the elements, and, with `mixed`,
 /// property `mixed` holds values of a kind drawn per element. Property
@@ -61,6 +62,7 @@ pub(crate) fn property_graph(
         degree: Degree::Uniform,
         mixed,
         names: 0,
+        undirected: true,
     };
     graph(&mut chacha(seed), &spec)
 }
@@ -109,6 +111,7 @@ fn lab_nodes(rng: &mut rand::rngs::ChaCha8Rng, n: usize) -> Vec<GenNode> {
 /// An edge `src → dst` of type `R` or `S` with a `weight` in `(0, 1]`.
 fn lab_edge(rng: &mut rand::rngs::ChaCha8Rng, src: usize, dst: usize) -> GenEdge {
     GenEdge {
+        directed: true,
         src,
         dst,
         ty: if rng.random_bool(0.5) { "R" } else { "S" }.to_owned(),
@@ -245,6 +248,7 @@ pub(crate) fn potential(seed: u64, n: usize, m: usize, negative_cycle: bool) -> 
     if negative_cycle && n >= 2 {
         for (src, dst) in [(0, 1), (1, 0)] {
             g.edges.push(GenEdge {
+                directed: true,
                 src,
                 dst,
                 ty: "R".to_owned(),
@@ -289,6 +293,7 @@ pub(crate) fn geo(seed: u64, n: usize, m: usize, special: usize) -> OracleGraph 
         let (lb, gb) = coords[b];
         let d = crate::algo::haversine_nm(la, ga, lb, gb) * (1.0 + 0.5 * rng.random::<f64>());
         edges.push(GenEdge {
+            directed: true,
             src: a,
             dst: b,
             ty: "R".to_owned(),
@@ -316,6 +321,7 @@ pub(crate) fn tournaments(seed: u64, n: usize) -> OracleGraph {
         })
         .collect();
     let edge = |src, dst, ty: &str| GenEdge {
+        directed: true,
         src,
         dst,
         ty: ty.to_owned(),
@@ -373,6 +379,7 @@ pub(crate) fn matrices(a: &str, b: &str) -> OracleGraph {
             for (j, x) in row.iter().enumerate() {
                 if *x {
                     edges.push(GenEdge {
+                        directed: true,
                         src: base + i,
                         dst: base + j,
                         ty: label.to_owned(),
@@ -486,6 +493,7 @@ pub(crate) fn karate_club() -> OracleGraph {
     for (row, neighbours) in adjacency.iter().enumerate() {
         for (neighbour, strength) in neighbours.iter() {
             edges.push(GenEdge {
+                directed: true,
                 src: *neighbour,
                 dst: row,
                 ty: "KNOWS".to_owned(),
@@ -519,6 +527,7 @@ pub(crate) fn petersen() -> OracleGraph {
         })
         .collect();
     let edge = |src, dst| GenEdge {
+        directed: true,
         src,
         dst,
         ty: "E".to_owned(),
@@ -551,6 +560,7 @@ pub(crate) fn ring_of_cliques(cliques: usize, size: usize) -> OracleGraph {
         })
         .collect();
     let edge = |src, dst| GenEdge {
+        directed: true,
         src,
         dst,
         ty: "R".to_owned(),

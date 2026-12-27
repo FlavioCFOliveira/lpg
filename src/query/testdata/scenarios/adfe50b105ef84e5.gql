@@ -1,0 +1,6 @@
+INSERT (t1:Step {step: 1}),
+       (t2:Step {step: 2}),
+       (t3:Step {step: 3}),
+       (t1)-[:LINK]->(t2),
+       (t2)-[:LINK]->(t3),
+       (t3)-[:LINK]->(t1)

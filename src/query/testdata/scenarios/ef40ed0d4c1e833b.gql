@@ -1,0 +1,1 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_named_type { (:Person {name :: STRING}) }

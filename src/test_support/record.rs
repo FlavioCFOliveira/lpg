@@ -100,6 +100,8 @@ fn fits(v: &Value, left: &mut usize) -> bool {
     match v {
         Value::List(l) => l.iter().all(|x| fits(x, left)),
         Value::Record(r) => r.iter().all(|(_, x)| fits(x, left)),
+        // A recording has no form for them.
+        Value::Graph(_) | Value::Table(_) => false,
         _ => true,
     }
 }
@@ -112,6 +114,7 @@ pub(crate) fn encode(v: &Value) -> Json {
         Value::Bool(b) => json!(b),
         Value::Int(i) => json!({"int": i.to_string()}),
         Value::Float(f) => json!({"float": lexical::float_text(*f)}),
+        Value::Numeric(_) => json!({"numeric": lexical::lexical(v)}),
         Value::String(s) => json!(&**s),
         Value::Bytes(b) => json!({"bytes": b.iter().fold(String::new(), |mut s, x| {
             let _ = write!(s, "{x:02x}");
@@ -134,6 +137,7 @@ pub(crate) fn encode(v: &Value) -> Json {
         Value::ZonedTime(_) => text("time"),
         Value::ZonedDateTime(_) => text("datetime"),
         Value::Duration(_) => text("duration"),
+        Value::Graph(_) | Value::Table(_) => unreachable!("neither recorded nor a result"),
     }
 }
 

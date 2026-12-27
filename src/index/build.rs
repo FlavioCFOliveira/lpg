@@ -750,7 +750,7 @@ impl Engine {
         if !kind.is_index() {
             return Err(Error::InvalidArgument("not an index kind"));
         }
-        validate(self, kind, entity, token, props)?;
+        validate(self, &kind, entity, token, props)?;
         let mut tx = self.begin(Isolation::Serializable)?;
         tx.lock_graph(graph)?;
         let tree = tx.create_tree(Keys::Prefix)?.id();
@@ -826,7 +826,7 @@ impl Engine {
         if kind.is_index() {
             return Err(Error::InvalidArgument("not a constraint kind"));
         }
-        validate(self, kind, entity, token, props)?;
+        validate(self, &kind, entity, token, props)?;
         let core = self.core();
         let store = self.store();
         let mut tx = self.begin(Isolation::Serializable)?;

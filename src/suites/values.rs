@@ -45,7 +45,9 @@ use crate::test_support::model::{
     DEFAULT_GRAPH_PATH, DbState, GraphModel, ModelEdge, ModelGraph, ModelNode, graph_path,
 };
 use crate::test_support::{OWNER, TestContext, lpg_test};
+use crate::types::decimal::Decimal;
 use crate::types::lexical::bit_eq;
+use crate::types::numeric::Num;
 use crate::types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
 use crate::{Database, Entity, Error, IndexKind, Parameters, Session};
 
@@ -72,7 +74,7 @@ fn offset_at(ts: Timestamp, seconds: i32) -> Value {
 
 /// The edge cases that a property can hold.
 #[allow(clippy::too_many_lines)]
-fn edge_values() -> Vec<Value> {
+pub(super) fn edge_values() -> Vec<Value> {
     let mut v = vec![Value::Bool(true), Value::Bool(false)];
     let two53 = 1i64 << 53;
     v.extend(
@@ -390,6 +392,31 @@ fn edge_values() -> Vec<Value> {
             .collect(),
     ));
     v.push(list((0..3_000).map(Value::Int).collect()));
+    // The ends of the wide types, and one number in several forms.
+    for (n, scale) in [
+        (10i128.pow(38) - 1, 38),
+        (1 - 10i128.pow(38), 0),
+        (0, 0),
+        (0, 38),
+        (100, 2),
+        (15, 1),
+    ] {
+        v.push(Decimal::new(n, scale).expect("a decimal").into());
+    }
+    let two_255 = "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+    let last = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    v.extend([
+        Value::from(u128::from(u64::MAX)),
+        Value::from(1u128 << 63),
+        Value::from(u128::MAX),
+        Value::from(i128::MIN),
+        Value::integer(last).expect("2^256 - 1"),
+        Value::integer(&format!("-{two_255}")).expect("-2^255"),
+        Value::float128("1E4932").expect("a FLOAT128"),
+        Value::float128("-1E-4965").expect("a subnormal FLOAT128"),
+        Value::float256("0.1").expect("a FLOAT256"),
+        Value::float256("1E78913").expect("a FLOAT256"),
+    ]);
     v
 }
 
@@ -529,14 +556,35 @@ fn literal(v: &Value, escaped: bool) -> Option<String> {
             let items: Option<Vec<String>> = items.iter().map(|i| literal(i, escaped)).collect();
             format!("[{}]", items?.join(", "))
         }
-        // A point is made by a procedure; byte strings (GV35) and records
-        // (GV45) in a statement are no feature of lpg.
-        Value::Bytes(_) | Value::Point(_) | Value::Record(_) => return None,
+        Value::Numeric(n) => match &n.0 {
+            Num::Int(i) => i.to_string(),
+            Num::Decimal(d) => format!("{d}M"),
+            // A literal without a type is of FLOAT64.
+            Num::Float(_) => return None,
+        },
+        Value::Bytes(b) => {
+            let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
+            format!("X'{hex}'")
+        }
+        Value::Record(fields) => {
+            let field = |(n, x): &(crate::sync::Arc<str>, Value)| {
+                Some(format!("`{n}`: {}", literal(x, escaped)?))
+            };
+            let fields: Option<Vec<String>> = fields.iter().map(field).collect();
+            format!("RECORD {{{}}}", fields?.join(", "))
+        }
+        // A point is made by a procedure.
+        Value::Point(_) => return None,
         Value::Node(_) | Value::Edge(_) | Value::Path(_) => return None,
+        Value::Graph(_) | Value::Table(_) => return None,
     })
 }
 
-async fn rows(s: &Session, gql: &str, p: &[(&str, Value)]) -> Result<Vec<Vec<Value>>, Error> {
+pub(super) async fn rows(
+    s: &Session,
+    gql: &str,
+    p: &[(&str, Value)],
+) -> Result<Vec<Vec<Value>>, Error> {
     let p: Parameters = p
         .iter()
         .map(|(k, v)| ((*k).to_owned(), v.clone()))
@@ -549,7 +597,7 @@ async fn rows(s: &Session, gql: &str, p: &[(&str, Value)]) -> Result<Vec<Vec<Val
     Ok(out)
 }
 
-fn short(v: &impl std::fmt::Debug) -> String {
+pub(super) fn short(v: &impl std::fmt::Debug) -> String {
     let t = format!("{v:?}");
     if t.len() > 300 {
         format!("{}…", t.chars().take(300).collect::<String>())
@@ -560,15 +608,15 @@ fn short(v: &impl std::fmt::Debug) -> String {
 
 /// The differences found, listed at the end of the test.
 #[derive(Default)]
-struct Wrong(Vec<String>);
+pub(super) struct Wrong(Vec<String>);
 
 impl Wrong {
-    fn add(&mut self, what: impl Into<String>) {
+    pub(super) fn add(&mut self, what: impl Into<String>) {
         self.0.push(what.into());
     }
 
     /// `got` must be the single value `want`.
-    fn one(&mut self, how: &str, want: &Value, got: &Result<Vec<Vec<Value>>, Error>) {
+    pub(super) fn one(&mut self, how: &str, want: &Value, got: &Result<Vec<Vec<Value>>, Error>) {
         match got {
             Ok(r) if matches!(&r[..], [row] if row.len() == 1 && bit_eq(&row[0], want)) => {}
             Ok(r) => self.add(format!("{how}: {} came out as {}", short(want), short(r))),
@@ -580,7 +628,7 @@ impl Wrong {
         }
     }
 
-    fn end(self) {
+    pub(super) fn end(self) {
         let n = self.0.len();
         let shown: Vec<_> = self.0.into_iter().take(40).collect();
         assert!(n == 0, "{n} wrong:\n{}", shown.join("\n"));
@@ -664,7 +712,7 @@ async fn through(
     r.map(|_| path)
 }
 
-async fn new_database(ctx: &mut TestContext) -> (Database, Session) {
+pub(super) async fn new_database(ctx: &mut TestContext) -> (Database, Session) {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
@@ -955,7 +1003,7 @@ lpg_test! {
 
 /// `name` as a delimited identifier, its line ends escaped: the grammar has
 /// none in a quoted sequence.
-fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     names::quote(name).replace('\n', "\\n").replace('\r', "\\r")
 }
 

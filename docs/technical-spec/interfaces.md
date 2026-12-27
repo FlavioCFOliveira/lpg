@@ -1,7 +1,7 @@
 ---
 title: Interfaces
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-25
 related:
   - architecture.md
   - bolt.md
@@ -15,12 +15,13 @@ related:
 | Handle or item | Operations | Requirements |
 |---|---|---|
 | `Database` | `create(location, storage, memory_cap, owner, options)`, `open(location, storage, memory_cap, options)`, `close()` (10 s, `DEFAULT_CLOSE_TIMEOUT`) and `close_with_timeout(timeout)`, `session(principal, home_schema, home_graph)`, `register_procedure`, `register_write_procedure`, `register_function`, `routines`, `backup`, `restore`, `migrate` (on a closed location), `check_integrity` | FR-DB-001..009, FR-AUTH-002, FR-LIM-003, FR-API-005, FR-OPS-001..013, FR-REC-010 |
-| `Session` | `execute(gql, parameters)`, `begin(options)` (isolation, limits, `tx_metadata`), `explain`, `profile`, `cancel`, `limits`, `set_limits`; `create_index`, `drop_index`, `create_constraint`, `drop_constraint`, `create_directory`; `list_transactions`, `terminate_transaction`; `import`, `export` (Sprint 4) | FR-API-001, FR-API-004, FR-API-007..009, FR-GQL-005, FR-OBS-003..006, FR-SES-001..004, FR-TX-004, FR-IMP-001..006 |
+| `Session` | `execute(gql, parameters)`, `begin(options)` (isolation, access mode, limits, `tx_metadata`), `explain`, `profile`, `cancel`, `limits`, `set_limits`; `time_zone`, `set_time_zone`, `reset`, `reset_parameters`, `reset_schema`, `reset_graph`, `reset_time_zone`; `graph(path)`, `graph_path(value)`; `create_index`, `drop_index`, `create_constraint`, `drop_constraint`, `create_directory`; `list_transactions`, `terminate_transaction`; `import`, `export` (Sprint 4) | FR-API-001, FR-API-004, FR-API-007..009, FR-GQL-005, FR-OBS-003..006, FR-SES-001..004, FR-TX-004, FR-IMP-001..006 |
 | `Transaction` | `execute`, `commit`, `rollback`, `cancel`, `create_directory`, `id`; algorithm runs (Sprint 5) | FR-TX-001, FR-API-009, FR-CAT-004, FR-CAT-005, FR-ALG-002 |
 | `ResultStream` | `async fn next()` returning one row; `summary()` | FR-API-010 |
+| `GraphTypeResolver` | `graph_type(principal, uri)`, implemented by the application | ABS-006 |
 | `bolt::Server`, `bolt::Settings` (feature `bolt`) | `new(database, advertised_address, default_limits, authoriser)`, `with_settings(settings)`, `serve(connection)` | FR-BOLT-001, FR-BOLT-009, FR-LIM-004, ABS-001, ABS-002 |
 | `bolt::Client` (feature `bolt`) | `connect(connection, auth)`, then auto-commit queries, transactions, `PULL`, bookmarks | FR-BOLT-002, FR-BOLT-019 |
-| `Error` | GQLSTATUS code, message, cause | FR-BOLT-006 |
+| `Error` | GQLSTATUS code, message, cause; `record()`, its diagnostic record; `additional()`, the warnings raised before the failure | FR-BOLT-006 |
 
 - `memory_cap` bounds the memory the crate accounts for. Outside it are only buffers whose size does not depend on the data, the operating-system cache, and spill files on RAM-backed file systems ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap) Outside the cap).
 - Every operation that performs I/O or waits is `async` ([TS-02](architecture.md#ts-02-async-api-and-threading)).
@@ -28,7 +29,7 @@ related:
 - The exception is `create`: its required `owner` argument is the principal recorded as the owner of the default schema and default graph ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics); user decision 2026-10-07). `create` makes no authorisation request ([TS-23](#ts-23-authentication-and-authorisation)).
 - GQLSTATUS codes come from the ISO conditions insert ([S45]) where it defines one. Otherwise they are Neo4j's codes [S48], such as 25N11 and 50N05 ([TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks)). Codes that depend on rules outside the inserts are provisional (OQ-005).
 - **Built** (rmp #47 to #51, `src/api/`, `src/auth/`, `src/proc/`):
-  - `Options` carries the authoriser (required), the metrics sink (optional; none discards the metrics) and `temp_dirs` (optional, set with `with_temp_dirs`; `src/api/database.rs:38-47, 64-67`): the ordered directories of spill files, which replace their detection; `create`, `open` and `restore` pass it to the engine ([TS-05](storage.md#ts-05-files-and-pages) Locations). Values are the public `Value` type; parameters are `Parameters`, a map from name to `Value` (IW006).
+  - `Options` carries the authoriser (required), the metrics sink (optional; none discards the metrics) and `temp_dirs` (optional, set with `with_temp_dirs`; `src/api/database.rs:38-47, 64-67`): the ordered directories of spill files, which replace their detection; `create`, `open` and `restore` pass it to the engine ([TS-05](storage.md#ts-05-files-and-pages) Locations); and `graph_types` (optional, set with `with_graph_types`; [External graph types](#external-graph-types-abs-006)). Values are the public `Value` type; parameters are `Parameters`, a map from name to `Value` (IW006).
   - `Session` is a cheap clone; clones share its busy flag. Requests, `begin`, `commit`, `rollback`, `explain`, `profile` and the management calls take the flag; `cancel`, `list_transactions` and `terminate_transaction` do not, so they work while a request runs.
   - A request without result columns runs to its end inside `execute`. A request with columns runs one batch per pull; its auto-commit transaction commits when the last row is pulled, and is rolled back if the stream is dropped earlier.
   - Dropping a `Transaction` handle leaves the transaction active in its session (FR-GQL-005: text and API act on the same transaction); `SESSION CLOSE`, `ROLLBACK` or dropping the session ends it.
@@ -43,12 +44,40 @@ related:
     - **End of an export.** A stop ends an export, that of a query result included, until its files are written and synced; then it renames them, and `cancel` returns `false`. A query-result export keeps its session busy and its time limit until then.
   - `cancel` reaches the session's running request, auto-commit statements included (rmp #388), from the call of `execute` to the end of its stream.
   - **Index and constraint creation does not join the session's transaction** (deviation from the rmp #48 text, recorded there): each runs in a transaction of its own, as the online build and the constraint validation require ([TS-18](catalog-and-indexes.md#ts-18-indexes-and-constraints)). Index and constraint drops and directory creation join the active transaction when there is one, else commit their own (FR-CAT-004).
+  - **Session state** (rmp #550, #551; `src/api/session.rs`). A session has a current schema, a current graph, a time zone (UTC when new) and parameters. `SESSION SET` and `SESSION RESET` change them, and so do the methods above. `reset` takes all of them back to a new session's.
+    - A parameter of the request takes the place of a session parameter of the same name. The memory of session parameters is reserved in the cap. The nested statements of a procedure do not see them.
+    - A session command changes the session at once: a `ROLLBACK` does not undo it.
+  - **Access mode** (GT02; rmp #549). `TransactionOptions::access_mode` is `START TRANSACTION`'s `READ ONLY` or `READ WRITE`. A statement that writes in a read-only transaction fails with 25G03. Over Bolt the code is 08N03, below.
+  - **`TypeSpec`** of a property type constraint is a property type, a list of one, or `Declared`, a type as GQL writes it, such as `STRING(20)`.
   - Index kinds (FR-IDX-001): single-property and range are one structure, a range index on one property; composite is a range index on two or more; lookup; point. Index and constraint definitions store no name and no owner: the listings name them `index_<id>` and `constraint_<id>`, and their authorisation object is their graph, with the graph's owner.
 - **`ResultStream::summary()`**, available once the last row is pulled:
   - counters, as Neo4j's `SummaryCounters` (D-N4DRIVER): nodes created and deleted, edges created and deleted (Neo4j's relationships), properties set (a property that a statement removes counts as one; a `SET` of a whole record counts the properties it sets and those it drops; removing an absent property counts nothing), labels added and removed (an inserted node adds each of its distinct labels), catalog updates (Neo4j's `systemUpdates`, here the catalog objects a statement creates or drops), and whether any is above zero. There are no index or constraint counters: those change only through the API (FR-API-004);
   - the statement type, as Bolt's `type` (D-BOLTMSG): read, write, read-write or catalog;
-  - the completion GQLSTATUS: 00000 for a result with rows, 02000 ("no data") for a result without rows, 00001 ("omitted result") for a statement with no result columns. All three are ISO conditions, and Neo4j uses the same three (D-N4STATUS, "Notifications");
+  - the completion GQLSTATUS: 00000 for a result with rows, 02000 ("no data") for a result without rows, 00001 ("omitted result") for a statement with no result columns. All three are ISO conditions, and Neo4j uses the same three (D-N4STATUS, "Notifications"). The first warning takes the place of 00000 or 00001: 01004 (a `CAST` cut spaces or X'00'), 01G11 (an aggregate function skipped a null), 01G03 or 01G04 (`IF EXISTS` found no graph or graph type to drop);
+  - `statuses`, the GQL-status objects (GA08; rmp #591; [Status objects](#status-objects)), the primary one first;
   - for PROFILE, the profiled plan ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)).
+
+### Status objects
+
+A `StatusObject` is a condition, its standard description and a `DiagnosticRecord` (`src/gqlstatus/record.rs`; rmp #591). The order of the objects and the operation codes are lpg's own choice, which the user confirmed on 2026-12-26.
+
+- **Order**: exception, no data, warning, success, informational; one object per condition. Neo4j's result summary puts no data before a warning and a warning before success.
+- **`CURRENT_SCHEMA`**: the path of the statement's `AT` clause, else of the session's current schema; `/` outside a request.
+- **`position`**: the place in the text that the condition refers to, when there is one.
+- **`OPERATION` and `OPERATION_CODE`**:
+
+  | `OPERATION` | Code |
+  |---|---|
+  | empty: not known, as for a text with a syntax error | 0 |
+  | `SESSION COMMAND` | 1 |
+  | `TRANSACTION COMMAND` | 2 |
+  | `CATALOG-MODIFYING STATEMENT` | 3 |
+  | `DATA-MODIFYING STATEMENT` | 4 |
+  | `QUERY STATEMENT` | 5 |
+
+  `GQL.g4` places a lone `CALL` among the catalog-modifying statements; its operation is `QUERY STATEMENT`.
+
+`GqlStatus::description` is the name of the condition, then of its subcondition: `data exception: division by zero`. It holds no value (IV016).
 
 ### GQLSTATUS codes
 
@@ -59,14 +88,14 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | Text `GQL.g4` does not accept | 42001, with the cause 42N45 where the text ends, else 42I06; both have the position | ISO (124); the causes are those that Neo4j 2026.09.0 sends (rmp #514): "unexpected end of input" (2395) and "invalid input" (1650) |
 | A variable that is not defined | 42002, with the cause 42N62 | ISO (125); Neo4j (2493) |
 | Two columns of one name | 42000, with the cause 42N38 and the position of the second name | ISO; Neo4j (2352) |
-| A construct of an unsupported feature | 42001, with the cause 51N26 naming the feature code | Neo4j's helper for an unsupported construct builds exactly this pair (R-NEO `.../gqlstatus/GqlHelper.java:1234-1244`); provisional (OQ-005) |
 | A name in a statement that resolves to nothing (in a catalog-modifying statement, see below) | 42002 | ISO (125) |
-| A catalog-modifying statement that fails with 42N11, 42002 or G1000 | 42000, with that error as the cause | opengql/tck @ `e0700a7` expects 42000 for each of these failures (`Create1.feature` [3], [5], [6]; `drop1.feature` [2], [4]–[6]); the pair follows the 42001 + 51N26 row; user decision 2026-10-11 (DECISION 386 on rmp #52) |
+| A catalog-modifying statement that fails with 42N11, 42002 or G1000 | 42000, with that error as the cause | opengql/tck @ `d5f9e88` expects 42000 for each of these failures (`Create1.feature` [3], [5], [6]; `drop1.feature` [2], [4]–[6]); user decision 2026-10-11 (DECISION 386 on rmp #52) |
 | A statement parameter that is not given | 42002, with the cause 42N81 | 42002: ISO (125); the cause is the one Neo4j 2026.09.0 sends, "missing request parameter" (2613), and tells the caller that the name is a parameter |
 | A variable that a graph pattern binds as two element kinds (a node and an edge) | 42000, with the cause 22N27 | 42000 by DECISION 326 on rmp #43; the cause is Neo4j's for this case, which Neo4j raises as 22G03 with the cause 22N27 "invalid entity type" (697; R-NEO `community/cypher/front-end/ast/.../semantics/SemanticState.scala:545-575`, `SemanticError.scala:388-402`); user decision 2026-10-11 (DECISION 386 on rmp #52) |
 | No such procedure; no such function | 42N08; 42N48 | Neo4j (2090; 2341) |
 | A data exception (overflow, division by zero, invalid value type, string too long, …) | its ISO class-22 code, such as 22003, 22012, 22G03, 22001; 22012 has the cause 22N28, and 22G03 of an expression the cause 22N27 | ISO (70-111); the causes are those that Neo4j 2026.09.0 sends (717; 697) |
 | `START TRANSACTION` while a transaction is active | 25G01 | ISO (114) |
+| A statement that writes, or that changes the catalog, in a transaction started with `READ ONLY` or `AccessMode::ReadOnly`; over Bolt, the row on access mode `r` below | 25G03 | ISO (116); gql-compat @ `9de1991` `condition/25g03/write-in-a-read-only-transaction` |
 | `COMMIT` or `ROLLBACK` with no active transaction | 2D000 | ISO class 2D (119) |
 | A request on a closed session | 08000 | ISO class 08 (67) |
 | `Serialization` | 25N11 | [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks) |
@@ -85,6 +114,9 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | A refusal of the authoriser (FR-AUTH-001) | 42NFF | Neo4j "permission/access denied" (2797) |
 | A read-only routine that writes (FR-PROC-002) | 42N02 | Neo4j "writing in read access mode" (2052), by description |
 | A closed graph type violated | G2000 | ISO class G2, "graph type violation" (147) |
+| A definition of a graph type: an element type with implied labels and no key label; one with more than 63 key labels; an edge type without a key label; one with more than one (rmp #575) | 42012; 42013; 42014; 42015 | ISO class 42 |
+| A conversion that fails ([TS-21](values-and-types.md#ts-21-values-and-types) Conversions) | 22018, 22007, 22G0H, 22G0B, 22G0C, 22G0V to 22G0Y, 22001 or 22G03, by the pair of types | ISO class 22 |
+| A graph reference whose graph was dropped | 22G11 | ISO class 22 |
 | `EdgesStillExist` | G1001 | ISO (143) |
 | `EndpointDeleted` | G1002 | ISO (144) |
 | `EndpointElsewhere`: an edge endpoint that the working graph lacks and another graph holds (element identifiers are engine-wide; rmp #208) | G1003 | ISO (145) |
@@ -108,6 +140,93 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | `CommitUnknown`: a commit that failed after its commit record began to be written ([TS-16](transactions-and-recovery.md#ts-16-commit-protocol) Unknown outcome; rmp #520) | 08007, with the failure as the cause (50N00 or 08N09) | ISO class 08, "transaction resolution unknown". Not ISO 40003, "statement completion unknown": it is of class 40, "transaction rollback", which says that the transaction was rolled back, and which JDBC makes a transient error (`SQLTransactionRollbackException`). CockroachDB sends 40003 (`pkg/sql/pgwire/pgerror/pgcode.go`). Neo4j's server sends 2DN05 or 2DN06, which are not of ISO and do not say that the outcome is unknown (R-NEO tag `2026.09.0` `community/kernel-api/.../TransactionFailureException.java:154-171`); its Python driver uses 08007 for a connection lost during a commit (`IncompleteCommit`, `neo4j-python-driver` @ `00b0ec4`, `src/neo4j/exceptions.py`) |
 | `IncompleteBackup`, `LoadRunning`, `NotCleanlyClosed`, `MigrationPath` | 51N41 | Neo4j "admin operation failed" (3201-3205), by description |
 | `Io`, `TreeDropped`, any other internal failure | 50N00 | Neo4j "internal error" (2812) |
+
+#### ISO conditions
+
+Every condition of `ISO_IEC_39075(en)-conditions.xml`, with a statement that raises it in lpg, or the rule that makes it unreachable (rmp #593). `src/test_support/conformance/conditions.rs` holds the table, runs each statement and compares this section with it; run its test `the_document_has_the_table` with `LPG_UPDATE_CONDITIONS=1` to write the lines below. `$n` is a parameter whose value is -1. A line whose code ends in `000` is the class without a subclass.
+
+| Code | Condition | Raised by, or the rule that makes it unreachable |
+|---|---|---|
+| 00000 | successful completion | `RETURN 1 AS x` |
+| 00001 | successful completion: omitted result | `INSERT (:P)` |
+| 01000 | warning | Unreachable: lpg always raises a subclass, or a Neo4j code of the class |
+| 01004 | warning: string data, right truncation | `RETURN CAST('abc   ' AS STRING(3)) AS x` |
+| 01G03 | warning: graph does not exist | `DROP GRAPH IF EXISTS none` |
+| 01G04 | warning: graph type does not exist | `DROP GRAPH TYPE IF EXISTS none` |
+| 01G11 | warning: null value eliminated in set function | `INSERT (:P)`, then `MATCH (p:P) RETURN SUM(p.x) AS x` |
+| 02000 | no data | `MATCH (p:None) RETURN p` |
+| 03000 | informational | Unreachable: lpg has no informational condition |
+| 08000 | connection exception | a request on a closed session |
+| 08007 | connection exception: transaction resolution unknown | a commit whose record fails to reach stable storage |
+| 22000 | data exception | `RETURN VALUE {FOR i IN [1, 2] RETURN i} AS x` |
+| 22001 | data exception: string data, right truncation | `RETURN CAST('abcdef' AS STRING(3)) AS x` |
+| 22003 | data exception: numeric value out of range | `RETURN CAST(1000 AS INT8) AS x` |
+| 22004 | data exception: null value not allowed | `RETURN CAST(NULL AS INT NOT NULL) AS x` |
+| 22007 | data exception: invalid date, time, or, datetime format | `RETURN DATE '2024-13-45' AS x` |
+| 22008 | data exception: datetime field overflow | `RETURN DATE '9999-12-31' + DURATION 'P1D' AS x` |
+| 22011 | data exception: substring error | `RETURN LEFT('abc', -1) AS x` |
+| 22012 | data exception: division by zero | `RETURN 1 / 0 AS x` |
+| 22015 | data exception: interval field overflow | `RETURN DURATION 'P1Y' * 1000000000000000000 AS x` |
+| 22018 | data exception: invalid character value for cast | `RETURN CAST('a' AS INT) AS x` |
+| 2201E | data exception: invalid argument for natural logarithm | `RETURN LN(0) AS x` |
+| 2201F | data exception: invalid argument for power function | `RETURN POWER(0, -1) AS x` |
+| 22027 | data exception: trim error | `RETURN TRIM(BOTH 'ab' FROM 'abcba') AS x` |
+| 2202F | data exception: array data, right truncation | Unreachable: GQL has no array type: a list that is too long raises 22G0B |
+| 22G02 | data exception: negative limit value | `MATCH (p) RETURN p LIMIT $n` |
+| 22G03 | data exception: invalid value type | `RETURN CAST(1 AS DATE) AS x` |
+| 22G04 | data exception: values not comparable | Unreachable: values that are not comparable compare as false or null (IV002) |
+| 22G05 | data exception: invalid date, time, or datetime function field name | `RETURN DATE({"yer": 2024}) AS x` |
+| 22G06 | data exception: invalid datetime function value | `RETURN DATE({"year": 2024, "month": 13, "day": 1}) AS x` |
+| 22G07 | data exception: invalid duration function field name | `RETURN DURATION({"yeas": 1}) AS x` |
+| 22G0B | data exception: list data, right truncation | `RETURN CAST([1, 2, 3] AS LIST<INT>[2]) AS x` |
+| 22G0C | data exception: list element error | `RETURN CAST([1, 'a'] AS LIST<INT>) AS x` |
+| 22G0F | data exception: invalid number of paths or groups | `MATCH SHORTEST 0 (a)-[:R]->{1,5}(b) RETURN a` |
+| 22G0H | data exception: invalid duration format | `RETURN DURATION 'a' AS x` |
+| 22G0M | data exception: multiple assignments to a graph element property | `INSERT (:P)`, then `MATCH (p:P) SET p.x = 1, p.x = 2` |
+| 22G0N | data exception: number of node labels below supported minimum | Unreachable: a node may have no label |
+| 22G0P | data exception: number of node labels exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0Q | data exception: number of edge labels below supported minimum | Unreachable: the statement is refused before it runs, with 42006 |
+| 22G0R | data exception: number of edge labels exceeds supported maximum | Unreachable: the statement is refused before it runs, with 42007 |
+| 22G0S | data exception: number of node properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0T | data exception: number of edge properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 22G0U | data exception: record fields do not match | `RETURN {a: 1} = {b: 1} AS x` |
+| 22G0V | data exception: reference value, invalid base type | `INSERT (:P)`, then `MATCH (p:P) RETURN CAST(p AS ANY EDGE) AS x` |
+| 22G0W | data exception: reference value, invalid constrained type | `INSERT (:P)`, then `MATCH (p:P) RETURN CAST(p AS NODE :Q) AS x` |
+| 22G0X | data exception: record data, field unassignable | `RETURN CAST({a: 'x'} AS RECORD {a :: INT}) AS x` |
+| 22G0Y | data exception: record data, field missing | `RETURN CAST({a: 1} AS RECORD {a :: INT, b :: INT}) AS x` |
+| 22G0Z | data exception: malformed path | `INSERT (:P {i: 1})-[:R]->(:P {i: 2})-[:R]->(:P {i: 3})`, then `MATCH (a {i: 1})-[e]->(b)-[]->(c) RETURN PATH [b, e, c] AS x` |
+| 22G10 | data exception: path data, right truncation | Unreachable: a path has no maximum length; the memory cap precedes any (51N72) |
+| 22G11 | data exception: reference value, referent deleted | `INSERT (:P {x: 1})`, then `MATCH (p:P) DETACH DELETE p RETURN p.x AS x` |
+| 22G12 | data exception: invalid value type | Unreachable: the insert gives 22G03 the same name, and lpg raises 22G03, as Neo4j does |
+| 22G13 | data exception: invalid group variable value | `MATCH (a)-[e]->{2,3}(b) FILTER e.x = 1 RETURN a` |
+| 22G14 | data exception: incompatible temporal instant unit groups | `RETURN DURATION_BETWEEN(DATE '2024-01-01', TIME '10:00:00') AS x` |
+| 25000 | invalid transaction state | Unreachable: lpg always raises a subclass, or a Neo4j code of the class |
+| 25G01 | invalid transaction state: active GQL-transaction | `START TRANSACTION`, then `START TRANSACTION` |
+| 25G02 | invalid transaction state: catalog and data statement mixing not supported | Unreachable: a transaction may mix catalog and data statements (GP18) |
+| 25G03 | invalid transaction state: read-only GQL-transaction | `START TRANSACTION READ ONLY`, then `INSERT (:P)` |
+| 25G04 | invalid transaction state: accessing multiple graphs not supported | Unreachable: a transaction may use several graphs (GT03) |
+| 2D000 | invalid transaction termination | `COMMIT` |
+| 40000 | transaction rollback | Unreachable: a transaction that must be retried fails with Neo4j's 25N11 or 50N05 (TS-15) |
+| 40003 | transaction rollback: statement completion unknown | Unreachable: a commit whose outcome is unknown fails with 08007 (TS-16) |
+| 42000 | syntax error or access rule violation | `RETURN 1 AS a, 2 AS a` |
+| 42001 | syntax error or access rule violation: invalid syntax | `RETURN` |
+| 42002 | syntax error or access rule violation: invalid reference | `RETURN x` |
+| 42004 | syntax error or access rule violation: use of visually confusable identifiers | Unreachable: identifiers are confusable only if they are equal (IW014) |
+| 42006 | syntax error or access rule violation: number of edge labels below supported minimum | `INSERT (:P)-[]->(:P)` |
+| 42007 | syntax error or access rule violation: number of edge labels exceeds supported maximum | `INSERT (:P)-[:A&B]->(:P)` |
+| 42008 | syntax error or access rule violation: number of edge properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42009 | syntax error or access rule violation: number of node labels below supported minimum | Unreachable: a node may have no label |
+| 42010 | syntax error or access rule violation: number of node labels exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42011 | syntax error or access rule violation: number of node properties exceeds supported maximum | Unreachable: the maximum is 2^32 - 1 (IL001), which the memory cap precedes (51N72) |
+| 42012 | syntax error or access rule violation: number of node type key labels below supported minimum | `CREATE GRAPH TYPE t {(=> :A)}` |
+| 42013 | syntax error or access rule violation: number of node type key labels exceeds supported maximum | a node type with 64 key labels |
+| 42014 | syntax error or access rule violation: number of edge type key labels below supported minimum | `CREATE GRAPH TYPE t {(:A)-[=> :R]->(:A)}` |
+| 42015 | syntax error or access rule violation: number of edge type key labels exceeds supported maximum | `CREATE GRAPH TYPE t {(:A)-[:R&S => :T]->(:A)}` |
+| G1000 | dependent object error | `CREATE GRAPH TYPE t {(:A)} CREATE GRAPH g :: t`, then `DROP GRAPH TYPE t` |
+| G1001 | dependent object error: edges still exist | `INSERT (:P)-[:R]->(:P)`, then `MATCH (p:P) NODETACH DELETE p` |
+| G1002 | dependent object error: endpoint node is deleted | `INSERT (:P), (:Q)`, then `MATCH (a:P), (b:Q) DETACH DELETE a INSERT (a)-[:R]->(b)` |
+| G1003 | dependent object error: endpoint node not in current working graph | `CREATE GRAPH g ANY`, then `USE g INSERT (:Q)`, then `INSERT (:P)`, then `MATCH (a:P) RETURN a NEXT USE g MATCH (b:Q) INSERT (a)-[:R]->(b)` |
+| G2000 | graph type violation | `CREATE GRAPH g {(:A)}`, then `USE g INSERT (:B)` |
 
 ## TS-03 Storage abstraction
 
@@ -151,6 +270,16 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 
 The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpin + Send + 'static` on the connection the application passes to the Bolt endpoints. See [TS-22](bolt.md#ts-22-bolt-and-packstream).
 
+## External graph types (ABS-006)
+
+Confirmed by the user on 2026-12-26 (rmp #588). `CREATE GRAPH TYPE … AS COPY OF '<uri>'` (GH01) names a graph type outside the database, which the application gives through the trait `GraphTypeResolver` (`src/api/external.rs`).
+
+- **Contract**: `graph_type(principal, uri)` returns, in a boxed future, the text of a graph type specification in braces, or `None`. `None`, or no resolver in `Options`, fails the statement with 42002; an error of the resolver fails it as it is.
+- The crate opens no file and no connection. It reads the text with the limits of a statement and never runs it.
+- The `uri` is what the principal wrote: the application checks it before it opens what it names.
+- **When**: after the statement is authorised and before it takes a lock, also with `IF NOT EXISTS`. `EXPLAIN` does not ask. In an explicit transaction, the locks of earlier statements are held during the wait, which a stop or the time limit ends.
+- **Satisfies**: ABS-006.
+
 ## TS-23 Authentication and authorisation
 
 - **Decision**:
@@ -186,11 +315,14 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
     | call an algorithm, a point search or a link-prediction function | `TRAVERSE`, `READ`, and the write actions of a write mode | the working graph |
     | call `show_indexes`; `show_constraints` | `SHOW INDEX`; `SHOW CONSTRAINT` | every graph |
 
-  - **Elements that no scan gives.** A node or an edge can reach an expression from a parameter, at any depth of its value, or from a procedure, and an expression reads it from whichever graph of the statement holds it. `Origins` computes, for each slot of the plan, the graphs its elements can be in: the graph of the scan, expansion or insert that gives them, and every graph of the statement for a parameter that holds an element and for a procedure's columns, unless the procedure is a built-in that never returns an element (`RoutineRef::yields_elements`): `point`, `point.distance`, `show_indexes`, `show_constraints`, `show_catalog`, `gds.similarity.*` and `gds.linkprediction.*`. `show_transactions` can return one, in the `tx_metadata` of a transaction. The rule needs the parameter values, so that `FOR r IN $rows INSERT (:P {v: r.v})` over records without elements asks `CREATE` alone. A query-result export writes the contents of the elements it returns, so it also asks `TRAVERSE` and `READ` on the graph of each, once per graph, before it writes them; a refusal, like any other failure of the export, aborts the transaction of its request, the session's active one included ([TS-26](operations.md#ts-26-backup-restore-import-and-export)).
+  - **Elements that no scan gives.** A node or an edge can reach an expression from a parameter, at any depth of its value, or from a procedure, and an expression reads it from whichever graph of the statement holds it. `Origins` computes, for each slot of the plan, the graphs its elements can be in: the graph of the scan, expansion or insert that gives them, and every graph of the statement for a parameter that holds an element and for a procedure's columns, unless the procedure is a built-in that never returns an element (`RoutineRef::yields_elements`): `point`, `point.distance`, `show_indexes`, `show_constraints`, `show_catalog`, `gds.similarity.*` and `gds.linkprediction.*`. `show_transactions` can return one, in the `tx_metadata` of a transaction. The rule needs the parameter values, so that `FOR r IN $rows INSERT (:P {v: r.v})` over records without elements asks `CREATE` alone. A query-result export writes the contents of the elements it returns, so it also asks `TRAVERSE` and `READ` on the graph of each, once per graph, before it writes them; a refusal, like any other failure of the export, aborts the transaction of its request, the session's active one included ([TS-26](operations.md#ts-26-backup-restore-import-and-export)). The operands of a chain of set operators use the same slots ([TS-20](query-engine.md#ts-20-binder-planner-and-execution), Composite queries), so `Origins` keeps the graphs of a slot per operand (`Nodes`): the variable of one operand adds no request to those of another (rmp #608).
   - **Routines.** The execute actions follow Neo4j ([S65] of the functional specification). Nothing is asked to execute `point` and `point.distance`, which are built-in functions there, nor the `show_*` procedures, which are its `SHOW` commands. A built-in routine declares the actions on data it performs; a routine of the application declares none, because it reaches data only through nested GQL. Its other effects are outside the crate's knowledge: the execute action is what guards them.
-  - **Graph types that a statement reads** (rmp #431; `type_read`, `type_requests`). Two statements take the content of an existing type: `CREATE GRAPH TYPE ... COPY OF` and `CREATE GRAPH ... TYPED` with a name. The binder refuses the other forms that would read a type or a graph, `LIKE` (GG04) and `CREATE GRAPH ... AS COPY OF` (GG05); `type_read` has no wildcard arm, so support for one of them does not compile until it states what it reads. The inline type of a graph can be named, as `$graph type of g`, so the graph is asked about too: an application knows the type by its graph. A type that does not exist asks nothing, and the statement fails with the code of its absence.
+  - **Graph types that a statement reads** (rmp #431; `type_read`, `type_requests`). These statements take the content of an existing type: `CREATE GRAPH TYPE ... COPY OF` and `CREATE GRAPH ... TYPED` with a name. `LIKE` (GG04) and `CREATE GRAPH ... AS COPY OF` (GG05) read a graph: `TRAVERSE` and `READ` are asked on it, and for `LIKE` on its named graph type too (`graph_read`, `graph_requests`; rmp #582). Neither function has a wildcard arm, so a new form does not compile until it states what it reads. An external graph type (GH01) asks nothing beyond the creation: the resolver gets the principal and decides. The inline type of a graph can be named, as `$graph type of g`, so the graph is asked about too: an application knows the type by its graph. A type that does not exist asks nothing, and the statement fails with the code of its absence.
   - **Message of a violated closed type** (rmp #431; `violation`, `src/query/exec/write.rs`). The labels and property names of the element are in the message of G2000 only if `READ` on its graph is allowed. This is the one request that a statement makes after it has started: it is asked when the violation is found, also if the plan asked `READ` already, and its answer changes the message and nothing else. A failure to get the answer, such as a stop, counts as a refusal. `SET`, `REMOVE` and an edge to a node that exists need a `MATCH`, which asks `READ` before the statement starts; only an `INSERT` of new elements reaches the violation without it. A bulk import does not ask it: every element it names comes from the file that the principal gave.
-  - **Catalog listing.** `show_catalog` asks `TRAVERSE` on each object's path and leaves out what is refused; a refusal does not fail it. Each object is asked about on its own, so an allowed graph in a refused schema is listed, as a statement on it runs. The type of a graph with an inline type is left out with its graph, because its name holds the graph's.
+  - **Graphs as values** (rmp #583, #590). A statement that works in the graph of a parameter or of a variable asks what the same statement asks for a graph by name. A graph given to a procedure is asked `READ` once per graph and execution, before the call; `EXPLAIN` asks it for the graphs known from the plan. The nested statements that the procedure runs on the graph are authorised as the caller's.
+  - **`IF EXISTS` and `IF NOT EXISTS`** change no request, so a principal that may not create or drop an object does not learn whether it exists.
+  - **Objects that the statement itself creates** (GP18; rmp #543; `owners`, `Creator`). An object that a statement reads after a catalog-modifying statement of the same program can be the one the program made, owned by the principal, or the one that was there before it, owned by somebody else: `IF NOT EXISTS` keeps an existing object, and a statement in the body of a `CALL` may not run. A procedure that the statement calls can also create the object, as the principal. The request is therefore made for both owners, also when no object is there yet. Only an object that an earlier statement of the same list creates without `IF NOT EXISTS` is asked about with the principal alone.
+  - **Catalog listing.** `show_catalog` asks `TRAVERSE` on each object's path and leaves out what is refused; a refusal does not fail it. Each object is asked about on its own, so an allowed graph in a refused schema is listed, as a statement on it runs. The type of a graph with an inline type is left out with its graph, because its name holds the graph's. The column `definition` holds the normal form of a graph type ([TS-21](values-and-types.md#ts-21-values-and-types), IV003), as in `CREATE GRAPH TYPE t {…}`, and NULL for other objects (rmp #575).
   - **EXPLAIN** asks what running the statement asks before it starts, from the same plan and before any of the plan is returned: a plan holds names and estimates taken from the statistics. What the nested statements of a procedure would ask is not known, since the procedure does not run.
   - **Transactions.** `SHOW TRANSACTION` and `TERMINATE TRANSACTION` name a transaction object, whose owner is the transaction's principal, and are asked only for another principal's transaction.
   - **The database handle** is an administrative capability (user decision 2026-12-22, rmp #395). `backup`, `restore`, `migrate`, `check_integrity`, `close`, `register_procedure`, `register_write_procedure`, `register_function`, `routines` and `session` ask nothing: they have no principal, and whoever holds the handle can open a session of any principal.
@@ -211,19 +343,19 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
 
 - **Decision**:
   - **Procedures and functions.**
-    - Each database handle keeps a registry of typed signatures: name, parameters with defaults, result columns, and mode `ReadOnly` or `ReadWrite`. Functions add a result type. Nothing is persisted.
+    - Each database handle keeps a registry of signatures: name, parameters with defaults, result columns, and mode `ReadOnly` or `ReadWrite`. Functions add a result type. Nothing is persisted.
     - Implementations are synchronous and return row iterators. They run on the statement's thread with a context that gives the caller's snapshot, the cancellation status and the memory tracker.
     - Read-only is enforced in three ways: the read-only context type has no write methods; the binder rejects a `ReadWrite` procedure where only reads are allowed; and nested GQL run through a read-only context fails if it modifies data.
     - Rows a procedure returns are charged to the memory cap. Memory it allocates on its own is not.
   - **Names and calls** (provisional, OQ-005).
     - A `CALL` names its routine with `procedureReference`: an optional parent and a name, or a reference parameter (`GQL.g4:1458-1465`). No GQL statement creates a procedure, so no catalog object is one.
-    - A database handle's registry holds the built-in and the application's routines in one namespace. A reference whose parent is object names only, such as `gds.pageRank.stream`, is looked up by its whole dotted text. A reference with a schema part, or a `$$` reference parameter, names no registered routine and fails with 42N08.
+    - A database handle's registry holds the built-in and the application's routines in one namespace. A reference whose parent is object names only, such as `gds.pageRank.stream`, is looked up by its whole dotted text. A `$$` parameter gives the text of a reference, which is read as if the statement had it ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)). A reference with a schema part names no registered routine and fails with 42N08.
     - `GQL.g4` has no function call in value expressions (`valueExpressionPrimary`, `GQL.g4:2220-2235`). A registered function is therefore called with `CALL` (FR-API-006): it is a routine with exactly one result column, declared when it is registered, that returns exactly one row.
     - The binder checks a routine's mode wherever the call stands: the oracle parses a lone `CALL` as a catalog-modifying statement ([TS-19](query-engine.md#ts-19-parser) Ambiguities).
   - **Built-in procedures.**
     - The four catalog-listing procedures `show_transactions`, `show_indexes`, `show_constraints` and `show_catalog`.
     - The algorithm procedures, registered under the names, parameters, modes and output columns that FR-ALG-007 and the inventory table fix (for example `gds.pageRank.stream`, `gds.pageRank.write`; [TS-25](algorithms.md#ts-25-graph-algorithms)).
-    - **Point procedures** (user decision 2026-10-08, "Valores + CALL", OQ-006; [TS-21](values-and-types.md#ts-21-values-and-types)). Mode `ReadOnly`. Arguments are positional: a record argument such as Neo4j's `{x: 1, y: 2}` needs GV45, which is not supported. `INTEGER` arguments are accepted for `FLOAT` parameters (IA005).
+    - **Point procedures** (user decision 2026-10-08, "Valores + CALL", OQ-006; [TS-21](values-and-types.md#ts-21-values-and-types)). Mode `ReadOnly`. Arguments are positional, not one record as Neo4j's `{x: 1, y: 2}`. `INTEGER` arguments are accepted for `FLOAT` parameters (IA005).
 
       | Call | Yields | Semantics |
       |---|---|---|
@@ -239,7 +371,8 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
     - The validity of these names as GQL procedure references is provisional (OQ-005).
   - **Built** (rmp #50, `src/proc/`; registry layout ported from zu @ `a821319` `crates/zu-query/src/procedures.rs`, Apache-2.0).
     - A routine is registered with a `Signature` (name, parameters with optional defaults, result columns) and an implementation whose type is its mode: `ReadProcedure` and `Function` read only, `WriteProcedure` may write. `ReadContext` offers `query` (nested read-only GQL in the caller's transaction and snapshot), `check` (the status, 25N14 once stopped), `reserve` (charges bytes of the routine's own memory until the rows of the call end: their iterator returns its last row or an error, or is dropped; the iterator itself cannot reserve, so a call charges only what it reserved before it returned) and `principal`; `WriteContext` adds `execute`. A nested statement that would modify data fails with 42N02 before it runs; transaction and session commands fail with 25G01, 2D000 or 42000.
-    - The binder resolves `CALL` by the whole dotted name; a schema part or a reference parameter fails with 42N08. In a query (a statement ending in `RETURN`) a read-write routine fails with 42N02. Arguments fill the parameters in order, then their defaults. A lone `CALL`, which the parser reads as a catalog-modifying statement, returns its yielded columns, as Neo4j's standalone `CALL` does; without `YIELD` every result column becomes a variable of its name. A `CALL` that is part of a larger statement needs `YIELD` when the routine has result columns, else it fails with 42002 and the cause 42N25, as Neo4j requires ("GQLSTATUS codes" above). `OPTIONAL CALL` fails with 42000: it is outside the approved feature set.
+    - The binder resolves `CALL` by the whole dotted name; a schema part fails with 42N08. In a query (a statement ending in `RETURN`) a read-write routine fails with 42N02. Arguments fill the parameters in order, then their defaults. A lone `CALL`, which the parser reads as a catalog-modifying statement, returns its yielded columns, as Neo4j's standalone `CALL` does; without `YIELD` every result column becomes a variable of its name. A `CALL` that is part of a larger statement needs `YIELD` when the routine has result columns, else it fails with 42002 and the cause 42N25, as Neo4j requires ("GQLSTATUS codes" above). `OPTIONAL CALL` gives one row with nulls in the yielded columns for a row that the routine gives none.
+    - **Table and graph parameters** (GP14, GP15; rmp #590; `src/proc/argument.rs`). `Parameter::table(name, columns)` takes a binding table, with these columns and types when any are given; `Parameter::graph(name)` takes a graph; `or_null()` makes a parameter optional. A parameter without a kind takes neither: an argument of the wrong kind fails with 22N11 and the cause 22G03. `ReadContext::rows` reads a table, one row at a time; `ReadContext::query_on` and `WriteContext::execute_on` run a statement in a graph. No default can hold a graph or a table.
     - The operator `ProcedureCall` calls the routine once per input row and pulls its rows a batch at a time. The values it yields are charged as built for the batch ([TS-20](query-engine.md#ts-20-binder-planner-and-execution), Rows in flight), so a batch of large values ends early and their charge lasts as long as a batch shares them (FR-LIM-006, rmp #415). PROFILE's peak memory of the operator is the most bytes that the rows of one batch and the routine's own reservations took together.
     - The built-in listings use Neo4j's values: index types `RANGE`, `LOOKUP`, `POINT`; constraint types `NODE_PROPERTY_UNIQUENESS`, `NODE_PROPERTY_EXISTENCE`, `NODE_PROPERTY_TYPE`, `NODE_KEY` and their `RELATIONSHIP_` forms; property types written as `STRING | LIST<STRING NOT NULL>` (Cypher Manual "List indexes", "List constraints", read 2026-10-11). `populationPercent` is 100.0 for an ONLINE index and null while it is POPULATING (the build records no progress). `transactionId` is `transaction-<id>`, Neo4j's `<database>-transaction-<id>` without a database name; `status` is `Running` or `Terminated with reason: …`; `startTime` is a UTC zoned date-time; `elapsedTime` a `DURATION(DAY TO SECOND)`; `metaData` a record.
   - **Metrics built** (rmp #51): the query execution metrics when a request ends (success with its latency in milliseconds, or failure); `index.<kind>.queried` once per run of an index scan or seek (`lookup` for a label scan, `point`, `range` for a range seek, `single_property` or `composite` for an equality seek on a one- or many-property index) and `index.<kind>.populated` when a build makes an index ONLINE (`lookup`, `point`, `range` for one property, `composite`). The data count gauges are set by `Database::check_integrity`, which counts every node and edge of every graph: the statistics hold no total count ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)). `transaction.started`, `transaction.committed` and `transaction.rollbacks` are counted by the API (`DbInner::begin_tx`, `Txs::end_tx`, `src/api/database.rs`), so they count user transactions only. `transaction.committed` counts every committed user transaction, read-only ones included, as Neo4j's `transaction.committed` (the sum of `committed_read` and `committed_write`) and Memgraph's `memgraph_committed_transactions_total` do; the internal commits of tokens, index builds and bulk installs are not counted (rmp #151). `Session::create_index` and `Session::import` start no API transaction and count in none of the three. `transaction.commit_latency` is recorded by `Txs::end_tx` with `transaction.committed`: one sample per committed user transaction, read-only ones included, the duration of its storage commit call, so its sample count equals `transaction.committed` and internal commits do not enter its percentiles (rmp #153). `transaction.failed_commits` is recorded per storage commit that returned an error, internal ones included. A user transaction whose commit has an unknown outcome (08007; [TS-16](transactions-and-recovery.md#ts-16-commit-protocol) Unknown outcome) is counted there, and neither in `transaction.committed` nor in `transaction.rollbacks` (rmp #520). One whose commit panicked is in none of the three; the panic is an event of `lpg::background`.

@@ -97,6 +97,7 @@ pub(crate) use build::{Builds, restart_builds};
 
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{CATALOG_TREE, Kind, TokenKind, name_key};
+use crate::query::graph_type::Reader;
 use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
 use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
@@ -111,6 +112,7 @@ use crate::tx::conflict::ReadSet;
 use crate::tx::cursor::ScanMode;
 use crate::tx::lock::{Mode, Resource};
 use crate::types::spatial::{self, Point};
+use crate::types::value_type::{MAX_DEPTH, TypeKind, ValueType};
 use crate::types::{Value, key, record};
 
 /// The kind byte of definition entries in the catalog tree (TS-17).
@@ -152,6 +154,12 @@ pub enum PropertyType {
     Point = 10,
     /// lpg extension: a byte string.
     Bytes = 11,
+    /// lpg extension: a decimal of any precision and scale.
+    Decimal = 12,
+    /// lpg extension: an integer outside the 64-bit range.
+    WideInteger = 13,
+    /// lpg extension: a float that 64 bits do not hold.
+    WideFloat = 14,
 }
 
 impl PropertyType {
@@ -170,6 +178,9 @@ impl PropertyType {
             Value::Duration(_) => PropertyType::Duration,
             Value::Point(_) => PropertyType::Point,
             Value::Bytes(_) => PropertyType::Bytes,
+            Value::Numeric(n) if n.is_integer() => PropertyType::WideInteger,
+            Value::Numeric(n) if n.is_float() => PropertyType::WideFloat,
+            Value::Numeric(_) => PropertyType::Decimal,
             _ => return None,
         })
     }
@@ -179,44 +190,133 @@ impl PropertyType {
 /// property types `T` and typed lists `LIST<T NOT NULL>` (the same page:
 /// "Any closed dynamic union of the above types, e.g. `INTEGER | FLOAT |
 /// STRING`"). Bit `t` stands for `T`, bit `16 + t` for `LIST<T NOT NULL>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TypeSet(u32);
+/// The types that declare a length, a precision or another width stand beside
+/// them, sorted, each once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TypeSet {
+    bits: u32,
+    declared: Arc<[ValueType]>,
+}
 
 /// The bit of `LIST<T NOT NULL>` above the bit of `T`.
 const LIST_SHIFT: u32 = 16;
 
 /// Every bit a [`TypeSet`] may hold.
-const TYPE_BITS: u32 = ((1 << 12) - 1) | (((1 << 12) - 1) << LIST_SHIFT);
+const TYPE_BITS: u32 = ((1 << 15) - 1) | (((1 << 15) - 1) << LIST_SHIFT);
 
 impl TypeSet {
+    fn of_bits(bits: u32) -> TypeSet {
+        TypeSet {
+            bits,
+            declared: Vec::new().into(),
+        }
+    }
+
+    /// The set of the declared type `t` alone; `None` if `t` is neither the
+    /// type of a scalar property nor a list of one whose elements are not
+    /// null.
+    pub(crate) fn declared(t: ValueType) -> Option<TypeSet> {
+        use TypeKind as K;
+        let scalar = |t: &ValueType| {
+            matches!(
+                t.kind(),
+                K::Bool
+                    | K::Int(_)
+                    | K::Decimal(_)
+                    | K::Float(_)
+                    | K::String(_)
+                    | K::Bytes(_)
+                    | K::Date
+                    | K::LocalTime
+                    | K::LocalDateTime
+                    | K::ZonedTime
+                    | K::ZonedDateTime
+                    | K::Duration
+                    | K::YearToMonth
+                    | K::DayToSecond
+                    | K::Point
+            )
+        };
+        let holds = match t.kind() {
+            K::List(e, _) => !e.is_nullable() && scalar(e),
+            _ => scalar(&t),
+        };
+        holds.then(|| TypeSet {
+            bits: 0,
+            declared: vec![t].into(),
+        })
+    }
+
+    /// The declared types.
+    pub(crate) fn declared_types(&self) -> &[ValueType] {
+        &self.declared
+    }
+
+    /// Whether `T`, or `LIST<T NOT NULL>` if `list` holds, is in the set
+    /// without a declared length or precision.
+    pub(crate) fn has(&self, t: PropertyType, list: bool) -> bool {
+        let shift = if list { LIST_SHIFT } else { 0 };
+        self.bits & (1 << (shift + t as u32)) != 0
+    }
+
     /// The set of `T` alone.
     pub(crate) fn of(t: PropertyType) -> TypeSet {
-        TypeSet(1 << t as u32)
+        TypeSet::of_bits(1 << t as u32)
     }
 
     /// The set of `LIST<T NOT NULL>` alone.
     pub(crate) fn list(t: PropertyType) -> TypeSet {
-        TypeSet(1 << (LIST_SHIFT + t as u32))
+        TypeSet::of_bits(1 << (LIST_SHIFT + t as u32))
     }
 
     /// The union of both sets.
     #[must_use]
     pub(crate) fn or(self, other: TypeSet) -> TypeSet {
-        TypeSet(self.0 | other.0)
+        let bits = self.bits | other.bits;
+        if other.declared.is_empty() {
+            return TypeSet { bits, ..self };
+        }
+        let mut all: Vec<ValueType> = self
+            .declared
+            .iter()
+            .chain(other.declared.iter())
+            .cloned()
+            .collect();
+        all.sort();
+        all.dedup();
+        TypeSet {
+            bits,
+            declared: all.into(),
+        }
     }
 
-    /// The set of `bits`; `None` if empty or with a bit no type has.
-    fn from_bits(bits: u64) -> Option<TypeSet> {
-        let b = u32::try_from(bits).ok()?;
-        (b != 0 && b & !TYPE_BITS == 0).then_some(TypeSet(b))
+    /// The set of `bits` and the binary form `declared` of its declared types;
+    /// `None` if empty, with a bit no type has, or malformed.
+    fn decode(bits: u64, declared: &[u8]) -> Option<TypeSet> {
+        let bits = u32::try_from(bits).ok()?;
+        let mut types = Vec::new();
+        let mut r = Reader::new(declared);
+        while !r.is_empty() {
+            types.push(ValueType::decode_at(&mut r, MAX_DEPTH)?);
+        }
+        if bits & !TYPE_BITS != 0
+            || bits == 0 && types.is_empty()
+            || !types.is_sorted_by(|a, b| a < b)
+        {
+            return None;
+        }
+        Some(TypeSet {
+            bits,
+            declared: types.into(),
+        })
     }
 
     /// The set as Neo4j's `SHOW CONSTRAINTS` writes it: its types in
     /// order, then its list types, joined by ` | `, such as `STRING |
     /// LIST<STRING NOT NULL>` (Cypher Manual, "List constraints", read
     /// 2026-10-11).
-    pub(crate) fn describe(self) -> String {
-        const NAMES: [&str; 12] = [
+    pub(crate) fn describe(&self) -> String {
+        const NAMES: [&str; 15] = [
             "BOOLEAN",
             "INTEGER",
             "FLOAT",
@@ -229,18 +329,22 @@ impl TypeSet {
             "DURATION",
             "POINT",
             "BYTES",
+            "DECIMAL",
+            "WIDE INTEGER",
+            "WIDE FLOAT",
         ];
         let mut parts: Vec<String> = Vec::new();
         for (i, n) in NAMES.iter().enumerate() {
-            if self.0 & (1 << i) != 0 {
+            if self.bits & (1 << i) != 0 {
                 parts.push((*n).to_string());
             }
         }
         for (i, n) in NAMES.iter().enumerate() {
-            if self.0 & (1 << (LIST_SHIFT as usize + i)) != 0 {
+            if self.bits & (1 << (LIST_SHIFT as usize + i)) != 0 {
                 parts.push(format!("LIST<{n} NOT NULL>"));
             }
         }
+        parts.extend(self.declared.iter().map(ToString::to_string));
         parts.join(" | ")
     }
 
@@ -250,10 +354,15 @@ impl TypeSet {
     /// state ("An empty list will match on all inner types",
     /// <https://neo4j.com/docs/cypher-manual/current/expressions/predicates/type-predicate-expressions/>,
     /// read 2026-10-08).
-    pub(crate) fn accepts(self, v: &Value) -> bool {
+    pub(crate) fn accepts(&self, v: &Value) -> bool {
+        self.declared.iter().any(|t| t.accepts(v)) || self.names(v)
+    }
+
+    /// Whether the property types without a declaration hold `v`.
+    fn names(&self, v: &Value) -> bool {
         match v {
             Value::List(items) => {
-                let lists = self.0 >> LIST_SHIFT;
+                let lists = self.bits >> LIST_SHIFT;
                 match items.first() {
                     None => lists != 0,
                     Some(first) => PropertyType::of(first).is_some_and(|t| {
@@ -262,13 +371,13 @@ impl TypeSet {
                     }),
                 }
             }
-            _ => PropertyType::of(v).is_some_and(|t| self.0 & (1 << t as u32) != 0),
+            _ => PropertyType::of(v).is_some_and(|t| self.has(t, false)),
         }
     }
 }
 
 /// The kind of an index or constraint (FR-IDX-001, FR-IDX-002).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SchemaKind {
     /// A label or edge-type lookup index: every element by its tokens.
     Lookup,
@@ -288,7 +397,7 @@ pub(crate) enum SchemaKind {
 
 impl SchemaKind {
     /// Whether this is an index kind.
-    pub(crate) fn is_index(self) -> bool {
+    pub(crate) fn is_index(&self) -> bool {
         matches!(
             self,
             SchemaKind::Lookup | SchemaKind::Range | SchemaKind::Point
@@ -296,32 +405,34 @@ impl SchemaKind {
     }
 
     /// Whether this constraint owns a range index.
-    pub(crate) fn owns_index(self) -> bool {
+    pub(crate) fn owns_index(&self) -> bool {
         matches!(self, SchemaKind::Unique | SchemaKind::NodeKey)
     }
 
-    fn bytes(self) -> [u8; 2] {
+    fn bytes(&self) -> [u8; 2] {
         match self {
             SchemaKind::Lookup => [1, 0],
             SchemaKind::Range => [2, 0],
             SchemaKind::Point => [3, 0],
             SchemaKind::Unique => [4, 0],
             SchemaKind::Exists => [5, 0],
-            SchemaKind::Type(_) => [6, 0],
+            SchemaKind::Type(t) if t.declared.is_empty() => [6, 0],
+            // With declared types.
+            SchemaKind::Type(_) => [6, 1],
             SchemaKind::NodeKey => [7, 0],
         }
     }
 
     /// The kind of bytes `a`, `b`; a property type constraint's types are
-    /// `types`.
-    fn from_bytes(a: u8, b: u8, types: u64) -> Option<SchemaKind> {
+    /// `types` and `declared`.
+    fn from_bytes(a: u8, b: u8, types: u64, declared: &[u8]) -> Option<SchemaKind> {
         Some(match (a, b) {
             (1, 0) => SchemaKind::Lookup,
             (2, 0) => SchemaKind::Range,
             (3, 0) => SchemaKind::Point,
             (4, 0) => SchemaKind::Unique,
             (5, 0) => SchemaKind::Exists,
-            (6, 0) => SchemaKind::Type(TypeSet::from_bits(types)?),
+            (6, 0 | 1) => SchemaKind::Type(TypeSet::decode(types, declared)?),
             (7, 0) => SchemaKind::NodeKey,
             _ => return None,
         })
@@ -420,18 +531,27 @@ impl SchemaDef {
     /// The definition entry's value: kind (2 bytes), entity, state, then
     /// token, tree, side tree, link and the types of a property type
     /// constraint ([`TypeSet`], 0 otherwise) (8 bytes little-endian each),
-    /// then the property keys (8 bytes each).
+    /// then, for a constraint with declared types, the length (8 bytes) and
+    /// the binary form of those, then the property keys (8 bytes each).
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(HEADER + 8 * self.props.len());
         v.extend_from_slice(&self.kind.bytes());
         v.push(self.entity as u8);
         v.push(self.state as u8);
-        let types = match self.kind {
-            SchemaKind::Type(t) => u64::from(t.0),
+        let types = match &self.kind {
+            SchemaKind::Type(t) => u64::from(t.bits),
             _ => 0,
         };
         for x in [self.token, self.tree, self.side, self.link, types] {
             v.extend_from_slice(&x.to_le_bytes());
+        }
+        if let SchemaKind::Type(t) = &self.kind
+            && !t.declared.is_empty()
+        {
+            let mut types = Vec::new();
+            t.declared.iter().for_each(|t| t.encode(&mut types));
+            v.extend_from_slice(&(types.len() as u64).to_le_bytes());
+            v.extend_from_slice(&types);
         }
         for p in &self.props {
             v.extend_from_slice(&p.to_le_bytes());
@@ -441,18 +561,23 @@ impl SchemaDef {
 
     /// The definition of entry `key` → `value`; `None` if malformed.
     pub(crate) fn decode(key: &[u8], v: &[u8]) -> Option<SchemaDef> {
-        if key.len() != 17
-            || key[0] != SCHEMA
-            || v.len() < HEADER
-            || !(v.len() - HEADER).is_multiple_of(8)
-        {
+        if key.len() != 17 || key[0] != SCHEMA || v.len() < HEADER {
+            return None;
+        }
+        let (declared, props) = if v[..2] == [6, 1] {
+            let n = usize::try_from(le(v, HEADER)?).ok()?;
+            v[HEADER + 8..].split_at_checked(n)?
+        } else {
+            v[HEADER..].split_at(0)
+        };
+        if !props.len().is_multiple_of(8) || v[..2] == [6, 1] && declared.is_empty() {
             return None;
         }
         let be = |at: usize| u64::from_be_bytes(key[at..at + 8].try_into().expect("8 bytes"));
         Some(SchemaDef {
             graph: be(1),
             id: be(9),
-            kind: SchemaKind::from_bytes(v[0], v[1], le(v, 36)?)?,
+            kind: SchemaKind::from_bytes(v[0], v[1], le(v, 36)?, declared)?,
             entity: match v[2] {
                 0 => Entity::Node,
                 1 => Entity::Edge,
@@ -467,9 +592,9 @@ impl SchemaDef {
             tree: le(v, 12)?,
             side: le(v, 20)?,
             link: le(v, 28)?,
-            props: (HEADER..v.len())
+            props: (0..props.len())
                 .step_by(8)
-                .map(|at| le(v, at))
+                .map(|at| le(props, at))
                 .collect::<Option<_>>()?,
         })
     }
@@ -858,7 +983,7 @@ fn committed_element(
 /// the constraint's token, violates existence, type or node-key existence
 /// constraint `def`.
 pub(crate) fn check_constraint(def: &SchemaDef, el: &Element) -> Result<()> {
-    match def.kind {
+    match &def.kind {
         SchemaKind::Exists | SchemaKind::NodeKey => {
             if def.props.iter().any(|&p| prop(&el.props, p).is_none()) {
                 return Err(Error::ConstraintViolation(Violation::MissingProperty));
@@ -2505,7 +2630,7 @@ impl Transaction {
 /// Validates the shape of a definition (FR-IDX-001, FR-IDX-002).
 fn validate(
     engine: &Engine,
-    kind: SchemaKind,
+    kind: &SchemaKind,
     entity: Entity,
     token: u64,
     props: &[u64],
@@ -2523,7 +2648,7 @@ fn validate(
 /// Whether an index or constraint of `kind` on `entity` can have `token`
 /// and `props`, whose kinds `kind_of` gives.
 pub(crate) fn fits(
-    kind: SchemaKind,
+    kind: &SchemaKind,
     entity: Entity,
     token: u64,
     props: &[u64],
@@ -2537,7 +2662,7 @@ pub(crate) fn fits(
         SchemaKind::Point | SchemaKind::Exists | SchemaKind::Type(_) => n == 1,
     };
     let distinct = props.iter().collect::<HashSet<_>>().len() == n;
-    let token_ok = kind == SchemaKind::Lookup
+    let token_ok = *kind == SchemaKind::Lookup
         || kind_of(token)
             == Some(match entity {
                 Entity::Node => TokenKind::Label,

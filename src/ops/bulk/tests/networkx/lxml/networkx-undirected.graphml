@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='utf-8'?>
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd"><key id="d3" for="edge" attr.name="since" attr.type="long"/>
+<key id="d2" for="edge" attr.name="weight" attr.type="double"/>
+<key id="d1" for="node" attr.name="age" attr.type="long"/>
+<key id="d0" for="node" attr.name="name" attr.type="string"/>
+<graph edgedefault="undirected"><node id="a">
+  <data key="d0">Ana</data>
+  <data key="d1">30</data>
+</node>
+<node id="b">
+  <data key="d0">Bo</data>
+  <data key="d1">41</data>
+</node>
+<node id="c">
+  <data key="d0">Zoë &amp; &lt;Co&gt;</data>
+  <data key="d1">7</data>
+</node>
+<node id="d"/>
+<edge source="a" target="b">
+  <data key="d2">1.5</data>
+  <data key="d3">2001</data>
+</edge>
+<edge source="b" target="c">
+  <data key="d2">2.0</data>
+  <data key="d3">1999</data>
+</edge>
+<edge source="c" target="c">
+  <data key="d2">0.25</data>
+</edge>
+</graph></graphml>

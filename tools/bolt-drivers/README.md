@@ -12,7 +12,7 @@ One list of scenarios runs on a Bolt server through the official Neo4j drivers f
 
 - The suites are `python`, `go`, `java`, `javascript`, `dotnet` and `raw`; without `--drivers` all run. With `record`, the suites that are not chosen keep their record.
 - Every run needs docker, curl, `jq` and Python 3 with `venv` and `pip`. The other suites need Go, Java 22 or later with the module `jdk.compiler` (the JDK compiles the suite when it starts), Node.js 18 or later with npm, and the .NET SDK 8.
-- The run downloads the drivers to its temporary directory (Go: to the module cache), at the versions and hashes in `python/requirements.txt`, `go/go.sum`, `java/jars.sha256`, `javascript/package-lock.json` and `dotnet/packages.lock.json`.
+- The run downloads the drivers to its temporary directory, where the caches of pip, npm, NuGet and Go are too, at the versions and hashes in `python/requirements.txt`, `go/go.sum`, `java/jars.sha256`, `javascript/package-lock.json` and `dotnet/packages.lock.json`.
 - The run prints `LPG_TEST_SEED` first and last. The same seed gives the same generated values and graph; `LPG_TEST_MULTIPLIER` scales their number.
 - Exit status: 0 when every result is equal to the record or differs only as a rule allows; 1 otherwise; 2 for a wrong argument.
 
@@ -56,5 +56,5 @@ One list of scenarios runs on a Bolt server through the official Neo4j drivers f
 ## Change
 
 - New scenario: add it to `scenarios.json` and to every suite, then record both servers. If a driver cannot do it, give the reason under `not_possible`, with the name of its suite.
-- New difference of lpg: add a rule to `allowed-gql.json` only when a requirement decides it. Prefer `expect`, which checks lpg's own value, to `paths`, which only allows the difference. In `suites`, write `java` and `java@*`: the pattern `java*` also matches `javascript`.
+- New difference of lpg: add a rule to `allowed-gql.json` only when a requirement decides it. Prefer `expect`, which checks lpg's own value and which no `paths` relaxes, to `paths`, which only allows the difference. In `suites`, write `java` and `java@*`: the pattern `java*` also matches `javascript`.
 - New Neo4j or driver version: change the image in the runner, or the pinned versions (for Java the SHA-256 of the jar, for .NET and JavaScript the lock file that their tools write), record again, and read the diff of `records/`.

@@ -4,7 +4,10 @@
 //! one column per property name) and one edge file (`:START_ID`,
 //! `:END_ID`, `:TYPE`, then the property columns); the property columns
 //! are the union of the property names, and an absent property is an
-//! empty field. Fields are quoted as RFC 4180 requires (`csv` 1.4.0).
+//! empty field. An edge file with an undirected edge has the column
+//! [`DIRECTED_HEADER`] after `:TYPE`, which Neo4j's files have not:
+//! `FALSE` marks an undirected edge, and an edge with an empty field, or in
+//! a file without the column, is directed. Fields are quoted as RFC 4180 requires (`csv` 1.4.0).
 //! Inside an array or `:LABEL` field the elements are separated by the
 //! array delimiter, `;` on export, and every other character is text: there
 //! is no escape, as in Neo4j (rmp #456). A string list or a label that holds
@@ -100,7 +103,8 @@ pub(crate) fn kind_of(seen: &Seen) -> Kind {
     // Neo4j 2026.09.0 refuses a point with a non-finite coordinate
     // (measured, rmp #59 FINDING 436): such a `point` or `point[]` column
     // is an `lpg:` column (DECISION 445, 448).
-    if seen.non_finite_point {
+    // A `long` holds 64 bits.
+    if seen.non_finite_point || seen.wide_integer {
         return Kind::Lpg(t.clone());
     }
     if neo4j_name(t).is_some() {
@@ -182,6 +186,9 @@ fn writer(w: &mut Writer) -> ::csv::Writer<&mut Writer> {
 /// field cannot hold ([`Analysis::typed_labels`]).
 const LABELS_HEADER: &str = ":LABEL:lpg:LIST<STRING>";
 
+/// The header field of the column that marks undirected edges.
+const DIRECTED_HEADER: &str = ":DIRECTED:lpg:BOOLEAN";
+
 /// The header field of the label column of nodes `a`.
 pub(crate) fn labels_header(a: &Analysis) -> &'static str {
     if a.typed_labels {
@@ -251,10 +258,16 @@ pub(crate) fn write_graph(
         ":END_ID".to_owned(),
         ":TYPE".to_owned(),
     ];
+    if a.undirected {
+        head.push(DIRECTED_HEADER.to_owned());
+    }
     head.extend(edge_cols.iter().map(|(_, _, h)| h.clone()));
     w.write_record(&head).map_err(csv_error)?;
     each_edge(engine, tx, g, &mut |e| {
         let mut rec = vec![e.src.to_string(), e.dst.to_string(), e.ty.clone()];
+        if a.undirected {
+            rec.push(if e.directed { "" } else { "FALSE" }.to_owned());
+        }
         for (name, kind, _) in &edge_cols {
             rec.push(match e.props.iter().find(|(k, _)| k == name) {
                 Some((_, v)) => field(v, kind, &NoContents),
@@ -383,6 +396,8 @@ enum Field {
     /// The label column: `:LABEL`, or, if set, [`LABELS_HEADER`].
     Label(bool),
     Type,
+    /// The column [`DIRECTED_HEADER`].
+    Directed,
     Ignore,
     Property {
         name: String,
@@ -445,6 +460,9 @@ fn parse_field(raw: &str) -> Result<Field, String> {
         let t = &raw[i + 5..];
         if raw.eq_ignore_ascii_case(LABELS_HEADER) {
             return Ok(Field::Label(true));
+        }
+        if raw.eq_ignore_ascii_case(DIRECTED_HEADER) {
+            return Ok(Field::Directed);
         }
         if name.contains(':') {
             return Err(bad());
@@ -1429,7 +1447,8 @@ fn props(
 }
 
 /// Fails with 22N05 unless `fields` is the header of a file of the kind
-/// asked: a node file has no `:START_ID`, `:END_ID` or `:TYPE`, an edge
+/// asked: a node file has no `:START_ID`, `:END_ID`, `:TYPE` or
+/// [`DIRECTED_HEADER`], an edge
 /// file one `:START_ID` and one `:END_ID` and no `:ID` or `:LABEL`; no
 /// special field or property name appears twice.
 fn check_header(fields: &[Field_], edges: bool) -> Result<(), Error> {
@@ -1439,10 +1458,11 @@ fn check_header(fields: &[Field_], edges: bool) -> Result<(), Error> {
     let end = count(&|f| matches!(f, Field::EndId(_)));
     let label = count(&|f| matches!(f, Field::Label(_)));
     let ty = count(&|f| matches!(f, Field::Type));
+    let directed = count(&|f| matches!(f, Field::Directed));
     let ok = if edges {
-        start == 1 && end == 1 && id == 0 && label == 0 && ty <= 1
+        start == 1 && end == 1 && id == 0 && label == 0 && ty <= 1 && directed <= 1
     } else {
-        start == 0 && end == 0 && ty == 0 && id <= 1 && label <= 1
+        start == 0 && end == 0 && ty == 0 && directed == 0 && id <= 1 && label <= 1
     };
     let mut names: Vec<&str> = fields
         .iter()
@@ -1586,16 +1606,29 @@ pub(crate) fn edge_record(
     let mut start = (String::new(), String::new());
     let mut end = (String::new(), String::new());
     let mut ty = file.edge_type.clone();
+    let mut directed = true;
     for (f, v) in fields.iter().zip(values) {
         match &f.0 {
             Field::StartId(s) => start = id(s, v)?,
             Field::EndId(s) => end = id(s, v)?,
             Field::Type if v.is_some() => ty.clone_from(v),
+            Field::Directed => {
+                directed = match v.as_deref() {
+                    None | Some("") => true,
+                    Some(v) if v.eq_ignore_ascii_case("TRUE") => true,
+                    Some(v) if v.eq_ignore_ascii_case("FALSE") => false,
+                    Some(_) => {
+                        return Err(invalid(invalid_input(
+                            "an edge whose direction mark is no boolean",
+                        )));
+                    }
+                }
+            }
             _ => {}
         }
     }
     let Some(ty) = ty else {
-        return Err(invalid(invalid_input("an edge without a type")));
+        return Err(invalid(invalid_input(super::NO_TYPE)));
     };
     let props = props(fields, values, o.array).map_err(invalid)?;
     Ok(EdgeIn {
@@ -1604,6 +1637,7 @@ pub(crate) fn edge_record(
         id: None,
         start,
         end,
+        directed,
         ty,
         props,
     })

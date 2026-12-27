@@ -1,0 +1,1 @@
+RETURN (1 IS TYPED RECORD { a :: RECORD { b :: INT } }) AS v

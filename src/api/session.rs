@@ -2,7 +2,7 @@
 //! FR-GQL-005, FR-API-004, FR-API-007 to FR-API-009, FR-CAT-005,
 //! FR-OBS-003 to FR-OBS-006).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::pin;
 use std::time::Duration;
 
@@ -17,21 +17,25 @@ use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
 use crate::error::{Error, Position};
 use crate::gqlstatus::codes;
+use crate::gqlstatus::record::Operation;
 use crate::index::{SchemaKind, TypeSet};
 use crate::proc::Procs;
 use crate::query::ast::{EndTransaction, ProgramActivity};
-use crate::query::binder::SessionCtx;
+use crate::query::binder::{SessionCtx, SessionParams, access_mode, session_zone};
 use crate::query::bound::{SessionCmd, StatementKind};
 use crate::query::exec::{self, Cursor};
-use crate::query::lexer::{comment_features, only_ends_transaction};
+use crate::query::lexer::only_ends_transaction;
 use crate::query::plan::Description;
 use crate::query::span::{Span, Spanned};
 use crate::storage::engine::Engine;
+use crate::storage::memory::Reservation;
 use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
-use crate::tx::Isolation;
 use crate::tx::status::{Reason, Status};
+use crate::tx::{AccessMode, Isolation};
 use crate::types::limits::{Given, MAX_BYTES, enter};
+use crate::types::temporal::Zone;
+use crate::types::{Value, temporal};
 
 pub use crate::index::PropertyType;
 
@@ -68,6 +72,9 @@ pub struct Limits {
 pub struct TransactionOptions {
     /// Serializable (the default) or snapshot isolation (FR-TX-004).
     pub isolation: Isolation,
+    /// Whether the transaction may write, as `START TRANSACTION READ ONLY`
+    /// and `READ WRITE` (the default) say (GT02).
+    pub access_mode: AccessMode,
     /// The transaction's limits; `None` inherits the session's.
     pub limits: Option<Limits>,
     /// The `tx_metadata` shown by the transaction list and in its events.
@@ -119,12 +126,16 @@ pub enum Entity {
 }
 
 /// One type of a property type constraint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeSpec {
     /// The property type `T`.
     Of(PropertyType),
     /// `LIST<T NOT NULL>`.
     ListOf(PropertyType),
+    /// A type as GQL writes it, with its length, precision or width:
+    /// `STRING(20)`, `DECIMAL(10, 2)`, `UINT8`, `LIST<BYTES(16) NOT NULL>`. A
+    /// type of a property, or a list of one whose elements are not null.
+    Declared(String),
 }
 
 /// The kind of a constraint (FR-IDX-002).
@@ -143,7 +154,18 @@ pub enum ConstraintKind {
 /// What a session's requests run against.
 struct SessionState {
     current_schema: u64,
+    /// The path of the current schema when it became current, for the
+    /// diagnostic records (GA08): a statement does not read it again.
+    schema_path: Arc<str>,
     current_graph: u64,
+    /// The time zone (GS15).
+    zone: Zone,
+    /// The parameters (GS01-GS03), and the memory reserved for each.
+    params: SessionParams,
+    held: HashMap<Box<str>, Reservation>,
+    /// Whether the database knows that the session may have parameters
+    /// ([`DbInner::note_parameters`]).
+    noted: bool,
     /// The active transaction (FR-GQL-005): one at most, begun by `START
     /// TRANSACTION` or [`Session::begin`].
     active: Option<Arc<TxShared>>,
@@ -152,11 +174,35 @@ struct SessionState {
     running: Option<Arc<Status>>,
 }
 
+/// The parameters of a session and their memory.
+type Parted = (SessionParams, HashMap<Box<str>, Reservation>);
+
+impl SessionInner {
+    /// Drops every parameter, once the state's lock is free: the file of a
+    /// binding table reports to the application's metrics sink when it goes.
+    pub(super) fn reset_parameters(&self) {
+        let old = self.state().take_parameters();
+        drop(old);
+    }
+}
+
+impl SessionState {
+    /// Takes every parameter out of the session.
+    fn take_parameters(&mut self) -> Parted {
+        (
+            std::mem::take(&mut self.params),
+            std::mem::take(&mut self.held),
+        )
+    }
+}
+
 /// The shared state of a session.
 pub(crate) struct SessionInner {
     pub(crate) db: Arc<DbInner>,
     pub(crate) principal: String,
     home_schema: u64,
+    /// The path of the home schema.
+    home_path: Arc<str>,
     home_graph: u64,
     /// Held for a few instructions and never while the application's code
     /// runs, so a `Drop` may take it (rmp #409).
@@ -170,6 +216,8 @@ pub(crate) struct SessionInner {
 impl Drop for SessionInner {
     /// Dropping the session rolls back its active transaction (FR-GQL-005).
     fn drop(&mut self) {
+        // Before the database: their files are among its own.
+        self.reset_parameters();
         let t = self
             .state
             .get_mut()
@@ -414,8 +462,15 @@ impl SessionInner {
             home_graph: self.home_graph,
             current_schema: st.current_schema,
             current_graph: st.current_graph,
+            zone: st.zone.clone(),
+            params: st.params.clone(),
             procs: self.procs.clone(),
         }
+    }
+
+    /// The path of the current schema.
+    pub(crate) fn schema_path(&self) -> Arc<str> {
+        self.state().schema_path.clone()
     }
 
     /// The active transaction.
@@ -435,6 +490,7 @@ impl SessionInner {
     /// transaction; later requests fail with 08000.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.reset_parameters();
         let t = self.state().active.take();
         if let Some(t) = t {
             self.db.txs.abandon(&t);
@@ -524,11 +580,15 @@ impl SessionInner {
         if let Some(t) = self.active() {
             t.status.check()?;
             let mut tx = self.db.txs.checkout(&t)?;
+            if t.access == AccessMode::ReadOnly {
+                tx.fail_active();
+                return Err(writes_in_read_only());
+            }
             return f(&mut tx).inspect_err(|_| tx.fail_active());
         }
         let t = self.db.begin_tx(
             &self.principal,
-            Isolation::Serializable,
+            (Isolation::Serializable, AccessMode::ReadWrite),
             &self.limits(),
             Given(Parameters::new()),
             status,
@@ -550,7 +610,11 @@ impl SessionInner {
 /// Reads the graph at the absolute path `graph` with `e`: its identifier,
 /// path and owner.
 fn graph_of(e: &Engine, graph: &str) -> Result<(u64, String, String), Error> {
-    let mut tx = e.begin(Isolation::Snapshot)?;
+    graph_at(&mut e.begin(Isolation::Snapshot)?, graph)
+}
+
+/// As [`graph_of`], in `tx`.
+fn graph_at(tx: &mut crate::tx::Transaction, graph: &str) -> Result<(u64, String, String), Error> {
     let names: Vec<&str> = graph.split('/').filter(|n| !n.is_empty()).collect();
     match tx.resolve(&names)? {
         Some(o) if o.kind == Kind::Graph => Ok((o.id, format!("/{}", names.join("/")), o.owner)),
@@ -559,6 +623,31 @@ fn graph_of(e: &Engine, graph: &str) -> Result<(u64, String, String), Error> {
             "graph reference not found: the path names no graph",
         )),
     }
+}
+
+/// The set of the property type that `text` writes.
+///
+/// # Errors
+///
+/// 22N11 for a text that is no value type, or that of no property.
+fn declared_type(
+    text: &str,
+    tx: &mut crate::tx::Transaction,
+    ctx: &SessionCtx,
+) -> Result<TypeSet, Error> {
+    let bad = || {
+        Error::new(
+            codes::C22N11,
+            format!("invalid argument: '{text}' is not a type of a property type constraint"),
+        )
+    };
+    let t = crate::query::binder::bind_value_type(text, tx, ctx).map_err(|e| {
+        if e.code() == "25N14" {
+            return e;
+        }
+        bad().caused_by(e)
+    })?;
+    TypeSet::declared(t).ok_or_else(bad)
 }
 
 /// The error of a request on a closed session (08000, FR-GQL-005).
@@ -625,7 +714,7 @@ fn controls_remotely(text: &str) -> Error {
 
 /// The span of the `SESSION CLOSE` that ends `text`: its last two tokens.
 fn session_close(text: &str) -> Option<Span> {
-    let tokens = crate::query::lexer::tokenize(text).ok()?;
+    let tokens = crate::query::lexer::tokenize(text, None).ok()?;
     let at = tokens.len().checked_sub(3)?;
     Some(tokens[at].span)
 }
@@ -643,6 +732,15 @@ fn writes_in_read_mode() -> Error {
     ))
 }
 
+/// The error of a statement that modifies data or the catalog in a
+/// transaction whose access mode is read only (GT02).
+fn writes_in_read_only() -> Error {
+    Error::new(
+        codes::C25G03,
+        "invalid transaction state: a write in a read-only GQL-transaction",
+    )
+}
+
 /// What a request does to the session's transaction.
 fn end_of(e: Option<EndTransaction>) -> End {
     match e {
@@ -658,7 +756,7 @@ fn end_of(e: Option<EndTransaction>) -> End {
 /// not make it fail ([`fails_as_aborted`]), as it does not make
 /// [`Transaction::rollback`] fail (rmp #434, FR-GQL-005).
 fn only_rolls_back(text: &str, end: End) -> bool {
-    end == End::Rollback && only_ends_transaction(text) && comment_features(text).is_empty()
+    end == End::Rollback && only_ends_transaction(text)
 }
 
 /// Whether `e`, the error of a request in its active transaction `t`, only
@@ -670,10 +768,18 @@ pub(crate) fn fails_as_aborted(t: &TxShared, e: &Error) -> bool {
     matches!(e.code(), "25N14" | "25N05") && !t.status.commit_begun()
 }
 
-/// Parses, chooses the transaction for, binds, plans and authorises the
-/// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
-/// transaction the request is made through, which must be the active one.
-/// Runs on a request thread.
+/// `e`, the error of the request `text` that did not start, with what the
+/// request does and its working schema (GA08). The text is parsed again: most
+/// failures come before the plan that says it.
+fn of_request(s: &SessionInner, status: &Status, text: &str, e: Error) -> Error {
+    let operation = crate::query::parser::parse_request(text, Some(status))
+        .map(|p| p.operation())
+        .unwrap_or_default();
+    e.within(operation, &s.schema_path(), &[])
+}
+
+/// Opens the request `text` ([`open`]). Its error says what the request does
+/// and its working schema (GA08). Runs on a request thread.
 pub(crate) fn open_request(
     busy: &Busy,
     text: &str,
@@ -681,6 +787,26 @@ pub(crate) fn open_request(
     profiling: bool,
     via: Option<&Arc<TxShared>>,
     remote: Option<Remote>,
+) -> Result<Opened, Error> {
+    let mut operation = None;
+    open(busy, text, params, profiling, via, remote, &mut operation).map_err(|e| match operation {
+        Some(o) => e.within(o, &busy.session.schema_path(), &[]),
+        None => of_request(&busy.session, &busy.status, text, e),
+    })
+}
+
+/// Parses, chooses the transaction for, binds, plans and authorises the
+/// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
+/// transaction the request is made through, which must be the active one.
+/// If it parses the text, it leaves in `operation` what the text does.
+fn open(
+    busy: &Busy,
+    text: &str,
+    params: &Parameters,
+    profiling: bool,
+    via: Option<&Arc<TxShared>>,
+    remote: Option<Remote>,
+    operation: &mut Option<Operation>,
 ) -> Result<Opened, Error> {
     let (s, status) = (&busy.session, &busy.status);
     // A failed statement aborts its transaction (TS-20).
@@ -701,18 +827,41 @@ pub(crate) fn open_request(
     let (start, end, session) = match cached {
         Some(a) => a,
         None => {
-            let ast = crate::query::parser::parse_program(text).map_err(fail)?;
+            // `close` awaits the parse and the time limit stops it (rmp #628):
+            // the active transaction sees to both, if there is one.
+            let _awaited = match s.active() {
+                Some(_) => None,
+                None => {
+                    let given = remote.as_ref().and_then(|r| r.limits.as_ref());
+                    let time = given.map_or_else(|| s.limits().time, |l| l.time);
+                    Some(s.db.begin_unlisted(time, false, status)?)
+                }
+            };
+            // A ROLLBACK ends a stopped transaction, however many comments
+            // it has.
+            let watched = (!only_ends_transaction(text)).then_some(&**status);
+            let ast = crate::query::parser::parse_request(text, watched);
+            // A text that does not parse does nothing that is known.
+            *operation = Some(ast.as_ref().map(|p| p.operation()).unwrap_or_default());
+            let ast = ast.map_err(fail)?;
             let close = ast.session_close;
             match &ast.activity {
                 Some(Spanned(ProgramActivity::Transaction(t), _)) => {
-                    (t.start.is_some(), t.end.as_ref().map(|e| e.0), close)
+                    // A list with both modes starts no transaction.
+                    let start = match &t.start {
+                        Some(Spanned(start, span)) => Some(access_mode(start).map_err(|e| {
+                            fail(e.at(Position::of(text, span.start.offset as usize)))
+                        })?),
+                        None => None,
+                    };
+                    (start, t.end.as_ref().map(|e| e.0), close)
                 }
-                Some(Spanned(ProgramActivity::Session(_), _)) => (false, None, true),
-                None => (false, None, close),
+                Some(Spanned(ProgramActivity::Session(_), _)) => (None, None, true),
+                None => (None, None, close),
             }
         }
     };
-    if remote.is_some() && (start || end.is_some() || session) {
+    if remote.is_some() && (start.is_some() || end.is_some() || session) {
         return Err(fail(controls_remotely(text)));
     }
     let Remote {
@@ -729,13 +878,13 @@ pub(crate) fn open_request(
     {
         return Err(ended());
     }
-    if start && active.is_some() {
+    if start.is_some() && active.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
         ));
     }
-    if end.is_some() && active.is_none() && !start {
+    if end.is_some() && active.is_none() && start.is_none() {
         return Err(Error::new(
             codes::C2D000,
             "invalid transaction termination: no transaction is active",
@@ -746,12 +895,12 @@ pub(crate) fn open_request(
         None => {
             let t = s.db.begin_tx(
                 &s.principal,
-                Isolation::Serializable,
+                (Isolation::Serializable, start.unwrap_or_default()),
                 &limits.unwrap_or_else(|| s.limits()),
                 Given(metadata),
                 status,
             )?;
-            if start {
+            if start.is_some() {
                 s.state().active = Some(t.clone());
                 (t, end_of(end))
             } else {
@@ -827,28 +976,101 @@ fn open_in(
     let writes = cursor.is_catalog() || cursor.kind() != StatementKind::Read;
     let allowed = if read_only && writes {
         Err(writes_in_read_mode())
+    } else if writes && t.access == AccessMode::ReadOnly {
+        Err(writes_in_read_only())
     } else {
         Ok(())
     };
     let asked = allowed
         .and_then(|()| cursor.requests(tx))
-        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)));
+        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)))
+        .and_then(|()| cursor.resolve(tx));
     if let Err(e) = asked {
         tx.fail_active();
-        return Err(e);
-    }
-    {
-        let mut st = s.state();
-        for cmd in &cursor.control().session {
-            match *cmd {
-                SessionCmd::Schema(id) => st.current_schema = id,
-                SessionCmd::Graph(id) => st.current_graph = id,
-            }
-        }
+        return Err(match &cursor.control().schema {
+            Some(schema) => e.in_schema(schema),
+            None => e,
+        });
     }
     let status = t.status.clone();
     cursor.set_check(Arc::new(move |_| status.check()));
+    if !cursor.control().session.is_empty() {
+        apply(s, &mut cursor, tx)?;
+    }
     Ok(cursor)
+}
+
+/// Applies the session commands of `cursor`, in order: the values of the
+/// parameters are all evaluated before the first command changes the session.
+/// The session keeps them whatever becomes of the transaction, as it keeps its
+/// schema and its graph.
+fn apply(
+    s: &Arc<SessionInner>,
+    cursor: &mut Cursor,
+    tx: &mut crate::tx::Transaction,
+) -> Result<(), Error> {
+    let commands = cursor.control().session.clone();
+    let sets = |c: &SessionCmd| matches!(c, SessionCmd::Parameter { .. });
+    let mut paths = Vec::new();
+    for c in &commands {
+        if let SessionCmd::Schema(id) = c {
+            paths.push(if *id == s.home_schema {
+                s.home_path.clone()
+            } else {
+                format!("/{}", tx.path(*id)?.unwrap_or_default().join("/")).into()
+            });
+        }
+    }
+    let mut paths = paths.into_iter();
+    let mut held = Vec::new();
+    let mut values = Vec::new();
+    if commands.iter().any(sets) {
+        values = cursor.session_values(tx)?;
+        for v in &values {
+            let bytes = exec::value_bytes(v) as u64 + exec::table::table_bytes(v);
+            let r = tx.engine().core().pool.reserve(bytes);
+            held.push(Some(r.inspect_err(|_| tx.fail_active())?));
+        }
+    }
+    // Dropped after the lock ([`SessionInner::reset_parameters`]).
+    let mut old: (Vec<Value>, Vec<Parted>) = (Vec::new(), Vec::new());
+    let mut st = s.state();
+    for cmd in commands {
+        match cmd {
+            SessionCmd::Schema(id) => {
+                st.current_schema = id;
+                if let Some(path) = paths.next() {
+                    st.schema_path = path;
+                }
+            }
+            SessionCmd::Graph(id) => st.current_graph = id,
+            SessionCmd::TimeZone(zone) => st.zone = zone,
+            SessionCmd::Parameter { name, column } => {
+                let (Some(v), Some(Some(r))) =
+                    (values.get(column), held.get_mut(column).map(Option::take))
+                else {
+                    return Err(internal("a session parameter without a value"));
+                };
+                old.0
+                    .extend(Arc::make_mut(&mut st.params.0).insert(name.to_string(), v.clone()));
+                st.held.insert(name, r);
+            }
+            SessionCmd::ResetParameters => old.1.push(st.take_parameters()),
+            SessionCmd::ResetParameter(name) => {
+                if st.held.remove(&name).is_some() {
+                    old.0.extend(Arc::make_mut(&mut st.params.0).remove(&*name));
+                }
+            }
+        }
+    }
+    let first = !st.noted && !st.held.is_empty();
+    st.noted |= first;
+    drop(st);
+    drop(old);
+    if first {
+        s.db.note_parameters(Arc::downgrade(s));
+    }
+    Ok(())
 }
 
 /// A session (FR-SES-001): a principal, a home schema and graph, at most
@@ -880,7 +1102,7 @@ impl Session {
     pub(crate) fn new(
         db: Arc<DbInner>,
         principal: String,
-        home_schema: u64,
+        (home_schema, home_path): (u64, Arc<str>),
         home_graph: u64,
     ) -> Session {
         let procs = Procs {
@@ -892,10 +1114,16 @@ impl Session {
                 db,
                 principal,
                 home_schema,
+                home_path: home_path.clone(),
                 home_graph,
                 state: Mutex::new(SessionState {
                     current_schema: home_schema,
+                    schema_path: home_path,
                     current_graph: home_graph,
+                    zone: Zone::UTC,
+                    params: SessionParams::default(),
+                    held: HashMap::new(),
+                    noted: false,
                     active: None,
                     running: None,
                 }),
@@ -931,6 +1159,127 @@ impl Session {
             .limits
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = limits;
+    }
+
+    /// The session's time zone (GS15): the name of an IANA zone, or an offset
+    /// such as `+05:30`. A new session has `+00:00`.
+    #[must_use]
+    pub fn time_zone(&self) -> String {
+        let zone = self.inner.state().zone.clone();
+        match zone.name() {
+            Some(name) => name.to_string(),
+            None => temporal::offset_text(zone.offset(temporal::now()).seconds()),
+        }
+    }
+
+    /// Sets the session's time zone, as `SESSION SET TIME ZONE` does: an
+    /// offset such as `+05:30`, or the name of an IANA zone. The
+    /// current-time functions of later requests are in it, and so is a zoned
+    /// value made from a text or a record that states no zone.
+    ///
+    /// # Errors
+    ///
+    /// 22007 for any other text; the session keeps its zone.
+    pub fn set_time_zone(&self, zone: &str) -> Result<(), Error> {
+        let zone = session_zone(zone)?;
+        self.inner.state().zone = zone;
+        Ok(())
+    }
+
+    /// Gives the session back its home schema, its home graph and the time
+    /// zone UTC, and drops its parameters, as `SESSION RESET` does for later
+    /// requests (GS04).
+    pub fn reset(&self) {
+        self.reset_schema();
+        self.reset_graph();
+        self.reset_time_zone();
+        self.reset_parameters();
+    }
+
+    /// Drops the session's parameters, as with `SESSION RESET ALL PARAMETERS`
+    /// (GS08).
+    pub fn reset_parameters(&self) {
+        self.inner.reset_parameters();
+    }
+
+    /// The graph at the absolute path `path`, such as `/public/lpg`, as the
+    /// value of a parameter (GE04): `USE $g` works in it. The active
+    /// transaction, if there is one, looks it up. A statement that reads or
+    /// changes the graph is authorised for it as with its name.
+    ///
+    /// # Errors
+    ///
+    /// 22N51 if the path names no graph; those of [`Session::execute`] for a
+    /// session that is busy or closed.
+    pub async fn graph(&self, path: &str) -> Result<Value, Error> {
+        let busy = self.inner.acquire().await?;
+        let path = path.to_string();
+        self.request(busy, move |s, status| {
+            let id = match s.active() {
+                Some(t) => {
+                    t.status.check()?;
+                    graph_at(&mut *s.db.txs.checkout(&t)?, &path)?.0
+                }
+                None => s.lookup(status, |e| graph_of(e, &path))?.0,
+            };
+            Ok(Value::Graph(id))
+        })
+        .await
+    }
+
+    /// The path of the graph that `reference`, a value of a result column
+    /// ([`Value::Graph`]), refers to: what [`Session::graph`] turns into the
+    /// same reference. The active transaction, if there is one, looks it up.
+    ///
+    /// # Errors
+    ///
+    /// 22G03 for a value that is not a graph reference; 22G11 for a graph
+    /// that was dropped; those of [`Session::execute`] for a session that is
+    /// busy or closed.
+    pub async fn graph_path(&self, reference: &Value) -> Result<String, Error> {
+        let Value::Graph(id) = *reference else {
+            return Err(crate::query::expr::invalid_type(
+                "a value that is not a graph reference has no path",
+            ));
+        };
+        let busy = self.inner.acquire().await?;
+        self.request(busy, move |s, status| {
+            let names = match s.active() {
+                Some(t) => {
+                    t.status.check()?;
+                    s.db.txs.checkout(&t)?.path(id)?
+                }
+                None => s.lookup(status, |e| {
+                    e.begin(Isolation::Snapshot)?.path(id).map_err(Error::from)
+                })?,
+            };
+            names.map(|n| format!("/{}", n.join("/"))).ok_or_else(|| {
+                Error::new(
+                    codes::C22G11,
+                    "reference value, referent deleted: the graph was dropped",
+                )
+            })
+        })
+        .await
+    }
+
+    /// The current schema becomes the home schema, as with `SESSION RESET
+    /// SCHEMA` (GS05).
+    pub fn reset_schema(&self) {
+        let mut st = self.inner.state();
+        st.current_schema = self.inner.home_schema;
+        st.schema_path = self.inner.home_path.clone();
+    }
+
+    /// The current graph becomes the home graph, as with `SESSION RESET
+    /// GRAPH` (GS06).
+    pub fn reset_graph(&self) {
+        self.inner.state().current_graph = self.inner.home_graph;
+    }
+
+    /// The time zone becomes UTC, as with `SESSION RESET TIME ZONE` (GS07).
+    pub fn reset_time_zone(&self) {
+        self.inner.state().zone = Zone::UTC;
     }
 
     /// Runs `f` on a request thread for the request of `busy`, cancelled if
@@ -1181,16 +1530,18 @@ impl Session {
         let text = gql.to_string();
         self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
-            match s.active() {
-                Some(t) => {
-                    let mut tx = s.db.txs.checkout(&t)?;
-                    exec::explain(&text, &mut tx, &ctx, &parameters)
-                }
+            // Its error says what the text does while the time limit counts.
+            let explain = |tx: &mut crate::tx::Transaction| {
+                exec::explain(&text, tx, &ctx, &parameters)
+                    .map_err(|e| of_request(s, status, &text, e))
+            };
+            let plan = match s.active() {
+                Some(t) => s.db.txs.checkout(&t).map(|mut tx| explain(&mut tx)),
                 None => s.lookup(status, |e| {
-                    let mut tx = e.begin(Isolation::Serializable)?;
-                    exec::explain(&text, &mut tx, &ctx, &parameters)
+                    Ok(explain(&mut e.begin(Isolation::Serializable)?))
                 }),
-            }
+            };
+            plan.unwrap_or_else(|e| Err(of_request(s, status, &text, e)))
         })
         .await
     }
@@ -1219,16 +1570,20 @@ impl Session {
     ) -> impl Future<Output = Result<Transaction, Error>> + Send {
         let TransactionOptions {
             isolation,
+            access_mode,
             limits,
             metadata,
         } = options;
         let metadata = Given(metadata);
-        async move { self.begin_given(isolation, limits, metadata).await }
+        async move {
+            self.begin_given((isolation, access_mode), limits, metadata)
+                .await
+        }
     }
 
     async fn begin_given(
         &self,
-        isolation: Isolation,
+        modes: (Isolation, AccessMode),
         limits: Option<Limits>,
         metadata: Given,
     ) -> Result<Transaction, Error> {
@@ -1246,7 +1601,7 @@ impl Session {
         let limits = limits.unwrap_or_else(|| self.limits());
         let t = self.inner.db.begin_tx(
             &self.inner.principal,
-            isolation,
+            modes,
             &limits,
             metadata,
             &busy.status,
@@ -1414,7 +1769,7 @@ impl Session {
     /// # Errors
     ///
     /// 22N79, 22N77, 22N78 if existing data violates it; 22N11 for an
-    /// empty type union or properties that do not fit; 22N51; 42NFF; 08007
+    /// empty type union, a text that is no type of a property, or properties that do not fit; 22N51; 42NFF; 08007
     /// if the constraint may exist although its commit failed, as for
     /// [`Transaction::commit`].
     pub async fn create_constraint(
@@ -1438,19 +1793,24 @@ impl Session {
                     ConstraintKind::Exists => SchemaKind::Exists,
                     ConstraintKind::NodeKey => SchemaKind::NodeKey,
                     ConstraintKind::PropertyType(specs) => {
-                        let set = specs
-                            .iter()
-                            .map(|t| match *t {
-                                TypeSpec::Of(p) => TypeSet::of(p),
-                                TypeSpec::ListOf(p) => TypeSet::list(p),
-                            })
-                            .reduce(TypeSet::or)
-                            .ok_or_else(|| {
-                                Error::new(
-                                    codes::C22N11,
-                                    "invalid argument: a property type constraint needs a type",
-                                )
-                            })?;
+                        let mut sets = Vec::with_capacity(specs.len());
+                        for t in &specs {
+                            sets.push(match t {
+                                TypeSpec::Of(p) => TypeSet::of(*p),
+                                TypeSpec::ListOf(p) => TypeSet::list(*p),
+                                TypeSpec::Declared(text) => {
+                                    let ctx = s.ctx(&s.state());
+                                    let mut tx = e.begin(Isolation::Snapshot)?;
+                                    declared_type(text, &mut tx, &ctx)?
+                                }
+                            });
+                        }
+                        let set = sets.into_iter().reduce(TypeSet::or).ok_or_else(|| {
+                            Error::new(
+                                codes::C22N11,
+                                "invalid argument: a property type constraint needs a type",
+                            )
+                        })?;
                         SchemaKind::Type(set)
                     }
                 };
@@ -1646,6 +2006,12 @@ impl crate::ops::bulk::export::Rows for StreamRows<'_> {
             self.stream.shared().1.status.resume();
             return Ok(None);
         };
+        // No export format has a form that reads back as one.
+        if row.iter().any(exec::table::holds_reference) {
+            return Err(crate::query::expr::invalid_type(
+                "a graph or a binding table in an exported result",
+            ));
+        }
         // Between two pulls no batch holds the slot; the transaction is
         // still open, since the stream ends it only after its last batch.
         let (db, t) = self.stream.shared();
@@ -1789,8 +2155,11 @@ impl Session {
     /// one transaction, or by the fast initial load into an empty graph; a
     /// database-scope native dump into a catalog that holds only the
     /// default schema and an empty default graph. New element identifiers
-    /// are assigned; input identifiers only connect edges to nodes. Each
-    /// invalid record is a line of the report file the request names;
+    /// are assigned; input identifiers only connect edges to nodes. The values
+    /// for a graph of a closed type are adjusted to the length, scale and
+    /// precision that their properties declare, as `INSERT` adjusts them, and
+    /// a value that `INSERT` refuses makes its record invalid; those of a
+    /// database dump are checked and not changed. Each invalid record is a line of the report file the request names;
     /// with [`crate::ops::bulk::OnInvalid::Abort`], the default, the import
     /// stops at the first and adds nothing. Asks `CREATE`, `SET LABEL` and
     /// `SET PROPERTY` on the target graph, and for a database dump the
@@ -1880,7 +2249,12 @@ impl Session {
     /// that of an impersonated transaction (FR-BOLT-012).
     pub(crate) fn acting_as(&self, principal: String) -> Session {
         let s = &self.inner;
-        let other = Session::new(s.db.clone(), principal, s.home_schema, s.home_graph);
+        let other = Session::new(
+            s.db.clone(),
+            principal,
+            (s.home_schema, s.home_path.clone()),
+            s.home_graph,
+        );
         other.set_limits(self.limits());
         other
     }
@@ -1923,7 +2297,10 @@ impl Session {
     /// does not name.
     pub(crate) fn go_to(&self, place: &Place) {
         let mut st = self.inner.state();
-        st.current_schema = place.schema.unwrap_or(self.inner.home_schema);
+        (st.current_schema, st.schema_path) = match place.schema {
+            Some(id) => (id, place.path.as_str().into()),
+            None => (self.inner.home_schema, self.inner.home_path.clone()),
+        };
         st.current_graph = place.graph.unwrap_or(self.inner.home_graph);
     }
 

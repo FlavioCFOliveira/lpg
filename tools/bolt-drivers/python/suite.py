@@ -247,6 +247,12 @@ def _(s):
     return {k: s.run(k) for k in ("path", "path_reversed", "path_zero")}
 
 
+@scenario("value.path_undirected")
+def _(s):
+    s.run("insert_undirected")
+    return {k: s.run(k) for k in ("path_undirected", "path_undirected_reversed", "path_undirected_loop")}
+
+
 @scenario("value.elements_nested")
 def _(s):
     s.run("insert_element_values")
@@ -481,6 +487,11 @@ def _(s):
     return summarise(s, "unknown_label")
 
 
+@scenario("summary.warning")
+def _(s):
+    return summarise(s, "sum_with_null")
+
+
 @scenario("summary.cartesian")
 def _(s):
     s.numbers(2)
@@ -539,6 +550,17 @@ def _(s):
 def _(s):
     s.run("insert_element_values")
     return attempt(s.run, "delete_n")
+
+
+@scenario("error.in_schema")
+def _(s):
+    if s.q("create_schema"):
+        s.run("create_schema")
+    try:
+        return attempt(s.run, "unknown_variable_in_schema")
+    finally:
+        if s.q("drop_schema"):
+            s.run("drop_schema")
 
 
 @scenario("error.empty_text")

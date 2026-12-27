@@ -1,0 +1,1 @@
+RETURN TRIM(LEADING 'x' FROM 'xxay') AS v

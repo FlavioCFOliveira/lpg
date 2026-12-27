@@ -1,0 +1,6 @@
+CALL {
+  BINDING TABLE t = { MATCH (q:Person) WHERE q.age > 40 RETURN q.name AS name }
+  FOR r IN t
+  RETURN r.name AS name
+}
+RETURN name AS name

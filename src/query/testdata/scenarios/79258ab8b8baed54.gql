@@ -1,0 +1,1 @@
+RETURN DURATION 'P1Y2M' = DURATION({year: 1, month: 2}) AS v

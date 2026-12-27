@@ -38,7 +38,14 @@ run() {
     echo
     ((dry)) || "$@"
 }
-for d in $(jq -r '[.files[].dataset] | unique | .[]' tests/datasets/catalogue.json); do
+# Only the datasets that have a file up to the tier: `snb-bi` has none below
+# `monster`, and a fetch without a file fails.
+case $tier in
+    quick) upto='["quick"]' ;;
+    full) upto='["quick","full"]' ;;
+    monster) upto='["quick","full","monster"]' ;;
+esac
+for d in $(jq -r --argjson t "$upto" '[.files[] | select(.tier as $x | $t | index($x)) | .dataset] | unique | .[]' tests/datasets/catalogue.json); do
     run .config/datasets.sh fetch "$d" "$tier" || exit 1
 done
 echo "datasets: tier $tier, LPG_TEST_SEED=$seed"

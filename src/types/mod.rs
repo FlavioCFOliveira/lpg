@@ -4,10 +4,9 @@
 //!   `f64`, node and edge identifiers, date, local time, local date-time,
 //!   zoned time. Reference-counted slices: strings, byte strings, lists,
 //!   records, paths. Boxed: zoned date-times, durations and points.
-//! - Numbers are INT64 and FLOAT64 only (BR-GQL-002, user decision
-//!   2026-10-07): the other numeric types of features GV11, GV13-GV17,
-//!   GV20, GV25 and GV26 are not supported; the record encoding reserves a
-//!   type tag for each ([`record`]).
+//! - Numbers: INT64 and FLOAT64 inline; an integer of up to 256 bits, a
+//!   decimal and a float of up to 256 bits in a box, only when the inline
+//!   types do not hold them ([`numeric`]).
 //! - [`total_cmp`]: the approved total order of `ORDER BY` and index keys
 //!   (TS-21 Implementation-defined choices); [`key`] encodes values as byte
 //!   strings in that order; [`record`] encodes the labels and properties of
@@ -16,15 +15,23 @@
 //!   system clock, lexical forms; [`duration`]: durations, their arithmetic
 //!   and their lexical form; [`spatial`]: points, distance and Hilbert keys.
 
+pub(crate) mod cast;
+pub(crate) mod decimal;
 pub(crate) mod duration;
 pub(crate) mod key;
 pub(crate) mod lexical;
 pub(crate) mod limits;
+pub(crate) mod numeric;
 pub(crate) mod record;
 pub(crate) mod spatial;
+pub(crate) mod table;
 pub(crate) mod temporal;
+pub(crate) mod value_type;
+pub(crate) mod wide_float;
 pub(crate) mod zone_links;
 
+#[cfg(test)]
+mod numeric_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -35,8 +42,11 @@ use jiff::civil::{Date, DateTime, Time};
 
 use crate::sync::Arc;
 
+pub use decimal::{Decimal, ParseDecimalError};
 pub use duration::IsoDuration;
+pub use numeric::{NotAnInteger, Numeric};
 pub use spatial::{Point, Srid};
+pub use table::Table;
 
 /// A runtime value (TS-21): what parameters, properties and result
 /// columns hold.
@@ -50,6 +60,9 @@ pub enum Value {
     Int(i64),
     /// A 64-bit floating point number (FLOAT64).
     Float(f64),
+    /// A decimal (GV17), an integer outside INT64 (GV11, GV13 to GV16) or a
+    /// float that FLOAT64 does not hold (GV25, GV26).
+    Numeric(Box<Numeric>),
     /// A node reference: its element identifier (TS-07).
     Node(u64),
     /// An edge reference: its element identifier.
@@ -80,6 +93,12 @@ pub enum Value {
     Path(Arc<[u64]>),
     /// A point (FR-TYPE-002).
     Point(Box<Point>),
+    /// A graph reference (GE01): the graph's identifier in the catalog, which
+    /// [`Session::graph`](crate::Session::graph) gives. Graphs are equal when
+    /// they are the same one.
+    Graph(u64),
+    /// A binding table (GE02).
+    Table(Arc<Table>),
 }
 
 /// A zoned time: local time and offset (GV40).
@@ -218,6 +237,8 @@ pub(crate) enum Group {
     Bytes,
     Boolean,
     Number,
+    Graph,
+    Table,
     Null,
 }
 
@@ -227,7 +248,7 @@ impl Value {
         match self {
             Value::Null => Group::Null,
             Value::Bool(_) => Group::Boolean,
-            Value::Int(_) | Value::Float(_) => Group::Number,
+            Value::Int(_) | Value::Float(_) | Value::Numeric(_) => Group::Number,
             Value::Node(_) => Group::Node,
             Value::Edge(_) => Group::Edge,
             Value::Date(_) => Group::Date,
@@ -242,6 +263,8 @@ impl Value {
             Value::Record(_) => Group::Record,
             Value::Path(_) => Group::Path,
             Value::Point(_) => Group::Point,
+            Value::Graph(_) => Group::Graph,
+            Value::Table(_) => Group::Table,
         }
     }
 
@@ -249,6 +272,11 @@ impl Value {
     #[must_use]
     pub fn string(s: &str) -> Value {
         Value::String(Arc::from(s))
+    }
+
+    /// A number as the nearest FLOAT64; `None` for any other value.
+    pub(crate) fn number(&self) -> Option<f64> {
+        (self.group() == Group::Number).then(|| numeric::to_f64(self))
     }
 }
 
@@ -267,7 +295,7 @@ fn number_cmp(a: &Value, b: &Value) -> Ordering {
         (Value::Float(x), Value::Float(y)) => float_cmp(*x, *y),
         (Value::Int(x), Value::Float(y)) => int_float_cmp(*x, *y),
         (Value::Float(x), Value::Int(y)) => int_float_cmp(*y, *x).reverse(),
-        _ => unreachable!("numbers only"),
+        _ => numeric::cmp(a, b),
     }
 }
 
@@ -327,7 +355,9 @@ fn int_float_cmp(i: i64, f: f64) -> Ordering {
 /// - temporal values chronologically; zoned date-times by instant, then
 ///   offset, then offset-only before named zones, then normalised zone
 ///   names ([`temporal::normalize_zone`]); zoned times by UTC time of day,
-///   then offset; durations as [`IsoDuration::order_parts`].
+///   then offset; durations as [`IsoDuration::order_parts`];
+/// - graphs by identifier; tables in an order that equal ones share
+///   ([`table`]).
 pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
     let g = a.group().cmp(&b.group());
     if g != Ordering::Equal {
@@ -336,7 +366,7 @@ pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Int(_) | Value::Float(_), _) => number_cmp(a, b),
+        (Value::Int(_) | Value::Float(_) | Value::Numeric(_), _) => number_cmp(a, b),
         (Value::Node(x), Value::Node(y)) | (Value::Edge(x), Value::Edge(y)) => x.cmp(y),
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
         (Value::LocalTime(x), Value::LocalTime(y)) => x.cmp(y),
@@ -393,6 +423,8 @@ pub(crate) fn total_cmp(a: &Value, b: &Value) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Value::Point(x), Value::Point(y)) => x.total_cmp(y),
+        (Value::Graph(x), Value::Graph(y)) => x.cmp(y),
+        (Value::Table(x), Value::Table(y)) => x.identity().cmp(&y.identity()),
         _ => unreachable!("same group"),
     }
 }

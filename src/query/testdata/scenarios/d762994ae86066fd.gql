@@ -1,0 +1,4 @@
+MATCH (p:Person)
+LET city = p.city
+RETURN city AS city, COUNT(*) AS n
+GROUP BY city

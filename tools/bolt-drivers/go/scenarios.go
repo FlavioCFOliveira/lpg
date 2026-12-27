@@ -334,6 +334,14 @@ var scenarios = map[string]func(*suite) any{
 		s.run("insert_element_values", nil)
 		return m{"path": s.run("path", nil), "path_reversed": s.run("path_reversed", nil), "path_zero": s.run("path_zero", nil)}
 	},
+	"value.path_undirected": func(s *suite) any {
+		s.run("insert_undirected", nil)
+		out := m{}
+		for _, k := range []string{"path_undirected", "path_undirected_reversed", "path_undirected_loop"} {
+			out[k] = s.run(k, nil)
+		}
+		return out
+	},
 	"value.elements_nested": func(s *suite) any {
 		s.run("insert_element_values", nil)
 		return s.run("elements_nested", nil)
@@ -526,6 +534,7 @@ var scenarios = map[string]func(*suite) any{
 		return out
 	},
 	"summary.notification": func(s *suite) any { return summarise(s, s.d, "unknown_label", nil) },
+	"summary.warning":      func(s *suite) any { return summarise(s, s.d, "sum_with_null", nil) },
 	"summary.cartesian": func(s *suite) any {
 		s.numbers(2)
 		return summarise(s, s.d, "cartesian", nil)
@@ -585,6 +594,13 @@ var scenarios = map[string]func(*suite) any{
 	"error.delete_connected": func(s *suite) any {
 		s.run("insert_element_values", nil)
 		return attempt(s.try("delete_n", nil))
+	},
+	"error.in_schema": func(s *suite) any {
+		if s.q("create_schema") != "" {
+			s.run("create_schema", nil)
+			defer s.run("drop_schema", nil)
+		}
+		return fails("unknown_variable_in_schema", nil)(s)
 	},
 	"error.empty_text": func(s *suite) any {
 		return inSession(s, func(x neo4j.Session) any {

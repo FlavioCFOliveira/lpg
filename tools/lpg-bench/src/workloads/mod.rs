@@ -10,6 +10,8 @@
 //! * [`bi`]: `BiOp`, `BiPrecompute`, `BiDropPrecomputed`, `BiBatch`: the LDBC
 //!   SNB Business Intelligence queries, precomputations and update batches
 //!   that lpg's `src/suites/ldbc_bi/` checks against the reference.
+//! * [`gql`]: no task: the results of the GQL suite (`algs/gql/`, rmp
+//!   #598) computed from the synthetic graph without lpg.
 //! * [`graphalytics`]: `GraphalyticsKernel`: the six kernels with the
 //!   parameters of each graph's `.properties` file, checked vertex by
 //!   vertex against the reference output by the Graphalytics rules, ported
@@ -24,6 +26,7 @@
 //! Nothing of a dataset enters the repository.
 
 pub mod bi;
+pub mod gql;
 pub mod graphalytics;
 pub mod portal;
 pub mod snb;

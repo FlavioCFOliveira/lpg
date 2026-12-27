@@ -78,7 +78,7 @@ fn one_nan_exempts_a_composite_key_on_a_write_and_not_at_creation() {
         let a = e.token(TokenKind::PropertyKey, "a").unwrap();
         let b = e.token(TokenKind::PropertyKey, "b").unwrap();
         let create = || {
-            e.create_constraint(DEFAULT_GRAPH_ID, kind, Entity::Node, l, &[a, b])
+            e.create_constraint(DEFAULT_GRAPH_ID, kind.clone(), Entity::Node, l, &[a, b])
                 .unwrap()
         };
         let c = create();
@@ -101,7 +101,7 @@ fn one_nan_exempts_a_composite_key_on_a_write_and_not_at_creation() {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         assert!(tx.drop_schema(DEFAULT_GRAPH_ID, c).unwrap());
         tx.commit().unwrap();
-        let again = e.create_constraint(DEFAULT_GRAPH_ID, kind, Entity::Node, l, &[a, b]);
+        let again = e.create_constraint(DEFAULT_GRAPH_ID, kind.clone(), Entity::Node, l, &[a, b]);
         refused(again.map(drop), Violation::DuplicateValues);
         drop(e);
         assert_eq!(counts(&reopen(d.path())), (10, 0), "{kind:?}");

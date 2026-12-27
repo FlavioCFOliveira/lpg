@@ -49,7 +49,7 @@ fn node(row: &Row<'_>, id: u64) -> Option<Node> {
 }
 
 fn edge(row: &Row<'_>, id: u64) -> Option<Edge> {
-    let (ty, src, dst, props) = row.edge(id)?;
+    let (ty, src, dst, _, props) = row.edge(id)?;
     Some((ty.to_string(), *src, *dst, by_name(props)))
 }
 

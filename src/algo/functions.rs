@@ -19,7 +19,7 @@
 //!   equal, non-zero length (22N11 otherwise); a null element counts as 0.
 //!   `pearson` is 0 when undefined; `euclidean` is `1 / (1 + distance)`.
 //! * `jaccard`: lists as multisets, nulls removed, compared by numeric
-//!   value; 1 for two empty lists; 0 when an argument is null.
+//!   value (-0.0 equals 0.0, every NaN equals another); 1 for two empty lists; 0 when an argument is null.
 //! * `overlap`: the distinct values two lists share over the shorter
 //!   list's length, values compared by type and value.
 //! * Link prediction on the stored graph, in the caller's snapshot:
@@ -29,7 +29,8 @@
 //!   (GDS's parser falls back to `OUTGOING`), and so does a node that the
 //!   working graph does not hold (rmp #480). Neighbours are the distinct other
 //!   endpoints, the node itself excluded; a degree counts edges, a
-//!   self-loop once under `BOTH`. Common neighbours of a node and itself
+//!   self-loop once under `BOTH`. An undirected edge is one of every
+//!   direction. Common neighbours of a node and itself
 //!   are none.
 //! * `sameCommunity`: 1 when both nodes have the property and its values
 //!   are equal by type and value, else 0.
@@ -41,8 +42,8 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Body, Parameter, ReadContext, Routine, Signature};
-use crate::storage::graph::{IN, OUT};
-use crate::types::Value;
+use crate::storage::graph::{IN, OUT, UND};
+use crate::types::{Value, total_cmp};
 
 /// What a function of the family computes from its arguments.
 type Run = fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>;
@@ -157,10 +158,10 @@ fn list(v: &Value) -> Result<&[Value], Error> {
 /// A list element as a float: a null is 0 (GDS `getDoubleValue`).
 fn element(v: &Value) -> Result<f64, Error> {
     match v {
-        Value::Int(i) => Ok(*i as f64),
-        Value::Float(f) => Ok(*f),
         Value::Null => Ok(0.0),
-        _ => Err(wrong("a similarity function takes lists of numbers")),
+        v => v
+            .number()
+            .ok_or_else(|| wrong("a similarity function takes lists of numbers")),
     }
 }
 
@@ -229,55 +230,12 @@ pub(crate) fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
         .sqrt()
 }
 
-/// A number of a list, for `jaccard`: integers and floats by value.
-#[derive(Debug, Clone, Copy)]
-enum Num {
-    Int(i64),
-    Float(f64),
-}
-
-impl Num {
-    fn of(v: &Value) -> Result<Option<Num>, Error> {
-        match v {
-            Value::Int(i) => Ok(Some(Num::Int(*i))),
-            Value::Float(f) => Ok(Some(Num::Float(*f))),
-            Value::Null => Ok(None),
-            _ => Err(wrong("a similarity function takes lists of numbers")),
-        }
-    }
-
-    /// Numeric order, exact between integers and floats.
-    fn cmp(self, o: Num) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let int_float = |i: i64, f: f64| -> Ordering {
-            if f.is_nan() {
-                return Ordering::Less;
-            }
-            // Compare exactly: `i64::MAX as f64` is 2^63, and every
-            // float in [-2^63, 2^63) truncates to an `i64`.
-            let t = f.trunc();
-            let lim = i64::MAX as f64;
-            if t < -lim {
-                return Ordering::Greater;
-            }
-            if t >= lim {
-                return Ordering::Less;
-            }
-            let ti = t as i64;
-            i.cmp(&ti).then(if f > t {
-                Ordering::Less
-            } else if f < t {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            })
-        };
-        match (self, o) {
-            (Num::Int(a), Num::Int(b)) => a.cmp(&b),
-            (Num::Int(a), Num::Float(b)) => int_float(a, b),
-            (Num::Float(a), Num::Int(b)) => int_float(b, a).reverse(),
-            (Num::Float(a), Num::Float(b)) => a.total_cmp(&b),
-        }
+/// A number of a list, `None` for a null.
+fn number(v: &Value) -> Result<Option<Value>, Error> {
+    match v {
+        Value::Int(_) | Value::Float(_) | Value::Numeric(_) => Ok(Some(v.clone())),
+        Value::Null => Ok(None),
+        _ => Err(wrong("a similarity function takes lists of numbers")),
     }
 }
 
@@ -286,16 +244,16 @@ fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     if args[0].is_null() || args[1].is_null() {
         return Ok(Value::Float(0.0));
     }
-    let mut sorted = |v: &Value| -> Result<Vec<Num>, Error> {
-        let mut out = elements(cx, v, Num::of)?;
+    let mut sorted = |v: &Value| -> Result<Vec<Value>, Error> {
+        let mut out = elements(cx, v, number)?;
         // In place; which of two equal numbers comes first changes nothing.
-        out.sort_unstable_by(|a, b| a.cmp(*b));
+        out.sort_unstable_by(total_cmp);
         Ok(out)
     };
     let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
     let (mut i, mut j, mut inter, mut union) = (0, 0, 0u64, 0u64);
     while i < a.len() && j < b.len() {
-        match a[i].cmp(b[j]) {
+        match total_cmp(&a[i], &b[j]) {
             std::cmp::Ordering::Equal => {
                 inter += 1;
                 union += 1;
@@ -320,12 +278,28 @@ fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     }))
 }
 
+/// A member of a set of numbers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Member {
+    Int(i64),
+    Float(u64),
+    Decimal(String),
+    /// An integer or a float beyond 64 bits, and whether it is a float.
+    Wide(bool, String),
+}
+
 /// A value as a set member for `overlap` and `sameCommunity`: type and
 /// value (Java `equals` on `Long` and `Double`).
-fn key(v: &Value) -> Option<(u8, u64)> {
+fn key(v: &Value) -> Option<Member> {
     match v {
-        Value::Int(i) => Some((0, i.cast_unsigned())),
-        Value::Float(f) => Some((1, f.to_bits())),
+        Value::Int(i) => Some(Member::Int(*i)),
+        Value::Float(f) => Some(Member::Float(f.to_bits())),
+        // Equal numbers of one kind have one text once a decimal has no
+        // zeros at its end, and those of two kinds are different members.
+        Value::Numeric(n) => Some(match n.as_decimal() {
+            Some(d) => Member::Decimal(d.reduced().to_string()),
+            None => Member::Wide(n.is_float(), n.to_string()),
+        }),
         _ => None,
     }
 }
@@ -333,8 +307,8 @@ fn key(v: &Value) -> Option<(u8, u64)> {
 /// `overlap` (module documentation).
 fn overlap(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     // The distinct values of a list, sorted, and its length without nulls.
-    let mut distinct = |v: &Value| -> Result<(Vec<(u8, u64)>, usize), Error> {
-        let mut out = elements(cx, v, |x| Ok(Num::of(x)?.and_then(|_| key(x))))?;
+    let mut distinct = |v: &Value| -> Result<(Vec<Member>, usize), Error> {
+        let mut out = elements(cx, v, |x| Ok(number(x)?.as_ref().and_then(key)))?;
         let len = out.len();
         out.sort_unstable();
         out.dedup();
@@ -387,7 +361,7 @@ type NodeParts = (Vec<u64>, Vec<(u64, Value)>);
 /// 22N11 when the graph does not hold it: a deleted node, or one of
 /// another graph (rmp #480).
 fn node_of(cx: &mut ReadContext<'_>, id: u64) -> Result<NodeParts, Error> {
-    let g = cx.st.graphs[cx.graph];
+    let g = cx.st.graph(cx.graph)?;
     cx.tx
         .node(&g, id)?
         .ok_or_else(|| invalid("a node is not in the working graph"))
@@ -437,7 +411,7 @@ impl Stream {
             cx.st.tick()?;
             self.buf.clear();
             self.at = 0;
-            let g = cx.st.graphs[cx.graph];
+            let g = cx.st.graph(cx.graph)?;
             let next = cx.tx.expand_chunk(
                 &g,
                 self.node,
@@ -473,14 +447,18 @@ fn streams(
 ) -> Result<Vec<Stream>, Error> {
     let ty = match ty {
         // A type no edge has: no edge.
-        Some(None) => return Ok(Vec::new()),
+        Some(None) => {
+            let g = cx.st.graph(cx.graph)?;
+            cx.tx.read_nothing(g.adj, &node.to_be_bytes())?;
+            return Ok(Vec::new());
+        }
         Some(Some(t)) => Some(t),
         None => None,
     };
     let dirs: &[u8] = match dir {
-        Direction::Out => &[OUT],
-        Direction::In => &[IN],
-        Direction::Both => &[OUT, IN],
+        Direction::Out => &[OUT, UND],
+        Direction::In => &[IN, UND],
+        Direction::Both => &[OUT, IN, UND],
     };
     let mut out = Vec::new();
     for d in dirs {

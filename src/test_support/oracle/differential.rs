@@ -8,16 +8,17 @@
 
 use std::collections::BTreeMap;
 
-use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print};
+use super::ast::{Agg, Clause, Dialect, Expr, Page, Query, Return, holds_numeric, print};
 use super::eval::{Answer, Cell, Fault, Got, Graph, Ruling, holds_element};
 use super::r#gen::{Gen, Statement, graph};
 use super::neo4j::Neo4j;
+use super::path::Rules;
 use super::run::{
     Lpg, Outcome, Verdict, check, describe, expected, extra, graph_difference, writes,
 };
 use super::shrink::shrink;
 use super::tests::{GRAPHS_OF_ONE_DATABASE, finish, renewed, report};
-use super::value::as_neo4j;
+use super::value::{COLUMNS, as_neo4j};
 use crate::api::Parameters;
 use crate::test_support::env::Suppress;
 use crate::test_support::r#gen::gql::{self, Effect, GqlSchema};
@@ -81,8 +82,22 @@ fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
             return Finding::Known("Neo4j needs too much time or memory");
         }
         // A defect of Neo4j, not an answer.
-        Err(e) if e.code.starts_with("Neo.DatabaseError") => {
+        Err(e)
+            if e.code.starts_with("Neo.DatabaseError")
+                || e.text.contains("in the slot configuration of") =>
+        {
             return Finding::Known("an internal error of Neo4j");
+        }
+        // Neo4j bounds a duration by its length in seconds, lpg each of its
+        // components (TS-21).
+        Err(e)
+            if e.text
+                .starts_with("Invalid value for duration, will cause overflow")
+                // Its product is computed in nanoseconds of an INT64.
+                || e.text.starts_with("Can not multiply duration")
+                    && e.text.ends_with("without causing overflow.") =>
+        {
+            return Finding::Known("a duration beyond Neo4j's range");
         }
         // Before it runs: an element of `[n.w] || [n.w]` is a Boolean to
         // Neo4j's type check, which so refuses `x + 1` for it (observed).
@@ -96,8 +111,10 @@ fn compare(s: &Statement, want: &Answer, got: &Outcome) -> Finding {
         }
         // A text that Neo4j does not accept confirms no failure of a row.
         Err(e) if e.code == "Neo.ClientError.Statement.SyntaxError" => {
+            // The shrunk statement is refused for the same reason.
+            let reason: Vec<&str> = e.text.split([' ', '\'', '`']).take(4).collect();
             return Finding::Differs(
-                "refused text".to_owned(),
+                format!("refused text: {}", reason.join(" ")),
                 format!("Neo4j refuses the text: {}", e.text),
             );
         }
@@ -180,6 +197,14 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Plans;
     }
+    // Its plan may have been made for another graph. Above an `OPTIONAL
+    // MATCH` of several path patterns, such a plan gives NULL for the constant
+    // `1`; another computes the sort key `1 / 0` where there is no row.
+    if let Ok(got) = ask("replan=force")
+        && let Finding::Agree = verdict(want.clone(), &got)
+    {
+        return Finding::Plans;
+    }
     // Under a DISTINCT, Neo4j 2026.09.0 leaves a pattern whose variables
     // are not read out of an `OPTIONAL MATCH`, also when that pattern
     // matches nothing and so decides the answer.
@@ -211,13 +236,29 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
     {
         return Finding::Known("Neo4j does not evaluate a definition that nothing reads");
     }
+    // A defect: it takes `count(e.k)` over every edge from its count store,
+    // which holds the number of edges and not of their properties (observed).
+    let elements = Statement {
+        query: with_elements_counted(&s.query),
+        risky: s.risky,
+    };
+    if elements.query != s.query && matches!(verdict(expected(g, &elements), &got), Finding::Agree)
+    {
+        return Finding::Known("Neo4j counts the edges, not their properties");
+    }
     // It evaluates adjacent filters in an order of its own, so a row that
     // one of them removes may not fail in another.
     let turned = Statement {
         query: with_filters_turned(&s.query),
         risky: s.risky,
     };
-    if matches!(verdict(expected(g, &turned), &got), Finding::Agree) {
+    if matches!(verdict(expected(g, &turned), &got), Finding::Agree)
+        || got.0.is_ok()
+            && matches!(
+                verdict(as_neo4j(|| expected(g, &turned)), &got),
+                Finding::Known(COLUMNS)
+            )
+    {
         return Finding::Known("Neo4j evaluates adjacent filters in another order");
     }
     // Its operator `Top` reads all rows also for a limit of 0, and `Skip`
@@ -235,6 +276,20 @@ fn judged(neo: &mut Neo4j, g: &Graph, s: &Statement) -> Finding {
         return Finding::Known("Neo4j reads the rows below a LIMIT 0 with an order or an offset");
     }
     found
+}
+
+/// `q` with `COUNT(v)` in the place of each `COUNT(v.k)`.
+fn with_elements_counted(q: &Query) -> Query {
+    let mut q = q.clone();
+    q.walk_mut(&mut |e| {
+        if let Expr::Agg(Agg::Count, false, x) = e
+            && let Expr::Prop(v, _) = &**x
+            && matches!(**v, Expr::Var(_))
+        {
+            *x = v.clone();
+        }
+    });
+    q
 }
 
 /// `q` with each run of adjacent `FILTER`s in the opposite order; the
@@ -266,15 +321,22 @@ fn with_filters_turned(q: &Query) -> Query {
     q
 }
 
-/// For each result of `q` with `LIMIT 0` and an order or an offset, the
-/// statement that ends there and returns every row.
+/// For each result of `q` with `LIMIT 0`, and an order or an offset there or
+/// an order before it, the statement that ends there and returns every row.
 fn above_empty_pages(q: &Query) -> Vec<Query> {
+    let sorts = |c: &Clause| match c {
+        Clause::Return(r) => !r.page.keys.is_empty(),
+        Clause::Order(p) => !p.keys.is_empty(),
+        _ => false,
+    };
     let mut out = Vec::new();
     for i in 0..q.clauses.len() {
         let mut clauses = q.clauses[..=i].to_vec();
         if let Some(Clause::Return(r)) = clauses.last_mut()
             && r.page.limit == Some(0)
-            && (r.page.offset.is_some() || !r.page.keys.is_empty())
+            && (r.page.offset.is_some()
+                || !r.page.keys.is_empty()
+                || q.clauses[..i].iter().any(sorts))
         {
             (r.page.offset, r.page.limit) = (None, None);
             out.push(Query { clauses });
@@ -309,14 +371,20 @@ fn without_unread(q: &Query) -> Query {
             let after = format!("{:?}", &q.clauses[i + 1..]);
             let named = |v: &str| after.contains(&format!("{v:?}"));
             let last = i + 1 == q.clauses.len();
+            let operand = q.clauses.iter().any(|c| matches!(c, Clause::Op(_)));
             match &mut q.clauses[i] {
                 Clause::Let(defs) => defs.retain(|(v, _)| named(v)),
-                Clause::Return(r) if !last && !r.distinct => {
+                Clause::Return(r) if !last && !r.distinct && !operand => {
                     let grouped = r.items.iter().any(|(e, _)| e.aggregates());
-                    let keys: Vec<String> = r.page.keys.iter().map(|k| k.0.clone()).collect();
+                    let keys: Vec<String> = (r.page.keys.iter())
+                        .map(|k| format!("{:?}", k.by))
+                        .collect();
                     let mut left = r.items.len();
                     r.items.retain(|(_, v)| {
-                        let keep = grouped || left == 1 || named(v) || keys.contains(v);
+                        let keep = grouped || left == 1 || named(v) || {
+                            let v = format!("{v:?}");
+                            keys.iter().any(|k| k.contains(&v))
+                        };
                         left -= usize::from(!keep);
                         keep
                     });
@@ -340,6 +408,7 @@ fn what_nothing_reads_is_left_out() {
         Clause::Return(Return {
             distinct: false,
             items: vec![(e, alias.to_owned())],
+            group: None,
             having: None,
             select: false,
             page: Page::default(),
@@ -376,6 +445,7 @@ fn filters_are_turned_with_the_where_before_them() {
     let filter = |n: i64| Clause::Filter(Expr::Lit(Value::Int(n), false));
     let matching = |optional, n: i64| Clause::Match {
         optional,
+        rules: Rules::default(),
         paths: vec![],
         cond: Some(Expr::Lit(Value::Int(n), false)),
     };
@@ -446,15 +516,6 @@ fn reduced(neo: &mut Neo4j, g: Graph, s: Statement, class: &str) -> String {
     )
 }
 
-/// `g` without its byte strings (`bs`), which Neo4j's rows do not order.
-fn without_bytes(mut g: Graph) -> Graph {
-    let nodes = g.nodes.values_mut().map(|n| &mut n.props);
-    for p in nodes.chain(g.edges.values_mut().map(|e| &mut e.props)) {
-        p.remove("bs");
-    }
-    g
-}
-
 /// Compares `graphs` graphs of `statements` statements each.
 fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usize) {
     let Some(mut neo) = Neo4j::from_env() else {
@@ -468,23 +529,31 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    // The agreements on a statement with each construct.
+    let mut agreed: BTreeMap<String, usize> = BTreeMap::new();
     let mut wrong: Vec<String> = Vec::new();
     'graphs: for n in 0..graphs {
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
             lpg = renewed(ctx, &rt, lpg);
         }
-        let g = without_bytes(graph(ctx.rng()));
+        let mut g = graph(ctx.rng()).without("bs").without("n");
+        for e in g.edges.values_mut() {
+            e.directed = true;
+        }
         neo.load(&g);
         lpg.load(&rt, &g);
         for i in 0..statements {
             // Many draws hold a construct that Cypher lacks.
             let s = loop {
                 let s = if i % 5 == 4 {
-                    Gen::write(ctx.rng())
+                    Gen::write_shared(ctx.rng())
                 } else if i % 5 == 3 {
                     Gen::failing(ctx.rng())
-                } else {
+                } else if i % 5 == 0 {
+                    // With the constructs that only a translation gives.
                     Gen::read(ctx.rng())
+                } else {
+                    Gen::read_shared(ctx.rng())
                 };
                 if print(&s.query, Dialect::Cypher).is_ok() {
                     break s;
@@ -508,6 +577,11 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
                 (_, Finding::Differs(class, _)) => format!("Neo4j differs: {class}"),
             };
             *counts.entry(key).or_default() += 1;
+            if theirs == Finding::Agree {
+                for f in s.query.features() {
+                    *agreed.entry(f).or_default() += 1;
+                }
+            }
             if let Verdict::Wrong(class, _) = ours {
                 let judge = &mut |rt: &_, lpg: &mut _, g: &_, s: &_| check(rt, lpg, g, s);
                 wrong.push(report(&rt, &mut lpg, g.clone(), s.clone(), &class, judge));
@@ -524,7 +598,7 @@ fn three_ways(ctx: &mut TestContext, graphs: usize, statements: usize, keep: usi
             }
         }
     }
-    println!("{counts:#?}");
+    println!("{counts:#?}agreements by construct: {agreed:#?}");
     finish(ctx, &rt, lpg);
     assert!(wrong.is_empty(), "{} differences", wrong.len());
 }
@@ -551,6 +625,9 @@ fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
     }
     let bytes =
         |v: &Value| matches!(v, Value::List(l) if matches!(l.first(), Some(Value::Bytes(_))));
+    if s.params.values().any(holds_numeric) {
+        return Err("Neo4j has no decimal and no integer above 64 bits");
+    }
     if s.params.values().any(bytes) {
         return Err("Neo4j stores no list of byte strings");
     }
@@ -579,6 +656,10 @@ fn cypher(s: &gql::Statement) -> Result<String, &'static str> {
             "DATE({epochMillis: $p0})",
             "date(datetime({epochMillis: $p0}))",
         );
+    // A group variable: GQL counts its elements, Cypher the rows.
+    if text.contains("]->{1}()") {
+        text = text.replace("count(e)", "size(e)");
+    }
     if let Some((a, b)) = text.clone().split_once("VALUE {") {
         let (b, c) = b.rsplit_once('}').unwrap();
         text = format!("{a}COLLECT {{{b}}}[0]{c}");

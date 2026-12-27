@@ -1,0 +1,6 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg23_verbose {
+  (:Person {
+    a :: INTEGER8, b :: INTEGER16, c :: INTEGER32, d :: INTEGER64,
+    e :: SMALL INTEGER, f :: INTEGER, g :: BIG INTEGER
+  })
+}

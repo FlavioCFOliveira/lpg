@@ -26,6 +26,11 @@ use crate::query::span::{Span, Spanned};
 /// can follow the construct in its context.
 pub(super) type Follow = dyn Fn(T, T) -> bool;
 
+/// After a text that is one reference.
+fn follows_text(next: T, _: T) -> bool {
+    next == T::Eof
+}
+
 /// After a session command: another session command or the end.
 pub(super) fn follows_session(next: T, _: T) -> bool {
     matches!(next, T::Keyword(K::Session) | T::Eof)
@@ -280,6 +285,20 @@ impl Parser<'_> {
         out
     }
 
+    /// The longest plan whose end is followed by a token `follow` accepts,
+    /// as [`Parser::choose`]. A `/` after a name can also start something
+    /// else. `RETURN GRAPH /public/g` names graph `g`: it does not divide a
+    /// graph `public` of the root, which holds no graph, by `g`. `CREATE GRAPH
+    /// /public/g ANY` creates `g`, and not `/public` of the type `/g`.
+    fn choose_longest<P: Copy>(
+        &mut self,
+        plans: &mut [(usize, P)],
+        follow: &Follow,
+    ) -> Option<(usize, P)> {
+        plans.sort_by_key(|&(end, _)| std::cmp::Reverse(end));
+        self.choose(plans, follow)
+    }
+
     /// The first plan whose end is followed by a token `follow` accepts.
     /// The plans whose end is followed by a token `follow` accepts take
     /// part in a decision ([`super::Site::PATH`]); the first is taken
@@ -376,14 +395,26 @@ impl Parser<'_> {
 
     /// Records the path tokens as expected and fails.
     fn fail_path<V>(&mut self, what: &'static str) -> PResult<V> {
-        // The furthest point a path reached: after its last path token.
+        // The furthest point a path reached: after its last path token. A
+        // name follows another one only where a schema with a `/` ends
+        // (`schemaReference SOLIDUS?`), and once: `g2 g3` ends at `g3`.
         let mut i = self.pos;
-        while self.name_at(i)
-            || matches!(
-                self.kind_at(i),
-                T::Solidus | T::Period | T::DoublePeriod | T::SubstitutedParameter
-            )
-        {
+        let (mut after_name, mut slash, mut parted) = (false, false, false);
+        loop {
+            let name = self.name_at(i);
+            if name && after_name {
+                if !slash || parted {
+                    break;
+                }
+                parted = true;
+            }
+            match self.kind_at(i) {
+                T::Solidus => slash = true,
+                T::Period | T::DoublePeriod | T::SubstitutedParameter => {}
+                _ if name => {}
+                _ => break,
+            }
+            after_name = name;
             i += 1;
         }
         let saved = self.pos;
@@ -438,8 +469,8 @@ impl Parser<'_> {
         follow: &Follow,
         what: &'static str,
     ) -> PResult<Spanned<CatalogObjectRef>> {
-        let plans = self.object_plans(self.pos, true);
-        let Some((end, plan)) = self.choose(&plans, follow) else {
+        let mut plans = self.object_plans(self.pos, true);
+        let Some((end, plan)) = self.choose_longest(&mut plans, follow) else {
             if !self.at_identifier() {
                 self.at(T::Solidus);
                 self.at(T::Period);
@@ -450,6 +481,35 @@ impl Parser<'_> {
         let object = self.build_object(plan);
         let span = self.commit_to(end);
         Ok(Spanned(object, span))
+    }
+
+    /// A `schemaReference` that is a whole text ([`super::parse_schema_reference`]).
+    pub(super) fn schema_text(&mut self) -> PResult<(SchemaRef, super::Invalids)> {
+        if self.at(T::SubstitutedParameter) {
+            return self.fail_rule("a schema reference without a parameter");
+        }
+        let r = self.schema_reference(&follows_text)?;
+        self.expect(T::Eof)?;
+        Ok((r.0, std::mem::take(&mut self.invalid)))
+    }
+
+    /// An object reference that is a whole text
+    /// ([`super::parse_object_reference`]).
+    pub(super) fn object_text(&mut self) -> PResult<(CatalogObjectRef, super::Invalids)> {
+        let o = self.catalog_object_parent_and_name(&follows_text, "an object reference")?;
+        self.expect(T::Eof)?;
+        Ok((o.0, std::mem::take(&mut self.invalid)))
+    }
+
+    /// A graph reference that is a whole text
+    /// ([`super::parse_graph_reference`]).
+    pub(super) fn graph_text(&mut self) -> PResult<(GraphRef, super::Invalids)> {
+        if self.eat_kw(K::HomeGraph) || self.eat_kw(K::HomePropertyGraph) {
+            self.expect(T::Eof)?;
+            return Ok((GraphRef::Home, Vec::new()));
+        }
+        let (o, invalid) = self.object_text()?;
+        Ok((GraphRef::Object(o), invalid))
     }
 
     /// The `graphReference` plans: parent and name; a delimited name;
@@ -492,7 +552,7 @@ impl Parser<'_> {
         if self.peek() == T::SubstitutedParameter {
             plans.push((self.pos + 1, RefPlan::Parameter(self.pos)));
         }
-        let Some((end, plan)) = self.choose(&plans, follow) else {
+        let Some((end, plan)) = self.choose_longest(&mut plans, follow) else {
             self.at(T::SubstitutedParameter);
             return self.fail_path("a graph type reference");
         };
@@ -542,8 +602,8 @@ impl Parser<'_> {
         if self.eat_kw(K::CurrentGraph) || self.eat_kw(K::CurrentPropertyGraph) {
             return Ok(self.spanned(start, GraphExpr::Current));
         }
-        let plans = self.graph_reference_plans(self.pos);
-        if let Some((end, plan)) = self.choose(&plans, follow) {
+        let mut plans = self.graph_reference_plans(self.pos);
+        if let Some((end, plan)) = self.choose_longest(&mut plans, follow) {
             let r = self.build_graph_ref(plan);
             let span = self.commit_to(end);
             return Ok(Spanned(GraphExpr::Reference(r), span));
@@ -602,7 +662,7 @@ impl Parser<'_> {
             T::SubstitutedParameter => plans.push((self.pos + 1, RefPlan::Parameter(self.pos))),
             _ => {}
         }
-        if let Some((end, plan)) = self.choose(&plans, follow) {
+        if let Some((end, plan)) = self.choose_longest(&mut plans, follow) {
             let r = match plan {
                 RefPlan::Object(o) => BindingTableRef::Object(self.build_object(o)),
                 RefPlan::Delimited(i) => BindingTableRef::Delimited(self.name_from(i).0),
@@ -761,9 +821,21 @@ impl Parser<'_> {
     /// (openGraphType | ofGraphType) graphSource?`.
     fn create_graph_statement(&mut self) -> PResult<CreateGraphStatement> {
         let kind = self.create_kind(false)?;
+        // `CREATE GRAPH TYPE t AS COPY OF u` is also a graph named `TYPE` of
+        // the type `t`, the lower alternative of the grammar. It copies a
+        // graph type here, the one exception to that rule (TS-19): the
+        // statement says so, and another reading would create a graph.
+        let copies_a_type = self.at_kw(K::Type)
+            && !matches!(
+                self.peek_nth(1),
+                T::DoubleColon | T::LeftBrace | T::Period | T::Keyword(K::Typed | K::Any | K::Like)
+            );
         let path = self.catalog_object_parent_and_name(&starts_of_graph_type, "a graph name")?;
         let graph_type = self.of_graph_type()?;
         let source = if self.at_kw(K::As) {
+            if copies_a_type {
+                return self.fail_rule("a graph type");
+            }
             Some(self.graph_source()?)
         } else {
             None
@@ -865,8 +937,15 @@ impl Parser<'_> {
         }
         self.eat_kw(K::As);
         if self.eat_kw(K::Copy) {
-            // copyOfGraphType: COPY OF graphTypeReference.
+            // copyOfGraphType: COPY OF (graphTypeReference |
+            // externalObjectReference). The second is not in `GQL.g4`: a
+            // text in single quotes, which no reference can start with
+            // (one in double quotes is a delimited name).
             self.expect_kw(K::Of)?;
+            if self.at(T::SingleQuoted) {
+                let uri = self.character_string_literal()?;
+                return Ok(self.spanned(start, GraphTypeSource::External(uri)));
+            }
             let r = self.graph_type_reference(&follows_catalog_statement)?;
             return Ok(self.spanned(start, GraphTypeSource::Copy(r)));
         }

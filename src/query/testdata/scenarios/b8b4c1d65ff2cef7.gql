@@ -1,0 +1,8 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg23_ints {
+  (:Person {
+    a :: INT8, b :: INT16, c :: INT32, d :: INT64,
+    e :: SMALLINT, f :: BIGINT,
+    g :: UINT8, h :: UINT16, i :: UINT32, j :: UINT64,
+    k :: USMALLINT, l :: UBIGINT
+  })
+}

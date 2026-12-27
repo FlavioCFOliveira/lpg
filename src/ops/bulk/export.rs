@@ -13,7 +13,7 @@
 //! the result's nodes and edges the same way, which also removes
 //! duplicates.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::dump::{DumpCatalog, DumpObject, DumpWriter, Scope as DumpScope};
@@ -22,10 +22,10 @@ use super::{ExportSummary, Format};
 use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
-use crate::index::SchemaDef;
+use crate::index::{SchemaDef, SchemaKind};
 use crate::query::exec::{Held, value_bytes};
 use crate::storage::engine::Engine;
-use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::storage::graph::{Graph, UNDIRECTED, decode_edge, element_of};
 use crate::sync::Arc;
 use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
@@ -51,6 +51,7 @@ pub(crate) struct EdgeOut {
     pub(crate) id: u64,
     pub(crate) src: u64,
     pub(crate) dst: u64,
+    pub(crate) directed: bool,
     pub(crate) ty: String,
     pub(crate) props: Vec<(String, Value)>,
 }
@@ -158,6 +159,7 @@ pub(crate) fn each_edge_tx(
                 id,
                 src: e.src,
                 dst: e.dst,
+                directed: e.directed,
                 ty: token_name(engine, e.ty)?,
                 props: named(engine, e.props)?,
             },
@@ -177,6 +179,8 @@ pub(crate) struct Seen {
     pub(crate) delimiter: bool,
     /// A float value is NaN or infinite.
     pub(crate) non_finite: bool,
+    /// An integer value, or an integer element of a list, is outside INT64.
+    pub(crate) wide_integer: bool,
     /// A point value, or a point element of a list, has a NaN or infinite
     /// coordinate.
     pub(crate) non_finite_point: bool,
@@ -189,6 +193,7 @@ impl Seen {
         match v {
             Value::String(s) => self.empty_string |= s.is_empty(),
             Value::Float(x) => self.non_finite |= !x.is_finite(),
+            Value::Numeric(n) => self.wide_integer |= n.is_integer(),
             Value::Point(p) => self.non_finite_point |= !finite(p),
             Value::List(items) => {
                 for i in items.iter() {
@@ -198,6 +203,7 @@ impl Seen {
                             self.delimiter |= s.contains(';');
                         }
                         Value::Float(x) => self.non_finite |= !x.is_finite(),
+                        Value::Numeric(n) => self.wide_integer |= n.is_integer(),
                         Value::Point(p) => self.non_finite_point |= !finite(p),
                         _ => {}
                     }
@@ -226,6 +232,9 @@ pub(crate) struct Analysis {
     /// A node label is empty or holds `;`: a CSV `:LABEL` field cannot
     /// hold it.
     pub(crate) typed_labels: bool,
+    /// Whether an edge is directed, and whether one is undirected.
+    pub(crate) directed: bool,
+    pub(crate) undirected: bool,
 }
 
 impl Analysis {
@@ -237,6 +246,8 @@ impl Analysis {
     }
 
     pub(crate) fn edge(&mut self, e: &EdgeOut) {
+        self.directed |= e.directed;
+        self.undirected |= !e.directed;
         for (k, v) in &e.props {
             self.edge.entry(k.clone()).or_default().add(v);
         }
@@ -294,8 +305,9 @@ type Named = Vec<(Arc<str>, Value)>;
 /// A node's labels and properties.
 pub(crate) type NodeContents = (Vec<Arc<str>>, Named);
 
-/// An edge's type, start, end and properties.
-pub(crate) type EdgeContents = (Arc<str>, u64, u64, Named);
+/// An edge's type, start, end, whether it is directed, and its properties.
+/// The start and end of an undirected edge are its ends in the order stored.
+pub(crate) type EdgeContents = (Arc<str>, u64, u64, bool, Named);
 
 /// Copies of the names of `props`.
 pub(super) fn with_names(props: &[(Arc<str>, Value)]) -> Vec<(String, Value)> {
@@ -313,9 +325,13 @@ impl Contents for ContentsMap {
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>) {
         self.edges
             .get(&id)
-            .map_or_else(Default::default, |(ty, src, dst, p)| {
+            .map_or_else(Default::default, |(ty, src, dst, _, p)| {
                 (ty.to_string(), *src, *dst, with_names(p))
             })
+    }
+
+    fn directed(&self, id: u64) -> bool {
+        self.edges.get(&id).is_none_or(|e| e.3)
     }
 }
 
@@ -527,7 +543,7 @@ pub(crate) fn read_contents(
             let ty = shared_name(how.engine, e.ty)?;
             let props = shared_names(how.engine, e.props)?;
             how.charge::<EdgeContents>(tx, || props_heap(&props))?;
-            into.edges.insert(id, (ty, e.src, e.dst, props));
+            into.edges.insert(id, (ty, e.src, e.dst, e.directed, props));
         }
     }
     Ok(())
@@ -663,9 +679,47 @@ fn all_objects(tx: &mut Transaction) -> Result<Vec<crate::catalog::Object>, Erro
     Ok(out)
 }
 
-/// Writes the native dump of `scope` (TS-26): every token, the catalog
+/// The tokens that the elements of `g` which the snapshot sees and the
+/// definitions `defs` use.
+///
+/// # Errors
+///
+/// Storage errors; 50N00 for a malformed record.
+fn used_tokens(tx: &mut Transaction, g: &Graph, defs: &[SchemaDef]) -> Result<HashSet<u64>, Error> {
+    let malformed = || crate::api::internal("a malformed record");
+    let mut used: HashSet<u64> = HashSet::new();
+    for d in defs {
+        used.extend(&d.props);
+        // A lookup index is on no name: its 0 is also the first token.
+        if d.kind != SchemaKind::Lookup {
+            used.insert(d.token);
+        }
+    }
+    each_raw(tx, g.nodes, &mut |_, _, v| {
+        record::count_items(v, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    each_raw(tx, g.edges, &mut |_, _, v| {
+        let (head, record) = v.split_at_checked(24).ok_or_else(malformed)?;
+        let ty = u64::from_be_bytes(head[16..].try_into().expect("8 bytes"));
+        used.insert(ty & !UNDIRECTED);
+        record::count_items(record, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    Ok(used)
+}
+
+/// Writes the native dump of `scope` (TS-26): the tokens, the catalog
 /// objects of a database, the raw records of each graph, then the index
-/// and constraint definitions.
+/// and constraint definitions. The dump of a graph has the tokens that its
+/// elements and definitions use, which takes a read of the graph before
+/// the one that writes the records (FR-IMP-003).
 fn dump(
     engine: &Engine,
     tx: &mut Transaction,
@@ -707,7 +761,6 @@ fn dump(
             DumpScope::Graph
         }
     };
-    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     let mut defs: Vec<SchemaDef> = Vec::new();
     let mut handles = Vec::new();
     for &(did, id) in &graphs {
@@ -718,6 +771,11 @@ fn dump(
             defs.push(d);
         }
     }
+    if let (DumpScope::Graph, [(_, g)]) = (dscope, &handles[..]) {
+        let used = used_tokens(tx, g, &defs)?;
+        catalog.tokens.retain(|(id, _, _)| used.contains(id));
+    }
+    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     for (did, g) in &handles {
         each_raw(tx, g.nodes, &mut |_, k, v| {
             let id = element_of(k).ok_or_else(|| crate::api::internal("a malformed node key"))?;

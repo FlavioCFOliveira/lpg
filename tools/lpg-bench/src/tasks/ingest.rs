@@ -81,6 +81,7 @@ use super::{GRAPH, OWNER, concurrency_abort, database, fatal, lease, lpg_err, sp
 use crate::digest::GraphDigest;
 use crate::feeds::element_maker::{EdgeRec, ElementMaker, NodeRec};
 use crate::feeds::graph_source::TableKind;
+use crate::feeds::synthetic::{EDGE_PROP, NODE_PROPS};
 use crate::run::PerfRunData;
 use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
@@ -154,7 +155,7 @@ struct CsvSource {
 
 /// Writes the synthetic source as two CSV files, once per run: `nodes.csv`
 /// (`id:ID(N)`, label `N`) and `edges.csv` (`:START_ID(N)`, `:END_ID(N)`,
-/// `:TYPE`), the elements `ElementMaker` gives, in its order and with its
+/// `:TYPE`), with the typed columns of `synthetic.props`, the elements `ElementMaker` gives, in its order and with its
 /// seed.
 fn synthetic_csv(run: &PerfRunData) -> Result<PathBuf, TaskError> {
     let ext = run.ext();
@@ -182,10 +183,17 @@ fn synthetic_csv(run: &PerfRunData) -> Result<PathBuf, TaskError> {
     let csv_err = |e: csv::Error| fatal(format!("write {}: {e}", dir.display()));
     let mut nodes = csv::Writer::from_path(dir.join("nodes.csv")).map_err(csv_err)?;
     let mut edges = csv::Writer::from_path(dir.join("edges.csv")).map_err(csv_err)?;
-    nodes.write_record(["id:ID(N)"]).map_err(csv_err)?;
-    edges
-        .write_record([":START_ID(N)", ":END_ID(N)", ":TYPE"])
-        .map_err(csv_err)?;
+    let typed: bool = crate::feeds::prop(run, "synthetic.props", false)?;
+    let mut node_head = vec!["id:ID(N)".to_owned()];
+    let mut edge_head = [":START_ID(N)", ":END_ID(N)", ":TYPE"]
+        .map(str::to_owned)
+        .to_vec();
+    if typed {
+        node_head.extend(NODE_PROPS.iter().map(|(n, t)| format!("{n}:{t}")));
+        edge_head.push(format!("{}:{}", EDGE_PROP.0, EDGE_PROP.1));
+    }
+    nodes.write_record(&node_head).map_err(csv_err)?;
+    edges.write_record(&edge_head).map_err(csv_err)?;
     let mut maker = ElementMaker::with_batch(run, 4096)?;
     loop {
         let b = match maker.next_batch() {
@@ -197,22 +205,28 @@ fn synthetic_csv(run: &PerfRunData) -> Result<PathBuf, TaskError> {
             break;
         }
         for n in &b.nodes {
-            let id = n
-                .props
-                .iter()
-                .find(|(k, _)| k == "id")
-                .map(|(_, v)| value_text(v))
-                .unwrap_or_default();
-            nodes.write_record([id]).map_err(csv_err)?;
+            // An absent property is an empty field.
+            let field = |name: &str| {
+                n.props
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| value_text(v))
+                    .unwrap_or_default()
+            };
+            let mut record = vec![field("id")];
+            if typed {
+                record.extend(NODE_PROPS.iter().map(|(name, _)| field(name)));
+            }
+            nodes.write_record(&record).map_err(csv_err)?;
         }
         for e in &b.edges {
-            edges
-                .write_record([
-                    value_text(&e.start.value),
-                    value_text(&e.end.value),
-                    e.ty.clone(),
-                ])
-                .map_err(csv_err)?;
+            let mut record = vec![
+                value_text(&e.start.value),
+                value_text(&e.end.value),
+                e.ty.clone(),
+            ];
+            record.extend(e.props.iter().map(|(_, v)| value_text(v)));
+            edges.write_record(&record).map_err(csv_err)?;
         }
     }
     nodes.flush().map_err(io)?;
@@ -226,8 +240,15 @@ fn synthetic_csv(run: &PerfRunData) -> Result<PathBuf, TaskError> {
 fn synthetic_name(run: &PerfRunData) -> String {
     let cfg = run.config();
     let g = |k: &str| cfg.get_str(k).unwrap_or("-").to_owned();
+    // The name of a source without properties is what it was before
+    // `synthetic.props` existed, so that its recorded digests stay
+    // comparable (rmp #598).
+    let props = match cfg.get("synthetic.props", false) {
+        Ok(true) => " props",
+        _ => "",
+    };
     format!(
-        "synthetic nodes={} edges={} types={} skew={}",
+        "synthetic nodes={} edges={} types={} skew={}{props}",
         g("synthetic.nodes"),
         g("synthetic.edges"),
         g("synthetic.types"),
@@ -238,6 +259,8 @@ fn synthetic_name(run: &PerfRunData) -> String {
 fn value_text(v: &Value) -> String {
     match v {
         Value::Int(i) => i.to_string(),
+        Value::Float(x) => x.to_string(),
+        Value::Date(d) => d.to_string(),
         Value::String(s) => s.to_string(),
         other => format!("{other:?}"),
     }
@@ -1574,7 +1597,8 @@ impl PerfTask for StatementWrite {
                     )));
                 }
                 if self.expected.is_none() {
-                    self.expected = e.expected;
+                    self.expected = crate::feeds::query_maker::Expectations::new(ctx.run)
+                        .of(&e, &Parameters::new())?;
                 }
                 self.gql = Some(e.gql);
             }
@@ -1617,7 +1641,7 @@ impl PerfTask for StatementWrite {
                 Ok(n) => n == records,
                 Err(_) => crate::digest::matches_expected(&digest, e),
             };
-            if !ok {
+            if crate::task::planted_wrong() || !ok {
                 return Err(TaskError::Fatal(format!(
                     "GqlWrite {gql}: expected {e}, got {records} records, {text}"
                 )));

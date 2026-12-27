@@ -1064,12 +1064,14 @@ impl Source {
                     return Ok(q.clone());
                 }
                 let entry = entry_of(ctx.run, "bolt.tasks.file", category)?;
+                let expected =
+                    query_maker::Expectations::new(ctx.run).of(&entry, &Parameters::new())?;
                 Ok(read
                     .insert(Read {
                         name: entry.category,
                         gql: entry.gql,
                         params: Parameters::new(),
-                        expected: entry.expected,
+                        expected,
                     })
                     .clone())
             }

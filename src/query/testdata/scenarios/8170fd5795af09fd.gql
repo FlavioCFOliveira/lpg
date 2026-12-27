@@ -1,0 +1,6 @@
+MATCH (p:Person)
+RETURN p.name AS name
+EXCEPT DISTINCT
+MATCH (p:Person)
+WHERE p.city = 'Berlin'
+RETURN p.name AS name

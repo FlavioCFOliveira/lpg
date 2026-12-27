@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -11,14 +12,20 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, print};
+use super::ast::{
+    Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, SetOp, Sort, print,
+};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
+use super::path_eval::{Refusal, refusals};
 use super::relations::{RELATIONS, holds, pick, subject};
-use super::run::{Failure, Lpg, Outcome, Verdict, check, describe, expected, judge};
+use super::run::{
+    Failure, Lpg, Outcome, SLOW, Verdict, check, describe, expected, judge, rows_after_matches,
+};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
+use super::tally::{self, Tally};
 use super::value::{call, component};
 use crate::types::{IsoDuration, Value};
 
@@ -48,7 +55,7 @@ pub(super) fn report(
 
 /// The rounds of an oracle: about `n`, or 50 times as many in the nightly
 /// profile.
-fn rounds(ctx: &mut TestContext, n: usize) -> usize {
+pub(super) fn rounds(ctx: &mut TestContext, n: usize) -> usize {
     let n = if ctx.config.nightly { 50 * n } else { n };
     ctx.at_least(n)
 }
@@ -94,28 +101,46 @@ fn against_reference(
     statements: usize,
     draw: Option<Draw>,
 ) -> BTreeMap<String, usize> {
-    against_reference_through(ctx, graphs, statements, draw, &|_, lpg, _| lpg)
+    let draw = |rng: &mut _, i| match draw {
+        Some(draw) => draw(rng),
+        None if i % 5 == 4 => Gen::write(rng),
+        None => Gen::read(rng),
+    };
+    against(
+        ctx,
+        graphs,
+        statements,
+        &graph,
+        &draw,
+        &|_, lpg, _| lpg,
+        &check,
+    )
 }
 
 /// How a generator draws a statement.
 type Draw = fn(&mut rand::rngs::ChaCha8Rng) -> Statement;
 
 /// What a new database is reached through.
-type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
+pub(super) type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
 
-/// [`against_reference`], with the statements sent as `through` says.
-fn against_reference_through(
+/// Compares lpg with what `check` says of `statements` statements of `draw`
+/// on each of `graphs` graphs of `model`.
+#[allow(clippy::type_complexity)]
+pub(super) fn against(
     ctx: &mut TestContext,
     graphs: usize,
     statements: usize,
-    draw: Option<Draw>,
+    model: &dyn Fn(&mut rand::rngs::ChaCha8Rng) -> Graph,
+    draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng, usize) -> Statement,
     through: Through<'_>,
+    check: &dyn Fn(&Runtime, &Lpg, &Graph, &Statement) -> Verdict,
 ) -> BTreeMap<String, usize> {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = through(&rt, Lpg::new(&rt, db, &Graph::default()), ctx.rng());
@@ -123,14 +148,10 @@ fn against_reference_through(
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
             lpg = through(&rt, renewed(ctx, &rt, lpg), ctx.rng());
         }
-        let g = graph(ctx.rng());
+        let g = model(ctx.rng());
         lpg.load(&rt, &g);
         for i in 0..statements {
-            let s = match draw {
-                Some(draw) => draw(ctx.rng()),
-                None if i % 5 == 4 => Gen::write(ctx.rng()),
-                None => Gen::read(ctx.rng()),
-            };
+            let s = draw(ctx.rng(), i);
             print(&s.query, Dialect::Gql).unwrap();
             let v = check(&rt, &lpg, &g, &s);
             let key = match &v {
@@ -139,7 +160,22 @@ fn against_reference_through(
                 v => format!("{v:?}"),
             };
             *counts.entry(key).or_default() += 1;
+            if let Verdict::Wrong(class, text) = &v
+                && class == SLOW
+            {
+                // Each smaller statement would take the 20 s again.
+                tally.add(&s, [&Verdict::Skipped(SLOW)]);
+                let rows = rows_after_matches(&g, &s);
+                let text = format!("{text}\n  {rows}\n{}", describe(&g, &s));
+                println!("--- {}: {text}", wrong.len() + 1);
+                wrong.push(text);
+                continue;
+            }
+            tally.add(&s, [&v]);
             if let Verdict::Wrong(class, _) = v {
+                if keep_going() > 1 {
+                    println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
+                }
                 wrong.push(report(
                     &rt,
                     &mut lpg,
@@ -157,6 +193,7 @@ fn against_reference_through(
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -198,15 +235,16 @@ lpg_test! {
         fn draw(rng: &mut rand::rngs::ChaCha8Rng) -> Statement {
             loop {
                 let s = any(rng);
-                if s.query.longest_path() <= 3 {
+                if s.query.longest_path() <= 3 && !s.query.numeric() {
                     return s;
                 }
             }
         }
         let graphs = rounds(ctx, 6);
-        let counts = against_reference_through(ctx, graphs, 40, Some(draw), &|rt, lpg, rng| {
-            lpg.over_bolt(rt, rng)
-        });
+        // Bolt has no decimals (`bolt::value`).
+        let model = |rng: &mut _| graph(rng).without("n");
+        let through = |rt: &Runtime, lpg: Lpg, rng: &mut _| lpg.over_bolt(rt, rng);
+        let counts = against(ctx, graphs, 40, &model, &|rng, _| draw(rng), &through, &check);
         for verdict in ["Rows", "Failed"] {
             assert!(counts.contains_key(verdict), "no statement is judged {verdict}: {counts:?}");
         }
@@ -221,6 +259,7 @@ fn third_row_fails(filter: bool, page: Page) -> Statement {
     let mut clauses = vec![Clause::For(
         "x".to_owned(),
         Expr::List([1, 1, 0, 1].map(int).to_vec()),
+        None,
     )];
     if filter {
         clauses.push(Clause::Filter(Expr::Cmp(
@@ -232,6 +271,7 @@ fn third_row_fails(filter: bool, page: Page) -> Statement {
     clauses.push(Clause::Return(Return {
         distinct: false,
         items: vec![(if filter { x() } else { quotient() }, "y".to_owned())],
+        group: None,
         having: None,
         select: false,
         page,
@@ -299,7 +339,7 @@ fn the_oracle_reports_an_error_on_a_row_that_is_not_needed() {
     assert_eq!(verdict(false, after(), Ok(rows(1))), Verdict::Rows);
     assert_eq!(verdict(true, after(), fails(0, "22012")), Verdict::Failed);
     let sorted = || Page {
-        keys: vec![("y".to_owned(), false)],
+        keys: vec![Sort::var("y", false)],
         ..page(None, Some(1))
     };
     assert_eq!(verdict(false, sorted(), fails(0, "22012")), Verdict::Failed);
@@ -327,12 +367,13 @@ fn no_rule_of_the_oracle_hides_a_lost_row() {
     // `FOR x IN [1, 1, 0, 1] <between> RETURN <items> <page>`.
     let statement = |between: Option<Clause>, distinct, items: Vec<Expr>, page| {
         let list = Expr::List([1, 1, 0, 1].map(int).to_vec());
-        let mut clauses = vec![Clause::For("x".to_owned(), list)];
+        let mut clauses = vec![Clause::For("x".to_owned(), list, None)];
         clauses.extend(between);
         let names = ["y", "z"].map(str::to_owned);
         clauses.push(Clause::Return(Return {
             distinct,
             items: items.into_iter().zip(names).collect(),
+            group: None,
             having: None,
             select: false,
             page,
@@ -348,7 +389,7 @@ fn no_rule_of_the_oracle_hides_a_lost_row() {
         limit,
     };
     let by_y = |limit| Page {
-        keys: vec![("y".to_owned(), true)],
+        keys: vec![Sort::var("y", true)],
         ..page(None, limit)
     };
     let insert = |fields| {
@@ -465,6 +506,7 @@ fn over_graphs(
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
@@ -479,6 +521,7 @@ fn over_graphs(
         for _ in 0..statements {
             let s = draw(ctx.rng(), &g);
             let pick = pick(ctx.rng());
+            let mut verdicts = Vec::new();
             for kind in 0..kinds {
                 let v = judge(&rt, &mut lpg, &g, &s, kind, pick);
                 let key = match &v {
@@ -487,7 +530,9 @@ fn over_graphs(
                     v => format!("{kind} {v:?}"),
                 };
                 *counts.entry(key).or_default() += 1;
+                verdicts.push(v.clone());
                 if let Verdict::Wrong(class, _) = v {
+                    println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
                     let judge =
                         &mut |rt: &_, lpg: &mut _, g: &_, s: &_| judge(rt, lpg, g, s, kind, pick);
                     wrong.push(report(&rt, &mut lpg, g.clone(), s.clone(), &class, judge));
@@ -498,9 +543,11 @@ fn over_graphs(
                     lpg.load(&rt, &g);
                 }
             }
+            tally.add(&s, &verdicts);
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -700,13 +747,63 @@ const CONSTRUCTS: &[&str] = &[
     "ANY SHORTEST",
     "ANY k",
     "COALESCE",
-    "DELETE",
     "DELETE VALUE",
+    "DELETE",
     "DETACH DELETE",
     "DISTINCT",
     "EXISTS",
     "FILTER",
     "FOR",
+    "GA03",
+    "GA05",
+    "GA06",
+    "GE03",
+    "GP02",
+    "GP03",
+    "GP05",
+    "GQ02",
+    "operand in braces",
+    "GQ03 ALL",
+    "GQ03 DISTINCT",
+    "GQ04",
+    "GQ05",
+    "GQ06",
+    "GQ07",
+    "GQ11",
+    "GQ14",
+    "GQ15",
+    "GQ16",
+    "GQ17",
+    "GQ17 ||",
+    "GQ19",
+    "GQ21",
+    "GQ22",
+    "GQ24",
+    "GV01",
+    "GV02",
+    "GV03",
+    "GV04",
+    "GV06",
+    "GV07",
+    "GV09",
+    "GV11",
+    "GV12",
+    "GV13",
+    "GV14",
+    "GV15",
+    "GV16",
+    "GV17",
+    "GV20",
+    "GV21",
+    "GV24",
+    "GV30",
+    "GV45",
+    "GV50 maximum",
+    "GV50",
+    "GV55",
+    "GV65",
+    "GV66",
+    "GV90",
     "HAVING",
     "INSERT",
     "IS False",
@@ -717,42 +814,43 @@ const CONSTRUCTS: &[&str] = &[
     "LET",
     "LIMIT",
     "MATCH",
-    "NEXT",
     "NEXT YIELD",
+    "NEXT",
     "NOT",
     "NULLIF",
     "OFFSET",
+    "OPTIONAL CALL",
     "OPTIONAL MATCH",
     "OR",
-    "ORDER BY",
     "ORDER BY DESC",
     "ORDER BY statement",
+    "ORDER BY",
     "PATH",
     "REMOVE",
     "RETURN",
     "SELECT",
     "SET",
-    "SHORTEST k",
     "SHORTEST k GROUPS",
+    "SHORTEST k",
     "VALUE",
     "WHERE",
-    "aggregate Avg",
     "aggregate Avg DISTINCT",
-    "aggregate Collect",
+    "aggregate Avg",
     "aggregate Collect DISTINCT",
-    "aggregate Count",
+    "aggregate Collect",
     "aggregate Count DISTINCT",
+    "aggregate Count",
     "aggregate CountStar",
-    "aggregate Max",
     "aggregate Max DISTINCT",
-    "aggregate Min",
+    "aggregate Max",
     "aggregate Min DISTINCT",
-    "aggregate StddevPop",
+    "aggregate Min",
     "aggregate StddevPop DISTINCT",
-    "aggregate StddevSamp",
+    "aggregate StddevPop",
     "aggregate StddevSamp DISTINCT",
-    "aggregate Sum",
+    "aggregate StddevSamp",
     "aggregate Sum DISTINCT",
+    "aggregate Sum",
     "arithmetic Add",
     "arithmetic Div",
     "arithmetic Mul",
@@ -767,8 +865,8 @@ const CONSTRUCTS: &[&str] = &[
     "component",
     "concatenation",
     "edge any direction",
-    "edge left",
     "edge left or right",
+    "edge left",
     "edge right",
     "element WHERE",
     "element properties",
@@ -777,6 +875,9 @@ const CONSTRUCTS: &[&str] = &[
     "function BetweenMonths",
     "function BetweenSeconds",
     "function Cardinality",
+    "function PathCardinality",
+    "function Fields",
+    "function Rows",
     "function CharLength",
     "function Elements",
     "function Left",
@@ -789,16 +890,17 @@ const CONSTRUCTS: &[&str] = &[
     "function TrimList",
     "function Upper",
     "grouping",
-    "label",
     "label AND",
     "label NOT",
     "label OR",
+    "label",
     "list",
     "literal",
     "parameter",
     "path variable",
     "property",
     "quantified path",
+    "record",
     "searched CASE",
     "several path patterns",
     "simple CASE",
@@ -878,7 +980,15 @@ lpg_test! {
                 *constructs.entry(f).or_default() += 1;
             }
             let (text, params) = print(&s.query, Dialect::Gql).unwrap();
-            let mut plans = vec![rt.block_on(lpg.session.explain(&text, params)).unwrap()];
+            let plan = rt.block_on(lpg.session.explain(&text, params));
+            let mut plans = match plan {
+                Ok(plan) => vec![plan],
+                Err(e) => {
+                    let why = refusals(&s.query);
+                    assert!(why.iter().any(|r| r.is_in(&e.to_string())), "{e}\n{text}");
+                    continue;
+                }
+            };
             while let Some(p) = plans.pop() {
                 *operators.entry(p.name.clone()).or_default() += 1;
                 plans.extend(p.children.iter().cloned());
@@ -888,6 +998,132 @@ lpg_test! {
         assert_eq!(missing(CONSTRUCTS, &constructs), Vec::<String>::new());
         assert_eq!(missing(OPERATORS, &operators), Vec::<String>::new());
         finish(ctx, &rt, lpg);
+    }
+}
+
+/// Ten constructs that have an operator of their own, each by one of its
+/// names in [`Query::features`].
+pub(super) const COMBINED: [&[&str]; 10] = [
+    &[
+        "GQ02",
+        "GQ03 ALL",
+        "GQ03 DISTINCT",
+        "GQ04",
+        "GQ05",
+        "GQ06",
+        "GQ07",
+    ],
+    &["GP02", "GP03"],
+    &["GQ21", "OPTIONAL MATCH", "OPTIONAL CALL"],
+    &["G030", "G032"],
+    &["G037"],
+    &["G035", "quantified path"],
+    &[
+        "ALL SHORTEST",
+        "ANY SHORTEST",
+        "ANY k",
+        "SHORTEST k",
+        "SHORTEST k GROUPS",
+    ],
+    &["EXISTS", "VALUE"],
+    &["GQ15", "grouping"],
+    &["ORDER BY"],
+];
+
+/// The optional features that no generated statement has, and why (rmp
+/// #594).
+const LEFT_OUT: &[(&[&str], &str)] = &[
+    (
+        &[
+            "GA08", "GC01", "GC02", "GC03", "GC04", "GC05", "GG01", "GG02", "GG03", "GG04", "GG05",
+            "GG20", "GG21", "GG22", "GG23", "GG24", "GG25", "GG26", "GP16", "GP18", "GS01", "GS02",
+            "GS03", "GS04", "GS05", "GS06", "GS07", "GS08", "GS10", "GS11", "GS12", "GS13", "GS14",
+            "GS15", "GS16", "GT01", "GT02", "GT03",
+        ],
+        "not a query: the catalog, a session, a transaction or a status object",
+    ),
+    (
+        &[
+            "GB01", "GB02", "GB03", "GL01", "GL02", "GL03", "GL04", "GL05", "GL06", "GL07", "GL08",
+            "GL09", "GL10", "GL11", "GL12",
+        ],
+        "a lexical form, which changes no plan",
+    ),
+    (
+        &[
+            "GV05", "GV08", "GV10", "GV18", "GV19", "GV22", "GV23", "GV25", "GV26", "GV31", "GV32",
+            "GV35", "GV36", "GV37", "GV38", "GV39", "GV40", "GV41", "GV46", "GV47", "GV48", "GV60",
+            "GV61", "GV67", "GV68", "GV70", "GV71", "GV72",
+        ],
+        "a type of values, which the property tests of the types cover",
+    ),
+    (
+        &["GP04", "GP14", "GP15"],
+        "a named procedure: the algorithms have oracles of their own",
+    ),
+    (
+        &["GE01", "GE02", "GE04", "GE05", "GE08", "GH01", "GP13"],
+        "a reference to one of several objects: a generated database has one graph",
+    ),
+];
+
+lpg_test! {
+    /// Every construct and every pair of [`COMBINED`] is drawn often: in a
+    /// million statements, those of a nightly run, at least 100 and 1 000
+    /// times (rmp #594).
+    fn every_construct_and_pair_is_drawn_often(ctx) {
+        let share = if ctx.config.nightly { 1 } else { 50 };
+        let mut alone: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut shared = 0;
+        for _ in 0..1_000_000 / share {
+            let s = any(ctx.rng());
+            shared += usize::from(refusals(&s.query).contains(&Refusal::Shares));
+            let seen = s.query.features();
+            for pair in tally::pairs(|n| seen.contains(n)) {
+                *pairs.entry(pair).or_default() += 1;
+            }
+            for f in seen {
+                *alone.entry(f).or_default() += 1;
+            }
+        }
+        println!("{alone:#?}{pairs:?}");
+        assert_eq!(shared, 0, "selections that share an inner variable (rmp #614)");
+        let mut rare: Vec<String> = Vec::new();
+        for c in CONSTRUCTS {
+            let n = alone.get(*c).copied().unwrap_or(0);
+            if n < 100 / share {
+                rare.push(format!("{c}: {n}"));
+            }
+        }
+        // Every feature of the coverage table is drawn, or left out by name.
+        let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/features/coverage.tsv");
+        for line in std::fs::read_to_string(table).unwrap().lines().skip(1) {
+            let code = line.split('\t').next().unwrap();
+            let out = LEFT_OUT.iter().any(|(codes, _)| codes.contains(&code));
+            let n = alone.get(code).copied().unwrap_or(0);
+            if out == (n >= 100 / share) {
+                rare.push(format!("{code}: {n}, left out: {out}"));
+            }
+        }
+        for inner in SetOp::ALL {
+            for op in SetOp::ALL {
+                let name = SetOp::in_braces(inner, op);
+                let n = alone.get(&name).copied().unwrap_or(0);
+                if n < 100 / share {
+                    rare.push(format!("{name}: {n}"));
+                }
+            }
+        }
+        for (i, a) in COMBINED.iter().enumerate() {
+            for (j, b) in COMBINED.iter().enumerate().skip(i + 1) {
+                let n = pairs.get(&(i, j)).copied().unwrap_or(0);
+                if n < 1_000 / share {
+                    rare.push(format!("{} with {}: {n}", a[0], b[0]));
+                }
+            }
+        }
+        assert_eq!(rare, Vec::<String>::new());
     }
 }
 

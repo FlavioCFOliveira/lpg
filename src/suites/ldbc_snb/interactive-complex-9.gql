@@ -1,35 +1,29 @@
 /*
- * LDBC SNB Interactive v1 interactive-complex-9 (IC9: Recent messages by friends or friends of friends) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-complex-9 (IC9: Recent messages by
+ * friends or friends of friends) in lpg GQL (rmp #110, #600).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
- * cypher/queries/interactive-complex-9.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
- * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * cypher/queries/interactive-complex-9.cypher. Copyright [2020-]2025 Linked
+ * Data Benchmark Council, Apache License 2.0 (LICENSE-APACHE); translated to
+ * GQL and changed as noted.
  * STATUS: translated
- * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` and the source's
- * `WITH DISTINCT friend` (or `collect(distinct friend)`) is the set of
- * persons one or two KNOWS hops away, each once (quantified paths, G035,
- * G036, and NEXT, GQ20, are not supported): each `Person` is a row, kept
- * when a one-hop or a two-hop EXISTS from the person reaches it (rmp
- * #180). The later parts then run once per friend and need no DISTINCT,
- * as in the source. Rejected (rmp #180, #185, measured on SF0.1 2026-12-13):
- * expanding `(person)-[:KNOWS]->(a), (y)-[:KNOWS]->(friend)` with
- * `y = person OR y = a` gives a friend once per path (IC9: 2.1x slower)
- * and, since one MATCH binds different edges, misses the only friend of a
- * person with one KNOWS neighbour.
- * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
- * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
+ * * `-[:KNOWS*1..2]-` is `-[:KNOWS]->{1,2}` (G036, G060).
+ * * `collect(distinct friend)` followed by UNWIND is `RETURN DISTINCT friend`.
+ * Rules of every translation (rmp #110 DECISION, query translation; #600):
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
- * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
- * sort keys are result columns (GQ14).
+ * converter (one edge per friendship and direction); `toInteger(x.id)` is
+ * `x.id` (ids are INT64, `--id-type=INTEGER`); `WITH … MATCH` is `RETURN …
+ * NEXT MATCH` (GQ20); GQL has no `IN` predicate on lists; a pattern as a
+ * predicate is EXISTS.
  */
-MATCH (person:Person {id: $personId}), (friend:Person)
-WHERE friend <> person
-  AND (EXISTS { (person)-[:KNOWS]->(friend) }
-       OR EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) })
-MATCH (message:Message)-[:HAS_CREATOR]->(friend)
+MATCH (root:Person {id: $personId})-[:KNOWS]->{1,2}(friend:Person)
+WHERE friend <> root
+RETURN DISTINCT friend
+NEXT
+MATCH (friend)<-[:HAS_CREATOR]-(message:Message)
 WHERE message.creationDate < $maxDate
 RETURN friend.id AS personId, friend.firstName AS personFirstName,
        friend.lastName AS personLastName, message.id AS commentOrPostId,
        COALESCE(message.content, message.imageFile) AS commentOrPostContent,
        message.creationDate AS commentOrPostCreationDate
-ORDER BY commentOrPostCreationDate DESC, commentOrPostId ASC
+ORDER BY commentOrPostCreationDate DESC, message.id ASC
 LIMIT 20

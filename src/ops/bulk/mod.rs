@@ -127,8 +127,26 @@ pub struct InputFile {
     /// CSV node files: labels every node of the file gets, besides those
     /// of its `:LABEL` field (Neo4j's `--nodes=Label=file`).
     pub labels: Vec<String>,
-    /// CSV edge files: the edge type of every edge of the file without a
-    /// `:TYPE` value (Neo4j's `--relationships=TYPE=file`).
+    /// The type of every edge of the file that names none; an edge that
+    /// names its type keeps it. For CSV edge files, an edge without a
+    /// `:TYPE` value (Neo4j's `--relationships=TYPE=file`); for GraphML, one
+    /// without `label` data and without a default of that key, such as every
+    /// edge that NetworkX writes without this key; for JSON Lines, one
+    /// without the key `label`. Without this setting, such an edge is an
+    /// invalid record (22N05). A native dump names every type and ignores it.
+    ///
+    /// ```
+    /// use lpg::{Format, ImportRequest, ImportTarget};
+    ///
+    /// let mut request = ImportRequest::new(
+    ///     Format::GraphMl,
+    ///     ImportTarget::Graph("/public/social".into()),
+    ///     "/srv/import",
+    ///     "networkx.graphml",
+    ///     "report.jsonl",
+    /// );
+    /// request.nodes[0].edge_type = Some("KNOWS".into());
+    /// ```
     pub edge_type: Option<String>,
 }
 
@@ -317,9 +335,9 @@ pub enum SkippedDefinition {
 }
 
 /// The types of `set`, in the order of [`TypeSet::describe`].
-fn type_specs(set: TypeSet) -> Vec<TypeSpec> {
+fn type_specs(set: &TypeSet) -> Vec<TypeSpec> {
     use PropertyType as P;
-    const TYPES: [P; 12] = [
+    const TYPES: [P; 15] = [
         P::Boolean,
         P::Integer,
         P::Float,
@@ -332,32 +350,37 @@ fn type_specs(set: TypeSet) -> Vec<TypeSpec> {
         P::Duration,
         P::Point,
         P::Bytes,
+        P::Decimal,
+        P::WideInteger,
+        P::WideFloat,
     ];
-    let holds = |one: TypeSet| set.or(one) == set;
-    let of = TYPES.into_iter().filter(|t| holds(TypeSet::of(*t)));
-    let lists = TYPES.into_iter().filter(|t| holds(TypeSet::list(*t)));
+    let of = TYPES.into_iter().filter(|t| set.has(*t, false));
+    let lists = TYPES.into_iter().filter(|t| set.has(*t, true));
+    let declared = set.declared_types().iter();
     of.map(TypeSpec::Of)
         .chain(lists.map(TypeSpec::ListOf))
+        .chain(declared.map(|t| TypeSpec::Declared(t.to_string())))
         .collect()
 }
 
 /// `types` as `SHOW CONSTRAINTS` writes them; `None` without a type.
 fn describe(types: &[TypeSpec]) -> Option<String> {
-    let one = |t: &TypeSpec| match *t {
-        TypeSpec::Of(p) => TypeSet::of(p),
-        TypeSpec::ListOf(p) => TypeSet::list(p),
+    let one = |t: &TypeSpec| match t {
+        TypeSpec::Of(p) => TypeSet::of(*p).describe(),
+        TypeSpec::ListOf(p) => TypeSet::list(*p).describe(),
+        TypeSpec::Declared(t) => t.clone(),
     };
-    types
-        .iter()
-        .map(one)
-        .reduce(TypeSet::or)
-        .map(TypeSet::describe)
+    let all: Vec<String> = types.iter().map(one).collect();
+    (!all.is_empty()).then(|| all.join(" | "))
 }
 
 /// 22N11, invalid argument (TS-26 GQLSTATUS table).
 pub(crate) fn invalid_argument(what: &str) -> Error {
     Error::new(codes::C22N11, format!("invalid argument: {what}"))
 }
+
+/// Why an edge without a type is an invalid record, and what gives it one.
+const NO_TYPE: &str = "an edge without a type; `edge_type` of its `InputFile` gives one";
 
 /// 22N05, input failed validation (TS-26 GQLSTATUS table).
 pub(crate) fn invalid_input(what: &str) -> Error {

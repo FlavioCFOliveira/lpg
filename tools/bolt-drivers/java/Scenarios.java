@@ -145,6 +145,12 @@ final class Scenarios {
             s.run("insert_element_values");
             return m("path", s.run("path"), "path_reversed", s.run("path_reversed"), "path_zero", s.run("path_zero"));
         });
+        on("value.path_undirected", s -> {
+            s.run("insert_undirected");
+            return m("path_undirected", s.run("path_undirected"),
+                    "path_undirected_reversed", s.run("path_undirected_reversed"),
+                    "path_undirected_loop", s.run("path_undirected_loop"));
+        });
         on("value.elements_nested", s -> {
             s.run("insert_element_values");
             return s.run("elements_nested");
@@ -351,6 +357,7 @@ final class Scenarios {
             }
         });
         on("summary.notification", s -> summarise(s, "unknown_label"));
+        on("summary.warning", s -> summarise(s, "sum_with_null"));
         on("summary.cartesian", s -> {
             s.numbers(2);
             return summarise(s, "cartesian");
@@ -423,6 +430,19 @@ final class Scenarios {
         on("error.delete_connected", s -> {
             s.run("insert_element_values");
             return Suite.attempt(() -> s.run("delete_n"));
+        });
+        on("error.in_schema", s -> {
+            var schemas = !s.q("create_schema").isEmpty();
+            if (schemas) {
+                s.run("create_schema");
+            }
+            try {
+                return Suite.attempt(() -> s.run("unknown_variable_in_schema"));
+            } finally {
+                if (schemas) {
+                    s.run("drop_schema");
+                }
+            }
         });
         on("error.empty_text", s -> {
             try (var x = s.session()) {

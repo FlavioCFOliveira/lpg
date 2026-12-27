@@ -26,7 +26,8 @@
 //!   Apache-2.0, `Copyright (c) "Neo4j" Neo4j Sweden AB [http://neo4j.com]`;
 //!   notice in `LICENSE-APACHE`), ported: a node is
 //!   `{id, labels, properties}`, an edge `{id, type, start, end,
-//!   properties}` and a path the list of its nodes and edges, written in
+//!   properties}`, with a last field `directed` that is false if it is
+//!   undirected (an addition), and a path the list of its nodes and edges, written in
 //!   the record form below.
 //! - **Floats**: Rust's shortest round-trip text (`f64` `Debug`), and
 //!   `NaN`, `Infinity`, `-Infinity`, as Neo4j's CSV import reads them with
@@ -38,7 +39,9 @@
 
 use std::fmt::{self, Write as _};
 
-use super::{IsoDuration, Point, Value, temporal};
+use super::numeric::{self, Num};
+use super::wide_float::{Format, Rounded, WideFloat};
+use super::{Decimal, IsoDuration, Point, Value, temporal};
 use crate::sync::Arc;
 
 /// The deepest nesting of lists and records the reader accepts, in a
@@ -52,8 +55,15 @@ pub(crate) const MAX_DEPTH: usize = 64;
 pub(crate) enum TypeName {
     Null,
     Boolean,
+    /// An integer of any width.
     Integer,
     Float,
+    /// A decimal, with its scale: `1.20`.
+    Decimal,
+    /// The floats that FLOAT64 does not hold, each in the narrowest type
+    /// that holds it.
+    Float128,
+    Float256,
     String,
     Bytes,
     Date,
@@ -76,6 +86,10 @@ pub(crate) enum TypeName {
     Node,
     Relationship,
     Path,
+    /// A graph reference; no text has this type.
+    Graph,
+    /// A binding table; no text has this type.
+    Table,
 }
 
 impl TypeName {
@@ -88,6 +102,12 @@ impl TypeName {
             Value::Bool(_) => TypeName::Boolean,
             Value::Int(_) => TypeName::Integer,
             Value::Float(_) => TypeName::Float,
+            Value::Numeric(n) => match &n.0 {
+                Num::Int(_) => TypeName::Integer,
+                Num::Decimal(_) => TypeName::Decimal,
+                Num::Float(w) if w.fits(Format::B128) => TypeName::Float128,
+                Num::Float(_) => TypeName::Float256,
+            },
             Value::String(_) => TypeName::String,
             Value::Bytes(_) => TypeName::Bytes,
             Value::Date(_) => TypeName::Date,
@@ -111,6 +131,8 @@ impl TypeName {
             Value::Node(_) => TypeName::Node,
             Value::Edge(_) => TypeName::Relationship,
             Value::Path(_) => TypeName::Path,
+            Value::Graph(_) => TypeName::Graph,
+            Value::Table(_) => TypeName::Table,
         }
     }
 
@@ -128,6 +150,9 @@ impl TypeName {
             "BOOLEAN" => TypeName::Boolean,
             "INTEGER" => TypeName::Integer,
             "FLOAT" => TypeName::Float,
+            "DECIMAL" => TypeName::Decimal,
+            "FLOAT128" => TypeName::Float128,
+            "FLOAT256" => TypeName::Float256,
             "STRING" => TypeName::String,
             "BYTES" => TypeName::Bytes,
             "DATE" => TypeName::Date,
@@ -179,6 +204,9 @@ impl fmt::Display for TypeName {
             TypeName::Boolean => "BOOLEAN",
             TypeName::Integer => "INTEGER",
             TypeName::Float => "FLOAT",
+            TypeName::Decimal => "DECIMAL",
+            TypeName::Float128 => "FLOAT128",
+            TypeName::Float256 => "FLOAT256",
             TypeName::String => "STRING",
             TypeName::Bytes => "BYTES",
             TypeName::Date => "DATE",
@@ -194,6 +222,8 @@ impl fmt::Display for TypeName {
             TypeName::Node => "NODE",
             TypeName::Relationship => "RELATIONSHIP",
             TypeName::Path => "PATH",
+            TypeName::Graph => "GRAPH",
+            TypeName::Table => "BINDING TABLE",
             TypeName::List(None) => "LIST<ANY>",
             TypeName::List(Some(t)) => return write!(f, "LIST<{t}>"),
         })
@@ -215,6 +245,11 @@ pub(crate) trait Contents {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>);
     /// The edge type, start node, end node and properties of edge `id`.
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>);
+    /// Whether edge `id` is directed; one that is not has no order of its
+    /// start and end node.
+    fn directed(&self, _: u64) -> bool {
+        true
+    }
 }
 
 /// Contents that show nothing: a node without labels or properties, an
@@ -262,6 +297,15 @@ pub(crate) fn parse_float(text: &str) -> Option<f64> {
     }
 }
 
+/// The number that `text` writes, rounded to `format`; `None` for other text
+/// and for a number beyond the format's range.
+pub(crate) fn wide_float(text: &str, format: Format) -> Option<Value> {
+    match WideFloat::parse(text, format)? {
+        Rounded::Overflow(_) => None,
+        r => Some(numeric::rounded(r)),
+    }
+}
+
 /// Writes `s` as a single-quoted string (TS-21): `\` as `\\`, `'` as `\'`,
 /// U+0000-U+001F, U+FFFE and U+FFFF as `\uXXXX` in upper-case
 /// hexadecimal; every other character as itself.
@@ -305,6 +349,9 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
             let _ = write!(out, "{i}");
         }
         Value::Float(x) => out.push_str(&float_text(*x)),
+        Value::Numeric(n) => {
+            let _ = write!(out, "{n}");
+        }
         Value::String(s) => quote(s, '\'', out),
         Value::Bytes(b) => {
             out.push_str("X'");
@@ -322,6 +369,9 @@ fn write_lexical(v: &Value, c: &dyn Contents, out: &mut String) {
             out.push_str(&temporal::format(v).expect("a temporal value"));
         }
         Value::Point(p) => out.push_str(&p.lexical()),
+        // No result, property or file holds one: only a message would.
+        Value::Graph(_) => out.push_str("GRAPH"),
+        Value::Table(_) => out.push_str("BINDING TABLE"),
         Value::List(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -429,6 +479,10 @@ fn write_edge(id: u64, (ty, start, end): (&str, u64, u64), c: &dyn Contents, out
     quote(ty, '\'', out);
     let _ = write!(out, ", start: {start}, end: {end}, properties: ");
     write_record(props.iter().map(|(k, v)| (k.as_str(), v)), c, out);
+    if !c.directed(id) {
+        out.push_str(", directed: ");
+        write_element(&Value::Bool(false), c, out);
+    }
     out.push('}');
 }
 
@@ -465,7 +519,10 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
                 return None;
             }
         }
-        TypeName::Integer => Value::Int(text.parse().ok()?),
+        TypeName::Integer => numeric::parse_int(text)?,
+        TypeName::Decimal => Decimal::parse(text)?.into(),
+        TypeName::Float128 => wide_float(text, Format::B128)?,
+        TypeName::Float256 => wide_float(text, Format::B256)?,
         TypeName::Float => Value::Float(parse_float(text)?),
         TypeName::Date => temporal::parse(&Value::Date(jiff::civil::Date::ZERO), text)?,
         TypeName::LocalTime => temporal::parse(&Value::LocalTime(jiff::civil::Time::MIN), text)?,
@@ -509,7 +566,9 @@ pub(crate) fn parse(t: &TypeName, text: &str) -> Option<Value> {
         | TypeName::Record
         | TypeName::Node
         | TypeName::Relationship
-        | TypeName::Path => {
+        | TypeName::Path
+        | TypeName::Graph
+        | TypeName::Table => {
             let mut p = Parser {
                 s: text.as_bytes(),
                 text,
@@ -813,8 +872,8 @@ impl Parser<'_> {
                 if let Some(x) = parse_float(word) {
                     return Some(Value::Float(x));
                 }
-                if let Ok(i) = word.parse::<i64>() {
-                    return Some(Value::Int(i));
+                if let Some(i) = numeric::parse_int(word) {
+                    return Some(i);
                 }
                 // A typed element: the type name runs to the opening quote
                 // of its lexical form, a string.
@@ -847,6 +906,7 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         Value::Bool(_)
         | Value::Int(_)
         | Value::Float(_)
+        | Value::Numeric(_)
         | Value::String(_)
         | Value::Bytes(_)
         | Value::Date(_)
@@ -859,7 +919,13 @@ pub(crate) fn is_property_value(v: &Value) -> bool {
         Value::List(items) => items
             .iter()
             .all(|v| !matches!(v, Value::List(_)) && is_property_value(v)),
-        Value::Null | Value::Record(_) | Value::Node(_) | Value::Edge(_) | Value::Path(_) => false,
+        Value::Null
+        | Value::Record(_)
+        | Value::Node(_)
+        | Value::Edge(_)
+        | Value::Path(_)
+        | Value::Graph(_)
+        | Value::Table(_) => false,
     }
 }
 
@@ -872,6 +938,10 @@ pub(crate) fn bit_eq(a: &Value, b: &Value) -> bool {
     let f = |x: f64, y: f64| (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits();
     match (a, b) {
         (Value::Float(x), Value::Float(y)) => f(*x, *y),
+        // Equal decimals may have different scales.
+        (Value::Numeric(x), Value::Numeric(y)) => {
+            x == y && x.as_decimal().map(Decimal::scale) == y.as_decimal().map(Decimal::scale)
+        }
         (Value::Point(x), Value::Point(y)) => {
             x.srid() == y.srid() && x.coords().iter().zip(y.coords()).all(|(p, q)| f(*p, *q))
         }

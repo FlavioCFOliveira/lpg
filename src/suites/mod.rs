@@ -19,12 +19,15 @@ use std::path::PathBuf;
 mod agree;
 #[cfg(feature = "bolt")]
 mod bolt;
+mod copy;
 mod damage;
 mod fault;
 mod kill;
 mod ldbc_bi;
 mod ram_bound;
 mod read_faults;
+mod roundtrip;
+mod survival;
 mod values;
 
 /// The directories a suite runs in, each with the file system that holds
@@ -242,7 +245,7 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
         .schema()
         .values()
         .filter(|d| d.kind.is_index())
-        .map(|d| (d.id, d.kind))
+        .map(|d| (d.id, d.kind.clone()))
         .collect();
     for &(id, _) in &defs {
         e.wait_index(id)
@@ -254,7 +257,7 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
         );
     }
     defs.into_iter()
-        .filter(|&(_, kind)| kind != crate::index::SchemaKind::Lookup)
+        .filter(|(_, kind)| *kind != crate::index::SchemaKind::Lookup)
         .map(|(id, _)| id)
         .collect()
 }

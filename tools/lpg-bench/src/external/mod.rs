@@ -45,7 +45,7 @@ use servers::{Dirs, Settings, Target};
 
 const USAGE: &str = "usage:
   lpg-bench external run --workload interactive|bi|micro --database NAME[,NAME]|all [options]
-  lpg-bench external run --workload bi15 --database neo4j [options]
+  lpg-bench external run --workload bi15 --database <lpg|neo4j> [options]
   lpg-bench external run --workload driver
   lpg-bench external report DIR...
 databases: lpg, lpg-inprocess, neo4j, memgraph; all: these and the cost of the driver
@@ -193,14 +193,15 @@ impl Options {
             return Err(format!("the workload {} has no writes", workload.name()));
         }
         if workload == Workload::Bi15 {
-            if o.targets != [Target::Neo4j] {
+            if o.targets.contains(&Target::Memgraph) {
                 return Err(
-                    "bi15 runs on neo4j only: lpg (feature GV45) and Memgraph do not support BI15"
+                    "bi15 runs on lpg and neo4j only: Memgraph does not support BI15 without its \
+                     MAGE library"
                         .to_owned(),
                 );
             }
             if !o.connections.is_empty() {
-                return Err("bi15 has one connection: its graph projection has one name".to_owned());
+                return Err("bi15 has one connection: two runs of BI15 at once conflict".to_owned());
             }
         }
         Ok(o)
@@ -770,7 +771,7 @@ mod tests {
         assert_eq!((o.writes, o.connections), (0, Vec::new()));
         for wrong in [
             "",
-            "--workload bi15 --database lpg",
+            "--workload bi15 --database memgraph",
             "--workload bi15 --database all",
             "--workload bi15 --database neo4j --connections 2",
             "--workload bi15 --database neo4j --writes 1",

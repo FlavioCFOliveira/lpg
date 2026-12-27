@@ -1,0 +1,5 @@
+MATCH (p:P) RETURN p
+NEXT
+CREATE GRAPH /public/g ANY
+NEXT
+RETURN 1 AS one

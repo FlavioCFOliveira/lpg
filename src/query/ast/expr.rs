@@ -6,6 +6,7 @@ use super::{
     MatchStatement, Procedure, SetQuantifier, ValueType,
 };
 use crate::query::span::{BoxSpanned, Spanned, VecSpanned};
+use crate::types::duration::interval::IntervalQualifier;
 
 /// `valueExpression` and the expression rules it absorbs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,6 +581,16 @@ pub(crate) enum Literal {
     },
     /// `durationLiteral`.
     Duration(Spanned<StringLiteral>),
+    /// `INTERVAL [+ | -] '…' <interval qualifier>` (GL12), which the ISO
+    /// grammar takes from SQL.
+    Interval {
+        /// Whether a minus stands before the string.
+        negative: bool,
+        /// The string.
+        value: Spanned<StringLiteral>,
+        /// The fields that the string writes.
+        qualifier: IntervalQualifier,
+    },
     /// `NULL`.
     Null,
     /// `listLiteral`.

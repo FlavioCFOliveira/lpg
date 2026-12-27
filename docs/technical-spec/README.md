@@ -1,7 +1,7 @@
 ---
 title: Technical specification
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-25
 related:
   - ../../README.md
   - ../functional-spec/README.md
@@ -21,7 +21,7 @@ This folder states how the `lpg` crate is built. The [functional specification](
 | [transactions-and-recovery.md](transactions-and-recovery.md) | WAL, torn pages, checkpoints, recovery, MVCC, serializable isolation, locks, commit. | TS-09 to TS-11, TS-13 to TS-16 |
 | [catalog-and-indexes.md](catalog-and-indexes.md) | Catalog, statistics, indexes, constraints. | TS-17, TS-18 |
 | [query-engine.md](query-engine.md) | Parser, feature classification of `GQL.g4`, binder, planner, execution, limits, EXPLAIN and PROFILE. | TS-19, TS-20 |
-| [values-and-types.md](values-and-types.md) | Runtime values, temporal and spatial types, encodings. | TS-21 |
+| [values-and-types.md](values-and-types.md) | Runtime values, numbers, value types and conversions, temporal and spatial types, encodings. | TS-21 |
 | [bolt.md](bolt.md) | Bolt and PackStream endpoints. | TS-22 |
 | [algorithms.md](algorithms.md) | Graph-algorithm runs, projection, parallelism, determinism. | TS-25 |
 | [algorithm-entries.md](algorithm-entries.md) | Per-entry tables of TS-25: parallel classification, signatures, entry notes, verification. | TS-25 |
@@ -95,7 +95,7 @@ Checked between 2026-09-24 and 2026-10-08. Citations added on or after 2026-10-0
 | R-ZU | zu, <https://github.com/tamnd/zu>; `docs/gql-implementation-defined.md` states its choice for every implementation-defined item | `a821319` (2026-10-02) | Apache-2.0 |
 | R-GRAFEO | Grafeo, <https://github.com/GrafeoDB/grafeo> | `3c23dbe` (2026-10-06) | Apache-2.0 |
 | R-GQLC | gql-compat, <https://github.com/tamnd/gql-compat> | `9de1991` (2026-08-24) | Apache-2.0 |
-| R-TCK | opengql/tck, <https://github.com/opengql/tck> | `e0700a7` (2024-09-10) | Apache-2.0 |
+| R-TCK | opengql/tck, <https://github.com/opengql/tck> | `d5f9e88` (2026-10-23) | Apache-2.0 |
 | R-OCTCK | openCypher, <https://github.com/opencypher/openCypher> (its `tck/`) | `677cbaf` (2026-03-20) | Apache-2.0 |
 | R-DF | Apache DataFusion, <https://github.com/apache/datafusion> | `54a4bbf` (2026-10-08) | Apache-2.0 |
 | R-GRAMMARINATOR | grammarinator, <https://github.com/renatahodovan/grammarinator> | `3a6a745` (2026-10-02) | BSD-3-Clause |

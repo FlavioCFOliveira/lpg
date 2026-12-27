@@ -30,6 +30,20 @@ warm.skip=0
 { "value.decode" Micro(value.decode props:8 batch:100000 warmup:5) } : 20
 { "value.key" Micro(value.key props:8 batch:200000 warmup:5) } : 20
 
+# The numeric types beside INT64 and FLOAT64 (rmp #599). Not calibrated.
+{ "value.encode.int256" Micro(value.encode kind:int256 batch:20000 warmup:5) } : 20
+{ "value.encode.decimal" Micro(value.encode kind:decimal batch:20000 warmup:5) } : 20
+{ "value.encode.float128" Micro(value.encode kind:float128 batch:20000 warmup:5) } : 20
+{ "value.encode.float256" Micro(value.encode kind:float256 batch:20000 warmup:5) } : 20
+{ "value.decode.int256" Micro(value.decode kind:int256 batch:20000 warmup:5) } : 20
+{ "value.decode.decimal" Micro(value.decode kind:decimal batch:20000 warmup:5) } : 20
+{ "value.decode.float128" Micro(value.decode kind:float128 batch:20000 warmup:5) } : 20
+{ "value.decode.float256" Micro(value.decode kind:float256 batch:20000 warmup:5) } : 20
+{ "value.key.int256" Micro(value.key kind:int256 batch:200000 warmup:5) } : 20
+{ "value.key.decimal" Micro(value.key kind:decimal batch:200000 warmup:5) } : 20
+{ "value.key.float128" Micro(value.key kind:float128 batch:200000 warmup:5) } : 20
+{ "value.key.float256" Micro(value.key kind:float256 batch:200000 warmup:5) } : 20
+
 { "mvcc.visible.newest" Micro(mvcc.visible keys:10000 versions:8 at:8 batch:50000 warmup:5) } : 20
 { "mvcc.visible.oldest" Micro(mvcc.visible keys:10000 versions:8 at:1 batch:50000 warmup:5) } : 20
 

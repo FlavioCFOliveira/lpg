@@ -27,5 +27,28 @@ warm.skip=0
 { "gql.plan.IS7" Micro(gql.plan query:IS7 batch:10000 warmup:5) } : 20
 { "gql.call" Micro(gql.call query:IS7 warmup:20) } : 100
 
+# One statement for each area of algs/gql/ (rmp #599). A catalog statement has
+# no plan. Not calibrated.
+{ "gql.parse.paths" Micro(gql.parse query:paths batch:2000 warmup:5) } : 20
+{ "gql.parse.aggregation" Micro(gql.parse query:aggregation batch:2000 warmup:5) } : 20
+{ "gql.parse.composition" Micro(gql.parse query:composition batch:2000 warmup:5) } : 20
+{ "gql.parse.expressions" Micro(gql.parse query:expressions batch:2000 warmup:5) } : 20
+{ "gql.parse.types" Micro(gql.parse query:types batch:2000 warmup:5) } : 20
+{ "gql.parse.frontend" Micro(gql.parse query:frontend batch:2000 warmup:5) } : 20
+{ "gql.parse.catalog" Micro(gql.parse query:catalog batch:2000 warmup:5) } : 20
+{ "gql.bind.paths" Micro(gql.bind query:paths batch:2000 warmup:5) } : 20
+{ "gql.bind.aggregation" Micro(gql.bind query:aggregation batch:2000 warmup:5) } : 20
+{ "gql.bind.composition" Micro(gql.bind query:composition batch:2000 warmup:5) } : 20
+{ "gql.bind.expressions" Micro(gql.bind query:expressions batch:2000 warmup:5) } : 20
+{ "gql.bind.types" Micro(gql.bind query:types batch:2000 warmup:5) } : 20
+{ "gql.bind.frontend" Micro(gql.bind query:frontend batch:2000 warmup:5) } : 20
+{ "gql.bind.catalog" Micro(gql.bind query:catalog batch:2000 warmup:5) } : 20
+{ "gql.plan.paths" Micro(gql.plan query:paths batch:2000 warmup:5) } : 20
+{ "gql.plan.aggregation" Micro(gql.plan query:aggregation batch:2000 warmup:5) } : 20
+{ "gql.plan.composition" Micro(gql.plan query:composition batch:2000 warmup:5) } : 20
+{ "gql.plan.expressions" Micro(gql.plan query:expressions batch:2000 warmup:5) } : 20
+{ "gql.plan.types" Micro(gql.plan query:types batch:2000 warmup:5) } : 20
+{ "gql.plan.frontend" Micro(gql.plan query:frontend batch:2000 warmup:5) } : 20
+
 RepMicro
 RepSumByName

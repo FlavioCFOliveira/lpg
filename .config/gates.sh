@@ -9,10 +9,10 @@
 # of tools/lpg-bench, and the test binaries of nextest (the same as clippy),
 # loom, shuttle and tools/lpg-bench. Two full-debuginfo test builds at
 # once, with their output on tmpfs, exceeded an 18 GiB cap (rmp #396). The
-# test runs of the crate then run at once. The framework tests of
-# tools/lpg-bench run after them, alone, because some of them measure time and
-# memory, and the stress profile last, alone: its load of 16 copies per test
-# is part of its design.
+# test runs of the crate then run at once. The tests that the feature `bolt`
+# adds and the framework tests of tools/lpg-bench run after them, one after the
+# other, because some of them measure time and memory, and the stress profile
+# last, alone: its load of 16 copies per test is part of its design.
 #
 #     LPG_LAB_EXT4=/data/tmp/lpg-lab LPG_LAB_XFS=/mnt/lpg-xfs .config/gates.sh
 #
@@ -89,11 +89,12 @@ echo "builds: $((SECONDS - start)) s"
 pids=() names=()
 run() { gate "$@" & pids+=($!); names+=("$1"); }
 run nextest cargo nextest run -p lpg --no-fail-fast
-run nextest-bolt "${bolt[@]}" --no-fail-fast
 run loom "${loom[@]}" loom_
 run shuttle "${shuttle[@]}" shuttle_
 for i in "${!pids[@]}"; do wait "${pids[$i]}" || fail "${names[$i]}"; done
-rm -rf "$t/loom" "$t/shuttle" "$t/bolt"
+rm -rf "$t/loom" "$t/shuttle"
+step nextest-bolt "${bolt[@]}" --no-fail-fast
+rm -rf "$t/bolt"
 step bench-tests "${framework[@]}" --no-fail-fast
 rm -rf "$t/bench"
 step stress cargo nextest run -p lpg --profile stress --no-fail-fast

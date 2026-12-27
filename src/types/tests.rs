@@ -8,13 +8,14 @@ use jiff::{Timestamp, Zoned};
 use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
+use super::decimal::Decimal;
 use super::duration::tests::dur;
 use super::spatial::{self, Point, Srid, distance};
 use super::{
     IsoDuration, Value, ZonedDateTime, ZonedTime, key, lexical, record, temporal, total_cmp,
 };
 use crate::sync::Arc;
-use crate::test_support::r#gen::values::random_value;
+use crate::test_support::r#gen::values::{property_value, random_value, wide_number};
 use crate::test_support::lpg_test;
 
 fn zoned(text: &str) -> Value {
@@ -88,7 +89,29 @@ pub(crate) fn every_type() -> Vec<Value> {
         point(Srid::Cartesian3D, &[1.0, 2.0, 3.0]),
         point(Srid::Wgs84_2D, &[-9.1393, 38.7223]),
         point(Srid::Wgs84_3D, &[-9.1393, 38.7223, 120.5]),
+        // One of each record tag 19 to 24, 26 and 27, at the ends of its range.
+        Value::from(u128::from(u64::MAX)),
+        Value::from(u128::MAX),
+        Value::from(i128::MIN),
+        Value::integer(UINT256_MAX).unwrap(),
+        Value::integer(INT256_MIN).unwrap(),
+        dec(0, 0),
+        dec(-120, 2),
+        dec(10i128.pow(38) - 1, 38),
+        Value::float128("0.1").unwrap(),
+        Value::float256("-1E70000").unwrap(),
     ]
+}
+
+/// 2^256 − 1 and −2^255.
+const UINT256_MAX: &str =
+    "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+const INT256_MIN: &str =
+    "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
+
+/// The decimal `n × 10^-scale`.
+fn dec(n: i128, scale: u16) -> Value {
+    Decimal::new(n, scale).unwrap().into()
 }
 
 #[test]
@@ -194,6 +217,54 @@ fn a_fractional_instant_before_1970_round_trips_through_the_record_encoding() {
 }
 
 lpg_test! {
+    /// rmp #560: an INT64 or FLOAT64 property has the bytes of format version
+    /// 4 (`src/types/record.rs` of crate 0.1.0): no label, the header, the
+    /// key token, then the integer in the fewest of 0, 1, 2, 4 or 8 bytes that
+    /// keep its sign, or the float in 4 bytes if they lose nothing, else in 8.
+    fn a_number_in_a_record_has_the_bytes_of_version_4(ctx) {
+        let bytes_of = |v: &Value| {
+            let mut b = Vec::new();
+            record::encode(&[], &[(1, v.clone())], &mut b).unwrap();
+            b
+        };
+        // Written out by hand.
+        for (i, want) in [
+            (0, &[0x10_u8, 1][..]),
+            (-1, &[0x11, 1, 0xFF]),
+            (127, &[0x11, 1, 0x7F]),
+            (128, &[0x12, 1, 0x80, 0]),
+            (-32_769, &[0x13, 1, 0xFF, 0x7F, 0xFF, 0xFF]),
+            (1 << 31, &[0x14, 1, 0, 0, 0, 0x80, 0, 0, 0, 0]),
+        ] {
+            assert_eq!(bytes_of(&Value::Int(i)), [&[0], want].concat(), "{i}");
+        }
+        let mut rng = ctx.stream("version 4");
+        for _ in 0..20_000 {
+            let i = rng.random::<i64>() >> rng.random_range(0..64);
+            let full = i.to_le_bytes();
+            let class = [0, 1, 2, 4, 8].iter().position(|&n: &usize| {
+                let fill = if i < 0 { 0xFF } else { 0 };
+                full[n..].iter().all(|&b| b == fill)
+                    && if n == 0 { i == 0 } else { (full[n - 1] >= 0x80) == (i < 0) }
+            });
+            let class = class.unwrap();
+            let want = [&[0, 2 << 3 | class as u8, 1], &full[..[0, 1, 2, 4, 8][class]]].concat();
+            assert_eq!(bytes_of(&Value::Int(i)), want, "{i}");
+
+            let f = f64::from_bits(rng.random());
+            let f = if rng.random() { f } else { f64::from(f as f32) };
+            let narrow = (f as f32).to_le_bytes();
+            let want = if f64::from(f as f32).to_bits() == f.to_bits() {
+                [&[0, 3 << 3 | 3, 1], &narrow[..]].concat()
+            } else {
+                [&[0, 3 << 3 | 4, 1], &f.to_le_bytes()[..]].concat()
+            };
+            assert_eq!(bytes_of(&Value::Float(f)), want, "{f:?}");
+        }
+    }
+}
+
+lpg_test! {
     /// Seeded random values round-trip through the record encoding: decoding
     /// succeeds and re-encoding gives the same bytes (TS-21).
     fn random_values_round_trip_through_the_record_encoding(ctx) {
@@ -273,6 +344,198 @@ fn a_record_integer_of_more_than_64_bits_is_malformed() {
     for wide in [2, 3, 0x7F] {
         b[last] = wide;
         assert_eq!(record::decode(&b), None, "{wide}");
+    }
+}
+
+/// rmp #556: the layout of each number of format version 5: its tag, its length
+/// class and its bytes, little-endian ([`record::UINT64`]).
+#[test]
+fn wide_numbers_have_the_record_layout_of_format_version_5() {
+    // The label count, the header, the key 1, the payload.
+    let of = |v: Value| {
+        let mut b = Vec::new();
+        record::encode(&[], &[(1, v)], &mut b).unwrap();
+        assert_eq!((b[0], b[2]), (0, 1));
+        (b[1] >> 3, b[1] & 7, b[3..].to_vec())
+    };
+    let ones = |n: usize| vec![0xFF; n];
+    let end = |n: usize, last: u8| {
+        let mut b = vec![0; n];
+        b[n - 1] = last;
+        b
+    };
+    let int = |text: &str| Value::integer(text).unwrap();
+    assert_eq!(of(Value::from(1u128 << 63)), (19, 4, end(8, 0x80)));
+    assert_eq!(of(Value::from(u128::from(u64::MAX))), (19, 4, ones(8)));
+    assert_eq!(of(Value::from(1u128 << 127)), (20, 5, end(16, 0x80)));
+    assert_eq!(of(Value::from(u128::MAX)), (20, 5, ones(16)));
+    assert_eq!(of(Value::from(i128::MIN)), (21, 5, end(16, 0x80)));
+    assert_eq!(of(int(UINT256_MAX)), (22, 6, ones(32)));
+    assert_eq!(of(int(INT256_MIN)), (23, 6, end(32, 0x80)));
+    // A decimal: the unscaled integer in the smallest class, then the scale.
+    assert_eq!(of(dec(0, 3)), (24, 0, vec![3]));
+    assert_eq!(of(dec(-120, 2)), (24, 1, vec![0x88, 2]));
+    assert_eq!(of(dec(128, 0)), (24, 2, vec![0x80, 0, 0]));
+    assert_eq!(of(dec(70_000, 1)), (24, 3, vec![0x70, 0x11, 1, 0, 1]));
+    // 1.5 × 2^1024, one binade above FLOAT64, as binary128: exponent field
+    // 1024 + 16383 = 0x43FF, fraction 0x8000…; as binary256, 2^16384 has the
+    // field 16384 + 262143 = 0x43FFF.
+    let two = |n: u32, times: u32| format!("{}", (num_bigint::BigInt::from(times) << (n - 1)));
+    let v = Value::float128(&two(1024, 3)).unwrap();
+    assert_eq!(
+        of(v),
+        (26, 5, [vec![0; 13], vec![0x80, 0xFF, 0x43]].concat())
+    );
+    let v = Value::float256(&two(16_384, 2)).unwrap();
+    let mut want = vec![0; 32];
+    // The field ends at bit 254 and its last bit is bit 236.
+    let field = 0x43FFFu64 << 12;
+    want[28..].copy_from_slice(&(field as u32).to_le_bytes());
+    assert_eq!(of(v), (27, 6, want));
+}
+
+/// The number `v` as `n / 10^s × 2^e`, compared without the crate's own
+/// comparison; `None` for an infinity and NaN.
+fn ratio(v: &Value) -> Option<(num_bigint::BigInt, u32, i64)> {
+    use super::numeric::Num;
+    use num_bigint::BigInt;
+    let wide = |w: &super::wide_float::WideFloat| {
+        let n = BigInt::from(w.sig().clone());
+        (if w.is_negative() { -n } else { n }, 0, w.exp())
+    };
+    Some(match v {
+        Value::Int(i) => (BigInt::from(*i), 0, 0),
+        Value::Float(f) if *f == 0.0 => (BigInt::from(0), 0, 0),
+        Value::Float(f) => wide(&super::wide_float::WideFloat::from_f64(*f)?),
+        Value::Numeric(n) => match &n.0 {
+            Num::Int(n) => (n.clone(), 0, 0),
+            Num::Decimal(d) => (BigInt::from(d.unscaled()), u32::from(d.scale()), 0),
+            Num::Float(w) => wide(w),
+        },
+        _ => return None,
+    })
+}
+
+lpg_test! {
+    /// rmp #556, #560: the key of a number orders as the exact rational number
+    /// does, computed here with big integers alone, and so does [`total_cmp`]:
+    /// for pairs of numbers of every type, most of them near each other, equal
+    /// numbers have equal keys whatever their type and scale, and an INT64 or
+    /// FLOAT64 key has the bytes of format version 4.
+    fn number_keys_order_as_the_exact_numbers(ctx) {
+        use num_bigint::BigInt;
+        let mut rng = ctx.stream("numbers");
+        let number = |rng: &mut ChaCha8Rng| loop {
+            let v = match rng.random_range(0..4) {
+                0 => property_value(rng, 1),
+                1 => property_value(rng, 2),
+                _ => wide_number(rng),
+            };
+            // An exponent beyond 2^±20000 makes the big integers of `exact` slow.
+            if ratio(&v).is_none_or(|(_, _, e)| e.abs() < 20_000) {
+                return v;
+            }
+        };
+        let exact = |a: &Value, b: &Value| -> Option<Ordering> {
+            let ((n, s, e), (m, t, f)) = (ratio(a)?, ratio(b)?);
+            let (n, m) = (n * BigInt::from(10).pow(t), m * BigInt::from(10).pow(s));
+            let low = e.min(f);
+            Some((n << (e - low)).cmp(&(m << (f - low))))
+        };
+        let (mut equal, mut other_type) = (0, 0);
+        for _ in 0..60_000 {
+            let a = number(&mut rng);
+            // Another form of the same number, or one beside it, or any other.
+            let b = match (rng.random_range(0..4), &a) {
+                (0, Value::Int(i)) => dec(i128::from(*i) * 100, 2),
+                (0, Value::Numeric(n)) => match n.as_decimal() {
+                    Some(d) if d.scale() < 38 => d
+                        .unscaled()
+                        .checked_mul(10)
+                        .and_then(|n| Decimal::new(n, d.scale() + 1))
+                        .map_or_else(|| a.clone(), Value::from),
+                    Some(d) => dec(d.unscaled() / 10, d.scale() - 1),
+                    None => Value::Float(n.to_f64()),
+                },
+                (1, Value::Numeric(n)) => Value::Float(n.to_f64()),
+                (1, Value::Float(f)) => Value::float256(&format!("{f:e}")).unwrap_or(Value::Float(*f)),
+                _ => number(&mut rng),
+            };
+            let got = enc(&a).cmp(&enc(&b));
+            assert_eq!(got, total_cmp(&a, &b), "{a:?} vs {b:?}");
+            if let Some(want) = exact(&a, &b) {
+                assert_eq!(got, want, "{a:?} vs {b:?}");
+                equal += usize::from(want == Ordering::Equal);
+                other_type += usize::from(
+                    want == Ordering::Equal && super::lexical::type_name(&a) != super::lexical::type_name(&b),
+                );
+            }
+        }
+        assert!(equal > 5_000 && other_type > 500, "{equal} equal, {other_type} of two types");
+        for _ in 0..20_000 {
+            let kind = rng.random_range(1..3);
+            let v = property_value(&mut rng, kind);
+            assert_eq!(enc(&v), key_of_version_4(&v), "{v:?}");
+        }
+    }
+}
+
+/// The index key of an INT64 or a FLOAT64 as format version 4 wrote it (crate
+/// 0.1.0, `src/types/key.rs`): group byte, class, biased exponent of the
+/// leading bit, and the bits after it left-aligned in eight bytes, computed here
+/// from the binary digits.
+fn key_of_version_4(v: &Value) -> Vec<u8> {
+    let group = enc(&Value::Int(0))[0];
+    let (negative, digits, low) = match *v {
+        Value::Int(i) => (i < 0, format!("{:b}", i.unsigned_abs()), 0),
+        Value::Float(f) if f.is_nan() => return vec![group, 6],
+        Value::Float(f) if f.is_infinite() => return vec![group, if f < 0.0 { 1 } else { 5 }],
+        Value::Float(f) => {
+            let (field, bits) = (f.to_bits() >> 52 & 0x7FF, f.to_bits() & ((1 << 52) - 1));
+            let bits = if field == 0 { bits } else { bits | 1 << 52 };
+            (f < 0.0, format!("{bits:b}"), field.max(1) as i32 - 1075)
+        }
+        _ => unreachable!("an INT64 or a FLOAT64"),
+    };
+    if digits == "0" {
+        return vec![group, 3];
+    }
+    let exponent = (low + digits.len() as i32 - 1 + 1100) as u16;
+    let mantissa = u64::from_str_radix(&format!("{:0<64}", &digits[1..]), 2).unwrap();
+    let mut b = [&exponent.to_be_bytes()[..], &mantissa.to_be_bytes()].concat();
+    if negative {
+        b.iter_mut().for_each(|x| *x = !*x);
+    }
+    [vec![group, if negative { 2 } else { 4 }], b].concat()
+}
+
+/// A graph or table reference in a node or edge record, at the top or inside
+/// a list or record, is malformed for the full decode and for each selective
+/// one; a row holds both.
+#[test]
+fn a_graph_or_table_reference_in_a_record_is_malformed() {
+    let graph = Value::Graph(7);
+    let mut row = Vec::new();
+    record::encode_row(std::slice::from_ref(&graph), &mut row).unwrap();
+    assert_eq!(record::decode_row(&row), Some(vec![graph.clone()]));
+    for v in [
+        graph.clone(),
+        Value::List([Value::Int(1), graph.clone()].into()),
+        Value::Record([(Arc::from("a"), graph)].into()),
+    ] {
+        let mut b = Vec::new();
+        record::encode(&[1], &[(3, v.clone())], &mut b).unwrap();
+        assert_eq!(record::decode(&b), None, "{v:?}");
+        assert_eq!(record::check_labels(&b), None, "{v:?}");
+        assert_eq!(record::decode_selected(&b, |_| &[]), None, "{v:?}");
+    }
+    // A table of no number that lives, as damage may write it (tag 29).
+    for class in 0..=4u8 {
+        let mut b = vec![0, 29 << 3 | class, 3];
+        b.resize(3 + [0, 1, 2, 4, 8][usize::from(class)], 0xFF);
+        assert_eq!(record::decode(&b), None, "class {class}");
+        assert_eq!(record::check_labels(&b), None, "class {class}");
+        assert_eq!(record::decode_selected(&b, |_| &[]), None, "class {class}");
     }
 }
 
@@ -364,6 +627,24 @@ fn distances_follow_the_ts21_formulas() {
         ),
         17_023_582.192_560_054,
     );
+}
+
+/// The distance of two opposite points of the globe is half a great circle at
+/// every latitude, also where rounding takes their haversine above 1.
+#[test]
+fn opposite_points_are_half_a_great_circle_apart() {
+    let half = std::f64::consts::PI * spatial::EARTH_RADIUS;
+    for tenth in -900..=900 {
+        let lat = f64::from(tenth) / 10.0;
+        let near = |srid, a: &[f64], b: &[f64]| {
+            let (a, b) = (Point::new(srid, a).unwrap(), Point::new(srid, b).unwrap());
+            let d = distance(&a, &b).unwrap();
+            // The arc is as exact as the root of the rounding of 1 - h.
+            assert!((d - half).abs() < 1.0, "latitude {lat}: {d}");
+        };
+        near(Srid::Wgs84_2D, &[0.0, lat], &[180.0, -lat]);
+        near(Srid::Wgs84_3D, &[-90.0, lat, 0.0], &[90.0, -lat, 0.0]);
+    }
 }
 
 fn enc(v: &Value) -> Vec<u8> {
@@ -1166,6 +1447,15 @@ lpg_test! {
         let mut longer = b.clone();
         longer.push(0);
         assert!(record::decode_row(&longer).is_none(), "trailing bytes");
+        // A damaged count of slots, whose size does not fit 64 bits.
+        let mut count = vec![0xff; 8];
+        count.push(0x21);
+        assert!(record::decode_row(&count).is_none(), "a damaged count");
+        assert!(record::row_built(&count).is_none(), "a damaged count");
+        // The same with a list in its first slot, whose size is added to
+        // that of the slots.
+        count.extend([0x31, 1, 0, 0]);
+        assert!(record::row_built(&count).is_none(), "a damaged count, a list");
     }
 }
 
@@ -1539,11 +1829,17 @@ pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
         Some("ZONED DATETIME:2020-03-29T03:30:00+02:00[Europe/Berlin]"),
     ),
     ("DATETIME", "2020-03-29T02:30+01:00[Europe/Berlin]", None),
-    // An offset with seconds is written rounded to the minute.
+    // An offset with seconds is read rounded to the minute too, and is
+    // written whole, as Neo4j writes it (rmp #623).
     (
         "DATETIME",
         "1800-01-01T00:00-00:37[Europe/Lisbon]",
-        Some("ZONED DATETIME:1800-01-01T00:00:00-00:37[Europe/Lisbon]"),
+        Some("ZONED DATETIME:1800-01-01T00:00:00-00:36:45[Europe/Lisbon]"),
+    ),
+    (
+        "DATETIME",
+        "1800-01-01T00:00-00:36:45[Europe/Lisbon]",
+        Some("ZONED DATETIME:1800-01-01T00:00:00-00:36:45[Europe/Lisbon]"),
     ),
     ("DATETIME", "1800-01-01T00:00-00:36[Europe/Lisbon]", None),
     ("TIME", "12:30+01", Some("ZONED TIME:12:30:00+01:00")),

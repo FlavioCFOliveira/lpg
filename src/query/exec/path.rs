@@ -234,7 +234,7 @@ impl Walks {
 
 /// A workspace lent to a spill primitive that adds what it grants to a
 /// counter, so that the grant is given back when the primitive is dropped.
-struct Counted<'g, B> {
+pub(super) struct Counted<'g, B> {
     inner: B,
     granted: &'g mut u64,
 }
@@ -266,7 +266,7 @@ impl<B: Budget> Budget for Counted<'_, B> {
 }
 
 /// `ws` lent to a spill primitive whose grant `granted` counts.
-fn counted<'g, 'w, 'c, 'a>(
+pub(super) fn counted<'g, 'w, 'c, 'a>(
     ws: &'w mut Workspace,
     cx: &'c mut Cx<'a>,
     granted: &'g mut u64,
@@ -278,13 +278,13 @@ fn counted<'g, 'w, 'c, 'a>(
 }
 
 /// A [`RowSpool`] with the bytes the workspace granted it.
-struct Sink {
+pub(super) struct Sink {
     spool: RowSpool,
     granted: u64,
 }
 
 impl Sink {
-    fn new(cx: &Cx<'_>) -> Sink {
+    pub(super) fn new(cx: &Cx<'_>) -> Sink {
         Sink {
             spool: RowSpool::new(cx.tx.engine().spill_dir(OP_KIND)),
             granted: 0,
@@ -292,7 +292,7 @@ impl Sink {
     }
 
     /// Records pushed.
-    fn len(&self) -> u64 {
+    pub(super) fn len(&self) -> u64 {
         self.spool.len()
     }
 
@@ -302,9 +302,29 @@ impl Sink {
     }
 
     /// The next record; the first call ends the pushes.
-    fn next(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Option<&[u8]>, Error> {
+    pub(super) fn next(
+        &mut self,
+        ws: &mut Workspace,
+        cx: &mut Cx<'_>,
+    ) -> Result<Option<&[u8]>, Error> {
         let Sink { spool, granted } = self;
         spool.next(&mut counted(ws, cx, granted))
+    }
+
+    /// Ends the pushes ([`RowSpool::start`]).
+    pub(super) fn start(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let Sink { spool, granted } = self;
+        spool.start(&mut counted(ws, cx, granted))
+    }
+
+    /// Writes the records in memory to the file and gives their grant back;
+    /// how many bytes ([`RowSpool::write_out`]).
+    pub(super) fn write_out(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<u64, Error> {
+        let Sink { spool, granted } = self;
+        let freed = spool.write_out(&mut counted(ws, cx, granted))?;
+        *granted -= freed;
+        ws.give_back(freed);
+        Ok(freed)
     }
 
     fn push_node(&mut self, v: u64, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
@@ -322,7 +342,7 @@ impl Sink {
     }
 
     /// Pushes `row` in the row codec, its record charged while it is held.
-    fn push_row(
+    pub(super) fn push_row(
         &mut self,
         row: &[Value],
         ws: &mut Workspace,
@@ -353,7 +373,7 @@ impl Sink {
     }
 
     /// Drops the spool, its file included, and gives its grant back.
-    fn close(self, ws: &mut Workspace) {
+    pub(super) fn close(self, ws: &mut Workspace) {
         ws.give_back(self.granted);
     }
 }
@@ -737,17 +757,27 @@ impl Repeat {
             let z = self.zero(source);
             self.emit(cx, &base, &z)?;
         }
+        // The edges that other parts of the path pattern took (rmp #572).
+        let taken = |s: &Slot| match &base[*s] {
+            Value::Edge(e) => vec![*e],
+            Value::Path(ids) => ids.iter().skip(1).step_by(2).copied().collect(),
+            _ => Vec::new(),
+        };
+        let used: HashSet<u64> = self.spec.apart.iter().flat_map(taken).collect();
+        // As the edges of the trail are charged.
+        let trail = 16 * used.len() as u64;
+        self.ws.must_grow(cx, trail)?;
         let mut w = Walks {
             target,
             found: self.zero(source),
-            used: HashSet::new(),
+            used,
             stack: Vec::new(),
             spilled: 0,
             frames: None,
             granted: 0,
             applied: Vec::new(),
             errors: Vec::new(),
-            trail: 0,
+            trail,
             base,
         };
         if self.spec.max != Some(0) {
@@ -1564,7 +1594,7 @@ impl Operator for Repeat {
 ///
 /// 22G0F, "invalid number of paths or groups", below 1; 22G03 for a value
 /// that is not an integer.
-fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
+pub(super) fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
     let row = cx.st.argument();
     match eval(e, &row, cx)? {
         Value::Int(n) if n >= 1 => Ok(n.unsigned_abs()),
@@ -1627,7 +1657,7 @@ impl Operator for Select {
                     Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => {
                         path_count(e, cx)?
                     }
-                    Selector::AllShortest | Selector::AnyShortest => 1,
+                    Selector::All | Selector::AllShortest | Selector::AnyShortest => 1,
                 };
                 self.k = Some(k);
                 k
@@ -1654,6 +1684,7 @@ impl Operator for Select {
                 }
                 let keep = match self.selector {
                     Selector::Any(_) | Selector::Shortest(_) => self.taken < k,
+                    Selector::All => true,
                     Selector::AnyShortest => self.taken < 1,
                     Selector::AllShortest => len == self.shortest,
                     Selector::ShortestGroups(_) => {

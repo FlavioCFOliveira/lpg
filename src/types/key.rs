@@ -17,6 +17,25 @@
 //!   complemented for a negative value. Every `i64` and every finite `f64`
 //!   is exact in this form, so equal values have equal bytes, and −0.0 and
 //!   +0.0 are both zero.
+//!
+//!   **Wider numbers** (storage format version 5, rmp #556) extend this form
+//!   and leave the keys of `i64` and `f64` as they are:
+//!   - *Mantissa.* The eight bytes are a group: the next 63 bits after the
+//!     leading one, then a flag in bit 0. An `i64` has at most 63 such bits
+//!     and an `f64` 52, so their flag is 0. A flag of 1 says that a bit
+//!     further on is set, and another group of the same shape follows; the
+//!     flag of the last bit set is 0. There are at most five groups (315
+//!     bits), which hold every binary type (at most 255 bits after the
+//!     leading one). A decimal without a finite binary form is cut after
+//!     its fifth group, whose flag is then 1 with nothing after it: two
+//!     different decimals of 39 digits differ within the first 131 bits, so
+//!     the cut form still tells them apart, and it sorts above the binary
+//!     number with the same 315 bits, which is smaller in magnitude.
+//!   - *Exponent.* The two bytes hold `exponent + 1100` when that is
+//!     between 1 and 65 534, as every `i64` and `f64` has it. Otherwise
+//!     they are 0x0000 (below) or 0xFFFF (above), and the exponent follows
+//!     in four bytes, with 2³¹ added.
+//!   - A negative value complements every one of these bytes.
 //! - **Strings, byte strings, zone names**: the bytes with 0x00 escaped as
 //!   0x00 0xFF, ended by 0x00 0x00, so a proper prefix sorts first
 //!   (`storekey` and `memcomparable` use similar escapes; studied only).
@@ -28,6 +47,9 @@
 //!   proper prefix sorts first; **records**: the field count, the sorted
 //!   names, then the values in name order (Neo4j `MapValue`).
 
+use num_bigint::BigUint;
+
+use super::numeric::{self, Numeric};
 use super::{Group, Value, nanos_of_day, sorted_fields, temporal};
 
 /// What the encoder writes to: the bytes ([`Vec`]), or only their number
@@ -162,6 +184,47 @@ fn number_form(v: &Value) -> (u8, i32, u64) {
     }
 }
 
+/// The bits of a mantissa group, and the most groups.
+const GROUP: u64 = 63;
+const GROUPS: u64 = 5;
+
+/// Appends the class, the exponent and the mantissa groups of `n` (module
+/// documentation).
+fn put_numeric(n: &Numeric, out: &mut impl Out) {
+    // The leading bit and every group.
+    let Some(form) = numeric::binary(n, 1 + GROUP * GROUPS) else {
+        out.push(ZERO);
+        return;
+    };
+    let (class, mask) = if form.negative { (NEG, 0xFF) } else { (POS, 0) };
+    out.push(class);
+    let mut put = |bytes: &[u8]| {
+        for b in bytes {
+            out.push(b ^ mask);
+        }
+    };
+    match u16::try_from(form.top + i64::from(BIAS)) {
+        Ok(e) if e != 0 && e != u16::MAX => put(&e.to_be_bytes()),
+        _ => {
+            put(&if form.top < 0 { [0; 2] } else { [0xFF; 2] });
+            // A FLOAT256 has exponents of 19 bits.
+            put(&((form.top + (1 << 31)) as u32).to_be_bytes());
+        }
+    }
+    let mut left = form.bits.bits() - 1;
+    for _ in 0..GROUPS {
+        let take = left.min(GROUP);
+        left -= take;
+        let part = (&form.bits >> left) & BigUint::from((1u64 << take) - 1);
+        let part = part.iter_u64_digits().next().unwrap_or(0) << (GROUP - take);
+        let more = form.more || form.bits.trailing_zeros().is_some_and(|z| z < left);
+        put(&(part << 1 | u64::from(more)).to_be_bytes());
+        if !more {
+            break;
+        }
+    }
+}
+
 /// Appends the key encoding of `v` to `out`.
 pub(crate) fn encode(v: &Value, out: &mut impl Out) {
     out.push(group_byte(v.group()));
@@ -178,6 +241,7 @@ pub(crate) fn encode(v: &Value, out: &mut impl Out) {
                 out.extend_from_slice(&m.to_be_bytes());
             }
         }
+        Value::Numeric(n) => put_numeric(n, out),
         Value::Node(id) | Value::Edge(id) => out.extend_from_slice(&id.to_be_bytes()),
         Value::Date(d) => {
             out.extend_from_slice(&((d.year() as u16) ^ 0x8000).to_be_bytes());
@@ -249,6 +313,18 @@ pub(crate) fn encode(v: &Value, out: &mut impl Out) {
             out.push(p.srid().dims() as u8);
             for &c in p.coords() {
                 put_f64(out, c);
+            }
+        }
+        Value::Graph(id) => out.extend_from_slice(&id.to_be_bytes()),
+        Value::Table(t) => {
+            let (len, digest, names) = t.identity();
+            out.extend_from_slice(&len.to_be_bytes());
+            for d in digest {
+                out.extend_from_slice(&d.to_be_bytes());
+            }
+            out.extend_from_slice(&(names.len() as u32).to_be_bytes());
+            for n in names {
+                put_bytes(out, n);
             }
         }
     }

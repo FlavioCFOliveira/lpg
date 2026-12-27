@@ -12,7 +12,7 @@ The crate is not a server process. It does not open sockets, negotiate TLS or ac
 
 ## Status
 
-Version 0.1.0 is the first release. The API and the on-disk format may change in any 0.x release. [CHANGELOG.md](CHANGELOG.md) lists what each version contains, and [`docs/releases/`](docs/releases/0.1.0.md) holds the release notes, with a minimal program and the known limitations. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports.
+Version 0.1.0 is the first release. The API and the on-disk format may change in any 0.x release. [CHANGELOG.md](CHANGELOG.md) lists what each version contains, and [`docs/releases/`](docs/releases/0.1.0.md) holds the release notes, with a minimal program and the known limitations. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports, and [`docs/gql-conformance.md`](docs/gql-conformance.md) states how it conforms to the standard, and the limits of that statement. Both describe the current sources: version 0.1.0 supports 44 of the 228 optional features.
 
 ## Scope
 
@@ -39,6 +39,7 @@ The crate defines the following abstractions (traits). The application implement
 - **Authentication and authorisation**: receives an authentication scheme and credentials, and returns a principal or a refusal, which only the Bolt endpoints use; authorises each catalog and data action before the crate performs it.
 - **Storage**: optional; the crate provides a default filesystem implementation.
 - **Metrics sink**: receives the crate's metrics.
+- **Graph type resolver**: optional; from a principal and a URI, returns the text of the graph type that `CREATE GRAPH TYPE … AS COPY OF '<uri>'` names.
 - **Procedures and functions**: the application's procedures and functions, registered on each open database and invoked with `CALL`.
 
 ## Key commitments

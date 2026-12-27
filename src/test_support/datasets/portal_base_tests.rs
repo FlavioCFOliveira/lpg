@@ -20,9 +20,9 @@
 //! 3. checks every oracle figure against a GQL query on the bulk graph:
 //!    counts exactly, money sums as exact decimal text (below);
 //! 4. builds the awardee co-award projection in the graph (edges
-//!    `CO_AWARDED` between `Entity` nodes; lpg has no label changes, GD02,
-//!    so the other entities are isolated nodes of the projection whose
-//!    results are checked to be trivial), checks it against the oracle, and
+//!    `CO_AWARDED` between `Entity` nodes; the other entities are isolated
+//!    nodes of the projection, whose results are checked to be trivial),
+//!    checks it against the oracle, and
 //!    runs WCC, degree and PageRank on it through the determinism harness
 //!    ([`crate::test_support::algo::determinism_async`]: bit-equal rows
 //!    at `concurrency` 1 to 16, twice each), comparing them with the
@@ -32,18 +32,16 @@
 //! 6. ends with the framework's check on close.
 //!
 //! **Money sums.** lpg's `sum` adds floats in its scan order, which is not
-//! the oracle's, so float sums cannot be compared by bits, and GQL in lpg
-//! has no `FLOOR`, `ROUND` nor `CAST` (GF01, GA05) to round them. Every
-//! price has two decimals (measured over the 2 309 350 contracts of 2012
-//! to 2026, rmp #109 FINDING 1206), so the converter also stores the price
+//! the oracle's, so float sums cannot be compared by bits. Every price has two
+//! decimals (measured over the 2 309 350 contracts of 2012 to 2026, rmp
+//! #109 FINDING 1206), so the converter also stores the price
 //! as integer cents (`precoContratualCents`); GQL sums those exactly, and
 //! the result is compared with the oracle's exact decimal sum as decimal
 //! text. A separate check proves that each contract's `FLOAT` price is the
 //! correctly rounded value of its decimal text and that its cents equal
 //! that text.
 //!
-//! lpg has no `NEXT` (GQ20) nor `LET` (GQ09), so the degree distribution
-//! is formed from the per-awardee GQL counts.
+//! The degree distribution is formed from the per-awardee GQL counts.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -389,10 +387,10 @@ struct Algorithms {
 /// documentation, step 4).
 async fn check_algorithms(s: &Session, f: &Figures) -> Algorithms {
     let co = &f.coaward;
-    // lpg has no label changes (GD02), so the projection reads every
-    // `Entity` with the `CO_AWARDED` edges; an entity that is no awardee
-    // has no such edge, so it is an isolated node that changes no
-    // awardee's result, and its own result is checked to be trivial.
+    // The projection reads every `Entity` with the `CO_AWARDED` edges; an
+    // entity that is no awardee has no such edge, so it is an isolated
+    // node that changes no awardee's result, and its own result is checked
+    // to be trivial.
     run(
         s,
         &format!(

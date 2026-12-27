@@ -572,8 +572,12 @@ fn a_zone_name_with_another_offset_is_sent_as_unsupported_or_refused() {
     let kept = ZonedDateTime::stored(ts, "Europe/Lisbon", jiff::tz::offset(1));
     let kept = Value::List(vec![Value::Int(1), Value::ZonedDateTime(Box::new(kept))].into());
     for version in Version::SUPPORTED {
+        // No server takes the structure in place of a parameter.
         let mut out = vec![0xAA];
-        let sent = value::encode(&mut out, &kept, version, None, usize::MAX);
+        let refused = value::encode(&mut out, &kept, version, None, usize::MAX);
+        assert!(matches!(refused, Err(WireError::Unsendable(_))));
+        assert_eq!(out, [0xAA], "nothing is left of the value");
+        let sent = value::encode(&mut out, &kept, version, Some(&Two::new()), usize::MAX);
         if version < V60 {
             assert_eq!(out, [0xAA], "nothing is left of the value");
             let e = Error::from(sent.expect_err("refused"));
@@ -596,14 +600,26 @@ fn a_zone_name_with_another_offset_is_sent_as_unsupported_or_refused() {
 
 lpg_test! {
     /// FR-BOLT-005: every value that a version can carry comes back with
-    /// the same type and the same bits.
+    /// the same type and the same bits. A number that none can carry is an
+    /// `UnsupportedType` in a row from 6.0, and refused before it and in a
+    /// parameter (rmp #592).
     fn random_values_round_trip_on_every_version(ctx) {
+        let mut unsupported = [0; 2];
         for _ in 0..ctx.at_least(2_000) {
             let v = values::random_value(ctx.rng(), 0);
             let version = generate::version(ctx.rng());
             let elements = generate::Elements::new(ctx.rng());
             let mut out = Vec::new();
-            value::encode(&mut out, &v, version, Some(&elements), usize::MAX).expect("sent");
+            let sent = value::encode(&mut out, &v, version, Some(&elements), usize::MAX);
+            if holds_wide(&v, &elements) {
+                unsupported[usize::from(version >= V60)] += 1;
+                assert!(!holds_wide(&v, &NONE) || encoded(&v, version).is_err(), "{v:?}");
+                if version < V60 {
+                    assert!(matches!(sent, Err(WireError::Unsendable(_))), "{v:?}: {sent:?}");
+                    continue;
+                }
+            }
+            sent.expect("sent");
             let back = decoded(&out, version).expect("read");
             assert!(same(&v, &back, &elements), "{v:?}\n{back:?}\n{out:02X?}");
             if let Ok(plain) = encoded(&v, version) {
@@ -611,6 +627,41 @@ lpg_test! {
                 assert!(bit_eq(&parameter(&out, version).expect("read"), &v));
             }
         }
+        assert!(unsupported.iter().all(|&n| n > 0), "{unsupported:?}");
+    }
+}
+
+/// The contents of elements that are all deleted.
+const NONE: Deleted = Deleted;
+
+struct Deleted;
+
+impl Contents for Deleted {
+    fn node(&self, _: u64) -> Option<NodeContent<'_>> {
+        None
+    }
+
+    fn edge(&self, _: u64) -> Option<EdgeContent<'_>> {
+        None
+    }
+}
+
+/// Whether `v`, or an element of `c` that it names, holds a number outside
+/// INT64 and FLOAT64.
+fn holds_wide(v: &Value, c: &dyn Contents) -> bool {
+    let wide = |p: &[(Arc<str>, Value)]| p.iter().any(|(_, v)| holds_wide(v, c));
+    let node = |id: u64| c.node(id).is_some_and(|n| wide(n.properties));
+    let edge = |id: u64| c.edge(id).is_some_and(|e| wide(e.properties));
+    match v {
+        Value::Numeric(_) => true,
+        Value::Node(id) => node(*id),
+        Value::Edge(id) => edge(*id),
+        Value::Path(p) => {
+            (p.iter().enumerate()).any(|(i, &id)| if i % 2 == 0 { node(id) } else { edge(id) })
+        }
+        Value::List(l) => l.iter().any(|v| holds_wide(v, c)),
+        Value::Record(r) => wide(r),
+        _ => false,
     }
 }
 
@@ -659,6 +710,14 @@ fn same(v: &Value, d: &Data, e: &generate::Elements) -> bool {
             l.len() == d.len() && l.iter().zip(d).all(|(v, d)| same(v, d, e))
         }
         (Value::Record(r), Data::Map(d)) => fields(r, d, e),
+        (Value::Numeric(n), Data::Unsupported(u)) => {
+            let name = match () {
+                () if n.is_integer() => "INTEGER",
+                () if n.is_float() => "FLOAT",
+                () => "DECIMAL",
+            };
+            *u.name == *name && u.minimum == (255, 255) && u.message.is_some()
+        }
         (v, Data::Value(d)) => bit_eq(v, d),
         _ => false,
     }
@@ -1081,7 +1140,13 @@ lpg_test! {
             let version = generate::version(ctx.rng());
             let elements = generate::Elements::new(ctx.rng());
             let mut whole = vec![0xAA];
-            value::encode(&mut whole, &v, version, Some(&elements), usize::MAX).expect("sent");
+            let sent = value::encode(&mut whole, &v, version, Some(&elements), usize::MAX);
+            if version < V60 && holds_wide(&v, &elements) {
+                assert!(matches!(sent, Err(WireError::Unsendable(_))), "{v:?}: {sent:?}");
+                assert_eq!(whole, [0xAA], "nothing is left of the value");
+                continue;
+            }
+            sent.expect("sent");
             let size = whole.len() - 1;
             let max = ctx.next_in(0..size + 3);
             let mut out = vec![0xAA];

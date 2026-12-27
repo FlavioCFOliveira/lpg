@@ -1,0 +1,2 @@
+MATCH (x:Employee)
+RETURN x.name AS name

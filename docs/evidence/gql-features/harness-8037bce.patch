@@ -1,0 +1,311 @@
+diff --git a/tools/lpg-bench/algs/engine/mixed-serial.alg b/tools/lpg-bench/algs/engine/mixed-serial.alg
+new file mode 100644
+index 0000000..8163fed
+--- /dev/null
++++ b/tools/lpg-bench/algs/engine/mixed-serial.alg
+@@ -0,0 +1,61 @@
++# engine/mixed-serial.alg - the tasks of engine/mixed.alg in one order (rmp #601; TS-30 Suites).
++#
++# Purpose: the proof of equal results that a comparison of engine/mixed.alg
++# cannot give. There several threads write at once, so two processes hold
++# different data at the same data version, and `lpg-bench compare` does not
++# compare the reads of that data. Here one thread runs the same reads and
++# writes one after the other: every read is checked, and every check is
++# compared across the processes. Its times are not the subject.
++# Pattern: engine/mixed.alg.
++#
++# Load: the synthetic graph and the Range index on (:N {id}). Each cycle adds
++# 5 batches of nodes, sets and removes the label Hot and deletes a batch, with
++# autocommit and snapshot reads between the writes.
++#
++# Checks: the load digest; every read's result checksum at its data version;
++# the writers check the elements they write; CheckIntegrity at the end.
++#
++# Run: LPG_BENCH_WORK_DIR=<dir> lpg-bench run algs/engine/mixed-serial.alg
++#
++# Calibration: none; no figure of this file is reported.
++
++graph.source=synthetic
++synthetic.nodes=20000
++synthetic.edges=80000
++synthetic.types=4
++synthetic.skew=1.0
++batch.size=100
++tx.size=100
++source.forever=true
++memory.cap=64M
++tasks.file=mixed.tasks
++tasks.sample.Point=MATCH (n:N) RETURN n.id AS id LIMIT 1000
++tasks.sample.OneHop=MATCH (n:N) RETURN n.id AS id LIMIT 1000
++tasks.sample.TwoHop=MATCH (n:N) RETURN n.id AS id LIMIT 1000
++tasks.per.category=20
++task.repeat.count=20
++log.step=0
++task.max.depth.log=2
++
++ResetSystemErase
++CreateDatabase
++BulkImport
++CreateIndex(range, node, N, id)
++OpenSession
++
++{ "Before" QueryAll } : 100
++{ "Cycle"
++    { "Writers" AddNodes } : 5
++    SetLabel(label=Hot)
++    { "Labelled" QueryAll } : 40
++    DeleteElements(detach=true)
++    { "Snapshot" TxRead(snapshot) } : 10
++    RemoveLabel(label=Hot)
++    { "After" QueryAll } : 40
++} : 12
++
++CloseSession
++CheckIntegrity
++CloseDatabase
++
++RepSumByName
+diff --git a/tools/lpg-bench/algs/engine/mixed.alg b/tools/lpg-bench/algs/engine/mixed.alg
+index b8c7644..1f718ee 100644
+--- a/tools/lpg-bench/algs/engine/mixed.alg
++++ b/tools/lpg-bench/algs/engine/mixed.alg
+@@ -30,7 +30,10 @@
+ # threads and repetitions while no write commits, and in "MixedReads" a read
+ # during which a write committed is not checked and is counted (rmp #120);
+ # the writers check the elements they write (records); CheckIntegrity at
+-# the end.
++# the end. `lpg-bench compare` compares across processes only the reads made
++# before the writers start: several threads write at once, so two processes
++# hold different data at the same data version (rmp #601).
++# engine/mixed-serial.alg gives the proof of equal results for the same tasks.
+ #
+ # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/engine/mixed.alg
+ #
+diff --git a/tools/lpg-bench/src/compare.rs b/tools/lpg-bench/src/compare.rs
+index ff85b3a..6380b43 100644
+--- a/tools/lpg-bench/src/compare.rs
++++ b/tools/lpg-bench/src/compare.rs
+@@ -1080,6 +1080,7 @@ fn profile_competitor(
+         all.push(CheckSet {
+             side: format!("{side} (profiled process)"),
+             iteration: 0,
++            unordered: pr.unordered,
+             checks: pr.checks,
+         });
+         verify(&all).map_err(|e| format!("{e}; the profile is void"))?;
+@@ -1409,6 +1410,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
+                 check_sets.push(CheckSet {
+                     side: names[k].to_owned(),
+                     iteration: i,
++                    unordered: pr.unordered,
+                     checks: pr.checks,
+                 });
+             }
+diff --git a/tools/lpg-bench/src/competition.rs b/tools/lpg-bench/src/competition.rs
+index 2a5b913..23ed142 100644
+--- a/tools/lpg-bench/src/competition.rs
++++ b/tools/lpg-bench/src/competition.rs
+@@ -576,6 +576,10 @@ pub struct ProcessResults {
+     pub samples: Vec<Sample>,
+     /// The result checks, by key.
+     pub checks: BTreeMap<String, String>,
++    /// The checks left out of `checks`: reads of data that several threads
++    /// wrote at once ([`crate::ext::RunExt::unordered_from`]), which
++    /// another process need not hold at the same data version.
++    pub unordered: usize,
+     /// The `run` header line.
+     pub header: Value,
+     /// The cache diagnosis and attribution of the process
+@@ -648,7 +652,11 @@ impl ProcessResults {
+                     .get("value")
+                     .and_then(Value::as_str)
+                     .ok_or("check without value")?;
+-                self.checks.insert(k.to_owned(), v.to_owned());
++                if l.get("unordered_writes") == Some(&Value::Bool(true)) {
++                    self.unordered += 1;
++                } else {
++                    self.checks.insert(k.to_owned(), v.to_owned());
++                }
+             }
+             _ => {}
+         }
+@@ -1260,6 +1268,9 @@ pub struct CheckSet {
+     pub iteration: usize,
+     /// The checks, by key.
+     pub checks: BTreeMap<String, String>,
++    /// The checks of the process that are not compared
++    /// ([`ProcessResults::unordered`]).
++    pub unordered: usize,
+ }
+ 
+ /// What the result verification covered.
+@@ -1272,6 +1283,9 @@ pub struct Verification {
+     /// Keys not recorded by every process, with the number of processes
+     /// that recorded them.
+     pub partial: Vec<(String, usize)>,
++    /// Checks not compared, over all processes: reads of data that several
++    /// threads wrote at once (rmp #601).
++    pub unordered: usize,
+ }
+ 
+ /// Verifies that every result key has one value across `sets` (luceneutil
+@@ -1310,6 +1324,7 @@ pub fn verify(sets: &[CheckSet]) -> Result<Verification, String> {
+             .filter(|(_, n)| *n < sets.len())
+             .map(|(k, n)| (k.to_owned(), n))
+             .collect(),
++        unordered: sets.iter().map(|s| s.unordered).sum(),
+     })
+ }
+ 
+@@ -1790,6 +1805,14 @@ impl Report {
+                 ));
+             }
+         }
++        if v.unordered > 0 {
++            l.push(format!(
++                "result verification: {} read check(s) of all processes NOT compared across \
++                 processes: several threads wrote the data they read, in an order that differs \
++                 from process to process; each was checked within its process only",
++                v.unordered
++            ));
++        }
+         l
+     }
+ 
+@@ -2001,6 +2024,7 @@ impl Report {
+                 "verified": self.verification.verified,
+                 "partial": self.verification.partial.iter()
+                     .map(|(k, n)| json!({ "key": k, "processes": n })).collect::<Vec<_>>(),
++                "unordered": self.verification.unordered,
+             },
+             "alpha": ALPHA,
+             "rows": rows,
+diff --git a/tools/lpg-bench/src/digest.rs b/tools/lpg-bench/src/digest.rs
+index c22cd5d..4224cb2 100644
+--- a/tools/lpg-bench/src/digest.rs
++++ b/tools/lpg-bench/src/digest.rs
+@@ -161,6 +161,10 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
+                 out.extend_from_slice(&c.to_bits().to_le_bytes());
+             }
+         }
++        // A later lpg has kinds of value that no statement of this harness
++        // returns (rmp #601); the arm is unreachable where lpg has none.
++        #[allow(unreachable_patterns)]
++        other => panic!("a value this harness does not know: {other:?}"),
+     }
+ }
+ 
+diff --git a/tools/lpg-bench/src/ext.rs b/tools/lpg-bench/src/ext.rs
+index c7cee80..178ecb5 100644
+--- a/tools/lpg-bench/src/ext.rs
++++ b/tools/lpg-bench/src/ext.rs
+@@ -151,6 +151,8 @@ pub struct RunExt {
+     data_version: AtomicU64,
+     /// Writes between [`RunExt::write_guard`] and its drop.
+     writes_in_flight: AtomicU64,
++    /// Which threads wrote ([`RunExt::write_guard`]).
++    write_order: Mutex<WriteOrder>,
+     /// Per read task, how its results were checked (rmp #213).
+     read_checks: Mutex<BTreeMap<String, ReadChecks>>,
+     /// The Bolt host between `OpenBolt` and `CloseBolt` (rmp #518).
+@@ -158,6 +160,40 @@ pub struct RunExt {
+     bolt: crate::tasks::bolt::Slot,
+ }
+ 
++/// The threads that made the run's guarded writes, to tell the data versions
++/// that hold the same data in every process from those that do not (rmp
++/// #601).
++struct WriteOrder {
++    /// The thread that made the run's state and runs its main sequence.
++    home: std::thread::ThreadId,
++    /// The data version of the first write of another thread.
++    first_other: Option<u64>,
++    /// The threads that wrote from that write on.
++    writers: std::collections::HashSet<std::thread::ThreadId>,
++}
++
++impl Default for WriteOrder {
++    fn default() -> WriteOrder {
++        WriteOrder {
++            home: std::thread::current().id(),
++            first_other: None,
++            writers: std::collections::HashSet::new(),
++        }
++    }
++}
++
++impl WriteOrder {
++    fn note(&mut self, version: u64) {
++        let me = std::thread::current().id();
++        if me != self.home {
++            self.first_other = Some(self.first_other.map_or(version, |v| v.min(version)));
++        }
++        if self.first_other.is_some() {
++            self.writers.insert(me);
++        }
++    }
++}
++
+ /// How the results of one read task were checked (rmp #213, DECISION 159:
+ /// a read that was not checked is counted, never hidden).
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+@@ -354,10 +390,27 @@ impl RunExt {
+     #[must_use]
+     pub fn write_guard(&self) -> WriteGuard<'_> {
+         self.writes_in_flight.fetch_add(1, Ordering::SeqCst);
+-        self.data_version.fetch_add(1, Ordering::SeqCst);
++        let version = self.data_version.fetch_add(1, Ordering::SeqCst) + 1;
++        // rmp #328: the framework's bookkeeping, called from a task's logic.
++        let _fw = crate::probes::alloc::framework();
++        lock(&self.write_order).note(version);
+         WriteGuard(self)
+     }
+ 
++    /// The first data version whose data depends on how the scheduler
++    /// ordered the writes of several threads, once the run has ended (rmp
++    /// #601). The version counts writes, so from the first write of a
++    /// thread other than the main one, when more than one thread wrote from
++    /// there on, the same version can hold other data in another process.
++    /// `None` when the writes had one order. Threads that wrote one after
++    /// the other count as several too: their results are then compared
++    /// within the process only, and the comparison counts them.
++    #[must_use]
++    pub fn unordered_from(&self) -> Option<u64> {
++        let o = lock(&self.write_order);
++        o.first_other.filter(|_| o.writers.len() > 1)
++    }
++
+     /// Whether the data stayed unchanged since a read took `v0` from
+     /// [`RunExt::data_version`] at its start: the version is still `v0`
+     /// and no guarded write is in flight (one that began before the read
+diff --git a/tools/lpg-bench/src/results.rs b/tools/lpg-bench/src/results.rs
+index 65ef26c..65ab04b 100644
+--- a/tools/lpg-bench/src/results.rs
++++ b/tools/lpg-bench/src/results.rs
+@@ -725,6 +725,11 @@ pub fn write(
+     write_collecting(dir, run, header, end).map(|(p, _)| p)
+ }
+ 
++/// The data version `n` at the end of a read's check key, `… | data v<n>`.
++fn data_version_of(key: &str) -> Option<u64> {
++    key.rsplit_once(" | data v")?.1.parse().ok()
++}
++
+ /// Writes the results file of `run` into `dir` (created if needed);
+ /// `header` is the run line, `end` the end line. Returns its path and,
+ /// built in the same pass from the lines as written, the
+@@ -806,8 +811,13 @@ pub fn write_collecting(
+             }
+         }
+     }
++    let unordered = run.ext().unordered_from();
+     for (key, value) in run.checks() {
+-        let c = json!({ "type": "check", "key": key, "value": value });
++        let mut c = json!({ "type": "check", "key": key, "value": value });
++        // rmp #601: data that another process need not have at this version.
++        if unordered.is_some_and(|from| data_version_of(&key).is_some_and(|v| v >= from)) {
++            c["unordered_writes"] = json!(true);
++        }
+         line(&mut w, &c)?;
+         take(&mut out, &c)?;
+     }

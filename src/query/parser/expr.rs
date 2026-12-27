@@ -12,7 +12,7 @@
 //! (`LeftRecursiveRuleAnalyzer`). The predicates of 19.2 are primaries:
 //! `x IS NULL` binds to the primary before it.
 
-use super::{Expected, Fail, PResult, Parser};
+use super::{Construct, Expected, Fail, PResult, Parser};
 use crate::query::ast::{
     Aggregate, BinaryFunction, BinaryOp, Case, DatetimeFunction, Exists, Expr, Field, Function,
     GeneralSetFunction, LabelExpr, Literal, NormalForm, NumericLiteral, NumericLiteralKind,
@@ -24,6 +24,7 @@ use crate::query::ast::{
 };
 use crate::query::lexer::{Keyword as K, TokenKind as T};
 use crate::query::span::{BoxSpanned, Spanned, VecSpanned};
+use crate::types::duration::interval::{IntervalField, IntervalQualifier};
 
 /// What follows `IS [NOT]` in an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +137,7 @@ impl Parser<'_> {
     /// `booleanValueExpression`, `aggregatingValueExpression` and the
     /// other rules that are one `valueExpression`).
     pub(super) fn value_expression(&mut self) -> PResult<Spanned<Expr>> {
-        self.value_expression_bp(0)
+        self.settle(Construct::Expression, |p| p.value_expression_bp(0))
     }
 
     fn value_expression_bp(&mut self, min: u8) -> PResult<Spanned<Expr>> {
@@ -702,6 +703,10 @@ impl Parser<'_> {
                 self.bump();
                 Literal::Duration(self.character_string_literal()?)
             }
+            T::Keyword(K::Interval) => {
+                self.bump();
+                self.sql_interval_literal()?
+            }
             T::Keyword(k) if temporal(k).is_some() => {
                 self.bump();
                 Literal::Temporal {
@@ -749,6 +754,91 @@ impl Parser<'_> {
                 return Ok(None);
             }
         }))
+    }
+
+    /// `INTERVAL [+ | -] '…' <interval qualifier>` (GL12; ISO/IEC 9075-2,
+    /// `<interval literal>`), after the keyword.
+    ///
+    /// Ported from zu @ `a821319` (<https://github.com/tamnd/zu>,
+    /// Apache-2.0, see `LICENSE-APACHE`), `crates/zu-query/src/parser.rs`
+    /// (`sql_interval_literal`, `interval_qualifier`, `interval_field`,
+    /// `interval_precision`, `interval_digits`). `INTERVAL` is reserved in
+    /// lpg, so it never is a name here.
+    fn sql_interval_literal(&mut self) -> PResult<Literal> {
+        let negative = self.eat(T::MinusSign);
+        if !negative {
+            self.eat(T::PlusSign);
+        }
+        let value = self.character_string_literal()?;
+        let start = self.interval_field()?;
+        let (mut leading, mut fraction) = (None, None);
+        if self.eat(T::LeftParen) {
+            leading = Some(self.interval_digits(1)?);
+            if start == IntervalField::Second && self.eat(T::Comma) {
+                fraction = Some(self.interval_digits(0)?);
+            }
+            self.expect(T::RightParen)?;
+        }
+        let mut end = start;
+        if self.eat_kw(K::To) {
+            let at = self.pos;
+            end = self.interval_field()?;
+            let q = IntervalQualifier {
+                start,
+                end,
+                leading,
+                fraction,
+            };
+            if start == end || !q.is_valid() {
+                self.pos = at;
+                return self.fail_rule("a smaller field of the same kind of interval");
+            }
+            if end == IntervalField::Second && self.eat(T::LeftParen) {
+                fraction = Some(self.interval_digits(0)?);
+                self.expect(T::RightParen)?;
+            }
+        }
+        Ok(Literal::Interval {
+            negative,
+            value,
+            qualifier: IntervalQualifier {
+                start,
+                end,
+                leading,
+                fraction,
+            },
+        })
+    }
+
+    /// A field of an interval qualifier.
+    fn interval_field(&mut self) -> PResult<IntervalField> {
+        for (k, f) in [
+            (K::Year, IntervalField::Year),
+            (K::Month, IntervalField::Month),
+            (K::Day, IntervalField::Day),
+            (K::Hour, IntervalField::Hour),
+            (K::Minute, IntervalField::Minute),
+            (K::Second, IntervalField::Second),
+        ] {
+            if self.eat_kw(k) {
+                return Ok(f);
+            }
+        }
+        Err(Fail)
+    }
+
+    /// A number of digits from `least` to 9.
+    fn interval_digits(&mut self, least: u8) -> PResult<u8> {
+        if self.at(T::Integer) {
+            let n = self.token_at(self.pos).text(self.text).parse::<u8>();
+            if let Ok(n) = n
+                && (least..=9).contains(&n)
+            {
+                self.bump();
+                return Ok(n);
+            }
+        }
+        self.fail_rule("a number of digits up to 9")
     }
 
     /// `characterStringLiteral: SINGLE_QUOTED_CHARACTER_SEQUENCE |

@@ -71,7 +71,8 @@ pub(crate) struct EdgeContent<'a> {
 
 /// Appends `v` for a connection of `version`, with the elements it names
 /// read from `contents`. A parameter has none: a graph element in it is an
-/// error, since it cannot be a parameter.
+/// error, since it cannot be a parameter, and so is a value that only an
+/// `UnsupportedType` could stand for.
 ///
 /// `max` is the most bytes that `v` may append. A value holds an element by
 /// its identifier and a shared part once, and the message holds the content
@@ -155,6 +156,16 @@ impl<'a> Encoder<'a> {
             Value::Bool(b) => ps::bool(self.out, *b),
             Value::Int(i) => ps::int(self.out, *i),
             Value::Float(f) => ps::float(self.out, *f),
+            Value::Numeric(n) => {
+                let (name, what) = if n.is_integer() {
+                    ("INTEGER", "an integer outside the 64-bit range")
+                } else if n.is_float() {
+                    ("FLOAT", "a float that 64 bits do not hold")
+                } else {
+                    ("DECIMAL", "a decimal")
+                };
+                self.unsupported(name, what)?;
+            }
             Value::String(s) => self.string(s)?,
             Value::Bytes(b) => {
                 self.fits(b.len())?;
@@ -191,6 +202,8 @@ impl<'a> Encoder<'a> {
                 DURATION,
                 &[d.months(), d.days(), d.seconds(), i64::from(d.nanos())],
             ),
+            Value::Graph(_) => self.unsupported("GRAPH", "a graph reference")?,
+            Value::Table(_) => self.unsupported("BINDING TABLE", "a binding table")?,
             Value::Point(p) => {
                 let (tag, c) = match p.srid() {
                     Srid::Cartesian2D | Srid::Wgs84_2D => (POINT_2D, p.coords()),
@@ -206,22 +219,31 @@ impl<'a> Encoder<'a> {
         self.fits(0)
     }
 
+    /// A value `what` of type `name`, which no version of Bolt carries: the
+    /// structure that says so, or an error where the version has none and in a
+    /// parameter, since a server takes that structure for no value.
+    fn unsupported(&mut self, name: &str, what: &'static str) -> Result<(), WireError> {
+        if !self.version.has_vector() || self.contents.is_none() {
+            return Err(WireError::Unsendable(what));
+        }
+        ps::structure(self.out, UNSUPPORTED, 4);
+        self.string(name)?;
+        // No version can carry it.
+        ps::int(self.out, 255);
+        ps::int(self.out, 255);
+        ps::map(self.out, 1)?;
+        self.string("message")?;
+        self.string(what)
+    }
+
     fn zoned(&mut self, z: &ZonedDateTime) -> Result<(), WireError> {
         if z.kept.is_some() {
             // `DateTimeZoneId` has no offset, so the receiver would compute
             // another one and hold another value.
-            const WHAT: &str = "a zoned date-time whose stored offset is not its zone's";
-            if !self.version.has_vector() {
-                return Err(WireError::Unsendable(WHAT));
-            }
-            ps::structure(self.out, UNSUPPORTED, 4);
-            self.string("ZONED DATETIME")?;
-            // No version can carry it.
-            ps::int(self.out, 255);
-            ps::int(self.out, 255);
-            ps::map(self.out, 1)?;
-            self.string("message")?;
-            return self.string(WHAT);
+            return self.unsupported(
+                "ZONED DATETIME",
+                "a zoned date-time whose stored offset is not its zone's",
+            );
         }
         let (seconds, nanos) = instant(z.zoned.timestamp());
         if let Some(name) = z.zone_name() {

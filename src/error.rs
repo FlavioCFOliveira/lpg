@@ -9,8 +9,10 @@
 //! nested `cause`, and Neo4j's diagnostic record, whose `_position` holds
 //! the offset, line and column of a syntax error.
 
-use crate::gqlstatus::{GqlStatus, codes};
+use crate::gqlstatus::record::Operation;
+use crate::gqlstatus::{DiagnosticRecord, GqlStatus, StatusObject, codes};
 use crate::storage::error as storage;
+use crate::sync::Arc;
 use std::fmt;
 
 /// A position in a GQL text.
@@ -74,6 +76,18 @@ pub struct Error {
     message: String,
     position: Option<Position>,
     cause: Option<Box<Error>>,
+    /// Where the request that failed ran, once that is known.
+    origin: Option<Box<Origin>>,
+}
+
+/// What an [`Error`] knows of the request that failed (GA08).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Origin {
+    operation: Operation,
+    /// The path of the working schema.
+    schema: Option<Arc<str>>,
+    /// The objects of the warnings the statement had raised.
+    additional: Vec<StatusObject>,
 }
 
 impl Error {
@@ -87,7 +101,51 @@ impl Error {
             message: message.into(),
             position: None,
             cause: None,
+            origin: None,
         }
+    }
+
+    /// The error with `schema` as the path of the working schema, unless it
+    /// has one: the innermost `AT` clause around the failure sets it first.
+    #[must_use]
+    pub(crate) fn in_schema(mut self, schema: &Arc<str>) -> Self {
+        let origin = self.origin.get_or_insert_default();
+        origin.schema.get_or_insert_with(|| schema.clone());
+        self
+    }
+
+    /// The error of a request that does `operation` in `schema`, with the
+    /// `warnings` its statement had raised. Its causes are the request's too.
+    #[must_use]
+    pub(crate) fn within(
+        mut self,
+        operation: Operation,
+        schema: &Arc<str>,
+        warnings: &[GqlStatus],
+    ) -> Self {
+        self = self.in_schema(schema);
+        let origin = self.origin.get_or_insert_default();
+        if origin.operation == Operation::Unknown {
+            origin.operation = operation;
+        }
+        let schema = origin.schema.clone();
+        let operation = origin.operation;
+        for w in warnings {
+            if origin.additional.iter().all(|o| o.status != *w) {
+                origin.additional.push(StatusObject {
+                    status: *w,
+                    record: DiagnosticRecord {
+                        operation,
+                        schema: schema.clone(),
+                        position: None,
+                    },
+                });
+            }
+        }
+        if let (Some(cause), Some(schema)) = (self.cause.take(), &schema) {
+            self.cause = Some(Box::new(cause.within(operation, schema, &[])));
+        }
+        self
     }
 
     /// The error with its position set.
@@ -133,6 +191,25 @@ impl Error {
     #[must_use]
     pub fn position(&self) -> Option<Position> {
         self.position
+    }
+
+    /// The diagnostic record of the error (GA08).
+    #[must_use]
+    pub fn record(&self) -> DiagnosticRecord {
+        let origin = self.origin.as_deref();
+        DiagnosticRecord {
+            operation: origin.map(|o| o.operation).unwrap_or_default(),
+            schema: origin.and_then(|o| o.schema.clone()),
+            position: self.position,
+        }
+    }
+
+    /// The GQL-status objects of the failed request besides the error, which
+    /// is the primary one: the warnings (class 01) that the statement raised
+    /// before it failed. What caused the error is its [`Error::cause`].
+    #[must_use]
+    pub fn additional(&self) -> &[StatusObject] {
+        self.origin.as_ref().map_or(&[], |o| &o.additional)
     }
 
     /// The error that caused this one, if any.
@@ -181,10 +258,8 @@ mod tests {
 
     #[test]
     fn error_exposes_code_message_position_and_cause() {
-        // No failure carries a cause yet (the binder's "feature not
-        // supported" is the first, rmp #43): the field is set directly.
         let e = Error {
-            cause: Some(Box::new(Error::new(codes::C51N26, "inner"))),
+            cause: Some(Box::new(Error::new(codes::C22N28, "inner"))),
             ..Error::new(codes::C42001, "invalid syntax").at(Position::of("MATCH\n (n", 8))
         };
         assert_eq!(e.code(), "42001");
@@ -199,13 +274,13 @@ mod tests {
             })
         );
         let cause = e.cause().expect("cause");
-        assert_eq!(cause.code(), "51N26");
+        assert_eq!(cause.code(), "22N28");
         assert!(cause.cause().is_none());
         // `Display` names the code; `source` is the cause.
         assert_eq!(e.to_string(), "42001: invalid syntax (at line 2, column 3)");
         let source = std::error::Error::source(&e).expect("source");
         // Without a position, `Display` is the code and the message.
-        assert_eq!(source.to_string(), "51N26: inner");
+        assert_eq!(source.to_string(), "22N28: inner");
     }
 
     #[test]

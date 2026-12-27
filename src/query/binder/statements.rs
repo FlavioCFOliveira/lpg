@@ -3,15 +3,18 @@
 //! (rmp #43).
 
 use super::Binder;
+use super::compose::Chain;
 use super::expr::ExprCtx;
+use super::projection::Clauses;
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::query::aggregate::AggKind;
 use crate::query::ast;
 use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
+use crate::query::expr::typed::Conversion;
 use crate::query::expr::{Expr, Slot};
-use crate::query::features::{gate, unsupported};
-use crate::query::span::{Span, Spanned};
+use crate::query::features::gate;
+use crate::query::span::Spanned;
+use crate::sync::Arc;
 
 /// A 42000 error: a syntax or access rule the statement breaks.
 pub(super) fn rule(what: &str) -> Error {
@@ -19,22 +22,6 @@ pub(super) fn rule(what: &str) -> Error {
         codes::C42000,
         format!("syntax error or access rule violation: {what}"),
     )
-}
-
-/// One projected item: its column name and its value.
-struct Item<'x> {
-    name: Box<str>,
-    src: Src<'x>,
-    /// Where the name is.
-    at: Span,
-}
-
-/// The value of a projected item.
-enum Src<'x> {
-    /// An expression of the statement.
-    Expr(&'x Spanned<ast::Expr>),
-    /// A variable of `*`.
-    Slot(Slot),
 }
 
 impl Binder<'_> {
@@ -46,23 +33,36 @@ impl Binder<'_> {
         r
     }
 
+    /// Binds a chain of set operators. A row has a column for each slot of
+    /// the statement, so the operands after the first use the same slots: a
+    /// row of a chain of 1 000 operands has not 1 000 columns.
     fn bind_composite_inner(&mut self, q: &ast::CompositeQueryExpr) -> Result<(), Error> {
-        match q {
-            ast::CompositeQueryExpr::Conjunction { conjunction, .. } => {
-                let code = match conjunction.0 {
-                    ast::QueryConjunction::Otherwise => "GQ02",
-                    ast::QueryConjunction::SetOp { kind, quantifier } => match (kind, quantifier) {
-                        (ast::SetOpKind::Union, _) => "GQ03",
-                        (ast::SetOpKind::Except, Some(ast::SetQuantifier::All)) => "GQ05",
-                        (ast::SetOpKind::Except, _) => "GQ04",
-                        (ast::SetOpKind::Intersect, Some(ast::SetQuantifier::All)) => "GQ07",
-                        (ast::SetOpKind::Intersect, _) => "GQ06",
-                    },
-                };
-                Err(self.locate(unsupported(code), conjunction.1))
+        let (first, rest) = match q {
+            ast::CompositeQueryExpr::Primary(lq) => return self.bind_linear_query(lq),
+            ast::CompositeQueryExpr::Conjunction { first, rest } => (first, rest),
+        };
+        let op = self.conjunction(rest.iter().map(|(c, _)| c))?;
+        let scope = self.scope.clone();
+        let mut chain = Chain::new(op, self.operand(|b| b.bind_linear_query(first))?);
+        let start = self.next;
+        let mut end = start;
+        for (conjunction, right) in rest {
+            self.scope.clone_from(&scope);
+            self.next = start;
+            // The slot that the operand before this one gave to the elements of
+            // a group variable of the rows before the chain is not theirs here.
+            for g in self.groups.values_mut() {
+                g.element = g.element.filter(|e| *e < start);
             }
-            ast::CompositeQueryExpr::Primary(lq) => self.bind_linear_query(lq),
+            let mut right = self.operand(|b| b.at(right.1, |b| b.bind_linear_query(&right.0)))?;
+            let names = self.slots[start..self.next].iter().map(|i| i.name.clone());
+            right.names = (start, names.collect());
+            end = end.max(self.next);
+            self.add_operand(conjunction.1, &mut chain, right)?;
         }
+        self.next = end;
+        self.composed(chain);
+        Ok(())
     }
 
     fn use_graph(&mut self, g: &Spanned<ast::GraphExpr>) -> Result<(), Error> {
@@ -77,7 +77,11 @@ impl Binder<'_> {
         match lq {
             ast::LinearQueryStatement::Focused(f) => match f {
                 ast::FocusedLinearQueryStatement::Parts { parts, result } => {
+                    let graph = self.current_graph;
                     for Spanned(part, _) in parts {
+                        // The parts are siblings: `CURRENT_GRAPH` is not
+                        // the graph of the part before.
+                        self.current_graph = graph;
                         self.use_graph(&part.use_graph)?;
                         for Spanned(s, span) in &part.statements {
                             self.at(*span, |b| b.bind_simple_query(s))?;
@@ -112,13 +116,50 @@ impl Binder<'_> {
     /// A nested query or data-modifying procedure, bound inline: its
     /// statements continue the pipeline and its result becomes the scope.
     pub(super) fn bind_nested(&mut self, p: &ast::Procedure) -> Result<(), Error> {
-        if let Some(Spanned(_, span)) = &p.at {
-            return Err(self.locate(unsupported("GP16"), *span));
+        self.bind_body(p, false)
+    }
+
+    /// The body of a nested procedure. `called`: it is the body of a `CALL`,
+    /// whose statements may be a `CALL` alone and catalog-modifying ones
+    /// ([`Binder::bind_block_statement`]).
+    pub(super) fn bind_body(&mut self, p: &ast::Procedure, called: bool) -> Result<(), Error> {
+        self.at_schema(p.at.as_ref(), |b| {
+            let outside = b.constants.len();
+            let r = b
+                .bind_definitions(&p.binding_variable_defs)
+                .and_then(|()| b.bind_block(p, called));
+            b.constants.truncate(outside);
+            r
+        })
+    }
+
+    /// Runs `f`, the binding of a procedure body, with the schema of its
+    /// `AT` clause as the current one (GP16): the relative catalog names of
+    /// the body, nested ones included, resolve in it.
+    pub(super) fn at_schema<T>(
+        &mut self,
+        at: Option<&Spanned<ast::SchemaRef>>,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let outer = self.current_schema;
+        if let Some(Spanned(r, span)) = at {
+            self.current_schema = self.at(*span, |b| {
+                gate("GP16")?;
+                b.resolve_schema(r)
+            })?;
         }
-        if let Some(Spanned(_, span)) = p.binding_variable_defs.first() {
-            return Err(self.locate(unsupported("GP17"), *span));
+        let mut r = f(self);
+        // The working schema of the failure (GA08).
+        if at.is_some()
+            && let Err(e) = r
+        {
+            r = Err(match self.schema_text() {
+                Ok(schema) => e.in_schema(&schema),
+                Err(_) => e,
+            });
         }
-        self.bind_block(p, true)
+        self.current_schema = outer;
+        r
     }
 
     /// The nested query specification of `what`, which holds only query
@@ -142,17 +183,27 @@ impl Binder<'_> {
     /// nextStatement*`; GQ20, rmp #203): the statements continue one
     /// pipeline over one frame, as linear composition does. After each
     /// statement, its result columns become the only visible variables of
-    /// the next ([`Binder::next_scope`]). `nested` is a block inside a
-    /// nested procedure, whose first statement may not be a
-    /// catalog-modifying statement.
-    pub(super) fn bind_block(&mut self, p: &ast::Procedure, nested: bool) -> Result<(), Error> {
-        self.bind_block_statement(&p.statement, nested, !nested)?;
+    /// the next ([`Binder::next_scope`]). `procedure`: the block is the
+    /// program or the body of a `CALL`, not a nested query or data-modifying
+    /// procedure, so its first statement may be a catalog-modifying one.
+    pub(super) fn bind_block(&mut self, p: &ast::Procedure, procedure: bool) -> Result<(), Error> {
+        self.bind_block_statement(&p.statement, procedure, procedure)?;
+        let mut last = &p.statement;
         for Spanned(n, span) in &p.next_statements {
             self.at(*span, |b| {
                 gate("GQ20")?;
+                if modifies_catalog(last) && modifies_catalog(&n.statement) {
+                    return Err(rule("two catalog-modifying statements joined by NEXT"));
+                }
                 b.next_scope(n.yield_clause.as_ref())?;
-                b.bind_block_statement(&n.statement, nested, true)
+                if modifies_catalog(&n.statement) {
+                    // It runs once, whatever the rows of the statement
+                    // before it.
+                    b.unit_table();
+                }
+                b.bind_block_statement(&n.statement, true, procedure)
             })?;
+            last = &n.statement;
         }
         Ok(())
     }
@@ -160,44 +211,86 @@ impl Binder<'_> {
     /// One statement of a block. A lone `CALL`, which the parser reads as
     /// a catalog-modifying statement (TS-19 Ambiguities), is bound as a
     /// procedure call whose result is the columns it yields when
-    /// `lone_call` holds (the top-level statement and every statement after
-    /// `NEXT`). Any other catalog-modifying statement fails with 42000,
-    /// inside a nested procedure or in a block with `NEXT`: opengql/tck
-    /// `Create1.feature` [9] expects 42000 for `CREATE SCHEMA /foo NEXT
-    /// CREATE SCHEMA /fee` (DECISION 1707 on rmp #203).
+    /// `lone_call` holds (the first statement of the program or of the body
+    /// of a `CALL`, and every statement after `NEXT`).
+    ///
+    /// Another catalog-modifying statement stands in the program and in the
+    /// body of a `CALL` (`catalog`), alone or joined by `NEXT` to statements
+    /// that read or modify data (GP18), and fails with 42000 in any other
+    /// nested procedure. `NEXT` does not join two of them, which are written
+    /// one after the other: opengql/tck `Create1.feature` [9] expects 42000
+    /// for `CREATE SCHEMA /foo NEXT CREATE SCHEMA /fee` (DECISION 1707 on
+    /// rmp #203).
     fn bind_block_statement(
         &mut self,
         Spanned(st, span): &Spanned<ast::Statement>,
-        nested: bool,
         lone_call: bool,
+        catalog: bool,
     ) -> Result<(), Error> {
-        self.at(*span, |b| match st {
+        self.unit_result = false;
+        // `USE` ends with its statement: the one after `NEXT` reads the
+        // current graph of the body again.
+        let graph = self.current_graph;
+        let r = self.at(*span, |b| match st {
             ast::Statement::Query(q) => b.bind_composite(q),
             ast::Statement::Data(d) => b.bind_data(d),
-            ast::Statement::Catalog(list)
-                if lone_call
-                    && list.len() == 1
-                    && matches!(list[0].0, ast::CatalogModifyingStatement::Call(_)) =>
-            {
-                let Spanned(ast::CatalogModifyingStatement::Call(c), span) = &list[0] else {
-                    unreachable!("matched above");
-                };
-                b.at(*span, |b| b.bind_call(c, false))?;
-                if let Some(Part::Call { yields, .. }) = b.parts.last() {
-                    b.columns = yields
-                        .iter()
-                        .map(|(_, s)| (b.slots[*s].name.clone(), *s))
-                        .collect();
-                }
-                Ok(())
+            ast::Statement::Catalog(list) if (lone_call || list.len() > 1) && only_calls(list) => {
+                b.bind_calls(list)
             }
-            ast::Statement::Catalog(_) if nested => Err(rule(
+            ast::Statement::Catalog(list) if catalog => b.bind_catalog_list(list),
+            ast::Statement::Catalog(_) => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
-            ast::Statement::Catalog(_) => Err(rule(
-                "a catalog-modifying statement in a statement block with NEXT",
-            )),
-        })
+        });
+        self.current_graph = graph;
+        r
+    }
+
+    /// Catalog-modifying statements as parts of a pipeline: they and the
+    /// procedures called among them run in order, each once, and give no
+    /// result.
+    pub(super) fn bind_catalog_list(
+        &mut self,
+        list: &[Spanned<ast::CatalogModifyingStatement>],
+    ) -> Result<(), Error> {
+        // A statement of the list sees no result of a call before it.
+        let scope = self.scope.clone();
+        let mut called = false;
+        for Spanned(c, span) in list {
+            if std::mem::take(&mut called) {
+                self.unit_table();
+                self.scope.clone_from(&scope);
+            }
+            if let ast::CatalogModifyingStatement::Call(c) = c {
+                self.at(*span, |b| b.bind_call(c, true))?;
+                called = true;
+                continue;
+            }
+            let op = self
+                .at(*span, |b| b.bind_catalog(c))
+                .map_err(crate::query::bound::catalog_failure)?;
+            let (path, there) = op.changes();
+            self.touched.insert(path.to_vec(), there);
+            match self.parts.last_mut() {
+                Some(Part::Catalog(ops)) => ops.push(op),
+                _ => self.parts.push(Part::Catalog(vec![op])),
+            }
+        }
+        self.columns.clear();
+        Ok(())
+    }
+
+    /// One row with no column after the last row so far: a grouping without
+    /// keys.
+    fn unit_table(&mut self) {
+        self.parts.push(Part::Project(Project {
+            items: Vec::new(),
+            aggregates: Vec::new(),
+            post: Vec::new(),
+            distinct: false,
+            having: Some(Expr::Lit(crate::types::Value::Bool(true))),
+            output: Vec::new(),
+        }));
     }
 
     /// The scope after `NEXT [YIELD …]` (GQ20, rmp #203): the previous
@@ -210,15 +303,10 @@ impl Binder<'_> {
     /// last row, so its writes all happen first.
     fn next_scope(&mut self, yields: Option<&Spanned<ast::Yield>>) -> Result<(), Error> {
         let incoming = std::mem::take(&mut self.columns);
-        if incoming.is_empty() {
-            self.parts.push(Part::Project(Project {
-                items: Vec::new(),
-                aggregates: Vec::new(),
-                post: Vec::new(),
-                distinct: false,
-                having: Some(Expr::Lit(crate::types::Value::Bool(true))),
-                output: Vec::new(),
-            }));
+        // `RETURN NO BINDINGS` hands on its rows, without a column.
+        let unit = std::mem::take(&mut self.unit_result);
+        if incoming.is_empty() && !unit {
+            self.unit_table();
         }
         let scope = match yields {
             None => incoming,
@@ -288,16 +376,10 @@ impl Binder<'_> {
                 Ok(())
             }
             ast::SimpleQueryStatement::OrderByAndPage(o) => {
-                let mut keys = Vec::new();
-                for Spanned(spec, span) in &o.order_by {
-                    keys.push(self.at(*span, |b| b.bind_scope_sort_key(spec))?);
-                }
-                if !keys.is_empty() {
-                    self.parts.push(Part::Sort(keys));
-                }
+                self.bind_order_by(&o.order_by)?;
                 self.page(o.offset.as_ref(), o.limit.as_ref())
             }
-            ast::SimpleQueryStatement::Call(c) => self.bind_call(c, true),
+            ast::SimpleQueryStatement::Call(c) => self.bind_call(c, true).map(drop),
         }
     }
 
@@ -308,45 +390,17 @@ impl Binder<'_> {
     /// Each binds to a [`Part::Project`] that adds its one slot and keeps
     /// the row, so later statements read it. A variable already bound
     /// fails with 42000, an aggregate with 42000 (`bind_value`). The
-    /// written form `VALUE x = e` is the same; `VALUE x :: type = e`,
-    /// which needs a value type check, is not supported.
+    /// written form `VALUE x = e` is the same; `VALUE x :: type = e` assigns
+    /// the value to the type ([`Conversion::Assign`], rmp #568).
     fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
         gate("GQ09")?;
         let mut new: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(d, span) in defs {
             self.at(*span, |b| {
-                let (var, value): (&Spanned<ast::Ident>, &Spanned<ast::Expr>) = match d {
-                    ast::LetVariableDef::Assign { variable, value } => (variable, value),
-                    ast::LetVariableDef::Value(v) => {
-                        if v.init.0.value_type.is_some() {
-                            return Err(Error::new(
-                                codes::C42001,
-                                "a value type in a LET definition is not supported",
-                            )
-                            .caused_by(Error::new(
-                                codes::C51N26,
-                                "a typed LET definition is not supported in this version",
-                            )));
-                        }
-                        (&v.name, &v.init.0.init)
-                    }
-                };
-                let e = b.bind_value(value)?;
-                let name = &var.0;
-                if b.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
-                    return Err(b.locate(
-                        rule(&format!("the variable '{name}' is already bound")),
-                        var.1,
-                    ));
-                }
-                let (kind, ty, graph) = match &e {
-                    Expr::Slot(s) => (b.slots[*s].kind, b.slots[*s].ty, b.slots[*s].graph),
-                    _ => (VarKind::Value, Ty::Any, None),
-                };
-                let slot = b.slot(name, kind, ty, graph);
-                new.push((name.clone(), slot));
+                let (name, slot, e) = b.let_definition(d, &new, &mut ExprCtx::plain())?;
+                new.push((name, slot));
                 b.parts.push(Part::Project(Project {
-                    items: vec![(slot, e)],
+                    items: vec![(slot, e.fold())],
                     aggregates: Vec::new(),
                     post: Vec::new(),
                     distinct: false,
@@ -360,29 +414,92 @@ impl Binder<'_> {
         Ok(())
     }
 
+    /// The definition `d` of a `LET` that has the variables `new` already: its
+    /// variable, a new slot for it and its value, assigned to the declared
+    /// type if it has one.
+    pub(super) fn let_definition(
+        &mut self,
+        d: &ast::LetVariableDef,
+        new: &[(Box<str>, Slot)],
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<(Box<str>, Slot, Expr), Error> {
+        let (var, value, ty): (&Spanned<ast::Ident>, &Spanned<ast::Expr>, _) = match d {
+            ast::LetVariableDef::Assign { variable, value } => (variable, value, None),
+            ast::LetVariableDef::Value(v) => {
+                (&v.name, &v.init.0.init, v.init.0.value_type.as_ref())
+            }
+        };
+        let e = self.at(value.1, |b| b.bind_expr(&value.0, ctx))?;
+        let name = &var.0;
+        if self.taken(name) || new.iter().any(|(n, _)| n == name) {
+            return Err(self.locate(
+                rule(&format!("the variable '{name}' is already bound")),
+                var.1,
+            ));
+        }
+        // An assignment leaves an element as it is.
+        let (kind, of, graph) = match &e {
+            Expr::Slot(s) => (self.slots[*s].kind, self.slots[*s].ty, self.slots[*s].graph),
+            _ => (VarKind::Value, Ty::Any, None),
+        };
+        let e = match ty {
+            None => e,
+            Some(t) => {
+                let t = self.at(t.1, |b| b.value_type(&t.0))?;
+                Expr::Convert(Box::new(e), Conversion::Assign, Arc::new(t))
+            }
+        };
+        let slot = self.slot(name, kind, of, graph);
+        self.note(slot, &e);
+        Ok((name.clone(), slot, e))
+    }
+
     /// `FOR alias IN source` (GQ10, rmp #172): the source is a value
     /// expression over the visible variables, evaluated per row, whose
     /// value must be a list (ISO BNF `<for item source>`: a list value
     /// expression; a binding table source is GQ23); the alias is a new
     /// value variable. `WITH ORDINALITY` (GQ11) and `WITH OFFSET` (GQ24)
-    /// are not supported.
+    /// bind another to the position of the element, from 1 or from 0.
     fn bind_for(&mut self, f: &ast::ForStatement) -> Result<(), Error> {
         gate("GQ10")?;
-        if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
-            let code = if o.ordinality { "GQ11" } else { "GQ24" };
-            return Err(self.locate(unsupported(code), *span));
-        }
         let source = self.bind_value(&f.source)?;
         let name = &f.alias.0;
-        if self.lookup(name).is_some() {
+        if self.taken(name) {
             return Err(self.locate(
                 rule(&format!("the variable '{name}' is already bound")),
                 f.alias.1,
             ));
         }
         let alias = self.slot(name, VarKind::Value, Ty::Any, None);
+        if self.holds_plain(&source) {
+            self.plain.insert(alias);
+        }
         self.scope.push((name.clone(), alias));
-        self.parts.push(Part::For { alias, source });
+        let mut position = None;
+        if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
+            let (code, first) = if o.ordinality {
+                ("GQ11", 1)
+            } else {
+                ("GQ24", 0)
+            };
+            self.at(*span, |_| gate(code))?;
+            let name = &o.variable.0;
+            if self.taken(name) {
+                return Err(self.locate(
+                    rule(&format!("the variable '{name}' is already bound")),
+                    o.variable.1,
+                ));
+            }
+            let slot = self.slot(name, VarKind::Value, Ty::Any, None);
+            self.plain.insert(slot);
+            self.scope.push((name.clone(), slot));
+            position = Some((slot, first));
+        }
+        self.parts.push(Part::For {
+            alias,
+            source,
+            position,
+        });
         Ok(())
     }
 
@@ -390,7 +507,7 @@ impl Binder<'_> {
     /// the sort, if either is written. Each is an INT64 literal or a
     /// parameter (ID062: the declared type of a non-negative integer
     /// specification is INT64); a parameter's value is checked when the
-    /// statement runs (22G03 unless a non-negative INT64).
+    /// statement runs (22G02 if negative, 22G03 unless an INT64).
     fn page(
         &mut self,
         offset: Option<&Spanned<ast::NonNegativeInteger>>,
@@ -405,24 +522,10 @@ impl Binder<'_> {
                     gate(code)?;
                     Ok(match n {
                         ast::NonNegativeInteger::Integer(i) => {
-                            // The literal forms' gates, as in an
-                            // expression (GL01-GL03).
-                            match i.radix {
-                                16 => return Err(unsupported("GL01")),
-                                8 => return Err(unsupported("GL02")),
-                                2 => return Err(unsupported("GL03")),
-                                _ => {}
-                            }
-                            let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
-                            let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
-                                Error::new(
-                                    codes::C22003,
-                                    format!("numeric value out of range: {}", i.digits),
-                                )
-                            })?;
+                            let v = super::expr::unsigned_count(i)?;
                             Expr::Lit(crate::types::Value::Int(v))
                         }
-                        ast::NonNegativeInteger::Parameter(p) => Expr::Param(b.param(p)),
+                        ast::NonNegativeInteger::Parameter(p) => b.parameter(p),
                     })
                 })
             })
@@ -448,20 +551,23 @@ impl Binder<'_> {
         &mut self,
         c: &ast::CallProcedureStatement,
         in_query: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(Box<str>, Slot)>, Error> {
         let n = match &c.procedure.0 {
-            ast::ProcedureCall::Inline(_) => return Err(unsupported("GP01")),
+            ast::ProcedureCall::Inline(i) => return self.bind_inline_call(i, c.optional),
             ast::ProcedureCall::Named(n) => n,
         };
         gate("GP04")?;
-        if c.optional {
-            // `OPTIONAL CALL` has no feature code of its own in the
-            // features insert; it is outside the approved set (TS-19).
-            return Err(rule("OPTIONAL CALL is not supported"));
-        }
         let text = self.text_of(n.name.1).to_string();
         let no_such = || Error::new(codes::C42N08, format!("no such procedure: {text}"));
-        let name = match &n.name.0 {
+        let named;
+        let reference = match &n.name.0 {
+            ast::ProcedureRef::Parameter(p) => {
+                named = ast::ProcedureRef::Object(self.named_object(p, "procedure")?);
+                &named
+            }
+            r => r,
+        };
+        let name = match reference {
             ast::ProcedureRef::Parameter(_) => return Err(no_such()),
             ast::ProcedureRef::Object(o) => match &o.parent {
                 Some(Spanned(p, _)) if p.schema.is_some() => return Err(no_such()),
@@ -496,8 +602,9 @@ impl Binder<'_> {
             ));
         }
         let mut args = Vec::with_capacity(params.len());
-        for a in &n.args {
-            args.push(self.bind_value(a)?);
+        for (a, p) in n.args.iter().zip(&params) {
+            let x = self.bind_value(a)?;
+            args.push(self.at(a.1, |b| b.argument(&name, p, x))?);
         }
         for p in &params[n.args.len()..] {
             match &p.default {
@@ -563,8 +670,9 @@ impl Binder<'_> {
             }
         };
         let mut yields = Vec::new();
+        let first = self.scope.len();
         for (col, var) in wanted {
-            if self.lookup(&var).is_some() {
+            if self.taken(&var) {
                 return Err(rule(&format!("the variable '{var}' is already bound")));
             }
             let slot = self.slot(&var, VarKind::Value, Ty::Any, None);
@@ -576,28 +684,39 @@ impl Binder<'_> {
             crate::proc::Mode::ReadOnly => self.reads = true,
             crate::proc::Mode::ReadWrite => self.writes = true,
         }
-        self.parts.push(Part::Call {
+        let nulls = yields.iter().map(|(_, s)| *s).collect();
+        let call = Part::Call {
             routine,
             args,
             yields,
             graph,
+        };
+        self.parts.push(if c.optional {
+            Part::Nested {
+                optional: true,
+                parts: vec![call],
+                nulls,
+            }
+        } else {
+            call
         });
-        Ok(())
+        Ok(self.scope[first..].to_vec())
     }
 
-    fn bind_match(&mut self, m: &ast::MatchStatement, optional: bool) -> Result<(), Error> {
+    pub(super) fn bind_match(
+        &mut self,
+        m: &ast::MatchStatement,
+        optional: bool,
+    ) -> Result<(), Error> {
         match m {
             ast::MatchStatement::Simple(t) => self.at(t.1, |b| b.match_table(&t.0, optional)),
             ast::MatchStatement::Optional(Spanned(op, span)) => match op {
                 ast::OptionalOperand::Match(t) => self.at(t.1, |b| b.match_table(&t.0, true)),
                 ast::OptionalOperand::Block(stmts) => {
-                    if stmts.len() > 1 {
-                        return Err(self.locate(unsupported("GQ21"), *span));
+                    if let [Spanned(inner, s)] = stmts.as_slice() {
+                        return self.at(*s, |b| b.bind_match(inner, true));
                     }
-                    match stmts.first() {
-                        Some(Spanned(inner, s)) => self.at(*s, |b| b.bind_match(inner, true)),
-                        None => Ok(()),
-                    }
+                    self.at(*span, |b| b.bind_optional_block(stmts))
                 }
             },
         }
@@ -608,17 +727,44 @@ impl Binder<'_> {
         t: &ast::GraphPatternBindingTable,
         optional: bool,
     ) -> Result<(), Error> {
-        if let Some(Spanned(_, span)) = t.yield_clause.first() {
-            return Err(self.locate(unsupported("GQ19"), *span));
-        }
         let graph = self.graph_index(self.current_graph);
-        let pattern = self.at(t.pattern.1, |b| b.bind_graph_pattern(&t.pattern.0, graph))?;
+        let (before, first, parts) = (self.scope.len(), self.next, self.parts.len());
+        let (pattern, read) =
+            self.watching(|b| b.at(t.pattern.1, |b| b.bind_graph_pattern(&t.pattern.0, graph)))?;
         self.reads = true;
-        self.parts.push(Part::Match {
-            optional,
+        let temporary = &t.pattern.0.temporary;
+        let mut new = self.scope.split_off(before);
+        new.retain(|(n, _)| !temporary.contains(n));
+        if let Some(Spanned(names, span)) = &t.yield_clause {
+            new = self.at(*span, |b| b.pattern_yield(names, &new, &read))?;
+        }
+        // The slots of the joins with values (`Binder::join_values`) are in
+        // the incoming row too.
+        let joined: Vec<Slot> = (self.parts[parts..].iter())
+            .filter_map(|p| match p {
+                Part::Project(p) => Some(p.output.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let copy = optional
+            .then(|| self.own_slots(&mut new, |s| s < first || joined.contains(&s)))
+            .flatten();
+        let found = Part::Match {
+            optional: optional && copy.is_none(),
             graph,
             pattern,
+        };
+        self.parts.push(match copy {
+            None => found,
+            Some(copy) => Part::Nested {
+                optional: true,
+                parts: vec![found, copy],
+                nulls: new.iter().map(|(_, s)| *s).collect(),
+            },
         });
+        self.scope.append(&mut new);
         Ok(())
     }
 
@@ -670,10 +816,11 @@ impl Binder<'_> {
                     let sub = matches!(item.0, ast::Expr::ValueQuery(_));
                     gate(if sub { "GD03" } else { "GD04" })?;
                     let x = self.bind_value(item)?;
-                    // A constant or an arithmetic result is never a node,
-                    // an edge or a path: 22G03 when the statement is
-                    // compiled, as for any row (openCypher TCK @ `677cbaf`
-                    // `Delete5.feature` [9] expects it before any row).
+                    // A constant, an arithmetic result or a predicate is
+                    // never a node, an edge or a path: 22G03 when the
+                    // statement is compiled, as for any row (openCypher TCK
+                    // @ `677cbaf` `Delete5.feature` [9] and
+                    // `Delete1.feature` [8] expect it before any row).
                     let what = match &x {
                         Expr::Lit(
                             crate::types::Value::Null
@@ -683,6 +830,17 @@ impl Binder<'_> {
                         ) => None,
                         Expr::Lit(v) => Some(crate::query::expr::type_name(v)),
                         Expr::Arith(..) | Expr::Neg(_) | Expr::Pos(_) => Some("a numeric value"),
+                        Expr::Labels(..)
+                        | Expr::Not(_)
+                        | Expr::And(..)
+                        | Expr::Or(..)
+                        | Expr::Xor(..)
+                        | Expr::IsTruth(..)
+                        | Expr::IsNull(..)
+                        | Expr::IsNormalized(..)
+                        | Expr::IsTyped(..)
+                        | Expr::Cmp(..)
+                        | Expr::Exists(_) => Some("a truth value"),
                         _ => None,
                     };
                     if let Some(what) = what {
@@ -738,12 +896,27 @@ impl Binder<'_> {
         }));
     }
 
-    /// The slot of the visible element variable `name`.
-    pub(super) fn element(&self, name: &str) -> Result<Slot, Error> {
-        match self.lookup(name) {
-            Some(s) if self.slots[s].kind != VarKind::Value => Ok(s),
-            Some(_) => Err(rule(&format!("'{name}' is not a node or edge variable"))),
-            None => Err(undefined(name)),
+    /// The slot of the visible variable `name`, whose element a `SET` or a
+    /// `REMOVE` item changes or an `INSERT` joins: a variable of a pattern, or one that may hold a
+    /// node or an edge as a value, which the row decides (rmp #621). A
+    /// definition is copied to a slot of the row.
+    pub(super) fn element(&mut self, name: &str) -> Result<Slot, Error> {
+        let (slot, defined) = match (self.lookup(name), self.constant(name)) {
+            (Some(s), _) => (s, false),
+            (None, Some(s)) => (s, true),
+            (None, None) => return Err(undefined(name)),
+        };
+        if self.slots[slot].kind == VarKind::Value && self.plain.contains(&slot) {
+            return Err(rule(&format!("'{name}' is not a node or edge variable")));
+        }
+        if !defined {
+            return Ok(slot);
+        }
+        let mut value = Expr::Const(slot);
+        self.before_writing([&mut value]);
+        match value {
+            Expr::Slot(s) => Ok(s),
+            _ => Err(undefined(name)),
         }
     }
 
@@ -778,7 +951,7 @@ impl Binder<'_> {
     /// inserted (TS-06), so a label item on an edge variable is an access
     /// rule violation (42000), as openCypher rejects `SET r:L` at compile
     /// time.
-    fn label_item(&self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
+    fn label_item(&mut self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
         gate("GD02")?;
         let s = self.element(variable)?;
         if self.slots[s].kind == VarKind::Edge {
@@ -803,196 +976,13 @@ impl Binder<'_> {
                 statement,
                 order_by,
             } => {
-                let before = self.scope.clone();
-                self.at(statement.1, |b| b.bind_return(&statement.0))?;
+                let keys = order_by.as_ref().map_or(&[][..], |o| &o.0.order_by);
+                self.at(statement.1, |b| b.bind_return(&statement.0, keys))?;
                 if let Some(o) = order_by {
-                    let mut keys = Vec::new();
-                    for Spanned(spec, span) in &o.0.order_by {
-                        keys.push(self.at(*span, |b| b.bind_result_sort_key(spec, &before))?);
-                    }
-                    if !keys.is_empty() {
-                        self.parts.push(Part::Sort(keys));
-                    }
                     self.page(o.0.offset.as_ref(), o.0.limit.as_ref())?;
                 }
                 Ok(())
             }
-        }
-    }
-
-    fn bind_return(&mut self, r: &ast::ReturnStatement) -> Result<(), Error> {
-        if let Some(Spanned(_, span)) = &r.group_by {
-            return Err(self.locate(unsupported("GQ15"), *span));
-        }
-        let distinct = matches!(r.quantifier, Some(Spanned(ast::SetQuantifier::Distinct, _)));
-        let items = self.items(&r.items)?;
-        self.bind_projection(&items, distinct, None)
-    }
-
-    /// The items of `RETURN` or `SELECT`; `*` gives every visible variable.
-    fn items<'x>(&self, items: &'x Spanned<ast::ReturnItems>) -> Result<Vec<Item<'x>>, Error> {
-        match &items.0 {
-            // `*`: every visible variable, in the order they were declared.
-            ast::ReturnItems::All => {
-                let mut out: Vec<Item<'x>> = Vec::new();
-                for (n, s) in &self.scope {
-                    if !n.starts_with('$') && !out.iter().any(|i| i.name == *n) {
-                        out.push(Item {
-                            name: n.clone(),
-                            src: Src::Slot(*s),
-                            at: Span::default(),
-                        });
-                    }
-                }
-                if out.is_empty() {
-                    return Err(self.locate(rule("RETURN * with no variable in scope"), items.1));
-                }
-                Ok(out)
-            }
-            ast::ReturnItems::Items(list) => Ok(list
-                .iter()
-                .map(|Spanned(i, _)| {
-                    let name: Box<str> = match (&i.alias, &i.value.0) {
-                        (Some(Spanned(a, _)), _) => a.clone(),
-                        (None, ast::Expr::Variable(v)) => v.clone(),
-                        (None, _) => self.text_of(i.value.1).trim().into(),
-                    };
-                    Item {
-                        name,
-                        src: Src::Expr(&i.value),
-                        at: i.alias.as_ref().map_or(i.value.1, |a| a.1),
-                    }
-                })
-                .collect()),
-        }
-    }
-
-    /// Binds a projection and makes its columns the scope (zu
-    /// `binder.rs:4492-4620`: implicit grouping by the non-aggregate
-    /// items).
-    fn bind_projection(
-        &mut self,
-        items: &[Item<'_>],
-        distinct: bool,
-        having: Option<&Spanned<ast::Expr>>,
-    ) -> Result<(), Error> {
-        let mut aggs: Vec<(Slot, AggKind, bool, Expr)> = Vec::new();
-        let mut bound: Vec<(Box<str>, Expr, bool)> = Vec::new();
-        for it in items {
-            if bound.iter().any(|(n, _, _)| *n == it.name) {
-                let what = format!("the column name '{}' is used twice", it.name);
-                let e = rule(&what).caused_by(Error::new(codes::C42N38, what));
-                return Err(self.locate(e, it.at));
-            }
-            match it.src {
-                Src::Slot(s) => bound.push((it.name.clone(), Expr::Slot(s), false)),
-                Src::Expr(x) => {
-                    let mut ctx = ExprCtx::aggregating(&mut aggs);
-                    let e = self.at(x.1, |b| b.bind_expr(&x.0, &mut ctx))?;
-                    let saw = ctx.saw_aggregate;
-                    bound.push((it.name.clone(), e, saw));
-                }
-            }
-        }
-        let having = match having {
-            None => None,
-            Some(h) => {
-                let mut ctx = ExprCtx::aggregating(&mut aggs);
-                Some(self.at(h.1, |b| {
-                    let e = b.bind_expr(&h.0, &mut ctx)?;
-                    b.boolean(&e, "HAVING")?;
-                    Ok(e)
-                })?)
-            }
-        };
-        let grouped = !aggs.is_empty() || having.is_some();
-        let mut output = Vec::new();
-        let mut plain = Vec::new();
-        let mut post = Vec::new();
-        let mut scope = Vec::new();
-        for (name, e, saw) in bound {
-            let (kind, ty, graph) = match &e {
-                Expr::Slot(s) => (self.slots[*s].kind, self.slots[*s].ty, self.slots[*s].graph),
-                _ => (VarKind::Value, Ty::Any, None),
-            };
-            let out = self.slot(&name, kind, ty, graph);
-            output.push(out);
-            scope.push((name, out));
-            if grouped && saw {
-                post.push((out, e));
-            } else {
-                plain.push((out, e));
-            }
-        }
-        let agg_slots: Vec<Slot> = aggs.iter().map(|a| a.0).collect();
-        let rewrite = |e: Expr| -> Result<Expr, Error> { regroup(e, &plain, &agg_slots) };
-        let post = post
-            .into_iter()
-            .map(|(s, e)| Ok((s, rewrite(e)?)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let having = having.map(rewrite).transpose()?;
-        self.parts.push(Part::Project(Project {
-            items: plain,
-            aggregates: aggs,
-            post,
-            distinct,
-            having,
-            output: output.clone(),
-        }));
-        self.columns = scope.clone();
-        self.scope = scope;
-        Ok(())
-    }
-
-    /// A sort key after `RETURN`: a result column (GQ14 for any other
-    /// expression, GQ16 for a variable the projection renamed, GA07 for one
-    /// it discarded, GF20 for an aggregate).
-    fn bind_result_sort_key(
-        &mut self,
-        spec: &ast::SortSpec,
-        before: &[(Box<str>, Slot)],
-    ) -> Result<(Expr, bool), Error> {
-        if let Some(Spanned(_, span)) = &spec.null_ordering {
-            return Err(self.locate(unsupported("GA03"), *span));
-        }
-        let desc = matches!(spec.ordering, Some(Spanned(ast::Ordering::Desc, _)));
-        match &spec.key.0 {
-            ast::Expr::Variable(v) => {
-                if let Some((_, s)) = self.columns.iter().find(|(n, _)| n == v) {
-                    return Ok((Expr::Slot(*s), desc));
-                }
-                if let Some((_, pre)) = before.iter().rev().find(|(n, _)| n == v) {
-                    let renamed = self.parts.iter().rev().find_map(|p| match p {
-                        Part::Project(pr) => {
-                            Some(pr.items.iter().any(|(_, e)| *e == Expr::Slot(*pre)))
-                        }
-                        _ => None,
-                    });
-                    return Err(unsupported(if renamed == Some(true) {
-                        "GQ16"
-                    } else {
-                        "GA07"
-                    }));
-                }
-                Err(undefined(v))
-            }
-            e => Err(unsupported(if has_aggregate(e) { "GF20" } else { "GQ14" })),
-        }
-    }
-
-    /// A sort key of an `ORDER BY` statement: a visible variable (GQ14
-    /// for any other expression, GF20 for an aggregate).
-    fn bind_scope_sort_key(&mut self, spec: &ast::SortSpec) -> Result<(Expr, bool), Error> {
-        if let Some(Spanned(_, span)) = &spec.null_ordering {
-            return Err(self.locate(unsupported("GA03"), *span));
-        }
-        let desc = matches!(spec.ordering, Some(Spanned(ast::Ordering::Desc, _)));
-        match &spec.key.0 {
-            ast::Expr::Variable(v) => match self.lookup(v) {
-                Some(s) => Ok((Expr::Slot(s), desc)),
-                None => Err(undefined(v)),
-            },
-            e => Err(unsupported(if has_aggregate(e) { "GF20" } else { "GQ14" })),
         }
     }
 
@@ -1001,13 +991,18 @@ impl Binder<'_> {
             sel.quantifier,
             Some(Spanned(ast::SetQuantifier::Distinct, _))
         );
-        let mut having = None;
-        let mut order = None;
+        let mut clauses = Clauses {
+            distinct,
+            ..Clauses::default()
+        };
         if let Some(body) = &sel.body {
             match &body.from.0 {
                 ast::SelectFrom::GraphMatches(list) => {
+                    let graph = self.current_graph;
                     for Spanned(gm, span) in list {
                         self.at(*span, |b| {
+                            // As the parts of a query with `USE`.
+                            b.current_graph = graph;
                             b.current_graph = b.resolve_graph_expr(&gm.graph.0)?;
                             b.bind_match(&gm.statement.0, false)
                         })?;
@@ -1029,29 +1024,33 @@ impl Binder<'_> {
                 let e = self.at(w.1, |b| b.bind_condition(w))?;
                 self.parts.push(Part::Filter(e));
             }
-            if let Some(Spanned(_, span)) = &body.group_by {
-                return Err(self.locate(unsupported("GQ15"), *span));
-            }
-            having = body.having.as_ref();
-            order = body.order_by.as_ref();
+            clauses.group_by = body.group_by.as_ref();
+            clauses.having = body.having.as_ref();
+            clauses.order_by = body.order_by.as_deref().unwrap_or(&[]);
         }
-        let before = self.scope.clone();
-        let items = self.items(&sel.items)?;
-        self.bind_projection(&items, distinct, having)?;
-        if let Some(specs) = order {
-            let mut keys = Vec::new();
-            for Spanned(spec, span) in specs {
-                keys.push(self.at(*span, |b| b.bind_result_sort_key(spec, &before))?);
-            }
-            if !keys.is_empty() {
-                self.parts.push(Part::Sort(keys));
-            }
-        }
+        self.bind_projection(&sel.items, &clauses)?;
         if let Some(body) = &sel.body {
             self.page(body.offset.as_ref(), body.limit.as_ref())?;
         }
         Ok(())
     }
+}
+
+/// Whether every statement of `list` is a `CALL`.
+pub(super) fn only_calls(list: &[Spanned<ast::CatalogModifyingStatement>]) -> bool {
+    list.iter()
+        .all(|c| matches!(c.0, ast::CatalogModifyingStatement::Call(_)))
+}
+
+/// Whether a statement of `list` is a `CALL`.
+pub(super) fn has_call(list: &[Spanned<ast::CatalogModifyingStatement>]) -> bool {
+    list.iter()
+        .any(|c| matches!(c.0, ast::CatalogModifyingStatement::Call(_)))
+}
+
+/// Whether `st` is a catalog-modifying statement that is not only calls.
+fn modifies_catalog(Spanned(st, _): &Spanned<ast::Statement>) -> bool {
+    matches!(st, ast::Statement::Catalog(list) if !only_calls(list))
 }
 
 /// The 42002 "invalid reference" error of an undefined variable, with
@@ -1067,50 +1066,22 @@ pub(super) fn undefined(name: &str) -> Error {
     ))
 }
 
-/// Whether an AST expression holds an aggregate.
-fn has_aggregate(e: &ast::Expr) -> bool {
-    // Aggregates sit only in value positions; a textual walk over the
-    // expression's debug form would be fragile, so the binder asks the
-    // one shape that matters for sort keys: an aggregate call at the top,
-    // or under unary and binary operators and parentheses.
-    match e {
-        ast::Expr::Aggregate(_) => true,
-        ast::Expr::Unary { child, .. } | ast::Expr::Parenthesized(child) => has_aggregate(&child.0),
-        ast::Expr::Binary { left, right, .. } => has_aggregate(&left.0) || has_aggregate(&right.0),
-        _ => false,
-    }
-}
-
-/// Rewrites an item that combines aggregates, or `HAVING`, to read only
-/// the grouping keys' and aggregates' output slots: a slot outside an
-/// aggregate must be a grouping key that is exactly that slot.
-fn regroup(e: Expr, keys: &[(Slot, Expr)], aggs: &[Slot]) -> Result<Expr, Error> {
-    let mut bad = None;
-    let out = map_slots(e, &mut |s| {
-        if aggs.contains(&s) {
-            return Expr::Slot(s);
-        }
-        match keys.iter().find(|(_, k)| *k == Expr::Slot(s)) {
-            Some((o, _)) => Expr::Slot(*o),
-            None => {
-                bad = Some(s);
-                Expr::Slot(s)
-            }
-        }
-    });
-    match bad {
-        Some(_) => Err(rule(
-            "a value read outside an aggregate must be a grouping key returned as a plain variable",
-        )),
-        None => Ok(out),
-    }
-}
-
 /// `e` with every slot reference replaced by `f(slot)`.
 pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
-    let b = |x: Box<Expr>, f: &mut dyn FnMut(Slot) -> Expr| Box::new(map_slots(*x, f));
+    replace(e, &mut |x| match x {
+        Expr::Slot(s) => Some(f(*s)),
+        _ => None,
+    })
+}
+
+/// `e` with every sub-expression for which `f` gives another one replaced
+/// by it, from the outermost ones in; `e` itself is the first.
+pub(super) fn replace(e: Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Expr {
+    if let Some(x) = f(&e) {
+        return x;
+    }
+    let b = |x: Box<Expr>, f: &mut dyn FnMut(&Expr) -> Option<Expr>| Box::new(replace(*x, f));
     match e {
-        Expr::Slot(s) => f(s),
         Expr::Prop(x, k) => Expr::Prop(b(x, f), k),
         Expr::Labels(x, t) => Expr::Labels(b(x, f), t),
         Expr::Not(x) => Expr::Not(b(x, f)),
@@ -1122,9 +1093,16 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
             let x = b(x, f);
             Expr::Or(x, b(y, f))
         }
+        Expr::Xor(x, y) => {
+            let x = b(x, f);
+            Expr::Xor(x, b(y, f))
+        }
+        Expr::Graph(op, xs) => Expr::Graph(op, xs.into_iter().map(|x| replace(x, f)).collect()),
         Expr::IsTruth(x, n, t) => Expr::IsTruth(b(x, f), n, t),
         Expr::IsNull(x, n) => Expr::IsNull(b(x, f), n),
         Expr::IsNormalized(x, n, form) => Expr::IsNormalized(b(x, f), n, form),
+        Expr::IsTyped(x, n, t) => Expr::IsTyped(b(x, f), n, t),
+        Expr::Convert(x, how, t) => Expr::Convert(b(x, f), how, t),
         Expr::Cmp(o, x, y) => {
             let x = b(x, f);
             Expr::Cmp(o, x, b(y, f))
@@ -1139,14 +1117,14 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
             let x = b(x, f);
             Expr::Concat(x, b(y, f))
         }
-        Expr::Call(func, xs) => Expr::Call(func, xs.into_iter().map(|x| map_slots(x, f)).collect()),
-        Expr::Coalesce(xs) => Expr::Coalesce(xs.into_iter().map(|x| map_slots(x, f)).collect()),
+        Expr::Call(func, xs) => Expr::Call(func, xs.into_iter().map(|x| replace(x, f)).collect()),
+        Expr::Coalesce(xs) => Expr::Coalesce(xs.into_iter().map(|x| replace(x, f)).collect()),
         Expr::Case(ws, e) => {
             let ws = ws
                 .into_iter()
                 .map(|(c, r)| {
-                    let c = map_slots(c, f);
-                    (c, map_slots(r, f))
+                    let c = replace(c, f);
+                    (c, replace(r, f))
                 })
                 .collect();
             Expr::Case(ws, b(e, f))
@@ -1162,20 +1140,29 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
                 .map(|(tests, r)| {
                     let tests = tests
                         .into_iter()
-                        .map(|t| t.map(|x| map_slots(x, f)))
+                        .map(|t| t.map(|x| replace(x, f)))
                         .collect();
-                    (tests, map_slots(r, f))
+                    (tests, replace(r, f))
                 })
                 .collect();
             Expr::Switch(x, ws, b(e, f))
         }
-        Expr::Record(fs) => {
-            Expr::Record(fs.into_iter().map(|(n, x)| (n, map_slots(x, f))).collect())
+        Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, replace(x, f))).collect()),
+        Expr::Let(defs, x) => {
+            let defs = defs.into_iter().map(|(s, d)| (s, replace(d, f))).collect();
+            Expr::Let(defs, b(x, f))
+        }
+        Expr::Each(defs, fold, x) => {
+            let defs = defs.into_iter().map(|(s, d)| (s, replace(d, f))).collect();
+            Expr::Each(defs, fold, b(x, f))
         }
         e @ (Expr::Lit(_)
+        | Expr::Slot(_)
         | Expr::Param(_)
+        | Expr::Const(_)
         | Expr::Exists(_)
         | Expr::ValueQuery(..)
+        | Expr::TableQuery(..)
         | Expr::SessionUser) => e,
     }
 }

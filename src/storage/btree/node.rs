@@ -232,15 +232,18 @@ impl Delta {
 
 /// Encodes adjacency key `key` as field deltas from `prev` into `d` and
 /// returns its code (module documentation); `None` when either key has
-/// another shape, `key` is not above `prev`, the direction is not 0 or 1
-/// or the edge type is not below 2⁶³, which the code-0 form then stores.
+/// another shape, `key` is not above `prev`, or a direction and edge type
+/// that differ from those of `prev` do not fit one varint (a direction
+/// above 1, or an edge type of 2⁶³ and more), which the code-0 form then
+/// stores. A run of entries of one node and direction 2 (undirected edges)
+/// so stores one whole key per edge type.
 fn field_delta(prev: &[u8], key: &[u8], d: &mut Delta) -> Option<u64> {
     let (a, b) = (adj_fields(prev)?, adj_fields(key)?);
-    if key <= prev || b[1] > 1 || b[2] >= 1 << 63 {
-        return None;
-    }
     let same_node = a[0] == b[0];
     let same_dt = a[1] == b[1] && a[2] == b[2];
+    if key <= prev || (!same_dt && (b[1] > 1 || b[2] >= 1 << 63)) {
+        return None;
+    }
     d.len = 0;
     if !same_node {
         d.push(b[0] - a[0]);

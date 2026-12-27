@@ -48,7 +48,7 @@ pub(super) fn workload(
                         })
                         .collect();
                     h.record(Event::Invoke, th, ops.clone());
-                    let ok = run_ops(e, t, iso, &mut ops);
+                    let ok = run_ops(e, t, iso, 0, &mut ops);
                     h.record(if ok { Event::Ok } else { Event::Fail }, th, ops);
                 }
             });
@@ -58,10 +58,17 @@ pub(super) fn workload(
     h
 }
 
-/// Runs `ops` in one transaction, filling in the reads; `true` if it
-/// committed.
-fn run_ops(e: &Engine, t: Tree, iso: Isolation, ops: &mut [Op]) -> bool {
-    let mut tx = e.begin(iso).unwrap();
+/// Runs `ops` in one transaction, filling in the reads, after `absent` reads
+/// of keys that no transaction writes; `true` if it committed.
+pub(super) fn run_ops(e: &Engine, t: Tree, iso: Isolation, absent: u64, ops: &mut [Op]) -> bool {
+    let Ok(mut tx) = e.begin(iso) else {
+        return false;
+    };
+    for i in 0..absent {
+        if tx.get(t, &(1_000 + 2 * i).to_be_bytes()).is_err() {
+            return false;
+        }
+    }
     let parse = |v: Option<Vec<u8>>| -> Vec<i64> {
         v.map(|v| {
             String::from_utf8(v)

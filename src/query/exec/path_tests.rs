@@ -13,7 +13,7 @@ use rand::{RngExt, SeedableRng};
 
 use super::bounds_tests::{bounded, isolated};
 use super::tests::support::{error, rows, rows_in, session};
-use super::{Params, explain};
+use super::{Params, collect, explain, profile};
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::obs::recording::RecordingSink;
 use crate::storage::engine::Engine;
@@ -277,8 +277,14 @@ fn quantifier_errors() {
         "42000"
     );
     assert_eq!(
-        error(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r.k AS v").code(),
+        error(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r = 1 AS v").code(),
         "22G13"
+    );
+    // A property of a group variable is the list of its values (GQ17,
+    // rmp #569).
+    assert_eq!(
+        rows(&e, "MATCH (a)-[r:R]->{1,2}(b) RETURN r.k AS v"),
+        [[Value::List(vec![Value::Null].into())]]
     );
 }
 
@@ -580,18 +586,40 @@ fn a_subquery_reads_the_elements_of_a_selective_pattern() {
             .collect();
         assert_eq!(rows(&e, text), want, "{text}");
     }
-    for text in [
-        "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) RETURN a",
-        "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a",
-        "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x",
-        "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a",
-        "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) RETURN a",
-        "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) })-[]->(b) \
-         RETURN a",
-    ] {
-        let e = error(&e, text);
-        assert_eq!(e.code(), "42001", "{text}");
-        assert!(e.to_string().contains("G041"), "{text}: {e}");
+    // Predicates of an element that read another one (G041, rmp #571). The
+    // rows are worked out by hand; the two edges of a graph pattern differ.
+    let nonlocal: [(&str, &[i64]); 6] = [
+        (
+            "MATCH ANY (a WHERE EXISTS { MATCH (a)-[]->(d) })-[]->(b), ANY (c)-[]->(d) \
+             RETURN a.uid AS a ORDER BY a",
+            &[0, 0],
+        ),
+        (
+            "MATCH ANY (a {uid: d.uid})-[]->(b), ANY (c)-[]->(d) RETURN a.uid AS a ORDER BY a",
+            &[0, 0, 1],
+        ),
+        (
+            "MATCH (x {uid: b.uid}), ANY (a)-[]->(b) RETURN x.uid AS a ORDER BY a",
+            &[0, 1, 2],
+        ),
+        (
+            "MATCH (a)-[]->(b WHERE EXISTS { MATCH (b)-[]->(a) }) RETURN a.uid AS a ORDER BY a",
+            &[0, 1],
+        ),
+        (
+            "MATCH (a) (()-[]->(y WHERE EXISTS { MATCH (y)-[]->(a) })){1,2} (b) \
+             RETURN a.uid AS a ORDER BY a",
+            &[0, 1],
+        ),
+        (
+            "MATCH (a WHERE EXISTS { MATCH (a)-[]->(c WHERE EXISTS { MATCH (c)-[]->(b) }) }) \
+             -[]->(b) RETURN a.uid AS a",
+            &[],
+        ),
+    ];
+    for (text, want) in nonlocal {
+        let want: Vec<Vec<Value>> = want.iter().map(|i| vec![Value::Int(*i)]).collect();
+        assert_eq!(rows(&e, text), want, "{text}");
     }
     // An element matched before may be read, as may the element itself.
     assert_eq!(
@@ -687,7 +715,12 @@ fn path_values_and_functions() {
             "MATCH p = (a:P {k: 1})-[:KNOWS]->(b) MATCH q = (c:P {k: 1})-[:KNOWS]->(d) \
              MATCH r = (b)-[:KNOWS]->(z) RETURN p = q AS eq, p = r AS other, p < r AS lt"
         ),
-        vec![vec![Value::Bool(true), Value::Bool(false), Value::Null]]
+        // Paths are ordered by their elements (GA09, rmp #589).
+        vec![vec![
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true)
+        ]]
     );
     assert_eq!(
         rows(
@@ -746,20 +779,10 @@ fn run_mode(
     (r, spilled)
 }
 
-/// Commit `43a80ec` (DECISION 1655 on rmp #200): with a tiny
-/// per-operator quota, and with a small memory cap (all but 3 MiB of the
-/// cap held by another reservation), each search returns the rows of its
-/// in-memory run, in the same order: trail enumeration, the bidirectional
-/// search between two bound ends (`ANY` and `ALL SHORTEST`), the search
-/// from one end (`ANY` and `ALL SHORTEST`), and closed trails. The graph
-/// has 4 000 nodes, 12 000 random edges and three hubs with 2 000 more each, so
-/// that the searches that hold more than a workspace's 128 KiB minimum
-/// write spill files under the tiny quota.
-#[test]
-fn spilled_searches_return_the_in_memory_rows_in_order() {
-    let (_d, e, sink) = sunk(64 << 20);
+/// Fills `e` with `n` nodes `(:S {k})`, `3 * n` random edges and three hubs
+/// with `n / 2` more each.
+fn with_hubs(e: &Engine, n: i64) {
     let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(0x5eed_1999);
-    let n = 4_000i64;
     let ks: Vec<Value> = (0..n).map(Value::Int).collect();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     rows_in(
@@ -795,11 +818,11 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     let mut edges: Vec<Value> = (0..3 * n)
         .map(|_| edge(rng.random_range(0..n), rng.random_range(0..n)))
         .collect();
-    // Three hubs in a chain, 0 → 2 → 4: the enumeration from 0 pushes a
-    // hub's frame (about 160 KB) over another's twice, so its frames
-    // spill twice and the spill map writes a run.
+    // Three hubs in a chain, 0 → 2 → 4: with 4 000 nodes, the enumeration
+    // from 0 pushes a hub's frame (about 160 KB) over another's twice, so its
+    // frames spill twice and the spill map writes a run.
     for h in [0, 2, 4] {
-        edges.extend((0..2_000).map(|_| edge(h, rng.random_range(5..n))));
+        edges.extend((0..n / 2).map(|_| edge(h, rng.random_range(5..n))));
     }
     edges.push(edge(0, 2));
     edges.push(edge(2, 4));
@@ -811,6 +834,21 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     )
     .unwrap();
     tx.commit().unwrap();
+}
+
+/// Commit `43a80ec` (DECISION 1655 on rmp #200): with a tiny
+/// per-operator quota, and with a small memory cap (all but 3 MiB of the
+/// cap held by another reservation), each search returns the rows of its
+/// in-memory run, in the same order: trail enumeration, the bidirectional
+/// search between two bound ends (`ANY` and `ALL SHORTEST`), the search
+/// from one end (`ANY` and `ALL SHORTEST`), and closed trails. The graph
+/// has 4 000 nodes, 12 000 random edges and three hubs with 2 000 more each, so
+/// that the searches that hold more than a workspace's 128 KiB minimum
+/// write spill files under the tiny quota.
+#[test]
+fn spilled_searches_return_the_in_memory_rows_in_order() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 4_000);
     let d = dump(&e, "R");
     let from1 = d.distances(1, false);
     let (&far, _) = from1.iter().max_by_key(|(k, l)| (**l, -**k)).unwrap();
@@ -900,6 +938,208 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     );
     let p = e.check_integrity().unwrap();
     assert!(p.is_empty(), "{p:?}");
+}
+
+/// Two path patterns whose iterations read each other's variables (rmp #627),
+/// one of which merges its matches: the matches wait on disk, their checks stay
+/// within the memory, and the rows are those of the join written out.
+#[test]
+fn spilled_matches_are_checked_for_the_other_path_pattern() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let text = "MATCH (a:S {k: 0})\
+                (((x)-[:R]->(y) WHERE y.k <= d.k) | (x)-[:Q]->(y)){2}(b:S), \
+                (c:S {k: 7})((u)-[:R]->(v) WHERE u.k < b.k){1}(d:S) \
+                RETURN b.k AS b, d.k AS d ORDER BY b, d";
+    let joined = "MATCH (a:S {k: 0})-[:R]->(m)-[:R]->(b:S), (c:S {k: 7})-[:R]->(d:S) \
+                  WHERE m.k <= d.k AND b.k <= d.k AND c.k < b.k \
+                  RETURN b.k AS b, d.k AS d ORDER BY b, d";
+    let names = plan_names(&e, text);
+    assert!(names.iter().any(|n| n == "PathCheck"), "{names:?}");
+    let (want, _) = run_mode(&e, &sink, joined, Some(48 << 20), None);
+    assert!(want.len() > 100, "{} rows", want.len());
+    let (base, _) = run_mode(&e, &sink, text, Some(48 << 20), None);
+    assert!(base == want, "{} rows of {}", base.len(), want.len());
+    let (got, spilled) = run_mode(&e, &sink, text, Some(64 << 10), None);
+    assert!(spilled > 0);
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+    let (got, _) = run_mode(&e, &sink, text, None, Some(4 << 20));
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+}
+
+/// A quantified step does not follow the edges that an earlier step or edge
+/// took (rmp #630): it gives only rows of the answer, where it used to give
+/// each of its trails and a filter dropped them. The trails over 5 loops have 1
+/// to 5 edges, 5 + 20 + 60 + 120 + 120 of them; one of `n` edges has `n` splits.
+#[test]
+fn a_quantified_step_does_not_follow_the_edges_already_taken() {
+    let (_d, e) = db();
+    let loops = ["(a)-[:R]->(a)"; 5].join(", ");
+    rows(&e, &format!("INSERT (a), {loops}"));
+    for (text, want, most) in [
+        (
+            "MATCH p = (a)-[e]->*()-[f]->+(a) RETURN p, e, f",
+            1_305,
+            1_305,
+        ),
+        // 5 x (4 + 12 + 24 + 24) rows; 325 when the step comes first.
+        ("MATCH (a)-[e]->()-[f]->+(a) RETURN e, f", 320, 325),
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = profile(text, &mut tx, &session(), &Params::new()).unwrap();
+        assert_eq!(collect(&mut c, &mut tx).unwrap().len(), want, "{text}");
+        let mut steps = Vec::new();
+        let mut rest = vec![c.profile().unwrap()];
+        while let Some(mut d) = rest.pop() {
+            if d.name == "Repeat(Trail)" {
+                steps.push(d.profile.unwrap().rows);
+            }
+            rest.append(&mut d.children);
+        }
+        assert!(!steps.is_empty(), "{text}");
+        assert!(steps.iter().all(|n| *n <= most), "{text}: {steps:?} rows");
+    }
+}
+
+/// The places where a path takes an operand of `|+|` are part of what goes to
+/// disk (rmp #572, DECISION 5072): each edge is taken by the operand or not, so
+/// a trail of one edge has two matches and one of two edges four.
+#[test]
+fn spilled_matches_keep_the_places_of_their_operands() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let mut want: Vec<u64> = Vec::new();
+    for t in dump(&e, "R").trails_from(0, false, 1, Some(2)) {
+        want.extend(std::iter::repeat_n(*t.last().unwrap(), t.len() - 1));
+    }
+    want.sort_unstable();
+    let text = "MATCH (a:S {k: 0})((-[:R]-> |+| -[:Q]->) | -[:R]->){1,2}(b:S) RETURN b";
+    let (base, _) = run_mode(&e, &sink, text, Some(48 << 20), None);
+    let mut got: Vec<u64> = (base.iter())
+        .map(|r| match r[0] {
+            Value::Node(id) => id,
+            _ => panic!("{r:?}"),
+        })
+        .collect();
+    got.sort_unstable();
+    assert!(got == want, "{} rows of {}", got.len(), want.len());
+    let (got, spilled) = run_mode(&e, &sink, text, Some(256 << 10), None);
+    assert!(spilled > 0);
+    assert!(got == base, "{} rows", got.len());
+}
+
+/// rmp #570: the path matcher, which runs the patterns that no other path
+/// operator can, completes by writing spill files under the quota in use, under
+/// a tiny one and with less of the cap free than the quota, with the rows of
+/// its in-memory run in their order. The rows are those that the edges give:
+/// the breadth-first distances and the trails.
+#[test]
+fn spilled_path_matches_return_the_in_memory_rows_in_order() {
+    let (_d, e, sink) = sunk(64 << 20);
+    with_hubs(&e, 2_000);
+    let d = dump(&e, "R");
+    let from1 = d.distances(1, false);
+    let lengths: Vec<Vec<Value>> = (from1.iter().filter(|(k, _)| **k != 1))
+        .map(|(k, l)| vec![Value::Int(*k), Value::Int(*l as i64)])
+        .collect();
+    let trails = |min| -> Vec<u64> {
+        (d.trails_from(0, false, min, Some(2)).iter())
+            .map(|p| *p.last().unwrap())
+            .collect()
+    };
+    let nested = "((x)-[:R]->{1,2}(y))";
+    let either = "((x)-[:R]->(y) | (x)-[:Q]->(y))";
+    let shortest = |select: &str, group: &str| {
+        format!(
+            "MATCH REPEATABLE ELEMENTS p = {select} SHORTEST (a:S {{k: 1}}) {group}{{1,}} (b:S) \
+             RETURN b.k AS k, PATH_LENGTH(p) AS l"
+        )
+    };
+    for text in [
+        shortest("ANY", nested),
+        shortest("ALL", either),
+        format!("MATCH (a:S {{k: 0}}) {nested}{{1,1}} (b:S) RETURN b"),
+        // Two ways to match each path of one edge, of which one is kept.
+        "MATCH (a:S {k: 0})-[:R]->{0,1}-[:R]->{0,1}(b:S) RETURN b".to_string(),
+    ] {
+        assert!(
+            plan_names(&e, &text).iter().any(|n| n == "PathMatch"),
+            "{text}"
+        );
+        let (base, _) = run_mode(&e, &sink, &text, Some(48 << 20), None);
+        let mut got = base.clone();
+        if text.contains("SHORTEST") {
+            // `ALL SHORTEST` gives a node once for each of its paths, and the
+            // closed paths of the first node have no distance.
+            got.retain(|r| r[0] != Value::Int(1));
+            got.sort_by_key(|r| match r[0] {
+                Value::Int(k) => k,
+                _ => panic!("{r:?}"),
+            });
+            got.dedup();
+            assert!(got == lengths, "{text}: {} rows", got.len());
+        } else {
+            let mut ends: Vec<u64> = (got.iter())
+                .map(|r| match r[0] {
+                    Value::Node(id) => id,
+                    _ => panic!("{r:?}"),
+                })
+                .collect();
+            let mut want = trails(u64::from(!text.contains("{0,1}")));
+            ends.sort_unstable();
+            want.sort_unstable();
+            assert!(ends == want, "{text}: {} rows", ends.len());
+        }
+        // A sixteenth of the cap, as in use, and then a sixteenth of that.
+        for quota in [None, Some(256 << 10)] {
+            let (got, spilled) = run_mode(&e, &sink, &text, quota, None);
+            // The quota in use holds the matches of two edges.
+            let holds = quota.is_none() && !text.contains("SHORTEST");
+            assert_eq!(spilled == 0, holds, "{text} {quota:?}: {spilled} bytes");
+            assert!(got == base, "{text} {quota:?}: {} rows", got.len());
+        }
+        // Less free than the quota in use and what the statement holds
+        // besides it: the search writes out what it keeps when a growth that
+        // it needs is refused. `ALL SHORTEST` has 4 554 rows, which take most
+        // of 2 MiB by themselves.
+        for free in if text.contains("ALL") { 3..=6 } else { 2..=6 } {
+            let (got, _) = run_mode(&e, &sink, &text, None, Some(free << 20));
+            assert!(got == base, "{text} {free} MiB: {} rows", got.len());
+        }
+    }
+}
+
+/// rmp #570: the states of a search under `REPEATABLE ELEMENTS` that hold the
+/// values of a condition until a later node is bound can double with each
+/// edge. A state that holds more than an earlier one is dropped since rmp #635,
+/// so only the least quota still sends them to disk. The reference evaluator
+/// drew the graph and the statement with `FILTER NULL` (rmp #594); without the
+/// filter, the rows are those of the search alone under a larger cap.
+#[test]
+fn a_drawn_search_whose_states_hold_conditions_fits_in_four_mebibytes() {
+    let search = "MATCH REPEATABLE ELEMENTS SHORTEST GROUP (q3 = -[]-) \
+                  (<-[e10 WHERE (e10 = n12)]->+ (n12)){0,1}";
+    let run = |cap: u64, text: &str, quota: Option<u64>| {
+        let (_d, e, sink) = sunk(cap);
+        rows(
+            &e,
+            "INSERT (n1 {uid: 1}), (n3 {uid: 3}), (n5 {uid: 5}), (n6 {uid: 6}), \
+             (n3)-[:S {uid: 102}]->(n5), (n3)-[:R {uid: 103}]->(n5), (n5)-[:R {uid: 104}]->(n6), \
+             (n1)-[:S {uid: 105}]->(n5), (n6)-[:S {uid: 106}]->(n5), (n5)-[:S {uid: 108}]->(n1)",
+        );
+        run_mode(&e, &sink, text, quota, None)
+    };
+    let (want, _) = run(64 << 20, &format!("{search} RETURN q3 AS c9"), None);
+    assert_eq!(want.len(), 12);
+    for (filter, want) in [("", &want[..]), ("FILTER NULL", &[])] {
+        let text =
+            format!("{search} RETURN q3 AS c9 INTERSECT ALL {search} {filter} RETURN q3 AS c9");
+        let least = crate::storage::sort::MIN_MEMORY;
+        assert!(run(4 << 20, &text, None).0 == want, "{filter}");
+        let (got, spilled) = run(4 << 20, &text, Some(least));
+        assert!(got == want, "{filter}: {} rows", got.len());
+        assert!(spilled > 0, "{filter}");
+    }
 }
 
 /// Runs `text` under the measured memory limit ([`bounded`]) with the
@@ -997,9 +1237,10 @@ fn large_frames_come_back_from_a_spill() {
                 .unwrap();
                 tx.commit().unwrap();
                 rows(&e, "MATCH (a:Z {i: 0}), (b:Z {i: 2}) INSERT (a)-[:K]->(b)");
-                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) \
-                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, \
-                            SUM(CARDINALITY(r)) AS g";
+                // The LET makes the group variable a list, which an
+                // aggregate reads as one value (rmp #569).
+                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) LET n = CARDINALITY(r) \
+                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, SUM(n) AS g";
                 let name = format!("frames of {n} iterations");
                 let (r, spilled) = spilled_within(&e, &sink, &name, text, &Params::new());
                 if n > 30_000 {

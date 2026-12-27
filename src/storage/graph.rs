@@ -12,8 +12,27 @@
 //!   label;
 //! - adjacency tree: `(node, direction, edge type, neighbour, edge)`
 //!   ([`ADJ_KEY_LEN`] bytes, [`adj_key`]) → empty value, two immutable
-//!   entries per edge, OUT at the source and IN at the target, in
+//!   entries per directed edge, OUT at the source and IN at the target, in
 //!   field-delta leaves ([`crate::storage::btree::Keys::Fields`]).
+//!
+//! **Undirected edges** (storage format version 5, rmp #577). An undirected
+//! edge has two endpoints and neither is its source: its record holds them
+//! in ascending identifier order and bit 63 of the edge type set
+//! ([`UNDIRECTED`]). It has one adjacency entry [`UND`] at each endpoint,
+//! and only one if both are the same node, so the entries of a node sort as
+//! OUT, IN, UND and an expansion in one direction still reads one key
+//! range. Degree entries and the statistics of edges count UND entries as a
+//! third direction, so an undirected edge between two nodes with one label
+//! counts twice there, once per entry. A directed edge keeps the bytes it
+//! had. The flag of the edge follows zu @ `a821319` (Apache-2.0)
+//! `crates/zu-zu1/src/catalog.rs` (`undirected`), which keeps it per edge
+//! type; GQL gives it to each edge.
+//!
+//! - Create: [`Transaction::create_edge`],
+//!   [`Transaction::create_undirected_edge`].
+//! - Expand: [`Transaction::expand`] and its chunked forms with direction
+//!   [`OUT`], [`IN`] or [`UND`]; the three are disjoint.
+//! - Whether an edge is directed: [`EdgeRecord::directed`].
 //!
 //! **Identifiers** are drawn from the database's element counter when the
 //! write that needs them enters the write set, and never reused (TS-07,
@@ -84,6 +103,16 @@ pub(crate) const OUT: u8 = 0;
 /// The direction of an adjacency entry at its node: IN at an edge's
 /// target.
 pub(crate) const IN: u8 = 1;
+/// The direction of an adjacency entry at its node: UND at each endpoint of
+/// an undirected edge, once for a self-loop (storage format version 5).
+pub(crate) const UND: u8 = 2;
+
+/// The mark of an undirected edge in the edge type field of its record:
+/// bit 63 (storage format version 5). An edge-type token never has it: the
+/// token counter starts at 1 and counts up. The edge type in an adjacency
+/// key, a degree key or a statistic never has it either; the direction says
+/// it there.
+pub(crate) const UNDIRECTED: u64 = 1 << 63;
 
 /// Adjacency entries a node delete reads and deletes per chunk, and an
 /// expansion reads per chunk (TS-14 Cursors, design D9): 1 024, the batch
@@ -111,7 +140,7 @@ pub(crate) struct Graph {
 pub(crate) struct Adj {
     /// The node the entry is at.
     pub(crate) node: u64,
-    /// [`OUT`] or [`IN`].
+    /// [`OUT`], [`IN`] or [`UND`].
     pub(crate) dir: u8,
     /// The edge type.
     pub(crate) ty: u64,
@@ -124,14 +153,29 @@ pub(crate) struct Adj {
 /// An edge record.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EdgeRecord {
-    /// The source node.
+    /// The source node; of an undirected edge, the endpoint with the lower
+    /// identifier.
     pub(crate) src: u64,
-    /// The target node.
+    /// The target node; of an undirected edge, the other endpoint.
     pub(crate) dst: u64,
     /// The edge type.
     pub(crate) ty: u64,
+    /// Whether the edge has a source and a target.
+    pub(crate) directed: bool,
     /// The properties, by key token.
     pub(crate) props: Vec<(u64, Value)>,
+}
+
+impl EdgeRecord {
+    /// The edge's endpoints and type.
+    pub(crate) fn ends(&self) -> EdgeEnds {
+        EdgeEnds {
+            src: self.src,
+            dst: self.dst,
+            ty: self.ty,
+            directed: self.directed,
+        }
+    }
 }
 
 /// A node's labels and properties.
@@ -203,7 +247,7 @@ pub(crate) fn adj_key(a: Adj) -> [u8; ADJ_KEY_LEN] {
 
 /// The adjacency entry of key `k`; `None` if malformed.
 pub(crate) fn decode_adj(k: &[u8]) -> Option<Adj> {
-    if k.len() != ADJ_KEY_LEN || k[8] > IN {
+    if k.len() != ADJ_KEY_LEN || k[8] > UND {
         return None;
     }
     let be = |at: usize| u64::from_be_bytes(k[at..at + 8].try_into().expect("8 bytes"));
@@ -258,28 +302,131 @@ fn encode_node(labels: &[u64], props: &[(u64, Value)]) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// The endpoints and type of an edge: what the fixed part of its record
+/// holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EdgeEnds {
+    /// The source node, or the lower endpoint of an undirected edge.
+    pub(crate) src: u64,
+    /// The target node, or the other endpoint of an undirected edge.
+    pub(crate) dst: u64,
+    /// The edge type.
+    pub(crate) ty: u64,
+    /// Whether the edge has a source and a target.
+    pub(crate) directed: bool,
+}
+
+impl EdgeEnds {
+    /// A directed edge of type `ty` from `src` to `dst`.
+    pub(crate) fn directed(src: u64, dst: u64, ty: u64) -> EdgeEnds {
+        EdgeEnds {
+            src,
+            dst,
+            ty,
+            directed: true,
+        }
+    }
+
+    /// An undirected edge of type `ty` between `a` and `b`, in any order.
+    pub(crate) fn undirected(a: u64, b: u64, ty: u64) -> EdgeEnds {
+        EdgeEnds {
+            src: a.min(b),
+            dst: a.max(b),
+            ty,
+            directed: false,
+        }
+    }
+
+    /// An edge of type `ty` from `a` to `b` if `directed`, else between them.
+    pub(crate) fn new(a: u64, b: u64, ty: u64, directed: bool) -> EdgeEnds {
+        if directed {
+            EdgeEnds::directed(a, b, ty)
+        } else {
+            EdgeEnds::undirected(a, b, ty)
+        }
+    }
+
+    /// The fixed part of the edge's record.
+    pub(crate) fn encode(&self) -> [u8; EDGE_ENDS] {
+        let ty = if self.directed {
+            self.ty
+        } else {
+            self.ty | UNDIRECTED
+        };
+        let mut b = [0u8; EDGE_ENDS];
+        b[0..8].copy_from_slice(&self.src.to_be_bytes());
+        b[8..16].copy_from_slice(&self.dst.to_be_bytes());
+        b[16..24].copy_from_slice(&ty.to_be_bytes());
+        b
+    }
+
+    /// The fixed part of edge record `v`; `None` if it is malformed: too
+    /// short, or of an undirected edge whose endpoints are not in order.
+    pub(crate) fn decode(v: &[u8]) -> Option<EdgeEnds> {
+        let be = |at: usize| Some(u64::from_be_bytes(v.get(at..at + 8)?.try_into().ok()?));
+        let (src, dst, ty) = (be(0)?, be(8)?, be(16)?);
+        let directed = ty & UNDIRECTED == 0;
+        (directed || src <= dst).then_some(EdgeEnds {
+            src,
+            dst,
+            ty: ty & !UNDIRECTED,
+            directed,
+        })
+    }
+
+    /// The adjacency entries of the edge, whose identifier is `edge`: OUT at
+    /// the source and IN at the target, or UND at each endpoint, once for an
+    /// undirected self-loop.
+    pub(crate) fn entries(&self, edge: u64) -> impl Iterator<Item = Adj> + use<> {
+        let (out, into) = if self.directed { (OUT, IN) } else { (UND, UND) };
+        let EdgeEnds { src, dst, ty, .. } = *self;
+        let n = if self.directed || src != dst { 2 } else { 1 };
+        [(src, out, dst), (dst, into, src)]
+            .into_iter()
+            .take(n)
+            .map(move |(node, dir, nbr)| Adj {
+                node,
+                dir,
+                ty,
+                nbr,
+                edge,
+            })
+    }
+}
+
+/// Bytes of the fixed part of an edge record: endpoints and type.
+pub(crate) const EDGE_ENDS: usize = 24;
+
+/// The record of a directed edge.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for properties too large to encode.
 pub(crate) fn encode_edge(src: u64, dst: u64, ty: u64, props: &[(u64, Value)]) -> Result<Vec<u8>> {
+    encode_edge_of(&EdgeEnds::directed(src, dst, ty), props)
+}
+
+/// The record of the edge `ends` with `props`.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for properties too large to encode.
+pub(crate) fn encode_edge_of(ends: &EdgeEnds, props: &[(u64, Value)]) -> Result<Vec<u8>> {
     let mut v = Vec::with_capacity(32);
-    v.extend_from_slice(&src.to_be_bytes());
-    v.extend_from_slice(&dst.to_be_bytes());
-    v.extend_from_slice(&ty.to_be_bytes());
+    v.extend_from_slice(&ends.encode());
     record::encode(&[], props, &mut v).map_err(too_large)?;
     Ok(v)
 }
 
-fn edge_ends(v: &[u8]) -> Option<(u64, u64, u64)> {
-    let be = |at: usize| Some(u64::from_be_bytes(v.get(at..at + 8)?.try_into().ok()?));
-    Some((be(0)?, be(8)?, be(16)?))
-}
-
 /// The edge record of an edge-tree value; `None` if malformed.
 pub(crate) fn decode_edge(v: &[u8]) -> Option<EdgeRecord> {
-    let (src, dst, ty) = edge_ends(v)?;
-    let (labels, props) = record::decode(&v[24..])?;
+    let e = EdgeEnds::decode(v)?;
+    let (labels, props) = record::decode(&v[EDGE_ENDS..])?;
     labels.is_empty().then_some(EdgeRecord {
-        src,
-        dst,
-        ty,
+        src: e.src,
+        dst: e.dst,
+        ty: e.ty,
+        directed: e.directed,
         props,
     })
 }
@@ -292,12 +439,13 @@ pub(crate) fn decode_edge_selected<'k>(
     v: &[u8],
     keys: impl FnOnce(u64) -> &'k [u64],
 ) -> Option<EdgeRecord> {
-    let (src, dst, ty) = edge_ends(v)?;
-    let (labels, props) = record::decode_selected(&v[24..], |_| keys(ty))?;
+    let e = EdgeEnds::decode(v)?;
+    let (labels, props) = record::decode_selected(&v[EDGE_ENDS..], |_| keys(e.ty))?;
     labels.is_empty().then_some(EdgeRecord {
-        src,
-        dst,
-        ty,
+        src: e.src,
+        dst: e.dst,
+        ty: e.ty,
+        directed: e.directed,
         props,
     })
 }
@@ -670,23 +818,24 @@ impl Transaction {
     }
 
     /// Whether a graph other than `g` that the snapshot sees holds node
-    /// `id`, with this transaction's writes. Element identifiers are
-    /// engine-wide (one allocator, `ids.element`), so such a node belongs
-    /// to that graph only. Called only when an edge insertion has already
-    /// failed, so the insert path pays nothing for it; it takes no lock,
-    /// because the statement fails either way.
+    /// (`node` true) or edge `id`, with this transaction's writes. Element
+    /// identifiers are engine-wide (one allocator, `ids.element`), so such an
+    /// element belongs to that graph only. Called only when `g` does not hold
+    /// the element, so other writes pay nothing for it; it takes no lock,
+    /// because an element never moves to another graph.
     ///
     /// # Errors
     ///
     /// Errors of [`Transaction::graph_ids`], [`Transaction::graph`] and
     /// [`Transaction::get_locked`].
-    fn node_elsewhere(&mut self, g: &Graph, id: u64) -> Result<bool> {
+    pub(crate) fn elsewhere(&mut self, g: &Graph, node: bool, id: u64) -> Result<bool> {
         for other in self.graph_ids()? {
             if other == g.id {
                 continue;
             }
             let h = self.graph(other)?;
-            if self.get_locked(h.nodes, &element_key(id))?.is_some() {
+            let tree = if node { h.nodes } else { h.edges };
+            if self.get_locked(tree, &element_key(id))?.is_some() {
                 return Ok(true);
             }
         }
@@ -806,9 +955,43 @@ impl Transaction {
         ty: u64,
         props: &[(u64, Value)],
     ) -> Result<u64> {
+        self.insert_edge(g, EdgeEnds::directed(src, dst, ty), props)
+    }
+
+    /// Creates an undirected edge of type `ty` between `a` and `b` in `g`,
+    /// in any order and possibly the same node, with `props`, and returns
+    /// its identifier.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::create_edge`].
+    pub(crate) fn create_undirected_edge(
+        &mut self,
+        g: &Graph,
+        a: u64,
+        b: u64,
+        ty: u64,
+        props: &[(u64, Value)],
+    ) -> Result<u64> {
+        self.insert_edge(g, EdgeEnds::undirected(a, b, ty), props)
+    }
+
+    /// Creates the edge `ends` of `g`: [`Transaction::create_edge`] and
+    /// [`Transaction::create_undirected_edge`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::create_edge`].
+    pub(crate) fn insert_edge(
+        &mut self,
+        g: &Graph,
+        ends: EdgeEnds,
+        props: &[(u64, Value)],
+    ) -> Result<u64> {
+        let EdgeEnds { src, dst, ty, .. } = ends;
         self.check_active()?;
         self.tokens_are(TokenKind::EdgeType, &[ty])?;
-        let v = encode_edge(src, dst, ty, props)?;
+        let v = encode_edge_of(&ends, props)?;
         self.graph_writer(g)?;
         self.schema(g, &[ty])?;
         for n in [src.min(dst), src.max(dst)] {
@@ -820,7 +1003,7 @@ impl Transaction {
             if self.get_locked(g.nodes, &element_key(n))?.is_none() {
                 return Err(if self.deleted_here(g, true, n)? {
                     Error::EndpointDeleted
-                } else if self.node_elsewhere(g, n)? {
+                } else if self.elsewhere(g, true, n)? {
                     Error::EndpointElsewhere
                 } else {
                     Error::NotFound(Missing::EndpointNode)
@@ -833,15 +1016,8 @@ impl Transaction {
         };
         self.unique_values(g, Entity::Edge, id, &edge_element(ty, props))?;
         self.put(g.edges, &element_key(id), &v)?;
-        for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
-            let k = adj_key(Adj {
-                node,
-                dir,
-                ty,
-                nbr,
-                edge: id,
-            });
-            self.put(g.adj, &k, &[])?;
+        for a in ends.entries(id) {
+            self.put(g.adj, &adj_key(a), &[])?;
         }
         Ok(id)
     }
@@ -873,13 +1049,13 @@ impl Transaction {
         let Some(e) = self.edge(g, id)? else {
             return Err(Error::NotFound(Missing::Edge));
         };
-        let v = encode_edge(e.src, e.dst, e.ty, props)?;
+        let v = encode_edge_of(&e.ends(), props)?;
         self.schema(g, &[e.ty])?;
         self.unique_values(g, Entity::Edge, id, &edge_element(e.ty, props))?;
         self.put(g.edges, &element_key(id), &v)
     }
 
-    /// Deletes edge `id` of `g` and its two adjacency entries. Returns
+    /// Deletes edge `id` of `g` and its adjacency entries. Returns
     /// whether the snapshot saw the edge.
     ///
     /// # Errors
@@ -897,15 +1073,8 @@ impl Transaction {
             self.existence(g, n, Mode::S)?;
         }
         self.delete(g.edges, &element_key(id))?;
-        for (node, dir, nbr) in [(e.src, OUT, e.dst), (e.dst, IN, e.src)] {
-            let k = adj_key(Adj {
-                node,
-                dir,
-                ty: e.ty,
-                nbr,
-                edge: id,
-            });
-            self.delete(g.adj, &k)?;
+        for a in e.ends().entries(id) {
+            self.delete(g.adj, &adj_key(a))?;
         }
         Ok(true)
     }
@@ -1596,8 +1765,7 @@ fn check_graph(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Resu
 /// lookup per node that has adjacency entries; `false` means it may not.
 ///
 /// The edge scan fingerprints the adjacency entries each edge record needs
-/// (its OUT entry at its source and its IN entry at its target, with the
-/// record's delete stamp); the adjacency scan fingerprints the entries
+/// ([`EdgeEnds::entries`], with the record's delete stamp); the adjacency scan fingerprints the entries
 /// present with their own delete stamps. Equal fingerprints mean the two
 /// sets are equal ([`Fingerprint`]): every edge has both entries with
 /// its stamp, and every entry belongs to an edge it matches. The endpoint
@@ -1611,12 +1779,12 @@ fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
     let mut clean = true;
     let mut want = Fingerprint::default();
     store.scan_prefix_stamped(g.edges, b"", |k, v, st| {
-        let (Some(edge), Some((src, dst, ty))) = (element_of(k), edge_ends(v)) else {
+        let (Some(edge), Some(ends)) = (element_of(k), EdgeEnds::decode(v)) else {
             clean = false;
             return false;
         };
-        for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
-            want.add_words(&[node, u64::from(dir), ty, nbr, edge, st.deleted]);
+        for a in ends.entries(edge) {
+            want.add_words(&[a.node, u64::from(a.dir), a.ty, a.nbr, a.edge, st.deleted]);
         }
         true
     })?;
@@ -1668,19 +1836,12 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
     let mut err: Option<Error> = None;
     let (mut a_val, mut n_val) = (Vec::new(), Vec::new());
     store.scan_prefix_stamped(g.edges, b"", |k, v, st| {
-        let (Some(edge), Some((src, dst, ty))) = (element_of(k), edge_ends(v)) else {
+        let (Some(edge), Some(ends)) = (element_of(k), EdgeEnds::decode(v)) else {
             p.push(format!("graph {gid}: malformed edge entry {k:?}"));
             return true;
         };
         let r = (|| -> Result<()> {
-            for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
-                let a = Adj {
-                    node,
-                    dir,
-                    ty,
-                    nbr,
-                    edge,
-                };
+            for a in ends.entries(edge) {
                 match store.get_stamped(g.adj, &adj_key(a), &mut a_val)? {
                     None if collected(store, st.deleted, g.adj, &adj_key(a))? => {}
                     None => p.push(format!(
@@ -1694,6 +1855,7 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
                     Some(_) => {}
                 }
             }
+            let EdgeEnds { src, dst, .. } = ends;
             for n in [src, dst].into_iter().take(if src == dst { 1 } else { 2 }) {
                 let node = store.get_stamped(g.nodes, &element_key(n), &mut n_val)?;
                 if !endpoint_ok(st.deleted, node) {
@@ -1733,11 +1895,8 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
         match found {
             Ok(None) => true,
             Ok(Some(found)) => {
-                let ends = found.and_then(|_| edge_ends(&e_val));
-                let matches = ends.is_some_and(|(src, dst, ty)| {
-                    let (at, nbr) = if a.dir == OUT { (src, dst) } else { (dst, src) };
-                    (at, nbr, ty) == (a.node, a.nbr, a.ty)
-                });
+                let ends = found.and_then(|_| EdgeEnds::decode(&e_val));
+                let matches = ends.is_some_and(|e| e.entries(a.edge).any(|x| x == a));
                 if !matches {
                     p.push(format!(
                         "graph {gid}: adjacency entry {a:?} belongs to no edge"
@@ -1762,9 +1921,10 @@ impl Engine {
     /// graph of the latest committed catalog, under the commit latch, so
     /// no commit and no garbage-collection pass changes a tree while it
     /// runs, as [`Store::check`]. It reads every entry with its stamps:
-    /// - each edge record has its OUT entry at its source and its IN entry
-    ///   at its target, with its type, and their delete stamps equal the
-    ///   record's, for every stamp present (0 for a live edge);
+    /// - each edge record has its adjacency entries, with its type: OUT at
+    ///   the source and IN at the target, or UND at each endpoint of an
+    ///   undirected edge; their delete stamps equal the record's, for every
+    ///   stamp present (0 for a live edge);
     /// - each adjacency entry belongs to an edge record that it matches;
     /// - a live edge's endpoints are live nodes of the graph; a deleted
     ///   edge's endpoint, if present, was not deleted before it;

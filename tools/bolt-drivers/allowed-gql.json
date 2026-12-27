@@ -576,6 +576,107 @@
       ]
     },
     {
+      "id": "diagnostic-record",
+      "requirement": "ID017 (GA08; rmp #591)",
+      "reason": "lpg fills the three keys of the standard's diagnostic record, and Neo4j sends their defaults. They differ by scenario; src/bolt/server/statuses.rs checks their values against the Rust API.",
+      "scenarios": [
+        "*"
+      ],
+      "paths": [
+        "*/diagnostic_record/OPERATION",
+        "*/diagnostic_record/OPERATION_CODE",
+        "*/diagnostic_record/CURRENT_SCHEMA"
+      ]
+    },
+    {
+      "id": "warning",
+      "requirement": "GA08, ID017; rmp #591, user decision of 2026-12-26",
+      "reason": "A warning is the primary status and success the additional one, each with the record of the statement. The texts are those of the ISO conditions insert in Neo4j's form; the severity and the classification are Neo4j's for 01G11. Neo4j documents 01G11 for this case, but the server of the record sends none.",
+      "scenarios": [
+        "summary.warning"
+      ],
+      "suites": [
+        "python",
+        "go",
+        "java",
+        "javascript",
+        "dotnet",
+        "*@5.[678]",
+        "*@6.*"
+      ],
+      "expect": {
+        "/notifications": [
+          {
+            "category": "UNRECOGNIZED",
+            "code": "Neo.ClientNotification.Statement.AggregationSkippedNull",
+            "description": "The query contains an aggregation function that skips null values.",
+            "position": null,
+            "severity": "WARNING",
+            "title": "The query contains an aggregation function that skips null values."
+          }
+        ],
+        "/gql": [
+          {
+            "gql_status": "01G11",
+            "description": "warn: null value eliminated in set function",
+            "classification": "UNRECOGNIZED",
+            "severity": "WARNING",
+            "position": null,
+            "diagnostic_record": {
+              "CURRENT_SCHEMA": "/public",
+              "OPERATION": "QUERY STATEMENT",
+              "OPERATION_CODE": "5",
+              "_classification": "UNRECOGNIZED",
+              "_severity": "WARNING"
+            }
+          },
+          {
+            "gql_status": "00000",
+            "description": "note: successful completion",
+            "classification": null,
+            "severity": null,
+            "position": null,
+            "diagnostic_record": {
+              "CURRENT_SCHEMA": "/public",
+              "OPERATION": "QUERY STATEMENT",
+              "OPERATION_CODE": "5"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "failure-record",
+      "requirement": "GA08, ID017; rmp #591; interfaces.md, Status objects and GQLSTATUS codes",
+      "reason": "The record of a failure names the statement's schema and operation, and the place of the unknown name in the text `AT /a RETURN nope AS x`.",
+      "scenarios": [
+        "error.in_schema"
+      ],
+      "suites": [
+        "python",
+        "go",
+        "java",
+        "javascript",
+        "dotnet",
+        "*@5.[78]",
+        "*@6.*"
+      ],
+      "expect": {
+        "/error/gql_status": "42002",
+        "/error/diagnostic_record": {
+          "CURRENT_SCHEMA": "/a",
+          "OPERATION": "QUERY STATEMENT",
+          "OPERATION_CODE": "5",
+          "_classification": "CLIENT_ERROR",
+          "_position": {
+            "line": 1,
+            "column": 14,
+            "offset": 13
+          }
+        }
+      }
+    },
+    {
       "id": "notifications",
       "requirement": "rmp #512 DECISION of 2026-12-24",
       "reason": "lpg has no query notifications; the status of the outcome is still sent and compared.",
@@ -882,6 +983,261 @@
       ],
       "expect": {
         "/5.8": "<error 08N06>"
+      }
+    },
+    {
+      "id": "undirected",
+      "requirement": "GH02 (rmp #577, #580); bolt.md, An undirected edge",
+      "reason": "Neo4j has no undirected relationship, so its record holds the reason instead of a result. lpg sends one as a relationship whose start and end are its two ends in stored order, the older node first, also in a path that goes through it from the other end.",
+      "suites": [
+        "python*",
+        "go*",
+        "java",
+        "java@*",
+        "javascript",
+        "javascript@*",
+        "dotnet",
+        "dotnet@*"
+      ],
+      "scenarios": [
+        "value.path_undirected"
+      ],
+      "expect": {
+        "": {
+          "path_undirected": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e0",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e2",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e3",
+                        "type": "R",
+                        "start": "e0",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "relationship": {
+                        "id": "e4",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e2",
+                        "properties": {
+                          "w": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ],
+          "path_undirected_reversed": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e2",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e0",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e4",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e2",
+                        "properties": {
+                          "w": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "relationship": {
+                        "id": "e3",
+                        "type": "R",
+                        "start": "e0",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "1"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ],
+          "path_undirected_loop": [
+            [
+              {
+                "path": {
+                  "nodes": [
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "node": {
+                        "id": "e1",
+                        "labels": [
+                          "N"
+                        ],
+                        "properties": {
+                          "i": {
+                            "int": "2"
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "relationships": [
+                    {
+                      "relationship": {
+                        "id": "e5",
+                        "type": "R",
+                        "start": "e1",
+                        "end": "e1",
+                        "properties": {
+                          "w": {
+                            "int": "3"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "id": "path-nodes-go",
+      "requirement": "GH02 (rmp #577, #580); bolt.md, Paths",
+      "reason": "A path structure lists each distinct node once, and its indices name the nodes again. The Go driver (6.4.0, internal/bolt/path.go, buildPath) gives that list as Path.Nodes; the other drivers follow the indices. So the path of a loop has one node in Go and two elsewhere.",
+      "suites": [
+        "go*"
+      ],
+      "scenarios": [
+        "value.path_undirected"
+      ],
+      "expect": {
+        "/path_undirected_loop/0/0/path/nodes": [
+          {
+            "node": {
+              "id": "e1",
+              "labels": [
+                "N"
+              ],
+              "properties": {
+                "i": {
+                  "int": "2"
+                }
+              }
+            }
+          }
+        ]
       }
     }
   ]

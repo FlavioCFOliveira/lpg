@@ -51,22 +51,53 @@ pub(crate) mod asserting;
 #[cfg(test)]
 pub(crate) mod bounds_tests;
 pub(crate) mod charge;
+mod combine;
+mod copy;
+#[cfg(test)]
+mod criteria_tests;
 pub(crate) mod deferred;
+#[cfg(test)]
+mod define_tests;
 #[cfg(test)]
 mod duration_tests;
 #[cfg(test)]
 mod element_cache_tests;
 #[cfg(test)]
+mod feature_tests;
+#[cfg(test)]
 mod flight_tests;
 #[cfg(test)]
 mod for_tests;
 #[cfg(test)]
+mod late_tests;
+#[cfg(test)]
 mod limit_tests;
+#[cfg(test)]
+mod number_tests;
 mod ops;
+#[cfg(test)]
+mod optional_tests;
+#[cfg(test)]
+mod oracle_tests;
 mod path;
 #[cfg(test)]
+mod path_join_tests;
+#[cfg(test)]
+mod path_order_tests;
+#[cfg(test)]
+mod path_pattern_tests;
+#[cfg(test)]
+mod path_reach_tests;
+#[cfg(test)]
+mod path_split_tests;
+#[cfg(test)]
 mod path_tests;
+mod product;
 pub(crate) mod profile;
+#[cfg(test)]
+mod read_set_tests;
+#[cfg(test)]
+mod review_tests;
 #[cfg(test)]
 mod row_error_tests;
 #[cfg(test)]
@@ -77,8 +108,11 @@ mod spill_tests;
 mod spill_write_tests;
 #[cfg(test)]
 mod statement_tests;
+pub(crate) mod table;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod unread_tests;
 #[cfg(test)]
 mod value_query_tests;
 pub(crate) mod write;
@@ -95,23 +129,25 @@ pub(crate) use ops::spy;
 
 use std::collections::BTreeMap;
 
-use super::binder::{SessionCtx, bind};
-use super::bound::{Body, SessionCmd, StatementKind};
+use super::binder::{SessionCtx, SessionParams, bind};
+use super::bound::{Body, Path, SessionCmd, StatementKind, late_index};
 use super::cache::{PlanCache, Scope};
 use super::expr::{Env, Slot};
 use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::gqlstatus::record::Operation;
+use crate::gqlstatus::{GqlStatus, codes};
 use crate::query::ast::EndTransaction;
 use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
-use crate::tx::Transaction;
-use crate::types::Value;
+use crate::sync::Arc;
+use crate::tx::{AccessMode, Transaction};
 use crate::types::limits::{self, Refused};
+use crate::types::{Table, Value};
 use charge::{Charges, Ledger};
 
 /// The most rows of a batch (TS-20).
@@ -242,6 +278,7 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
         Value::Path(p) => 16 + 8 * p.len(),
         Value::Duration(_) | Value::Point(_) => 32,
         Value::ZonedDateTime(_) => 96,
+        Value::Numeric(_) => crate::types::numeric::BYTES,
         _ => 0,
     }
 }
@@ -276,8 +313,15 @@ pub(crate) struct State {
     pub(crate) width: usize,
     /// The parameter values, by index.
     pub(crate) params: Vec<Value>,
-    /// The graphs, by index, and their object identifiers.
-    pub(crate) graphs: Vec<Graph>,
+    /// The graphs, by index: `None` for one that the statement dropped, and
+    /// for a late one that is not in the catalog ([`State::graph`]).
+    pub(crate) graphs: Vec<Option<Graph>>,
+    /// Their catalog object identifiers, or `late_id`s.
+    pub(crate) graph_ids: Vec<u64>,
+    /// The paths of the late graphs ([`Plan::late`]).
+    pub(crate) late: Vec<Path>,
+    /// Whether the statement dropped a graph of its own.
+    pub(crate) dropped: bool,
     /// The closed graph type of each graph, `None` for an open one.
     pub(crate) graph_types: Vec<Option<GraphType>>,
     /// The argument rows of the `Apply` operators and subqueries running.
@@ -285,6 +329,13 @@ pub(crate) struct State {
     /// Emptied argument rows of `EXISTS` and value queries, for the next
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
+    /// The tables that operands of composite queries read, by index.
+    pub(crate) tables: Vec<Option<combine::Table>>,
+    /// The values of the binding variable definitions in force, by slot, with
+    /// their charges.
+    pub(crate) constants: Vec<(Slot, Value, Option<charge::Charge>)>,
+    /// The binding tables that the statement's spilled rows hold.
+    pub(crate) pins: crate::sync::Arc<crate::types::table::Pins>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Tree>>,
     /// The plan levels on the stack: those of the statement's plan and, in a
@@ -311,6 +362,11 @@ pub(crate) struct State {
     pub(crate) type_checks: u64,
     /// The write counters.
     pub(crate) counters: Counters,
+    /// The graph types of the statement's external object references, by URI
+    /// ([`Cursor::resolve`]).
+    pub(crate) external: BTreeMap<Box<str>, GraphType>,
+    /// The warnings the statement raised ([`State::warn`]).
+    pub(crate) warnings: Vec<GqlStatus>,
     /// The most bytes the transaction held when an operator reserved
     /// (the request's `peak_memory_bytes` event field, rmp #51).
     pub(crate) peak_memory: u64,
@@ -324,6 +380,17 @@ pub(crate) struct State {
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
+}
+
+impl State {
+    /// Raises the warning `status` (class 01): the statement goes on, and
+    /// its summary has one status object for it, however often it is raised
+    /// (GA08).
+    pub(crate) fn warn(&mut self, status: GqlStatus) {
+        if !self.warnings.contains(&status) {
+            self.warnings.push(status);
+        }
+    }
 }
 
 /// The decoded record of an element, or its absence from every graph of
@@ -432,9 +499,9 @@ impl ElementCache {
 
     /// The bytes charged for one entry besides its record: its share of
     /// the map's buckets (at most 16/7 slots of key, record and control
-    /// byte: 81 bytes each on x86-64) and of the queue (at most two keys
+    /// byte: 89 bytes each on x86-64) and of the queue (at most two keys
     /// of 16 bytes); checked by `the_cache_is_bounded_and_charged`.
-    const ENTRY_BYTES: usize = 224;
+    const ENTRY_BYTES: usize = 240;
 
     /// The bytes `rec` holds.
     fn record_bytes(rec: &ElementRecord) -> usize {
@@ -660,12 +727,14 @@ impl Held {
     pub(crate) fn grow_in(&mut self, tx: &mut Transaction, bytes: u64) -> Result<bool, Error> {
         // Saturating: a sum past `u64` is refused below, where a wrapped one
         // would be granted (rmp #416).
-        self.used = self.used.saturating_add(bytes);
+        let used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
-        if self.used > have {
-            let need = (self.used - have).max(CHUNK);
+        if used > have {
+            let need = (used - have).max(CHUNK);
             tx.make_room(need)?;
             let r = tx.reserve_merging_reads(need)?;
+            // Only now: a holder that makes room asks for the same bytes again.
+            self.used = used;
             let c = self
                 .counted
                 .get_or_insert_with(|| tx.operator_bytes.clone());
@@ -679,6 +748,7 @@ impl Held {
                 .max(self.res.as_ref().map_or(0, Reservation::bytes));
             return Ok(true);
         }
+        self.used = used;
         Ok(false)
     }
 
@@ -1158,8 +1228,68 @@ impl Env for Cx<'_> {
         Ok(value)
     }
 
+    fn table_query(
+        &mut self,
+        sub: usize,
+        columns: &table::Columns,
+        row: &[Value],
+    ) -> Result<Value, Error> {
+        self.table_of(sub, columns, row)
+    }
+
+    fn change_table(
+        &mut self,
+        t: &Arc<Table>,
+        change: &mut crate::query::expr::RowChange<'_>,
+    ) -> Result<Arc<Table>, Error> {
+        let mut rows = table::Reader::new(t.clone(), self)?;
+        let mut out = table::Builder::new(t.columns().into());
+        loop {
+            let mark = self.mark();
+            let Some(mut row) = rows.row(self)? else {
+                return out.finish(self);
+            };
+            change(&mut row, self)?;
+            out.push(&row, self)?;
+            drop(row);
+            self.forget(mark);
+        }
+    }
+
+    fn constant(&self, slot: Slot) -> Result<Value, Error> {
+        self.st
+            .constants
+            .iter()
+            .find(|c| c.0 == slot)
+            .map(|c| c.1.clone())
+            .ok_or_else(|| super::expr::internal("a binding variable read before its definition"))
+    }
+
+    fn graph_type(&mut self, id: u64) -> Result<Option<GraphType>, Error> {
+        graph_type_of(self.tx, id)
+    }
+
+    fn named_graph(&mut self, path: &[Box<str>]) -> Result<u64, Error> {
+        let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+        match self.tx.resolve(&names)? {
+            Some(o) if o.kind == Kind::Graph => Ok(o.id),
+            _ => Err(super::binder::invalid_reference(&format!(
+                "no graph at /{}",
+                names.join("/")
+            ))),
+        }
+    }
+
     fn now(&self) -> jiff::Timestamp {
         self.st.now
+    }
+
+    fn zone(&self) -> Option<&crate::types::temporal::Zone> {
+        Some(&self.st.session.zone)
+    }
+
+    fn warn(&mut self, status: GqlStatus) {
+        self.st.warn(status);
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), Error> {
@@ -1187,10 +1317,32 @@ impl Env for Cx<'_> {
         self.tx.engine().token_id(kind, name)
     }
 
+    fn live(&mut self, element: &Value) -> Result<(), Error> {
+        self.referent(element)
+    }
+
+    fn is_in(&mut self, element: &Value, graph: usize) -> Result<bool, Error> {
+        if self.st.graphs.len() == 1 {
+            return self.with_record(element, |r| !matches!(r, ElementRecord::Missing));
+        }
+        let g = self.st.graph(graph)?;
+        Ok(match *element {
+            Value::Node(id) => self.tx.node_bytes(&g, id)?.is_some(),
+            Value::Edge(id) => self.tx.edge(&g, id)?.is_some(),
+            _ => false,
+        })
+    }
+
     fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
         self.with_record(edge, |r| match r {
             ElementRecord::Edge(e) => Some((e.src, e.dst)),
             _ => None,
+        })
+    }
+    fn is_directed(&mut self, edge: &Value) -> Result<bool, Error> {
+        self.with_record(edge, |r| match r {
+            ElementRecord::Edge(e) => e.directed,
+            _ => false,
         })
     }
 }
@@ -1200,8 +1352,9 @@ impl Cx<'_> {
     /// `element` is a node or edge that this transaction deleted in a graph
     /// of the statement: a statement that reads or writes an element after
     /// a `DELETE` of it (gql-compat `condition/22g11/property-of-a-node-just-deleted`,
-    /// ISO subclauses 13.5 and 20.11). Called only for an element no graph
-    /// of the statement holds.
+    /// ISO subclauses 13.5 and 20.11), or when no graph of the statement
+    /// holds it any more, after the statement dropped one: an element does
+    /// not say which graph it was in.
     ///
     /// # Errors
     ///
@@ -1212,16 +1365,27 @@ impl Cx<'_> {
             Value::Edge(id) => (false, id),
             _ => return Ok(()),
         };
-        for g in &self.st.graphs {
-            if self.tx.deleted_here(g, node, id)? {
-                return Err(Error::new(
-                    codes::C22G11,
-                    format!(
-                        "reference value, referent deleted: the {} was deleted",
-                        if node { "node" } else { "edge" }
-                    ),
-                ));
-            }
+        let mut gone = false;
+        let mut held = false;
+        for g in self.st.graphs.iter().flatten() {
+            gone = gone || self.tx.deleted_here(g, node, id)?;
+            held = held
+                || self.st.dropped
+                    && if node {
+                        self.tx.node_bytes(g, id)?.is_some()
+                    } else {
+                        self.tx.edge(g, id)?.is_some()
+                    };
+        }
+        gone = gone || self.st.dropped && !held;
+        if gone {
+            return Err(Error::new(
+                codes::C22G11,
+                format!(
+                    "reference value, referent deleted: the {} was deleted",
+                    if node { "node" } else { "edge" }
+                ),
+            ));
         }
         Ok(())
     }
@@ -1245,7 +1409,9 @@ impl Cx<'_> {
         }
         let mut rec = ElementRecord::Missing;
         for i in 0..self.st.graphs.len() {
-            let g = &self.st.graphs[i];
+            let Some(g) = &self.st.graphs[i] else {
+                continue;
+            };
             if node {
                 if let Some(n) = self.tx.node_bytes(g, id)? {
                     rec = ElementRecord::Node(n);
@@ -1277,9 +1443,13 @@ pub(crate) type Params = BTreeMap<String, Value>;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Control {
     pub(crate) session: Vec<SessionCmd>,
-    pub(crate) start: bool,
+    pub(crate) start: Option<AccessMode>,
     pub(crate) end: Option<EndTransaction>,
     pub(crate) close: bool,
+    /// What the program does, for the diagnostic records (GA08).
+    pub(crate) operation: Operation,
+    /// The path of the schema of the statement's `AT` clause.
+    pub(crate) schema: Option<Arc<str>>,
 }
 
 /// A running statement: owned and `Send` (module documentation).
@@ -1287,7 +1457,6 @@ pub(crate) struct Cursor {
     root: Tree,
     st: State,
     plan: std::sync::Arc<Plan>,
-    graph_ids: Vec<u64>,
     columns: Vec<(Box<str>, Slot)>,
     kind: StatementKind,
     catalog: bool,
@@ -1349,11 +1518,44 @@ impl Cursor {
     ) -> Result<Vec<crate::auth::Request>, Error> {
         crate::auth::requests(
             &self.plan,
-            &self.graph_ids,
+            &self.st.graph_ids,
             &self.st.params,
             tx,
             &self.st.session.principal,
         )
+    }
+
+    /// Asks the application for the graph types that the statement's external
+    /// object references mean (GH01), once each. Call it after every request
+    /// of [`Cursor::requests`] was allowed and before the first batch, when
+    /// the statement holds no lock.
+    ///
+    /// # Errors
+    ///
+    /// 42002 if the application gives none; the error of its resolver; the
+    /// code of what is wrong in the text it gives; 25N14 for a stop.
+    pub(crate) fn resolve(&mut self, tx: &mut Transaction) -> Result<(), Error> {
+        for uri in self.plan.external_types() {
+            if self.st.external.contains_key(uri) {
+                continue;
+            }
+            let session = &self.st.session;
+            let text = match &session.procs.host {
+                Some(h) => h.graph_type(&session.principal, uri, tx.engine().status())?,
+                None => None,
+            };
+            let text = text.ok_or_else(no_external)?;
+            let t = super::binder::bind_external(&text, tx, session).map_err(|e| {
+                Error::new(
+                    e.status(),
+                    "the text that an external object reference means is not a valid graph type \
+                     specification",
+                )
+                .caused_by(e)
+            })?;
+            self.st.external.insert(uri.into(), t);
+        }
+        Ok(())
     }
 
     /// Whether the statement is catalog-modifying.
@@ -1374,8 +1576,14 @@ impl Cursor {
     }
 
     /// The graphs the statement names.
-    pub(crate) fn graphs(&self) -> &[Graph] {
+    pub(crate) fn graphs(&self) -> &[Option<Graph>] {
         &self.st.graphs
+    }
+
+    /// The warnings the statement raised, each once, in the order in which it
+    /// first raised them.
+    pub(crate) fn warnings(&self) -> &[GqlStatus] {
+        &self.st.warnings
     }
 
     /// The statement's write counters.
@@ -1393,6 +1601,24 @@ impl Cursor {
     #[cfg(test)]
     pub(crate) fn type_checks(&self) -> u64 {
         self.st.type_checks
+    }
+
+    /// Runs a program of session commands to its end, and returns the values
+    /// of the session parameters it sets, its one row. The program has no
+    /// result. Any failure aborts `tx`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cursor::next_batch`].
+    pub(crate) fn session_values(&mut self, tx: &mut Transaction) -> Result<Vec<Value>, Error> {
+        let mut row = Vec::new();
+        while let Some(b) = self.next_batch(tx)? {
+            if let Some(r) = b.rows().next() {
+                row = r.to_vec();
+            }
+        }
+        self.columns.clear();
+        Ok(row)
     }
 
     /// The next batch of result rows, each with one value per column; `None`
@@ -1550,29 +1776,36 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
     Error::new(codes::C22N11, format!("invalid argument: {what} {why}"))
 }
 
-/// The values of parameters `names` from `params`.
+/// The values of parameters `names` from `params`, or else those of `session`.
 ///
 /// # Errors
 ///
 /// 42002, with the cause 42N81, for a parameter not given.
-fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
+fn param_values(
+    names: &[Box<str>],
+    params: &Params,
+    session: &SessionCtx,
+) -> Result<Vec<Value>, Error> {
     let mut values = Vec::with_capacity(names.len());
     for name in names {
-        match params.get(&**name) {
+        match params.get(&**name).or_else(|| session.params.get(name)) {
             Some(v) => values.push(v.clone()),
-            None => {
-                return Err(Error::new(
-                    codes::C42002,
-                    format!("invalid reference: the parameter ${name} is not given"),
-                )
-                .caused_by(Error::new(
-                    codes::C42N81,
-                    format!("expected the parameter ${name}"),
-                )));
-            }
+            None => return Err(not_given(name)),
         }
     }
     Ok(values)
+}
+
+/// The error of parameter `name`, which the request does not give.
+pub(crate) fn not_given(name: &str) -> Error {
+    Error::new(
+        codes::C42002,
+        format!("invalid reference: the parameter ${name} is not given"),
+    )
+    .caused_by(Error::new(
+        codes::C42N81,
+        format!("expected the parameter ${name}"),
+    ))
 }
 
 /// [`prepare`] through the database's plan cache (TS-20 Plan cache; rmp
@@ -1592,7 +1825,7 @@ fn prepare_cached(
     let found = tx.engine().core().plans.get(text, scope);
     if let Some(e) = found.filter(|e| e.version == version) {
         let c = &e.compiled;
-        let values = param_values(&c.param_names, params);
+        let values = param_values(&c.param_names, params, session);
         let fits = match &values {
             // A missing parameter fails as a compilation would, after
             // binding: the plan is not needed.
@@ -1650,7 +1883,7 @@ fn prepare_cached(
 pub(crate) fn cached_activity(
     engine: &crate::storage::engine::Engine,
     text: &str,
-) -> Option<(bool, Option<EndTransaction>, bool)> {
+) -> Option<(Option<AccessMode>, Option<EndTransaction>, bool)> {
     engine.core().plans.any(text).map(|e| {
         let c = &e.compiled.control;
         (c.start, c.end, c.close || !c.session.is_empty())
@@ -1687,13 +1920,15 @@ fn compile(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<(Prepared, Option<Cacheable>), Error> {
-    let ast = super::parser::parse_program(text)?;
-    let program = bind(text, &ast, tx, session)?;
+    let ast = super::parser::parse_request(text, tx.status())?;
+    let program = bind(text, &ast, tx, session, params)?;
     let control = Control {
         session: program.session.clone(),
         start: program.start,
         end: program.end,
         close: program.close,
+        operation: ast.operation(),
+        schema: program.schema.clone(),
     };
     match program.body {
         None => Ok((
@@ -1721,7 +1956,7 @@ fn compile(
             None,
         )),
         Some(Body::Query(q)) => {
-            let values = param_values(&q.params, params)?;
+            let values = param_values(&q.params, params, session)?;
             let (plan, deps) = plan::plan_with_deps(&q, tx, &values)?;
             Ok((
                 Prepared {
@@ -1733,7 +1968,9 @@ fn compile(
                     catalog: false,
                     control,
                 },
-                Some((deps, q.params.clone())),
+                // The commands of a session program are not cached: whether one
+                // runs depends on the session's parameters.
+                program.session.is_empty().then(|| (deps, q.params.clone())),
             ))
         }
     }
@@ -1758,6 +1995,73 @@ pub(crate) fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<Grap
             _ => Ok(None),
         },
         _ => Ok(None),
+    }
+}
+
+/// The graph at `path` with its closed graph type; `None` twice if there is
+/// none.
+fn open_late(
+    tx: &mut Transaction,
+    path: &[Box<str>],
+) -> Result<(Option<Graph>, Option<GraphType>), Error> {
+    let names: Vec<&str> = path.iter().map(|s| &**s).collect();
+    match tx.resolve(&names)?.filter(|o| o.kind == Kind::Graph) {
+        None => Ok((None, None)),
+        Some(o) => Ok((Some(tx.graph(o.id)?), graph_type_of(tx, o.id)?)),
+    }
+}
+
+impl State {
+    /// Graph `i` of the statement.
+    ///
+    /// # Errors
+    ///
+    /// 42002 for a late graph that is not in the catalog; 22G11 for a graph
+    /// that the statement dropped.
+    pub(crate) fn graph(&self, i: usize) -> Result<Graph, Error> {
+        if let Some(g) = self.graphs[i] {
+            return Ok(g);
+        }
+        Err(match late_index(self.graph_ids[i]) {
+            Some(l) => super::binder::invalid_reference(&format!(
+                "no graph at /{}",
+                self.late[l].join("/")
+            )),
+            None => Error::new(
+                codes::C22G11,
+                "reference value, referent deleted: the graph was dropped",
+            ),
+        })
+    }
+}
+
+impl Cx<'_> {
+    /// Opens the graphs of the statement again, after a change of the
+    /// catalog: a late graph is the one its path now names, and a graph that
+    /// was dropped is closed, as its trees are gone.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    pub(crate) fn reopen_graphs(&mut self) -> Result<(), Error> {
+        for i in 0..self.st.graphs.len() {
+            let old = self.st.graphs[i].map(|g| g.id);
+            match (late_index(self.st.graph_ids[i]), old) {
+                (Some(l), _) => {
+                    let (g, t) = open_late(self.tx, &self.st.late[l])?;
+                    self.st.dropped |= old.is_some() && old != g.map(|g| g.id);
+                    self.st.graphs[i] = g;
+                    self.st.graph_types[i] = t;
+                }
+                (None, Some(id)) if self.tx.object(id)?.is_none() => {
+                    self.st.graphs[i] = None;
+                    self.st.graph_types[i] = None;
+                    self.st.dropped = true;
+                }
+                (None, _) => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1809,8 +2113,12 @@ fn start_prepared(
     let mut graphs = Vec::new();
     let mut graph_types = Vec::new();
     for &g in &p.graph_ids {
-        graphs.push(tx.graph(g)?);
-        graph_types.push(graph_type_of(tx, g)?);
+        let (graph, graph_type) = match late_index(g) {
+            None => (Some(tx.graph(g)?), graph_type_of(tx, g)?),
+            Some(i) => open_late(tx, &p.plan.late[i])?,
+        };
+        graphs.push(graph);
+        graph_types.push(graph_type);
     }
     let mut profiler = profiling.then(profile::Profiler::default);
     let asserting = asserting_ops(tx);
@@ -1829,9 +2137,15 @@ fn start_prepared(
         levels: p.plan.levels,
         params: p.params,
         graphs,
+        graph_ids: p.graph_ids,
+        late: p.plan.late.clone(),
+        dropped: false,
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
+        tables: Vec::new(),
+        constants: Vec::new(),
+        pins: crate::sync::Arc::default(),
         once: p.plan.once.clone(),
         sub_values: vec![None; p.plan.subs.len()],
         subs,
@@ -1842,6 +2156,8 @@ fn start_prepared(
         scan_rows: 0,
         type_checks: 0,
         counters: Counters::default(),
+        external: BTreeMap::new(),
+        warnings: Vec::new(),
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
@@ -1851,7 +2167,6 @@ fn start_prepared(
         root,
         st,
         plan: p.plan,
-        graph_ids: p.graph_ids,
         columns: p.columns,
         kind: p.kind,
         catalog: p.catalog,
@@ -1921,6 +2236,16 @@ pub(crate) fn profile(
     entry(text, tx, session, params, true)
 }
 
+/// The error of an external object reference that no graph type is known for
+/// (GH01). The URI is a value of the statement, so the message has not it.
+pub(super) fn no_external() -> Error {
+    Error::new(
+        codes::C42002,
+        "syntax error or access rule violation, invalid reference: an external object reference \
+         that the application gives no graph type for",
+    )
+}
+
 /// Asks every request of `p` ([`crate::auth::requests`]) through the host
 /// of `session`; asks nothing without one.
 ///
@@ -1934,6 +2259,70 @@ fn authorise(p: &Prepared, tx: &mut Transaction, session: &SessionCtx) -> Result
     let who = &session.principal;
     let reqs = crate::auth::requests(&p.plan, &p.graph_ids, &p.params, tx, who)?;
     h.authorise(who, &reqs, tx.engine().status())
+}
+
+/// Asks for the graphs that the prepared statement `p` gives to a routine
+/// what each call asks when it runs ([`may_read`]). A graph that was dropped is
+/// left out: the call fails with 22G11 for it.
+///
+/// # Errors
+///
+/// 42NFF for a refused request; storage errors of the catalog reads.
+fn authorise_arguments(
+    p: &Prepared,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+) -> Result<(), Error> {
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let mut reqs = Vec::new();
+    let (ids, late) = crate::auth::graph_arguments(&p.plan, &p.params);
+    for path in late {
+        let read = crate::auth::Action::Read;
+        reqs.extend(crate::auth::on_late_graph(
+            tx,
+            read,
+            &path,
+            &session.principal,
+        )?);
+    }
+    for id in ids {
+        if tx.object(id)?.is_some_and(|o| o.kind == Kind::Graph) {
+            reqs.push(crate::auth::on_graph(tx, crate::auth::Action::Read, id)?);
+        }
+    }
+    h.authorise(&session.principal, &reqs, tx.engine().status())
+}
+
+/// Asks whether the statement's principal may read graph `id`, which the
+/// statement gives to a routine (GP15).
+///
+/// # Errors
+///
+/// 42NFF if not; storage errors of the catalog reads.
+pub(crate) fn may_read(cx: &mut Cx<'_>, id: u64) -> Result<(), Error> {
+    let session = &cx.st.session;
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let r = crate::auth::on_graph(cx.tx, crate::auth::Action::Read, id)?;
+    h.authorise(&session.principal, &[r], cx.tx.engine().status())
+}
+
+/// Checks that graph `id`, the value of a graph expression, is in the catalog.
+///
+/// # Errors
+///
+/// 22G11 if it was dropped; storage errors of the read.
+pub(crate) fn stored_graph(tx: &mut Transaction, id: u64) -> Result<(), Error> {
+    match tx.object(id)? {
+        Some(o) if o.kind == Kind::Graph => Ok(()),
+        _ => Err(Error::new(
+            codes::C22G11,
+            "reference value, referent deleted: the graph was dropped",
+        )),
+    }
 }
 
 /// The plan of `text` with estimated rows, without executing it
@@ -1954,7 +2343,7 @@ pub(crate) fn explain(
         Ok(p) => p,
         Err(e) => return Err(fail(tx, e)),
     };
-    match authorise(&p, tx, session) {
+    match authorise(&p, tx, session).and_then(|()| authorise_arguments(&p, tx, session)) {
         Ok(()) => Ok(p.plan.describe()),
         Err(e) => Err(fail(tx, e)),
     }
@@ -1972,7 +2361,7 @@ const NESTED_LEVELS: usize = 128;
 /// rows (TS-24). With `read_only`, a statement that would modify data
 /// fails with 42N02 before it runs. The statement is authorised as the
 /// caller's statements are, through the session's host, and checks the
-/// caller's status.
+/// caller's status. `graph` is its current graph, or else the session's.
 ///
 /// # Errors
 ///
@@ -1983,11 +2372,19 @@ const NESTED_LEVELS: usize = 128;
 pub(crate) fn run_nested(
     text: &str,
     tx: &mut Transaction,
-    outer: &State,
+    outer: &mut State,
     params: &Params,
+    graph: Option<u64>,
     read_only: bool,
 ) -> Result<Vec<Vec<Value>>, Error> {
-    let session = &outer.session;
+    // The routine's own parameters only: one it forgets is missing, whatever
+    // the caller's session has.
+    let mut session = outer.session.clone();
+    session.params = SessionParams::default();
+    if let Some(id) = graph {
+        session.current_graph = id;
+    }
+    let session = &session;
     check_params(params)?;
     let p = prepare(text, tx, session, params)?;
     let levels = outer.levels + NESTED_LEVELS + p.plan.levels;
@@ -2001,7 +2398,7 @@ pub(crate) fn run_nested(
             ),
         ));
     }
-    if p.control.start {
+    if p.control.start.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
@@ -2027,15 +2424,25 @@ pub(crate) fn run_nested(
     }
     authorise(&p, tx, session)?;
     let mut c = start_prepared(p, tx, session, false)?;
+    c.resolve(tx)?;
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());
     }
     c.st.levels = levels;
     let mut out = Vec::new();
-    while let Some(b) = c.next_batch(tx)? {
-        out.extend(b.rows().map(<[Value]>::to_vec));
+    let r = loop {
+        match c.next_batch(tx) {
+            Ok(Some(b)) => out.extend(b.rows().map(<[Value]>::to_vec)),
+            Ok(None) => break Ok(out),
+            Err(e) => break Err(e),
+        }
+    };
+    // Its warnings are those of the calling statement, whose summary is the
+    // only one there is (GA08).
+    for w in c.warnings() {
+        outer.warn(*w);
     }
-    Ok(out)
+    r
 }
 
 /// Every result row of a cursor (tests and the reference checks).

@@ -727,7 +727,9 @@ impl Drop for BlockBudget {
 /// do every block: without a pool (its threads could not start) worker 0
 /// alone runs the call, serially. Each task runs for the calling
 /// statement (TS-08 Reuse accounting). Under test, each worker records
-/// itself with the worker-count probe under `key`.
+/// itself with the worker-count probe under `key`, and worker 0 of several
+/// is a task of the pool too, so that its heap is measured
+/// ([`probe::apart`]).
 ///
 /// # Errors
 ///
@@ -744,26 +746,28 @@ pub(crate) fn workers(
     #[cfg(test)]
     let heap = std::sync::Mutex::new(probe::Heap::default());
     #[cfg(test)]
-    let caller = std::thread::current().id();
+    let measured = |w| {
+        let before = super::trace::current();
+        super::trace::adopt(sink.clone());
+        // The worker's heap peak (rmp #95 acceptance: a run's reservation
+        // covers its heap growth, every worker).
+        let info = allocation_counter::measure(|| body(w));
+        heap.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(&info);
+        super::trace::adopt(before);
+    };
     #[cfg(not(test))]
     let _ = key;
     crate::workers::run_shared(k, None, |w| {
         #[cfg(test)]
         {
             seen.enter(w);
-            if std::thread::current().id() == caller {
-                // The calling thread's heap is measured by its caller.
-                body(w);
-            } else {
-                let before = super::trace::current();
-                super::trace::adopt(sink.clone());
-                // The task's heap peak (rmp #95 acceptance: a run's
-                // reservation covers its heap growth, every worker).
-                let info = allocation_counter::measure(|| body(w));
-                heap.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .add(&info);
-                super::trace::adopt(before);
+            match w {
+                // Alone, the calling thread is measured by its caller.
+                0 if k <= 1 => body(w),
+                0 => probe::apart(|| measured(w), || body(w)),
+                _ => measured(w),
             }
         }
         #[cfg(not(test))]
@@ -794,30 +798,39 @@ pub(crate) mod probe {
 
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
-    thread_local! {
-        /// The largest [`Heap::beyond`] of the calls this thread made since
-        /// [`take_worker_heap`] (rmp #95).
-        pub(crate) static WORKER_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    }
-
-    /// The largest worker heap since the last call, which resets it.
-    pub(crate) fn take_worker_heap() -> u64 {
-        WORKER_HEAP.with(|c| c.replace(0))
-    }
-
     /// The heap of one call's tasks on the pool's threads. The allocation
     /// counter is per thread, and the caller frees the results of the tasks:
     /// what a task leaves allocated is moved to the caller's count, as every
     /// call would otherwise lower it and hide as much real growth (rmp #416).
-    /// The rest of a task's peak is counted here, so no byte counts twice.
+    /// The rest of a task's peak raises the caller's peak when the call ends,
+    /// not the peak of the whole run, which may come later.
     #[derive(Default)]
     pub(crate) struct Heap {
         /// The bytes the tasks left allocated, or freed when negative.
         kept: i64,
         /// The sum of the tasks' peaks beyond what each left.
         beyond: u64,
-        /// The largest of them.
-        largest: u64,
+    }
+
+    /// Runs worker 0 of a call of several workers as a task of the pool. A
+    /// measurement on the calling thread would add its peak to that thread's
+    /// (`AllocationInfo::add_assign`), and without one the peak is unknown.
+    /// Without a pool, `alone` runs on the calling thread, whose caller
+    /// measures it: no other worker runs then.
+    pub(crate) fn apart(task: impl FnOnce() + Send, alone: impl FnOnce()) {
+        let Some(pool) = crate::workers::pool() else {
+            return alone();
+        };
+        let statement = crate::storage::counters::statement();
+        pool.in_place_scope(|s| {
+            // As in `run_shared`: the pool's threads free what this allocates.
+            allocation_counter::opt_out(|| {
+                s.spawn(move |_| {
+                    let _statement = crate::storage::counters::enter_statement(statement);
+                    task();
+                });
+            });
+        });
     }
 
     impl Heap {
@@ -826,27 +839,25 @@ pub(crate) mod probe {
             let beyond = task.bytes_max.saturating_sub(left);
             self.kept += task.bytes_current;
             self.beyond += beyond;
-            self.largest = self.largest.max(beyond);
         }
 
-        /// Moves the bytes left to the calling thread's count, and records
-        /// the peaks. The bytes left join that count only when the call
-        /// ends, so it can miss the peak of the blocks that the caller
-        /// computed itself, by at most the bytes left. That peak is taken
-        /// as the largest task's.
+        /// Moves the bytes left to the calling thread's count, and raises that
+        /// thread's peak to the call's: what it holds now, with the tasks'
+        /// peaks all at once.
         pub(crate) fn take_over(self) {
-            let missed = self.largest.min(u64::try_from(self.kept).unwrap_or(0));
-            WORKER_HEAP.with(|c| c.set(c.get().max(self.beyond + missed)));
             let size = usize::try_from(self.kept.unsigned_abs()).expect("a heap size");
-            let mut block: Vec<u8> = Vec::new();
+            let peak = usize::try_from(self.beyond).expect("a heap size");
             // `black_box`: the compiler may drop an allocation nobody reads.
-            let mut reserve = || std::hint::black_box(&mut block).reserve_exact(size);
+            let block = |n| std::hint::black_box(Vec::<u8>::with_capacity(n));
             if self.kept > 0 {
-                reserve();
-                allocation_counter::opt_out(|| drop(block));
+                let left = block(size);
+                allocation_counter::opt_out(|| drop(left));
+                drop(block(peak));
             } else {
-                allocation_counter::opt_out(reserve);
-                drop(block);
+                drop(block(peak));
+                let mut freed = Vec::new();
+                allocation_counter::opt_out(|| freed = block(size));
+                drop(freed);
             }
         }
     }
@@ -936,6 +947,55 @@ mod tests {
         assert_eq!(Sched::new(5000, 64, true, None).workers(), cap(64));
         assert_eq!(Sched::new(500, 16, false, None).workers(), 1);
         assert_eq!(Sched::new(0, 4, true, None).blocks(), 0);
+    }
+
+    /// The heap of a call is at its peak while the call runs: it is not added
+    /// to what the caller allocates later, and nothing of it is missed.
+    #[test]
+    fn a_calls_heap_peak_is_not_added_to_a_later_one() {
+        let task = allocation_counter::AllocationInfo {
+            bytes_current: 100,
+            bytes_max: 300,
+            ..Default::default()
+        };
+        let info = |later: usize| {
+            allocation_counter::measure(|| {
+                let mut heap = probe::Heap::default();
+                heap.add(&task);
+                heap.add(&task);
+                heap.take_over();
+                drop(std::hint::black_box(Vec::<u8>::with_capacity(later)));
+            })
+        };
+        // What the two tasks left, and their peaks beyond it.
+        assert_eq!(info(0).bytes_max, 200 + 400);
+        assert_eq!(info(300).bytes_max, 600);
+        assert_eq!(info(700).bytes_max, 900);
+        assert_eq!(info(700).bytes_current, 200);
+    }
+
+    /// The peak of a call is the sum of what its workers had, also when they
+    /// differ: no worker's peak stands for another's.
+    #[test]
+    fn a_calls_heap_peak_is_the_sum_of_its_workers() {
+        const KIB: usize = 1 << 10;
+        for (caller, other) in [(64 * KIB, 4096 * KIB), (4096 * KIB, 64 * KIB)] {
+            let info = allocation_counter::measure(|| {
+                workers(2, None, |w| {
+                    let n = if w == 0 { caller } else { other };
+                    drop(std::hint::black_box(Vec::<u8>::with_capacity(n)));
+                })
+                .expect("the workers");
+            });
+            // Without a pool the calling thread runs alone.
+            let ran = if crate::workers::cap(2) < 2 {
+                caller
+            } else {
+                caller + other
+            };
+            let peak = usize::try_from(info.bytes_max).expect("a peak");
+            assert!((ran..ran + 16 * KIB).contains(&peak), "{peak}, not {ran}");
+        }
     }
 
     /// Results come back in block order however the workers interleave;
@@ -1094,10 +1154,16 @@ mod limit_tests {
             width: 0,
             params: Vec::new(),
             graphs: Vec::new(),
+            graph_ids: Vec::new(),
+            late: Vec::new(),
+            dropped: false,
             graph_types: Vec::new(),
             args: Vec::new(),
             ledger: Default::default(),
             spare_args: Vec::new(),
+            tables: Vec::new(),
+            constants: Vec::new(),
+            pins: Default::default(),
             once: Vec::new(),
             sub_values: Vec::new(),
             subs: Vec::new(),
@@ -1109,6 +1175,8 @@ mod limit_tests {
             scan_rows: 0,
             type_checks: 0,
             counters: Counters::default(),
+            external: Default::default(),
+            warnings: Vec::new(),
             peak_memory: 0,
             profile: None,
             algo_phases: Default::default(),

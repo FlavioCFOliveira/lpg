@@ -413,6 +413,10 @@ impl GraphModel {
                 let n = g.edges.iter().filter(|e| e.ty == *ty).count();
                 vec![vec![Value::Int(n as i64)]]
             }
+            Read::EachEdge { ty } => {
+                let n = g.edges.iter().filter(|e| e.ty == *ty).count();
+                vec![vec![Value::Int(1)]; n]
+            }
             Read::Property { label, uid, key } => g
                 .nodes
                 .get(uid)
@@ -479,8 +483,10 @@ pub(crate) struct DefRow {
 /// A node as a snapshot shows it: identifier, sorted labels, properties
 /// sorted by key.
 pub(crate) type NodeRow = (u64, Vec<String>, Vec<(String, Value)>);
-/// An edge: identifier, endpoints, type, properties sorted by key.
-pub(crate) type EdgeRow = (u64, u64, u64, String, Vec<(String, Value)>);
+/// An edge: identifier, endpoints, type, properties sorted by key, and whether
+/// it is directed. The endpoints of an undirected edge are as its record holds
+/// them.
+pub(crate) type EdgeRow = (u64, u64, u64, String, Vec<(String, Value)>, bool);
 
 /// Everything one snapshot of a database shows: the catalog objects, the
 /// index and constraint definitions (without their build state, which a
@@ -546,7 +552,7 @@ impl DbState {
             .map(|d| DefRow {
                 id: d.id,
                 graph: path(d.graph),
-                kind: d.kind,
+                kind: d.kind.clone(),
                 entity: d.entity,
                 label: if d.kind == SchemaKind::Lookup {
                     String::new()
@@ -580,7 +586,7 @@ impl DbState {
             crate::ops::bulk::export::each_edge(e, &mut tx, &g, &mut |ed| {
                 let mut props = ed.props;
                 props.sort_by(|a, b| a.0.cmp(&b.0));
-                edges.push((ed.id, ed.src, ed.dst, ed.ty, props));
+                edges.push((ed.id, ed.src, ed.dst, ed.ty, props, ed.directed));
                 Ok(())
             })
             .map_err(|err| format!("scan the edges of {}: {err}", path(o.0)))?;
@@ -635,7 +641,9 @@ impl DbState {
                 ));
             }
             for (a, b) in edges.iter().zip(e2) {
-                if (a.0, a.1, a.2, &a.3) != (b.0, b.1, b.2, &b.3) || !same_list(&a.4, &b.4) {
+                if (a.0, a.1, a.2, &a.3, a.5) != (b.0, b.1, b.2, &b.3, b.5)
+                    || !same_list(&a.4, &b.4)
+                {
                     return Some(format!("graph {path}: edge {b:?}, expected {a:?}"));
                 }
             }
@@ -679,7 +687,7 @@ impl DbState {
                     },
                 );
             }
-            for (id, src, dst, ty, props) in edges {
+            for (id, src, dst, ty, props, _) in edges {
                 let end = |n: &u64| {
                     by_id
                         .get(n)
@@ -704,7 +712,7 @@ impl DbState {
                     d.id,
                     ModelDef {
                         graph: d.graph.clone(),
-                        kind: kind_name(d.kind).to_owned(),
+                        kind: kind_name(&d.kind).to_owned(),
                         entity: d.entity,
                         label: d.label.clone(),
                         props: d.props.clone(),
@@ -718,7 +726,7 @@ impl DbState {
 
 /// The model's name of a schema kind.
 #[must_use]
-pub(crate) fn kind_name(k: SchemaKind) -> &'static str {
+pub(crate) fn kind_name(k: &SchemaKind) -> &'static str {
     match k {
         SchemaKind::Lookup => "Lookup",
         SchemaKind::Range => "Range",

@@ -70,6 +70,7 @@ fn report_text(p: &ProcessResults) -> String {
     let checks = |side: &str| CheckSet {
         side: side.to_owned(),
         iteration: 1,
+        unordered: p.unordered,
         checks: p.checks.clone(),
     };
     Report {

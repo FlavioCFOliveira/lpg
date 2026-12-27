@@ -40,7 +40,7 @@ use crate::{Database, Options};
 
 const V61: Version = Version::new(6, 1);
 
-fn server(db: &Database) -> Server {
+pub(super) fn server(db: &Database) -> Server {
     let auth = Arc::new(Accounts::default());
     Server::new(db.clone(), "test:7687", Limits::default(), auth)
 }
@@ -72,6 +72,7 @@ fn one_workload_through_the_api_and_through_bolt() {
         let w = RandomGraphWorkload {
             steps: 80,
             plant: None,
+            bolt_values: true,
         };
         let (report, graphs) = w.run_over(ctx, !i.is_multiple_of(2));
         if i.is_multiple_of(2) {
@@ -466,7 +467,7 @@ lpg_test! {
 }
 
 /// A connection in memory that counts the bytes that the client receives.
-struct Counted {
+pub(super) struct Counted {
     stream: DuplexStream,
     received: Arc<AtomicU64>,
 }
@@ -526,13 +527,13 @@ async fn connect(
     (Client::connect_with(io, auth, &options).await, received)
 }
 
-async fn client(server: &Server, version: Version) -> Client<Counted> {
+pub(super) async fn client(server: &Server, version: Version) -> Client<Counted> {
     let auth = Auth::basic(OWNER, PASSWORD);
     connect(server, version, auth).await.0.expect("connected")
 }
 
 /// Runs `gql` and reads all of it.
-async fn rows(
+pub(super) async fn rows(
     c: &mut Client<Counted>,
     gql: &str,
     params: &Parameters,

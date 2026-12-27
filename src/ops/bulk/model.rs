@@ -9,7 +9,7 @@ use std::path::Path;
 use super::files::{ITEM, Outputs, io_error};
 use super::{OnInvalid, SkippedDefinition};
 use crate::api::{ConstraintKind, IndexKind};
-use crate::catalog::{MAX_TOKEN_NAME, TokenKind};
+use crate::catalog::{MAX_NAME, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::index::{
@@ -90,6 +90,9 @@ pub(crate) struct EdgeIn {
     pub(crate) start: (String, String),
     /// The id space and input identifier of its end node.
     pub(crate) end: (String, String),
+    /// Whether it is directed. The start and end node of an edge that is not
+    /// are its two ends.
+    pub(crate) directed: bool,
     /// Its edge type.
     pub(crate) ty: String,
     /// Its properties, by name.
@@ -170,6 +173,14 @@ pub(crate) trait Source {
     ///
     /// As [`Source::nodes`].
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error>;
+
+    /// Whether the graph and its type are those of the input, as in the dump
+    /// of a database. The values are then checked against a closed type and
+    /// stored unchanged; those of any other input are adjusted to it, as
+    /// `INSERT` adjusts them.
+    fn stored(&self) -> bool {
+        false
+    }
 }
 
 /// The report file of an import (TS-26 item C): one JSON object per
@@ -596,6 +607,10 @@ impl Source for Ahead<'_> {
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         self.read(|s, g| s.edges(g), f)
     }
+
+    fn stored(&self) -> bool {
+        self.source.stored()
+    }
 }
 
 /// A batch of [`Ahead`].
@@ -623,7 +638,7 @@ impl<T: Named> Batch<'_, T> {
         let heads = t.heads().iter().map(|n| (T::HEAD, n));
         let props = t.props().iter().map(|(n, _)| (TokenKind::PropertyKey, n));
         for (kind, name) in heads.chain(props) {
-            if name.len() > MAX_TOKEN_NAME || self.known.get(kind, name).is_some() {
+            if name.len() > MAX_NAME || self.known.get(kind, name).is_some() {
                 continue;
             }
             self.known.insert(kind, name, ());

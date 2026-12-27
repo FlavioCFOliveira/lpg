@@ -524,6 +524,23 @@
    }
   }
  },
+ "error.in_schema": {
+  "error": {
+   "causes": [],
+   "classification": null,
+   "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+   "description": "error: general processing exception - unexpected error. Unbound variable: nope.",
+   "diagnostic_record": {
+    "CURRENT_SCHEMA": "/",
+    "OPERATION": "",
+    "OPERATION_CODE": "0"
+   },
+   "from": "server",
+   "gql_status": "50N42",
+   "message": "Unbound variable: nope.",
+   "retryable": false
+  }
+ },
  "error.in_transaction": {
   "commit": {
    "error": {
@@ -1642,6 +1659,27 @@
    "times": false
   }
  },
+ "summary.warning": {
+  "counters": {},
+  "database": "memgraph",
+  "gql": [
+   {
+    "classification": null,
+    "description": "note: successful completion",
+    "diagnostic_record": {
+     "CURRENT_SCHEMA": "/",
+     "OPERATION": "",
+     "OPERATION_CODE": "0"
+    },
+    "gql_status": "00000",
+    "position": null,
+    "severity": null
+   }
+  ],
+  "notifications": [],
+  "query_type": "rw",
+  "times": false
+ },
  "timeout.autocommit": {
   "result": {
    "error": {
@@ -2431,6 +2469,9 @@
     }
    ]
   ]
+ },
+ "value.path_undirected": {
+  "not_in_dialect": "Neither Cypher nor Neo4j nor Memgraph has undirected relationships: `~[ ]~` is GQL (GH02)."
  },
  "value.scalar_literals": [
   [

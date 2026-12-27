@@ -36,11 +36,12 @@ pub(crate) mod types;
 pub(crate) mod workers;
 
 pub use api::{
-    ConstraintKind, Counters, DEFAULT_CLOSE_TIMEOUT, Database, Entity, IndexKind, IntegrityReport,
-    Limits, Options, Parameters, ResultStream, Session, StatementType, Summary, Transaction,
-    TransactionInfo, TransactionOptions, TypeSpec,
+    ConstraintKind, Counters, DEFAULT_CLOSE_TIMEOUT, Database, Entity, GraphTypeResolver,
+    IndexKind, IntegrityReport, Limits, Options, Parameters, ResultStream, Session, StatementType,
+    Summary, Transaction, TransactionInfo, TransactionOptions, TypeSpec,
 };
 pub use error::{Error, Position};
+pub use gqlstatus::{DiagnosticRecord, StatusObject};
 pub use index::PropertyType;
 pub use ops::bulk::{
     ExportScope, ExportSummary, Format, IdType, ImportMode, ImportRequest, ImportSummary,
@@ -48,8 +49,11 @@ pub use ops::bulk::{
 };
 pub use query::exec::profile::ProfileStats;
 pub use query::plan::Description as PlanDescription;
-pub use tx::Isolation;
-pub use types::{IsoDuration, Point, Srid, Value, ZonedDateTime, ZonedTime};
+pub use tx::{AccessMode, Isolation};
+pub use types::{
+    Decimal, IsoDuration, NotAnInteger, Numeric, ParseDecimalError, Point, Srid, Table, Value,
+    ZonedDateTime, ZonedTime,
+};
 
 #[cfg(test)]
 mod suites;

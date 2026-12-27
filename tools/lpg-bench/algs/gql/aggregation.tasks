@@ -1,0 +1,18 @@
+# gql/aggregation.tasks - grouping, set functions, ordering and paging, the
+# statements of gql/aggregation.alg (rmp #598). Form, category names and
+# result checks: gql/paths.tasks.
+GQ15_GroupByNode: MATCH (n:N) LET name = n.name RETURN name, count(*) AS c, sum(n.num) AS s, min(n.amount) AS lo, max(n.amount) AS hi, count(n.opt) AS o GROUP BY name # expected: computed
+GQ15_GroupByEdge: MATCH (a:N)-[e:T0]->(b:N) LET name = a.name RETURN name, sum(e.weight) AS w GROUP BY name # expected: computed
+GQ15_GroupByNothing: MATCH (n:N) RETURN count(*) AS n GROUP BY () # same as: MATCH (n:N) RETURN count(n.id) AS n
+GQ15_DistinctAggregates: MATCH (n:N) RETURN count(DISTINCT n.num) AS a, count(DISTINCT n.name) AS b, sum(DISTINCT n.num) AS c # expected: computed
+GF10_StandardDeviation: MATCH (n:N) RETURN FLOOR(STDDEV_POP(n.num) * 1000) AS p, FLOOR(STDDEV_SAMP(n.num) * 1000) AS s # expected: computed
+GF10_CollectList: MATCH (n:N) RETURN n.name AS name, SIZE(COLLECT_LIST(n.num)) AS c # same as: MATCH (n:N) RETURN n.name AS name, count(n.num) AS c
+GF11_Percentiles: MATCH (n:N) RETURN PERCENTILE_DISC(n.num, 0.9) AS d, PERCENTILE_CONT(n.num, 0.5) AS c # expected: computed
+GA08_SkippedNulls: MATCH (n:N) RETURN sum(n.opt) AS s, min(n.opt) AS lo, max(n.opt) AS hi # same as: MATCH (n:N) WHERE n.opt IS NOT NULL RETURN sum(n.opt) AS s, min(n.opt) AS lo, max(n.opt) AS hi
+GF20_AggregateSortKey: MATCH (a:N)-[:T0]->(b:N) RETURN a.id AS id ORDER BY count(*) DESC, id LIMIT 10 # expected: computed
+GQ13_TopK: MATCH (n:N) RETURN n.id AS id ORDER BY n.amount DESC, id LIMIT 100 # expected: computed
+GQ12_Offset: MATCH (n:N) RETURN n.id AS id ORDER BY id OFFSET 100 LIMIT 100 # same as: MATCH (n:N) WHERE n.id >= 100 AND n.id < 200 RETURN n.id AS id ORDER BY id
+GQ14_ComplexSortKey: MATCH (n:N) RETURN n.id AS id ORDER BY n.num * -1, id LIMIT 100 # same as: MATCH (n:N) RETURN n.id AS id ORDER BY n.num DESC, id LIMIT 100
+GQ16_PreProjectionSortKey: MATCH (n:N) RETURN n.id AS who ORDER BY n.num, n.id LIMIT 100 # same as: MATCH (n:N) RETURN n.id AS who, n.num AS num ORDER BY num, who LIMIT 100 NEXT RETURN who ORDER BY num, who
+GA03_NullsFirst: MATCH (n:N) RETURN n.opt AS opt, n.id AS id ORDER BY opt NULLS FIRST, id LIMIT 50 # same as: MATCH (n:N) WHERE n.opt IS NULL RETURN n.opt AS opt, n.id AS id ORDER BY id LIMIT 50
+GA07_DiscardedSortKey: MATCH (a:N)-[e:T0]->(b:N) RETURN a.id AS x, b.id AS y ORDER BY e.weight DESC, a.id, b.id LIMIT 100 # same as: MATCH (a:N)-[e:T0]->(b:N) LET w = e.weight, x = a.id, y = b.id ORDER BY w DESC, x, y LIMIT 100 RETURN x, y ORDER BY w DESC, x, y

@@ -32,7 +32,9 @@
 //!   is then added to the metric [`SPILL_BYTES`]. A file can be closed
 //!   ([`SpillFile::close`]) and reopened ([`SpillFile::reopen`]): its
 //!   handle is dropped, its path and length kept, so a user with many
-//!   files (the sorter's runs) holds open only those it reads.
+//!   files (the sorter's runs) holds open only those it reads. A file at
+//!   rest ([`SpillFile::rest`]) is opened by each read for that read alone,
+//!   for a user that cannot tell how many it will hold (binding tables).
 //! - **[`SpillWriter`]** appends through a buffer the caller sizes and
 //!   accounts: [`WRITE_BUFFER`] for a run, the sort buffer's share for the
 //!   sorter ([`super::sort`]).
@@ -533,12 +535,13 @@ impl SpillFile {
     }
 
     /// Reads into `buf` from the file's position `at`, across segments.
-    /// Returns the bytes read, fewer than `buf.len()` only at the end.
+    /// Returns the bytes read, fewer than `buf.len()` only at the end. A
+    /// file at rest is open during the call only.
     ///
     /// # Errors
     ///
     /// An `InvalidData` [`Error::Io`] for a file removed after an error;
-    /// [`Error::InvalidArgument`] for a closed file; any I/O error.
+    /// any I/O error.
     pub(crate) fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize> {
         if self.removed {
             return Err(damaged("the spill file was removed after an error"));
@@ -555,9 +558,15 @@ impl SpillFile {
                 continue;
             }
             let n = ((end - pos).min((buf.len() - done) as u64)) as usize;
-            let got = self
-                .handle_of(k)?
-                .read_at(&mut buf[done..done + n], pos - seg.start)?;
+            let opened;
+            let file = match &seg.file {
+                Some(f) => f.as_ref(),
+                None => {
+                    opened = self.tiers.open_resting(seg.tier as usize, &seg.path)?;
+                    opened.as_ref()
+                }
+            };
+            let got = file.read_at(&mut buf[done..done + n], pos - seg.start)?;
             done += got;
             if got < n {
                 break;
@@ -573,6 +582,16 @@ impl SpillFile {
     pub(crate) fn close(&mut self) {
         for s in self.segs.iter_mut() {
             s.file = None;
+        }
+    }
+
+    /// As [`SpillFile::close`], for a file that stays shared: its reads open
+    /// it, and go on past the end of the database's open.
+    pub(crate) fn rest(&mut self) {
+        for s in self.segs.iter_mut() {
+            if self.tiers.rest(s.tier as usize, &s.path) {
+                s.file = None;
+            }
         }
     }
 
@@ -1938,6 +1957,11 @@ impl RecordReader {
         (k, v)
     }
 
+    /// A reader of the same file from its start, through the same buffer.
+    fn restart(self) -> RecordReader {
+        RecordReader::new(self.file, self.buf)
+    }
+
     /// The read buffer, emptied, for a reader of another file.
     pub(crate) fn take_buf(&mut self) -> Vec<u8> {
         let mut b = std::mem::take(&mut self.buf);
@@ -2066,14 +2090,19 @@ impl RowSpool {
     /// Writes the records in memory to a new file, which takes every later
     /// record.
     fn spill_to_file<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
-        let Spool::Memory(buf) = std::mem::replace(&mut self.state, Spool::Failed) else {
+        let Spool::Memory(buf) = &self.state else {
             return Err(Error::InvalidArgument("a spool switched to a file twice").into());
         };
+        // Before the state changes: a user whose memory is refused may make
+        // room and push again.
         let need = (buf.capacity() + WRITE_BUFFER) as u64;
         if self.granted < need {
             b.must_grow(need - self.granted)?;
             self.granted = need;
         }
+        let Spool::Memory(buf) = std::mem::replace(&mut self.state, Spool::Failed) else {
+            return Err(Error::InvalidArgument("a spool switched to a file twice").into());
+        };
         let mut w = SpillWriter::new(self.dir.create()?, Vec::with_capacity(WRITE_BUFFER))?;
         w.write(&buf)?;
         drop(buf);
@@ -2093,26 +2122,7 @@ impl RowSpool {
         &mut self,
         b: &mut B,
     ) -> std::result::Result<Option<&[u8]>, B::Error> {
-        match std::mem::replace(&mut self.state, Spool::Failed) {
-            Spool::Memory(buf) => self.state = Spool::ReadMemory { buf, at: 0 },
-            Spool::Writing(w) => {
-                let (file, mut buf) = w.finish()?;
-                let need = (self.longest + BLOCK).max(WRITE_BUFFER);
-                if need > buf.capacity() {
-                    drop(buf);
-                    if need as u64 > self.granted {
-                        grow(b, need as u64 - self.granted)?;
-                        self.granted = need as u64;
-                    }
-                    buf = Vec::with_capacity(need);
-                }
-                self.state = Spool::ReadFile {
-                    reader: RecordReader::new(file, buf),
-                    started: false,
-                };
-            }
-            other => self.state = other,
-        }
+        self.start(b)?;
         match &mut self.state {
             Spool::ReadMemory { buf, at } => {
                 if *at == buf.len() {
@@ -2134,6 +2144,89 @@ impl RowSpool {
                 Ok(Some(reader.current().0))
             }
             _ => Err(Error::InvalidArgument("a spool read after a failure").into()),
+        }
+    }
+
+    /// Ends the pushes: [`RowSpool::next`] asks for no memory afterwards.
+    ///
+    /// # Errors
+    ///
+    /// An I/O error of the last writes; the budget's errors, for the buffer
+    /// of a record longer than the write buffer. After a refusal of the
+    /// budget the spool is as it was.
+    pub(crate) fn start<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
+        let need = (self.longest + BLOCK).max(WRITE_BUFFER);
+        if matches!(self.state, Spool::Writing(_)) && need as u64 > self.granted {
+            grow(b, need as u64 - self.granted)?;
+            self.granted = need as u64;
+        }
+        match std::mem::replace(&mut self.state, Spool::Failed) {
+            Spool::Memory(buf) => self.state = Spool::ReadMemory { buf, at: 0 },
+            Spool::Writing(w) => {
+                let (file, mut buf) = w.finish()?;
+                if need > buf.capacity() {
+                    drop(buf);
+                    buf = Vec::with_capacity(need);
+                }
+                self.state = Spool::ReadFile {
+                    reader: RecordReader::new(file, buf),
+                    started: false,
+                };
+            }
+            other => self.state = other,
+        }
+        Ok(())
+    }
+
+    /// Writes the records in memory to the spool's file, whether they are
+    /// being pushed or read, and returns the bytes of the grant that the
+    /// spool no longer uses: for a user that needs the memory elsewhere. The
+    /// next record stays the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`RowSpool::push`] and [`RowSpool::next`].
+    pub(crate) fn write_out<B: Budget>(&mut self, b: &mut B) -> std::result::Result<u64, B::Error> {
+        match std::mem::replace(&mut self.state, Spool::Failed) {
+            Spool::Memory(buf) if !buf.is_empty() => {
+                self.state = Spool::Memory(buf);
+                self.spill_to_file(b)?;
+            }
+            Spool::ReadMemory { buf, at } if at < buf.len() => {
+                self.state = Spool::Memory(buf);
+                self.spill_to_file(b)?;
+                self.start(b)?;
+                let mut read = at;
+                while let Spool::ReadFile { reader, .. } = &mut self.state
+                    && read > 0
+                    && reader.fill()?
+                {
+                    read -= record_len(&reader.buf[reader.at..]);
+                    reader.advance();
+                }
+            }
+            other => {
+                self.state = other;
+                return Ok(0);
+            }
+        }
+        let keep = ((self.longest + BLOCK).max(WRITE_BUFFER) as u64).min(self.granted);
+        let freed = self.granted - keep;
+        self.granted = keep;
+        Ok(freed)
+    }
+
+    /// Reads the records again from the first one.
+    pub(crate) fn rewind(&mut self) {
+        match std::mem::replace(&mut self.state, Spool::Failed) {
+            Spool::ReadMemory { buf, .. } => self.state = Spool::ReadMemory { buf, at: 0 },
+            Spool::ReadFile { reader, .. } => {
+                self.state = Spool::ReadFile {
+                    reader: reader.restart(),
+                    started: false,
+                };
+            }
+            other => self.state = other,
         }
     }
 

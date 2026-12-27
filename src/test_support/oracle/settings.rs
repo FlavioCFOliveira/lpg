@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Expr};
 use super::eval::{Fault, Graph};
 use super::r#gen::{LABELS, PROPS, Statement, TYPES};
-use super::run::{Lpg, Verdict, expected, judge, writes, written};
+use super::run::{Lpg, Verdict, expected, judge, refused, writes, written};
 use crate::api::{ConstraintKind, Database, Entity, IndexKind, TransactionOptions};
 use crate::storage::sort::MIN_MEMORY;
 use crate::tx::Isolation;
@@ -64,15 +64,17 @@ pub(crate) fn check_with(
     s: &Statement,
     setting: Setting,
 ) -> Verdict {
-    let (want, after) = match expected(g, s) {
-        Ok(want) => want,
-        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
-        Err(e) => unreachable!("an error of a row outside its row: {e:?}"),
-    };
+    // First: a list literal joins the values of a group variable with `||`,
+    // and a parameter does not (TS-20).
     let s = match setting {
         Setting::Parameters => &rewritten(s, true),
         Setting::Literals => &rewritten(s, false),
         _ => s,
+    };
+    let (want, after) = match expected(g, s) {
+        Ok(want) => want,
+        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
+        Err(e) => unreachable!("an error of a row outside its row: {e:?}"),
     };
     let options = TransactionOptions {
         isolation: if setting == Setting::Snapshot {
@@ -97,7 +99,9 @@ pub(crate) fn check_with(
         got = lpg.run(rt, &s.query);
     }
     quota(None);
-    let verdict = if writes(s) {
+    let verdict = if let Some(v) = refused(s, || got.clone()) {
+        v
+    } else if writes(s) {
         written(rt, lpg, s, (&want, &after), &got)
     } else {
         judge(s, &want, &got)

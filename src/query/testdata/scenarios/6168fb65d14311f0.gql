@@ -1,0 +1,2 @@
+MATCH (b:Bag)
+RETURN SIZE(b.xs) AS n

@@ -1,0 +1,3 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg23_duration {
+  (:Person {a :: DURATION(YEAR TO MONTH), b :: DURATION(DAY TO SECOND)})
+}

@@ -7,8 +7,7 @@
 //! `[2020-]2026` Linked Data Benchmark Council), its Neo4j implementation:
 //! `neo4j/queries/bi-<n>.cypher`, `neo4j/dml/*.cypher` and
 //! `neo4j/benchmark.py`. The GQL of a query is `bi-<n>.gql`, whose leading
-//! comment gives its status and each change. BI15 is not expressible in
-//! lpg's GQL; its file holds the statement lpg refuses. The statements of
+//! comment gives its status and each change. The statements of
 //! the precomputations and of the batches are
 //! `tools/lpg-bench/algs/ldbc-bi/precompute.tasks` and `updates.tasks`, which
 //! the benchmark runs too; `bi.tasks` holds the queries, each on one line.
@@ -16,23 +15,23 @@
 //! **Tests.**
 //!
 //! - **Binding** (every run): every query, precomputation and update binds;
-//!   BI15 is refused with 42001, whose cause 51N26 names GV45; `bi.tasks`
-//!   holds the texts of the `.gql` files.
+//!   `bi.tasks` holds the texts of the `.gql` files.
 //! - **Fixture** (every run): a hand-made network of 6 persons in the layout
 //!   of the archive (`fixture.txt`), with one batch of inserts and deletes.
-//!   Every translated query runs before and after the batch, and its rows
-//!   equal `fixture.expected.jsonl`. That file was computed from the
-//!   reference's Cypher by a separate program that shares no code with lpg;
-//!   `tools/lpg-bench/algs/ldbc-bi/expected.py --fixture` computes it on
-//!   Neo4j.
+//!   Every query runs before and after the batch, and its rows
+//!   equal `fixture.expected.jsonl`: the values that the reference's Cypher
+//!   gives on Neo4j 2026.09.0
+//!   (`tools/lpg-bench/algs/ldbc-bi/expected.py --fixture`).
+//! - **Weights of BI15** (every run): on the fixture, the edges that
+//!   `bi-15.gql` stores are those of the weights computed pair by pair, as in
+//!   the reference (rmp #647).
 //! - **SF1** (`LPG_TEST_DATASETS=full` and `LPG_TEST_MONSTER=1`, database
 //!   under `persistent_dir()`): the official data set and parameters. The
 //!   expected rows come from the reference's Cypher on Neo4j, written into
 //!   the dataset cache by `expected.py` ([`EXPECTED`]).
 //!
 //! **Comparison.** Row by row in order, column by column by position: the
-//! names of the reference's columns are its Cypher expressions. A column of
-//! lpg after the reference's is a sort key and is not compared. Integers,
+//! names of the reference's columns are its Cypher expressions. Integers,
 //! texts and dates are equal; if one side is a `FLOAT64`, the values differ
 //! by at most [`TOLERANCE`], relative to the larger.
 //!
@@ -87,9 +86,6 @@ const QUERIES: [&str; 20] = [
     include_str!("bi-20.gql"),
 ];
 
-/// The query lpg's GQL cannot express.
-const NOT_EXPRESSIBLE: usize = 15;
-
 /// The graph of the suite.
 const GRAPH: &str = "/public/lpg";
 
@@ -127,12 +123,9 @@ const INDEXES: &[(&str, &str)] = &[
     ("Forum", "creationDate"),
 ];
 
-/// Persons per statement of a precomputation: 64 chains of 38 nodes keep the
-/// write set of one statement in a few megabytes.
+/// Persons per statement of a precomputation, so that the write set of one
+/// statement stays small.
 const PERSONS: usize = 64;
-
-/// The largest weight the chains of BI20 can hold (`precompute.tasks`).
-const MAX_WEIGHT_20: i64 = 31;
 
 /// The rows of the fixture's batch, counted in `fixture.txt`: inserted,
 /// inserted without an endpoint, deleted.
@@ -278,39 +271,16 @@ impl Run {
         }
     }
 
-    /// Removes the chains and edges of BI19 and BI20: before a batch.
+    /// Removes the edges of BI19 and BI20: before a batch.
     async fn drop_precomputed(&self, s: &Session, precompute: &Statements) {
         self.for_all_persons(s, precompute, &["PRE19_DROP", "PRE20_DROP"])
             .await;
     }
 
-    /// Builds the chains and edges of BI19 and BI20 on a graph without them.
+    /// Stores the edges of BI19 and BI20 in a graph without them.
     async fn precompute(&self, s: &Session, precompute: &Statements) {
-        let max = self
-            .read(s, precompute.get("PRE20_MAX"), Parameters::new())
-            .await
-            .unwrap_or_else(|e| panic!("PRE20_MAX: {e}"));
-        match max.first().map(|r| &r[0]) {
-            Some(Value::Int(w)) => assert!(
-                *w <= MAX_WEIGHT_20,
-                "BI20: a weight of {w} is above the {MAX_WEIGHT_20} the chains hold"
-            ),
-            Some(Value::Null) | None => {}
-            Some(other) => panic!("PRE20_MAX returned {other:?}"),
-        }
-        self.for_all_persons(
-            s,
-            precompute,
-            &[
-                "PRE19_NODES",
-                "PRE19_CHAINS",
-                "PRE19_EDGES",
-                "PRE20_NODES",
-                "PRE20_CHAINS",
-                "PRE20_EDGES",
-            ],
-        )
-        .await;
+        self.for_all_persons(s, precompute, &["PRE19_EDGES", "PRE20_EDGES"])
+            .await;
     }
 }
 
@@ -394,7 +364,7 @@ fn same(want: &J, actual: &Value) -> bool {
 /// The first difference between the expected and the actual rows, if any.
 fn difference(want: &[Vec<J>], actual: &[Vec<Value>]) -> Option<String> {
     for (i, (w, a)) in want.iter().zip(actual).enumerate() {
-        if a.len() < w.len() || !w.iter().zip(a).all(|(w, a)| same(w, a)) {
+        if a.len() != w.len() || !w.iter().zip(a).all(|(w, a)| same(w, a)) {
             return Some(format!(
                 "row {i}: expected {}, got {a:?}",
                 J::from(w.clone())
@@ -444,9 +414,6 @@ impl Tally {
     ) {
         for w in want.iter().filter(|w| w.after == after) {
             let n = number(&w.variant);
-            if n == NOT_EXPRESSIBLE {
-                continue;
-            }
             let what = format!(
                 "BI{} row {} {:?} {} the batch",
                 w.variant,
@@ -498,7 +465,7 @@ impl Tally {
             self.differences.len(),
             self.differences.join("\n")
         );
-        for n in (1..=QUERIES.len()).filter(|n| *n != NOT_EXPRESSIBLE) {
+        for n in 1..=QUERIES.len() {
             let (count, empty) = by_query.get(&n).copied().unwrap_or_default();
             assert!(
                 count > empty,
@@ -539,12 +506,12 @@ async fn check(db: &Database, s: &Session, root: &Path, want: &[Expected], dir: 
     let left = run
         .read(
             s,
-            "MATCH (n:Bi19Step|Bi20Step) RETURN COUNT(n) AS n",
+            "MATCH ()-[e:BI15_INTERACTION|BI19_INTERACTION|BI20_INTERACTION]->() RETURN COUNT(e) AS n",
             Parameters::new(),
         )
         .await
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(left, [[Value::Int(0)]], "chains left after the drop");
+    assert_eq!(left, [[Value::Int(0)]], "edges left after the drop");
     let applied = apply_batch(s, &run, &updates, root, BATCH)
         .await
         .unwrap_or_else(|e| panic!("the batch of {BATCH}: {e}"));
@@ -602,11 +569,43 @@ fn snapshot_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Loads the initial snapshot of the fixture at `dir` into [`GRAPH`]; the
+/// prepared files and the reports go under `base`.
+async fn load_fixture(s: &Session, dir: &Path, base: &Path) {
+    let files = snapshot_files(dir);
+    assert_eq!(files.len(), data::entities(), "a file per entity");
+    let sources: Vec<Source> = files
+        .iter()
+        .map(|p| Source {
+            path: p.clone(),
+            key: p.strip_prefix(dir).expect("under it").display().to_string(),
+            checksum: None,
+        })
+        .collect();
+    let p = prepare(&base.join("cache"), &BiConverter, &sources)
+        .unwrap_or_else(|e| panic!("prepare: {e}"));
+    ingest_bulk(s, &p, GRAPH, base)
+        .await
+        .unwrap_or_else(|e| panic!("load: {e}"));
+}
+
+/// The weights of BI15 in the form of the reference's projection
+/// (`cypher/BI15.cypher`): the interactions of each pair of friends, then
+/// their forum. `bi-15.gql` computes the same weights from the forums.
+const BI15_WEIGHTS_BY_PAIR: &str = "\
+MATCH (pA:Person)-[:KNOWS]-(pB:Person)
+OPTIONAL MATCH (pA)<-[:HAS_CREATOR]-(m1:Message)-[:REPLY_OF]-(m2:Message)-[:HAS_CREATOR]->(pB)
+OPTIONAL MATCH (m1)-[:REPLY_OF]->{0,}(:Post)<-[:CONTAINER_OF]-(forum:Forum)
+  WHERE forum.creationDate >= $startDate AND forum.creationDate <= $endDate
+RETURN pA, pB,
+       SUM(CASE WHEN forum IS NULL THEN 0.0E0
+                WHEN m1 IS LABELED Post OR m2 IS LABELED Post THEN 1.0E0
+                ELSE 0.5E0 END) AS w";
+
 lpg_test! {
     /// rmp #515: every translated query, precomputation and update binds with
-    /// the parameters of the fixture; BI15 is refused for GV45, the feature
-    /// its file names; `bi.tasks` holds the queries of the `.gql` files.
-    async fn every_bi_statement_binds_and_bi15_is_refused(ctx) {
+    /// the parameters of the fixture; `bi.tasks` holds the queries of the `.gql` files.
+    async fn every_bi_statement_binds(ctx) {
         // Binding is checked, not the handling of refused reservations.
         ctx.env().suppress(Suppress::Cranky);
         let dir = ctx.temp_dir().join("fixture");
@@ -623,16 +622,7 @@ lpg_test! {
             let r = s
                 .explain(&format!("USE {GRAPH}\n{gql}"), rows[0].params.clone())
                 .await;
-            if n == NOT_EXPRESSIBLE {
-                let e = r.map(|_| ()).expect_err("BI15 is not expressible");
-                assert_eq!(e.code(), "42001", "BI15: {e}");
-                let cause = e.cause().expect("the cause of 42001");
-                eprintln!("NOTE: ldbc-bi: BI15: {e}; {cause}");
-                assert_eq!(cause.code(), "51N26", "BI15: {cause}");
-                assert!(cause.message().contains("GV45"), "BI15: {cause}");
-            } else {
-                r.unwrap_or_else(|e| panic!("BI{n} does not bind: {e}; {:?}", e.cause()));
-            }
+            r.unwrap_or_else(|e| panic!("BI{n} does not bind: {e}; {:?}", e.cause()));
         }
         let precompute = Statements::read("precompute.tasks");
         let updates = Statements::read("updates.tasks");
@@ -655,7 +645,6 @@ lpg_test! {
         let want: Vec<(String, String)> = QUERIES
             .iter()
             .enumerate()
-            .filter(|(i, _)| i + 1 != NOT_EXPRESSIBLE)
             .map(|(i, q)| (format!("BI{}", i + 1), one_line(q)))
             .collect();
         assert_eq!(Statements::read("bi.tasks").list, want, "bi.tasks and the .gql files");
@@ -665,83 +654,41 @@ lpg_test! {
 }
 
 /// The constructs that the headers of the `.gql` files give as the reason of
-/// a rewrite: the queries, the construct written in GQL (or, where GQL has no
-/// form of it, as Cypher writes it) and the feature lpg names in its refusal;
-/// empty for a text that is no GQL.
-const REFUSED: &[(&str, &str, &str)] = &[
-    (
-        "BI1: IS LABELED",
-        "MATCH (n:Person) RETURN n IS LABELED Person AS p",
-        "G111",
-    ),
-    (
-        "BI1: CAST",
-        "MATCH (n:Person) RETURN CAST(n.id AS FLOAT64) AS f",
-        "GA05",
-    ),
-    (
-        "BI2: ABS on a number",
-        "MATCH (n:Person) RETURN ABS(COUNT(n) - 1) AS a",
-        "GF01",
-    ),
-    (
-        "BI4: UNION ALL",
-        "MATCH (n:Person) RETURN n.id AS id UNION ALL MATCH (n:Forum) RETURN n.id AS id",
-        "GQ03",
-    ),
+/// a rewrite and that GQL has no form of: the queries, and the construct as
+/// Cypher writes it.
+const REFUSED: &[(&str, &str)] = &[
     (
         "BI8: pattern comprehension",
         "MATCH (n:Person) RETURN [(n)-[:KNOWS]->(m) | m.id] AS ids",
-        "",
     ),
     (
         "BI10: parameter as a quantifier bound",
         "MATCH (a:Person)-[:KNOWS]->{1,$personIds}(b:Person) RETURN b.id AS id",
-        "",
     ),
     (
         "BI14: list subscript",
         "MATCH (n:Person) RETURN COLLECT_LIST(n.id)[0] AS id",
-        "",
-    ),
-    (
-        "BI14, BI15, BI16, BI19, BI20: record constructor",
-        "MATCH (n:Person) RETURN {id: n.id} AS r",
-        "GV45",
-    ),
-    (
-        "BI16: inline CALL",
-        "MATCH (n:Person) CALL (n) { MATCH (n)-[:KNOWS]->(m) RETURN m } RETURN m.id AS id",
-        "GP01",
-    ),
-    (
-        "every query: a sort key that is no result column",
-        "MATCH (n:Person) RETURN n.id AS id ORDER BY n.firstName",
-        "GQ14",
     ),
     (
         "every query: IN on a list",
         "MATCH (n:Person) WHERE n.id IN $personIds RETURN n.id AS id",
-        "",
     ),
 ];
 
 lpg_test! {
-    /// rmp #515: lpg refuses each construct that a rewrite replaces, with the
-    /// feature that the header of the query names.
+    /// rmp #515: lpg refuses each construct that is no GQL and that a rewrite
+    /// replaces, as a syntax error and not as a missing feature.
     async fn the_constructs_the_rewrites_replace_are_refused(ctx) {
         ctx.env().suppress(Suppress::Cranky);
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
         let mut wrong = Vec::new();
-        for (what, gql, feature) in REFUSED {
+        for (what, gql) in REFUSED {
             let params = if gql.contains("$personIds") {
                 list("personIds", &[Value::Int(1)])
             } else {
                 Parameters::new()
             };
-            // Run, not only bound: a number whose type the binder does not know
-            // is refused when ABS is evaluated.
             let run = async {
                 let mut rows = s.execute(&format!("USE {GRAPH} {gql}"), params).await?;
                 while rows.next().await?.is_some() {}
@@ -752,8 +699,7 @@ lpg_test! {
                 Err(e) => {
                     let cause = e.cause().map(|c| format!("{} {}", c.code(), c.message()));
                     eprintln!("NOTE: ldbc-bi: {what}: {} {e}; {cause:?}", e.code());
-                    let named = cause.is_some_and(|c| c.starts_with("51N26") && c.contains(feature));
-                    if e.code() != "42001" || named == feature.is_empty() {
+                    if e.code() != "42001" || e.message().contains("is not supported") {
                         wrong.push(format!("{what}: {} {e}", e.code()));
                     }
                 }
@@ -770,8 +716,8 @@ lpg_test! {
     /// the reference before and after the batch, no query only empty ones,
     /// and the batch changes as many elements as its files say.
     async fn the_bi_queries_match_the_reference_on_the_fixture(ctx) {
-        // The answers are checked here; the chains of the precomputation
-        // need more than the smallest caps.
+        // The answers are checked here; the precomputation needs more than
+        // the smallest caps.
         ctx.env()
             .suppress(Suppress::Cranky)
             .suppress(Suppress::ExtremeCap)
@@ -780,25 +726,92 @@ lpg_test! {
         let base = ctx.temp_dir().to_path_buf();
         let dir = base.join("fixture");
         write_fixture(&dir);
-        let files = snapshot_files(&dir);
-        assert_eq!(files.len(), data::entities(), "a file per entity");
-        let sources: Vec<Source> = files
-            .iter()
-            .map(|p| Source {
-                path: p.clone(),
-                key: p.strip_prefix(&dir).expect("under it").display().to_string(),
-                checksum: None,
-            })
-            .collect();
-        let p = prepare(&base.join("cache"), &BiConverter, &sources)
-            .unwrap_or_else(|e| panic!("prepare: {e}"));
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
-        ingest_bulk(&s, &p, GRAPH, &base).await.unwrap_or_else(|e| panic!("load: {e}"));
+        load_fixture(&s, &dir, &base).await;
         let want = expected(include_str!("fixture.expected.jsonl"));
         let applied = check(&db, &s, &dir, &want, &dir.join("parameters")).await;
         assert_eq!((applied.inserts, applied.unmatched, applied.deletes), FIXTURE_ROWS);
         assert_eq!((applied.nodes_deleted, applied.edges_deleted), FIXTURE_DELETED);
+        drop(s);
+        db.close().await.expect("close");
+    }
+}
+
+lpg_test! {
+    /// rmp #647: BI15 stores the weights of the reference's projection. The
+    /// edges of its text and those of the weights computed pair by pair are
+    /// the same, for windows that have a forum at each end, at one end and at
+    /// neither. The first window is also compared with weights worked out by
+    /// hand.
+    async fn bi15_stores_the_weights_of_the_reference(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap)
+            .suppress(Suppress::CapBelow(16 << 20))
+            .suppress(Suppress::SpillQuota);
+        let base = ctx.temp_dir().to_path_buf();
+        let dir = base.join("fixture");
+        write_fixture(&dir);
+        let db = ctx.new_database().await;
+        let s = db.session(OWNER, None, None).await.expect("a session");
+        load_fixture(&s, &dir, &base).await;
+        // Forums 61, 62 and 63 were created on the first day of February,
+        // March and April 2010.
+        let windows = base.join("windows");
+        std::fs::create_dir_all(&windows).expect("create a directory");
+        std::fs::write(
+            windows.join("bi-15a.csv"),
+            "person1Id:ID|person2Id:ID|startDate:DATE|endDate:DATE\n\
+             1|5|2010-02-01|2010-03-01\n\
+             1|5|2010-02-01|2010-02-01\n\
+             1|5|2010-02-02|2010-03-01\n\
+             1|5|2010-02-02|2010-02-28\n\
+             1|5|2010-01-01|2012-12-31\n",
+        )
+        .expect("write the windows");
+        let (weights, rest) = QUERIES[14].split_once("\nNEXT\nINSERT").expect("the weights");
+        let end = "AS interactions\n";
+        let insert = &rest[..rest.find(end).expect("the count of the edges") + end.len()];
+        let run = Run;
+        let mut hits = Vec::new();
+        for (i, row) in parameters(&windows, "15a").expect("the windows").iter().enumerate() {
+            let mut stored = Vec::new();
+            for form in [weights, BI15_WEIGHTS_BY_PAIR] {
+                let text = format!("{form}\nNEXT\nINSERT{insert}");
+                run.write(&s, &text, row.params.clone()).await.unwrap_or_else(|e| panic!("{e}"));
+                let edges = "MATCH (a:Person)-[e:BI15_INTERACTION]->(b:Person) \
+                     RETURN a.id AS a, b.id AS b, e.weight AS w ORDER BY a, b, w";
+                let edges = run.read(&s, edges, Parameters::new()).await;
+                stored.push(edges.unwrap_or_else(|e| panic!("{e}")));
+                let drop = "MATCH ()-[e:BI15_INTERACTION]->() DELETE e";
+                run.write(&s, drop, Parameters::new()).await.unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert_eq!(stored[0], stored[1], "window {:?}", row.raw);
+            assert_eq!(stored[0].len(), 12, "6 pairs of friends, both ways");
+            if i == 0 {
+                // Pairs without an interaction, of a post and a comment, of
+                // two comments, and of both.
+                let by_hand: Vec<(i64, i64, f64)> = [
+                    (1, 2, 0.0),
+                    (1, 3, 1.0),
+                    (1, 4, 2.0),
+                    (2, 3, 1.0),
+                    (3, 4, 1.0),
+                    (4, 5, 0.5),
+                ]
+                .into_iter()
+                .flat_map(|(a, b, w)| [(a, b, 1.0 / (w + 1.0)), (b, a, 1.0 / (w + 1.0))])
+                .collect();
+                for (a, b, w) in by_hand {
+                    let want = [Value::Int(a), Value::Int(b), Value::Float(w)];
+                    assert!(stored[0].iter().any(|r| r[..] == want), "{want:?} in {:?}", stored[0]);
+                }
+            }
+            hits.push(stored[0].iter().filter(|r| r[2] != Value::Float(1.0)).count());
+        }
+        // The ordered pairs with an interaction in each window.
+        assert_eq!(hits, [10, 4, 6, 0, 10]);
         drop(s);
         db.close().await.expect("close");
     }

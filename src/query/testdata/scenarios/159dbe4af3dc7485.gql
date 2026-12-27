@@ -1,0 +1,1 @@
+SESSION SET BINDING TABLE $berliners = { MATCH (p:Person) WHERE p.city = 'Berlin' RETURN p.name AS name }

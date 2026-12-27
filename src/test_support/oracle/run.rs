@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 
-use super::ast::{Clause, Dialect, Query, print, quote_plain};
-use super::eval::{Answer, Codes, Edge, Fault, Got, Graph, Node, Reference, Ruling, pushed};
+use super::ast::{Clause, Dialect, Expr, Page, Query, Return, print, quote_plain};
+use super::eval::{Answer, Codes, Edge, FUEL, Fault, Got, Graph, Node, Reference, Ruling, pushed};
 use super::r#gen::Statement;
+use super::path_eval::{Refusal, refusals};
 use super::value::Eval;
 use crate::api::{Database, Parameters, Session, Transaction};
 use crate::test_support::OWNER;
@@ -53,26 +54,35 @@ pub(crate) struct Lpg {
 }
 
 /// The code of a statement that lpg did not finish in [`PATIENCE`] on a
-/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow.
+/// graph of more than [`MANY_WALKS`] walks as long as its patterns allow, or
+/// as many combinations of the walks of the path patterns that are joined.
 pub(crate) const UNFINISHED: &str = "unfinished";
 /// Why such a statement is not judged.
 pub(crate) const TOO_MANY_WALKS: &str = "too many walks to finish in 20 s";
+/// Why a statement is not judged whose path patterns, those of one subquery or
+/// of consecutive `MATCH`es, have as many walks together (rmp #644).
+pub(crate) const TOO_MANY_COMBINATIONS: &str =
+    "too many combinations of the walks of a block to finish in 20 s";
+/// The class of a statement that does not end although it has few walks: a
+/// failure, but no answer to judge.
+pub(crate) const SLOW: &str = "no end in 20 s";
 const PATIENCE: Duration = Duration::from_secs(20);
 const MANY_WALKS: u32 = 100_000;
 /// The MiB that one statement may add to the process.
-const MOST_MEMORY: u64 = 1024;
+pub(super) const MOST_MEMORY: u64 = 1024;
 
 /// The resident memory of this process, in MiB.
-fn resident() -> u64 {
+pub(super) fn resident() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
     let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
     kib / 1024
 }
 
-/// The walks of at most `most` edges without a repeated one from `at`, over
-/// the edges not yet `used`, in either direction, counted up to `left`.
-fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
+/// The walks of at most `most` edges from `at`, over the edges not yet
+/// `used`, in either direction, counted up to `left`. An edge is used once,
+/// unless `repeats`.
+fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, repeats: bool, left: &mut u32) {
     if most == 0 {
         return;
     }
@@ -83,8 +93,50 @@ fn walks(ends: &[(u64, u64)], at: u64, most: u32, used: u32, left: &mut u32) {
         if used & (1 << i) == 0 && (*a == at || *b == at) {
             *left -= 1;
             let next = if *a == at { *b } else { *a };
-            walks(ends, next, most - 1, used | 1 << i, left);
+            let used = if repeats { 0 } else { used | 1 << i };
+            walks(ends, next, most - 1, used, repeats, left);
         }
+    }
+}
+
+/// The walks of at most `most` edges from every node, up to [`MANY_WALKS`].
+fn walks_of(ends: &[(u64, u64)], most: u32, repeats: bool) -> u32 {
+    let mut left = MANY_WALKS;
+    for at in ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
+        walks(ends, at, most, 0, repeats, &mut left);
+    }
+    MANY_WALKS - left
+}
+
+/// The most combinations of one walk for each path pattern of a block of `q`,
+/// a subquery included: what a join of the patterns may enumerate each time
+/// that the block runs.
+fn combinations(ends: &[(u64, u64)], q: &Query) -> u32 {
+    let of = |(most, repeats): (u32, bool)| walks_of(ends, most, repeats).max(1);
+    let block = |b: Vec<_>| b.into_iter().map(of).fold(1, u32::saturating_mul);
+    q.joins().into_iter().map(block).max().unwrap_or(0)
+}
+
+/// Why `q`, which did not end, may be slow; `None` when it has to visit few
+/// walks, so that it is a failure.
+fn too_many(ends: &[(u64, u64)], q: &Query) -> Option<&'static str> {
+    let of = |most, repeats| walks_of(ends, most, repeats);
+    // One pattern may repeat elements while another does not: the larger of
+    // the two counts is taken.
+    let one = match q.repeats() {
+        true => of(q.reach(), true).max(of(q.longest_path(), false)),
+        false => of(q.longest_path(), false),
+    };
+    // The walks of several path patterns of one `MATCH` are joined.
+    let mut patterns = Vec::new();
+    q.patterns(&mut patterns);
+    let joined = patterns.iter().map(|p| p.len() as u32).max().unwrap_or(1);
+    if one.saturating_pow(joined.max(1)) >= MANY_WALKS {
+        Some(TOO_MANY_WALKS)
+    } else if combinations(ends, q) >= MANY_WALKS {
+        Some(TOO_MANY_COMBINATIONS)
+    } else {
+        None
     }
 }
 
@@ -113,8 +165,9 @@ pub(crate) fn insert(g: &Graph) -> (String, Parameters) {
         parts.push(format!("(n{id}{labels} {{{}}})", fields(&n.props)));
     }
     for e in g.edges.values() {
+        let (a, b) = if e.directed { ("-", "->") } else { ("~", "~") };
         parts.push(format!(
-            "(n{})-[:{} {{{}}}]->(n{})",
+            "(n{}){a}[:{} {{{}}}]{b}(n{})",
             e.from,
             quote_plain(&e.label),
             fields(&e.props),
@@ -255,6 +308,7 @@ impl Lpg {
         for text in [
             "MATCH (n) RETURN n, n.uid",
             "MATCH (a)-[e]->(b) RETURN e, e.uid, a, b",
+            "MATCH (a)~[e]~(b) RETURN e, e.uid, a, b",
         ] {
             for row in execute(&self.session, text, Parameters::new())
                 .await
@@ -320,17 +374,10 @@ impl Lpg {
             None
         });
         let Some(rows) = ended else {
-            // Slow, or without an end: only a statement that has to visit
-            // very many walks may be slow.
-            let mut left = MANY_WALKS;
-            for at in self.ends.iter().map(|e| e.0).collect::<BTreeSet<_>>() {
-                walks(&self.ends, at, q.longest_path(), 0, &mut left);
-            }
-            assert!(
-                left == 0,
-                "lpg does not finish in {PATIENCE:?}: {shown}\n  edges: {:?}",
-                self.ends
-            );
+            let why = match too_many(&self.ends, q) {
+                Some(why) => why.to_owned(),
+                None => format!("{SLOW}: {shown}\n  edges: {:?}", self.ends),
+            };
             #[cfg(feature = "bolt")]
             assert!(
                 !self.remote.as_ref().is_some_and(Remote::lost),
@@ -344,7 +391,7 @@ impl Lpg {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             });
-            return Err(Failure::new(UNFINISHED, TOO_MANY_WALKS));
+            return Err(Failure::new(UNFINISHED, &why));
         };
         let numbered = |rows: Rows| -> Rows {
             rows.into_iter()
@@ -398,9 +445,10 @@ impl Lpg {
                 g.nodes.get_mut(&id).unwrap().labels.insert(l.to_owned());
             }
         }
-        for t in super::r#gen::TYPES {
+        let both = super::r#gen::TYPES.map(|t| [(t, "-", "->"), (t, "~", "~")]);
+        for (t, open, close) in both.into_iter().flatten() {
             for row in read(&format!(
-                "MATCH (a)-[e:{t}]->(b) RETURN e, a, b, {}",
+                "MATCH (a){open}[e:{t}]{close}(b) RETURN e, a, b, {}",
                 props("e")
             )) {
                 let (Value::Edge(id), Value::Node(from), Value::Node(to)) =
@@ -414,6 +462,7 @@ impl Lpg {
                         label: t.to_owned(),
                         from: *from,
                         to: *to,
+                        directed: open == "-",
                         props: kept(&row[3..]),
                     },
                 );
@@ -443,14 +492,19 @@ pub(crate) fn content(g: &Graph) -> Vec<String> {
         let mut around: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for e in g.edges.values() {
             let edge = format!("{}{:?}", e.label, e.props);
+            let (out, into) = if e.directed {
+                ("out", "in")
+            } else {
+                ("with", "with")
+            };
             around
                 .entry(e.from)
                 .or_default()
-                .push(digest(&format!("out{edge}{}", name[&e.to])));
+                .push(digest(&format!("{out}{edge}{}", name[&e.to])));
             around
                 .entry(e.to)
                 .or_default()
-                .push(digest(&format!("in{edge}{}", name[&e.from])));
+                .push(digest(&format!("{into}{edge}{}", name[&e.from])));
         }
         for (id, text) in &mut name {
             let mut near = around.remove(id).unwrap_or_default();
@@ -494,10 +548,55 @@ pub(crate) fn extra(s: &Statement) -> Codes {
     }
 }
 
+impl Refusal {
+    /// Whether `text` is the message of lpg for this refusal.
+    pub(super) fn is_in(&self, text: &str) -> bool {
+        text.contains(match self {
+            Refusal::Shares => "only the variables of its end nodes",
+            Refusal::Circle => {
+                "path patterns with a path search prefix read each other's variables"
+            }
+        })
+    }
+}
+
+/// Judges a statement whose pattern GQL refuses ([`refusals`]; rmp #614,
+/// #627); `None` for any other. A right refusal does not count as judged.
+pub(crate) fn refused(s: &Statement, run: impl FnOnce() -> Outcome) -> Option<Verdict> {
+    let why = refusals(&s.query);
+    if why.is_empty() {
+        return None;
+    }
+    Some(match run() {
+        Err(e) if e.code == "42000" && why.iter().any(|r| r.is_in(&e.text)) => {
+            Verdict::Skipped("a pattern that GQL refuses")
+        }
+        // Only a shrunk statement has lost a variable that it reads.
+        Err(e) if e.code == "42002" => Verdict::Skipped("a variable that is not defined"),
+        Err(e) if e.code == UNFINISHED => unfinished(&e),
+        // The class tells another refusal apart, so that shrinking keeps this
+        // one.
+        got => {
+            let other = got.as_ref().err().map(|e| class_of(&e.text));
+            let class = format!("not refused: {:?} {}", why[0], other.unwrap_or_default());
+            Verdict::Wrong(class, format!("{got:?}"))
+        }
+    })
+}
+
+/// The verdict of a statement that did not end.
+pub(crate) fn unfinished(e: &Failure) -> Verdict {
+    let many = [TOO_MANY_WALKS, TOO_MANY_COMBINATIONS];
+    match many.into_iter().find(|why| e.text == *why) {
+        Some(why) => Verdict::Skipped(why),
+        None => Verdict::Wrong(SLOW.to_owned(), e.text.clone()),
+    }
+}
+
 /// Judges what lpg returned for `s` against the reference's answer.
 pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
     let (what, text) = match got {
-        Err(e) if e.code == UNFINISHED => return Verdict::Skipped(TOO_MANY_WALKS),
+        Err(e) if e.code == UNFINISHED => return unfinished(e),
         Err(e) => (Got::Error(Some(&e.code), Some(&e.before)), e.text.as_str()),
         Ok(rows) => (Got::Rows(rows), ""),
     };
@@ -506,15 +605,23 @@ pub(crate) fn judge(s: &Statement, want: &Answer, got: &Outcome) -> Verdict {
         Ruling::Failed => Verdict::Failed,
         Ruling::Free(why) => Verdict::Early(why),
         Ruling::Wrong(class, why) if text.is_empty() => Verdict::Wrong(class, why),
-        Ruling::Wrong(class, why) => {
-            // The message without the place and the names.
-            let message: Vec<&str> = text.split([' ', '\'']).take(5).collect();
-            Verdict::Wrong(
-                format!("{class}: {}", message.join(" ")),
-                format!("{text}\n  {why}"),
-            )
-        }
+        Ruling::Wrong(class, why) => Verdict::Wrong(
+            format!("{class}: {}", class_of(text)),
+            format!("{text}\n  {why}"),
+        ),
     }
+}
+
+/// The message `text` without the place and the names: two failures with one
+/// cause have one class.
+pub(super) fn class_of(text: &str) -> String {
+    let most = if text.starts_with("42") { 16 } else { 5 };
+    let message: Vec<&str> = (text.split([' ', '\'']))
+        .take_while(|w| *w != "(at")
+        .filter(|w| !w.contains(|c: char| c.is_ascii_digit()) || text.starts_with("42002"))
+        .take(most)
+        .collect();
+    message.join(" ")
 }
 
 /// Whether `s` writes the graph.
@@ -530,8 +637,17 @@ const SHUFFLES: usize = 40;
 
 /// The answer to `s` and the graph it leaves, by the reference evaluator.
 pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
+    expected_within(g, s, FUEL)
+}
+
+/// [`expected`], given up after `fuel` steps of the reference.
+pub(crate) fn expected_within(g: &Graph, s: &Statement, fuel: u32) -> Eval<(Answer, Graph)> {
     let mut reference = Reference::new(g.clone());
+    reference.fuel = fuel;
     let want = reference.run(&s.query)?;
+    if reference.open {
+        return Err(Fault::Skip("a choice among paths"));
+    }
     // A row that another one overwrites: with every row the last one once,
     // once with the rows reversed, and in random orders: a row that reads
     // what others write may need several of them in place.
@@ -541,6 +657,7 @@ pub(crate) fn expected(g: &Graph, s: &Statement) -> Eval<(Answer, Graph)> {
     let shuffles = if reference.set_rows > 2 { SHUFFLES } else { 0 };
     for i in 0..reference.set_rows + shuffles {
         let mut other = Reference::new(g.clone());
+        other.fuel = fuel;
         if i < reference.set_rows {
             (other.rotated, other.reversed) = (i, i == 0);
         } else {
@@ -587,6 +704,9 @@ pub(crate) fn graph_difference(is: &Graph, must: &Graph) -> Option<String> {
 /// Runs `s` on lpg and judges its rows, and for a statement that writes the
 /// graph it leaves, which is rolled back.
 pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdict {
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
+    }
     let (want, after) = match expected(g, s) {
         Ok(want) => want,
         Err(Fault::Skip(why)) => return Verdict::Skipped(why),
@@ -607,6 +727,32 @@ pub(crate) fn check(rt: &Runtime, lpg: &Lpg, g: &Graph, s: &Statement) -> Verdic
         },
         verdict => verdict,
     }
+}
+
+/// The rows that the reference has after each `MATCH` of `s` itself, to tell a
+/// slow statement from one with many rows.
+pub(crate) fn rows_after_matches(g: &Graph, s: &Statement) -> String {
+    let mut out = Vec::new();
+    for (i, c) in s.query.clauses.iter().enumerate() {
+        if !matches!(c, Clause::Match { .. }) {
+            continue;
+        }
+        let mut s = s.clone();
+        s.query.clauses.truncate(i + 1);
+        s.query.clauses.push(Clause::Return(Return {
+            distinct: false,
+            items: vec![(Expr::Lit(Value::Int(1), false), "c".to_owned())],
+            group: None,
+            having: None,
+            select: false,
+            page: Page::default(),
+        }));
+        out.push(match expected(g, &s) {
+            Ok((a, _)) => format!("clause {i}: {} rows", a.rows.len()),
+            Err(e) => format!("clause {i}: {e:?}"),
+        });
+    }
+    out.join(", ")
 }
 
 /// Judges the rows of the write `s` and the graph that lpg now holds, when
@@ -632,4 +778,92 @@ pub(crate) fn describe(g: &Graph, s: &Statement) -> String {
     let (text, params) = print(&s.query, Dialect::Gql).unwrap();
     let (load, values) = insert(g);
     format!("  graph: {load}\n  with {values:?}\n  statement: {text}\n  with {params:?}")
+}
+
+/// rmp #644: the path patterns of an `EXISTS` are joined with each other,
+/// also those of its two `MATCH`es.
+#[test]
+fn the_patterns_of_a_subquery_are_counted_together() {
+    use super::ast::{Expr, Path, Quant};
+    use super::path::{Mode, Pat, Prefix, Rules, Way};
+
+    // The edges between the two nodes of the seed 6CD666DFD6645204.
+    let ends = [
+        (1, 0),
+        (1, 1),
+        (1, 1),
+        (0, 1),
+        (1, 0),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (0, 1),
+    ];
+    let find = |repeatable, patterns: &[(Option<Mode>, u32)]| Clause::Match {
+        optional: false,
+        rules: Rules {
+            repeatable,
+            ..Rules::default()
+        },
+        paths: (patterns.iter())
+            .map(|(mode, edges)| {
+                let edge = Pat::Edge(Default::default(), Way::RIGHT, false);
+                let quant = Quant {
+                    min: *edges,
+                    max: Some(*edges),
+                };
+                let prefix = Prefix {
+                    mode: *mode,
+                    ..Prefix::default()
+                };
+                Path {
+                    rich: Some(Box::new((prefix, Pat::Quant(Box::new(edge), quant)))),
+                    ..Path::default()
+                }
+            })
+            .collect(),
+        cond: None,
+    };
+    let exists = |clauses| Query {
+        clauses: vec![
+            find(None, &[(None, 2)]),
+            Clause::Filter(Expr::Exists(Box::new(Query { clauses }))),
+        ],
+    };
+    // From node 1 six edges to node 0 and three loops, from node 0 six edges.
+    assert_eq!(walks_of(&ends, 1, false), 15);
+    assert_eq!(walks_of(&ends, 2, true), 15 + 6 * 6 + 3 * 9 + 6 * 9);
+    let first = find(None, &[(None, 3), (None, 1)]);
+    let second = find(Some(true), &[(None, 3), (Some(Mode::Acyclic), 4)]);
+    let three = walks_of(&ends, 3, false);
+    for (q, count, why) in [
+        // The seed: two patterns in each of the two `MATCH`es.
+        (
+            exists(vec![first.clone(), second]),
+            u32::MAX,
+            Some(TOO_MANY_COMBINATIONS),
+        ),
+        // Neither of two consecutive `MATCH`es alone has too many.
+        (
+            exists(vec![first.clone(), first.clone()]),
+            (three * 15).pow(2),
+            Some(TOO_MANY_COMBINATIONS),
+        ),
+        (exists(vec![first.clone()]), three * 15, None),
+        (
+            exists(vec![find(None, &[(None, 1), (None, 1)])]),
+            15 * 15,
+            None,
+        ),
+    ] {
+        assert_eq!(combinations(&ends, &q), count);
+        assert_eq!(too_many(&ends, &q), why);
+    }
+    // The verdict of each: a block with few combinations is a failure.
+    let verdict = |why: &str| unfinished(&Failure::new(UNFINISHED, why));
+    assert!(matches!(
+        verdict(TOO_MANY_COMBINATIONS),
+        Verdict::Skipped(TOO_MANY_COMBINATIONS)
+    ));
+    assert!(matches!(verdict("no end in 20 s: MATCH"), Verdict::Wrong(class, _) if class == SLOW));
 }

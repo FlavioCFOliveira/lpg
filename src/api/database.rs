@@ -7,7 +7,8 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use super::session::{Clearing, Limits, Session};
+use super::external::GraphTypeResolver;
+use super::session::{Clearing, Limits, Session, SessionInner};
 use super::threads::{self, Lane, blocking};
 use super::{Parameters, closed_error, internal};
 use crate::auth::{self, Action, Authoriser, Object, Request};
@@ -29,7 +30,7 @@ use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use crate::tx::cursor::ScanMode;
 use crate::tx::lock::LockTable;
 use crate::tx::status::{Reason, Status};
-use crate::tx::{Isolation, Transaction};
+use crate::tx::{AccessMode, Isolation, Transaction};
 use crate::types::limits::Given;
 use crate::types::{IsoDuration, Value, ZonedDateTime};
 
@@ -68,6 +69,10 @@ pub struct Options {
     /// runs. The files in it hold data of the database and are readable by
     /// the process's user only.
     pub temp_dirs: Option<Vec<PathBuf>>,
+    /// Gives the graph types that `CREATE GRAPH TYPE ... AS COPY OF '<uri>'`
+    /// names (GH01). With `None`, the default, such a statement fails with
+    /// 42002.
+    pub graph_types: Option<Arc<dyn GraphTypeResolver>>,
 }
 
 impl Options {
@@ -78,7 +83,16 @@ impl Options {
             authoriser,
             metrics: None,
             temp_dirs: None,
+            graph_types: None,
         }
+    }
+
+    /// The options with `resolver` for external object references
+    /// ([`Options::graph_types`]).
+    #[must_use]
+    pub fn with_graph_types(mut self, resolver: Arc<dyn GraphTypeResolver>) -> Options {
+        self.graph_types = Some(resolver);
+        self
     }
 
     /// The options with `dirs` as the directories of temporary files, in
@@ -112,6 +126,7 @@ impl std::fmt::Debug for Options {
         f.debug_struct("Options")
             .field("metrics", &self.metrics.is_some())
             .field("temp_dirs", &self.temp_dirs)
+            .field("graph_types", &self.graph_types.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -184,10 +199,16 @@ fn open_error(e: &StorageError) -> Error {
 impl Database {
     /// Creates a database at `location`, an existing directory, and opens
     /// it (FR-DB-003). `memory_cap` bounds the memory the database accounts
-    /// for (FR-LIM-003). `owner` is recorded as the owner of the default
+    /// for (FR-LIM-003), in bytes. `owner` is recorded as the owner of the default
     /// schema `/public` and default graph `/public/lpg`; it is required and
     /// has no default (FR-DB-005). No authorisation request is made
     /// (FR-AUTH-001).
+    ///
+    /// A cap that a database can be created with may still be too small for
+    /// statements, which then fail with 51N72 and change nothing. In
+    /// particular, `CREATE GRAPH` needs a cap of at least about 736 KiB
+    /// (753 664 bytes): this was measured on a new database with one session
+    /// and no other work, and concurrent work needs more.
     ///
     /// Dropping the future once it was polled does not stop the creation:
     /// the database is created, then closed without a checkpoint, as when
@@ -226,6 +247,8 @@ impl Database {
     }
 
     /// Opens the database at `location` (FR-DB-004, FR-DB-006, FR-DB-007).
+    /// `memory_cap` is that of [`Database::create`], and may be another one
+    /// at each open.
     ///
     /// Dropping the future once it was polled does not stop the open: the
     /// database is recovered if it must be, then closed, as when its last
@@ -336,9 +359,11 @@ impl Database {
                 sink,
                 engine: RwLock::new(Some(engine)),
                 auth: options.authoriser,
+                graph_types: options.graph_types,
                 registry: Arc::new(RwLock::new(Registry::with_builtins())),
                 txs,
                 next_tx: AtomicU64::new(1),
+                with_parameters: Mutex::default(),
             }),
         }
     }
@@ -370,7 +395,7 @@ impl Database {
             home_schema.map(str::to_string),
             home_graph.map(str::to_string),
         );
-        let (schema, graph) = blocking(move || -> Result<(u64, u64), Error> {
+        let (schema, graph) = blocking(move || -> Result<((u64, Arc<str>), u64), Error> {
             let status = db.new_status();
             let _awaited = db.begin_unlisted(None, false, &status)?;
             let e = db.engine_handle()?.with_status(status);
@@ -391,9 +416,10 @@ impl Database {
             };
             let s = find(hs, Kind::Schema, DEFAULT_SCHEMA_ID)?;
             let g = find(hg, Kind::Graph, DEFAULT_GRAPH_ID)?;
+            let path = format!("/{}", tx.path(s)?.unwrap_or_default().join("/"));
             // No session of a database that is closing.
             e.check_stopped()?;
-            Ok((s, g))
+            Ok(((s, path.into()), g))
         })
         .await??;
         Ok(Session::new(
@@ -417,8 +443,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// 22N11 if the name is taken, empty or has a schema part, or if a
-    /// parameter without a default follows one with a default.
+    /// 22N11 if the name is taken, empty or has a schema part, if a parameter
+    /// without a default follows one with a default, if the type of a column
+    /// of a table parameter is no GQL value type, or if a default is or holds
+    /// a graph or a binding table.
     pub fn register_procedure(
         &self,
         signature: Signature,
@@ -658,9 +686,12 @@ pub(crate) struct DbInner {
     /// The owning engine handle, until `close`.
     engine: RwLock<Option<Engine>>,
     pub(crate) auth: Arc<dyn Authoriser>,
+    graph_types: Option<Arc<dyn GraphTypeResolver>>,
     pub(crate) registry: Arc<RwLock<Registry>>,
     pub(crate) txs: Arc<Txs>,
     next_tx: AtomicU64,
+    /// The sessions that have had parameters, whose files `close` removes.
+    with_parameters: Mutex<Vec<Weak<SessionInner>>>,
 }
 
 impl Drop for DbInner {
@@ -760,6 +791,22 @@ impl DbInner {
         self.with_engine(|e| e.check())?.map_err(Error::from)
     }
 
+    fn sessions(&self) -> MutexGuard<'_, Vec<Weak<SessionInner>>> {
+        self.with_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a session that got its first parameter: `close` drops them.
+    pub(super) fn note_parameters(&self, s: Weak<SessionInner>) {
+        let mut list = self.sessions();
+        // Each growth of the list pays for one pass over it.
+        if list.len() == list.capacity() {
+            list.retain(|s| s.strong_count() > 0);
+        }
+        list.push(s);
+    }
+
     /// Runs `f` with the engine, for a moment: `close` waits for its return.
     /// It takes no handle, so that a request that is not registered never
     /// keeps the database's files open.
@@ -798,12 +845,14 @@ impl DbInner {
     pub(crate) fn begin_tx(
         &self,
         principal: &str,
-        isolation: Isolation,
+        (isolation, access): (Isolation, AccessMode),
         limits: &Limits,
         metadata: Given,
         status: &Arc<Status>,
     ) -> Result<Arc<TxShared>, Error> {
-        let shared = Arc::new(TxShared::new(self, principal, limits, metadata, status));
+        let mut shared = TxShared::new(self, principal, limits, metadata, status);
+        shared.access = access;
+        let shared = Arc::new(shared);
         // Registered before it begins: `close` waits for every handle of
         // the engine a transaction holds.
         self.txs.register(&shared, OPEN)?;
@@ -919,18 +968,26 @@ impl DbInner {
         if requests.is_empty() {
             return Ok(());
         }
-        threads::wait(async {
-            let mut asked = pin!(auth::ask_all(&*self.auth, principal, requests));
-            let Some(status) = status else {
-                return asked.await;
-            };
-            let mut stopped = pin!(status.stopped());
-            std::future::poll_fn(|cx| match stopped.as_mut().poll(cx) {
-                Poll::Ready(r) => Poll::Ready(Err(r.error())),
-                Poll::Pending => asked.as_mut().poll(cx),
-            })
-            .await
-        })
+        until_stopped(auth::ask_all(&*self.auth, principal, requests), status)
+    }
+
+    /// Asks the application's resolver for the text of the graph type that
+    /// `uri` means for `principal`, as [`DbInner::authorise_blocking`] asks
+    /// the authoriser.
+    ///
+    /// # Errors
+    ///
+    /// The resolver's; 25N14 for a stop.
+    fn external_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error> {
+        match &self.graph_types {
+            Some(r) => until_stopped(r.graph_type(principal, uri), status),
+            None => Ok(None),
+        }
     }
 
     /// Waits up to `timeout` for the transactions and operations to end,
@@ -942,7 +999,15 @@ impl DbInner {
     /// If ending a transaction panics, once all have ended; the engine then
     /// stops as if it had been dropped.
     fn close(&self, timeout: Duration) -> Result<(), Error> {
-        let ended = catch_unwind(AssertUnwindSafe(|| self.txs.end_all(timeout)));
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            self.txs.end_all(timeout);
+            // A binding table can have a file, and the next open of the
+            // database uses the names again.
+            let sessions = std::mem::take(&mut *self.sessions());
+            for s in sessions.iter().filter_map(Weak::upgrade) {
+                s.reset_parameters();
+            }
+        }));
         let engine = self
             .engine
             .write()
@@ -1473,6 +1538,16 @@ impl Host for WeakHost {
         db.authorise_blocking(principal, requests, status)
     }
 
+    fn graph_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error> {
+        let db = self.0.upgrade().ok_or_else(closed_error)?;
+        db.external_type(principal, uri, status)
+    }
+
     fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>> {
         let Some(db) = self.0.upgrade() else {
             return Vec::new();
@@ -1487,6 +1562,30 @@ impl Host for WeakHost {
             .map(|t| t.row())
             .collect()
     }
+}
+
+/// Waits on a request's thread ([`threads::wait`]) for `answer`, a future of
+/// the application, until it ends or `status` is stopped.
+///
+/// # Errors
+///
+/// Those of `answer`; 25N14 for a stop.
+fn until_stopped<T>(
+    answer: impl Future<Output = Result<T, Error>>,
+    status: Option<&Arc<Status>>,
+) -> Result<T, Error> {
+    threads::wait(async {
+        let mut answer = pin!(answer);
+        let Some(status) = status else {
+            return answer.await;
+        };
+        let mut stopped = pin!(status.stopped());
+        std::future::poll_fn(|cx| match stopped.as_mut().poll(cx) {
+            Poll::Ready(r) => Poll::Ready(Err(r.error())),
+            Poll::Pending => answer.as_mut().poll(cx),
+        })
+        .await
+    })
 }
 
 /// A registered operation ([`DbInner::begin_operation`]).
@@ -1616,6 +1715,8 @@ pub(crate) struct TxShared {
     /// The text of the statement running or last run.
     pub(crate) current: Mutex<Option<String>>,
     pub(crate) limits: Limits,
+    /// Whether its statements may write (GT02).
+    pub(crate) access: AccessMode,
     deadline: Mutex<Option<threads::Deadline>>,
     /// Whether the transaction list shows it, and a stop of its status gives
     /// back its kernel transaction.
@@ -1645,6 +1746,7 @@ impl TxShared {
             }),
             current: Mutex::new(None),
             limits: *limits,
+            access: AccessMode::default(),
             deadline: Mutex::new(None),
             listed: true,
         }
@@ -1742,7 +1844,7 @@ mod shuttle_tests {
                 let tx = db
                     .begin_tx(
                         OWNER,
-                        Isolation::Serializable,
+                        (Isolation::Serializable, AccessMode::ReadWrite),
                         &Limits::default(),
                         Given(Parameters::new()),
                         &status,

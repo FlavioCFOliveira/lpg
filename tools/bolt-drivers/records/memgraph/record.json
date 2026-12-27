@@ -1,5 +1,5 @@
 {
- "date": "2026-12-24",
+ "date": "2026-12-26",
  "digest": "memgraph/memgraph@sha256:ef5353310857d9f3b7d706b5648dc52dd11d9bd8f0864304ba6ce9e533166ac7",
  "go": "go1.27.5",
  "go_driver": "v6.4.0",
@@ -7,8 +7,8 @@
  "python": "Python 3.14.4",
  "python_driver": "6.4.1",
  "scenarios": {
-  "go": 160,
-  "python": 160,
+  "go": 163,
+  "python": 163,
   "raw": 225
  },
  "unstable": [

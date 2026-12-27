@@ -1,0 +1,6 @@
+CALL {
+  AT CURRENT_SCHEMA
+  MATCH (p:Person)
+  RETURN COUNT(*) AS n
+}
+RETURN n AS n

@@ -1,0 +1,2 @@
+MATCH (x:Solo Other)
+RETURN 1 AS v

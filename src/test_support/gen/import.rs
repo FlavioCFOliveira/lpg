@@ -175,6 +175,7 @@ fn edge_out(g: &Graph, i: usize) -> EdgeOut {
         src: node_id(e.src),
         dst: node_id(e.dst),
         ty: e.ty.clone(),
+        directed: e.directed,
         props: e.props.clone(),
     }
 }
@@ -348,6 +349,10 @@ fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out:
         ":END_ID".to_owned(),
         ":TYPE".to_owned(),
     ];
+    let undirected = g.1.iter().any(|e| !e.directed);
+    if undirected {
+        head.push(":DIRECTED:lpg:BOOLEAN".to_owned());
+    }
     head.extend(edge_cols.iter().map(|(_, _, h)| h.clone()));
     w.write_record(&head).expect("write to memory");
     for e in edges {
@@ -361,6 +366,9 @@ fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out:
                     node_id(ed.dst).to_string(),
                     ed.ty.clone(),
                 ];
+                if undirected {
+                    r.push(if ed.directed { "" } else { "FALSE" }.to_owned());
+                }
                 r.extend(props(&ed.props, &edge_cols));
                 r
             }
@@ -371,6 +379,7 @@ fn csv_files(g: &Graph, nodes: &[Entry], edges: &[Entry], names: &[String], out:
                     (MISSING + k as u64).to_string(),
                     "R".to_owned(),
                 ];
+                r.extend(undirected.then(String::new));
                 r.extend(edge_cols.iter().map(|_| String::new()));
                 r
             }
@@ -418,6 +427,7 @@ fn jsonl_file(g: &Graph, nodes: &[Entry], edges: &[Entry], name: &str, out: &mut
                     src: node_id(from),
                     dst: MISSING + k as u64,
                     ty: "R".to_owned(),
+                    directed: true,
                     props: Vec::new(),
                 };
                 line(&mut b, &edge_object(&e, &[], &[]));
@@ -431,7 +441,8 @@ fn jsonl_file(g: &Graph, nodes: &[Entry], edges: &[Entry], name: &str, out: &mut
 /// with `</node>\n` or `</edge>\n`; element text escapes `<`, so neither
 /// appears inside one) and its tail.
 fn split_graphml(doc: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
-    let open = b"edgedefault=\"directed\">\n";
+    // Of a graph of directed or of undirected edges.
+    let open = b"directed\">\n";
     let head_end = doc
         .windows(open.len())
         .position(|w| w == open)
@@ -576,6 +587,7 @@ fn dump_positions(b: &[u8]) -> (Vec<DumpPos>, Vec<DumpPos>) {
 }
 
 fn dump_file(g: &Graph, nodes: &[Entry], edges: &[Entry], name: &str, out: &mut ImportFiles) {
+    use crate::storage::graph::{EdgeEnds, UNDIRECTED};
     use crate::types::record::encode;
     let mut catalog = DumpCatalog::default();
     let mut ids: std::collections::BTreeMap<(u8, String), u64> = std::collections::BTreeMap::new();
@@ -639,7 +651,10 @@ fn dump_file(g: &Graph, nodes: &[Entry], edges: &[Entry], name: &str, out: &mut 
                 Entry::Valid(i) => {
                     let ed = &g.1[i];
                     let (ty, r) = &edge_recs[i];
-                    w.edge(0, i as u64 + 1, (node_id(ed.src), node_id(ed.dst), *ty), r)
+                    // The direction is the mark of the type, the ends ascend.
+                    let ends = EdgeEnds::new(node_id(ed.src), node_id(ed.dst), *ty, ed.directed);
+                    let ty = if ed.directed { *ty } else { *ty | UNDIRECTED };
+                    w.edge(0, i as u64 + 1, (ends.src, ends.dst, ty), r)
                         .expect("write to memory");
                 }
                 Entry::Bad(_, k, from) => {

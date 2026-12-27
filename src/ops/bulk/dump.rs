@@ -14,9 +14,11 @@
 //! trailer; nothing follows it. A node or edge block starts with the
 //! dump's identifier of its graph (varint; 0 in a graph-scope dump) and
 //! holds records of one graph, each the element's identifier and, for an
-//! edge, its source, target and type token, then the TS-21 record
+//! edge, its source, target and type token, whose bit 63 is set for an
+//! undirected edge ([`UNDIRECTED`], crate format version 5), then the TS-21 record
 //! encoding of its labels and properties (`src/types/record.rs`), with the
-//! dump's own token identifiers, which the catalog block names.
+//! dump's own token identifiers, which the catalog block names. They may
+//! have gaps: the dump of a graph names only those that it uses.
 //!
 //! A dump that fails a length, order or CRC-32C check fails the import
 //! whatever the invalid-record option ([`verify`] runs before any write;
@@ -33,17 +35,19 @@ use super::files::{ITEM, RecordMemory};
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
 use super::{SkippedDefinition, invalid_input, type_specs};
 use crate::api::{ConstraintKind, IndexKind};
-use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
+use crate::catalog::{Kind, ROOT, TokenKind, name_fits, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, schema_key};
-use crate::query::graph_type::{GraphType, PropType};
+use crate::query::graph_type::GraphType;
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
+use crate::storage::graph::UNDIRECTED;
 use crate::storage::memory::Reservation;
 use crate::storage::pool::Pool;
 use crate::sync::Arc;
+use crate::types::value_type::ValueType;
 
 /// The magic number of a dump.
 pub(crate) const MAGIC: [u8; 8] = *b"LPGDUMP\0";
@@ -80,9 +84,10 @@ const DEFINITION_MEMORY: u64 = 256;
 const DEFINITION_BYTES: usize = 47;
 
 /// Memory of a graph type while it is checked ([`is_graph_type`]), for each
-/// byte of its definition: a property without a name takes 2 bytes there
-/// and an entry of a vector that doubles as it grows here.
-const GRAPH_TYPE_MEMORY: u64 = 96;
+/// byte of its definition: a member of a union takes 1 byte there and,
+/// here, an entry of a vector that doubles as it grows and its copy in the
+/// union's normal form.
+const GRAPH_TYPE_MEMORY: u64 = 256;
 
 /// Memory of an authorisation request besides its path.
 const REQUEST_MEMORY: u64 = 320;
@@ -98,9 +103,10 @@ const TOKEN_USE: u64 = 512;
 
 /// The longest record whose memory stays below
 /// [`super::files::RECORD_FREE`] whatever it holds: each byte can name a
-/// label with a name of 1 014 bytes, or be an item. A longer one is walked
-/// first ([`Dump::record_memory`]).
+/// label with a name of [`SMALL_NAME`] bytes, or be an item. A longer one, or one
+/// of a dump with a longer name, is walked first ([`Dump::record_memory`]).
 const SMALL_RECORD: usize = 512;
+const SMALL_NAME: usize = 1014;
 
 /// What a dump covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +464,8 @@ pub(crate) struct Dump<'f> {
     definitions_at: u64,
     /// The places of the tokens in the catalog, by the dump's identifiers.
     tokens: HashMap<u64, usize>,
+    /// Whether a token has a name longer than [`SMALL_NAME`].
+    long_names: bool,
     /// Where the node and edge blocks are, sorted by kind, graph and offset:
     /// a graph is read without the blocks of the others (rmp #391).
     runs: Vec<Run>,
@@ -557,8 +565,9 @@ pub(crate) fn verify<'f>(
     let version = u32::from_le_bytes(h[8..12].try_into().expect("4 bytes"));
     let format = u32::from_le_bytes(h[13..17].try_into().expect("4 bytes"));
     // The records of format version 2 are readable: version 3 added a form
-    // of a duration and kept the two before it (rmp #451), and version 4
-    // changed no record (rmp #489).
+    // of a duration and kept the two before it (rmp #451), version 4
+    // changed no record (rmp #489), and version 5 only added forms (rmp
+    // #556).
     if version != VERSION || !(2..=FORMAT_VERSION).contains(&format) {
         return Err(damaged("another dump or crate format version"));
     }
@@ -691,6 +700,7 @@ pub(crate) fn verify<'f>(
         .enumerate()
         .map(|(i, t)| (t.0, i))
         .collect();
+    let long_names = catalog.tokens.iter().any(|t| t.2.len() > SMALL_NAME);
     Ok(Dump {
         file,
         len,
@@ -699,6 +709,7 @@ pub(crate) fn verify<'f>(
         definitions: definitions.expect("checked by the order"),
         definitions_at,
         tokens,
+        long_names,
         runs,
         check,
         name: Arc::from(name),
@@ -738,22 +749,19 @@ const UNFIT: &str = "an index or constraint that does not fit the catalog";
 
 /// Whether `b` is a graph type definition as the catalog holds it: it
 /// decodes, is written as [`GraphType::encode`] writes it, and keeps the
-/// rules of a graph type (`crate::query::graph_type`), which the binder
+/// rules of a graph type ([`GraphType::broken_rule`]), which the binder
 /// applies to a type written in GQL.
 fn is_graph_type(b: &[u8]) -> bool {
     let Some(g) = GraphType::decode(b) else {
         return false;
     };
-    let props_ok = |ps: &[(String, PropType)]| ps.is_sorted_by(|a, b| a.0 < b.0);
-    let mut labels = HashSet::new();
-    let mut types = HashSet::new();
+    let props_ok = |ps: &[(String, ValueType)]| {
+        ps.is_sorted_by(|a, b| a.0 < b.0) && ps.iter().all(|(_, t)| t.is_property_type())
+    };
     g.encode() == b
-        && g.nodes
-            .iter()
-            .all(|n| !n.labels.is_empty() && labels.insert(&n.labels) && props_ok(&n.props))
-        && g.edges
-            .iter()
-            .all(|e| types.insert(&e.label) && props_ok(&e.props))
+        && g.nodes.iter().all(|n| props_ok(&n.props))
+        && g.edges.iter().all(|e| props_ok(&e.props))
+        && g.broken_rule().is_none()
 }
 
 /// Whether the definitions `defs` fit the graphs of their dump, which
@@ -785,7 +793,7 @@ fn definitions_fit(
             d.id != 0
                 && linked(d)
                 && is_graph(d.graph)
-                && crate::index::fits(d.kind, d.entity, d.token, &d.props, &token)
+                && crate::index::fits(&d.kind, d.entity, d.token, &d.props, &token)
         })
 }
 
@@ -864,7 +872,7 @@ impl Dump<'_> {
         let kind = |id: u64| objects.get(&id).map(|o| o.kind);
         let mut names: HashSet<(u64, &str)> = HashSet::with_capacity(objects.len());
         for o in &c.objects {
-            if o.name.is_empty() || name_len(&o.name) > MAX_NAME {
+            if !name_fits(o.kind, &o.name) {
                 return Err(damaged("an object name empty or too long"));
             }
             // As the catalog refuses them (TS-17; rmp #445).
@@ -966,7 +974,7 @@ impl Dump<'_> {
                 _ => name(d.token).to_owned(),
             };
             let properties: Vec<String> = d.props.iter().map(|p| name(*p).to_owned()).collect();
-            let kind = match d.kind {
+            let kind = match &d.kind {
                 SchemaKind::Lookup => Ok(IndexKind::Lookup),
                 SchemaKind::Range => Ok(IndexKind::Range),
                 SchemaKind::Point => Ok(IndexKind::Point),
@@ -1045,10 +1053,10 @@ impl Dump<'_> {
 
     /// The memory that record `rec` takes besides its bytes in its block,
     /// at most: an item of a list takes one byte or two there and a value
-    /// here. 0 for a record too short to pass the allowance; `None` for a
+    /// here. 0 for a record that cannot pass the allowance; `None` for a
     /// malformed one.
     fn record_memory(&self, rec: &[u8]) -> Option<u64> {
-        if rec.len() <= SMALL_RECORD {
+        if rec.len() <= SMALL_RECORD && !self.long_names {
             return Some(0);
         }
         let mut tokens = 0;
@@ -1117,6 +1125,10 @@ fn malformed(file: &Arc<str>, pos: Pos, id: Option<&str>) -> Invalid {
 }
 
 impl Source for GraphSource<'_, '_> {
+    fn stored(&self) -> bool {
+        self.dump.scope == Scope::Database
+    }
+
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let d = self.dump;
         let mut mem = RecordMemory::new(d.pool);
@@ -1173,7 +1185,9 @@ impl Source for GraphSource<'_, '_> {
                     return Err(damaged("a block changed since it was checked"));
                 };
                 let id = v[0].to_string();
-                let ty = d.token(v[3], TokenKind::EdgeType).map(str::to_owned);
+                let directed = v[3] & UNDIRECTED == 0;
+                let ty = d.token(v[3] & !UNDIRECTED, TokenKind::EdgeType);
+                let ty = ty.map(str::to_owned);
                 let item = match (ty, d.decode_record(rec, TokenKind::EdgeType, &mut mem)?) {
                     (Some(ty), Some((labels, props))) if labels.is_empty() => Ok(EdgeIn {
                         file: d.name.clone(),
@@ -1181,6 +1195,7 @@ impl Source for GraphSource<'_, '_> {
                         id: Some(id),
                         start: (String::new(), v[1].to_string()),
                         end: (String::new(), v[2].to_string()),
+                        directed,
                         ty,
                         props,
                     }),

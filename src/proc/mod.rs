@@ -17,6 +17,8 @@
 //!   values ending early, and charged to the memory cap while a batch
 //!   shares them; memory the routine allocates on its own is not, unless it
 //!   reserves it ([`ReadContext::reserve`]; FR-LIM-006).
+//! * **Arguments** are values, binding tables and graphs ([`Parameter`],
+//!   [`argument`]).
 //! * **Read-only** is enforced three ways (TS-24): [`ReadContext`] has no
 //!   write method; the binder rejects a read-write routine in a query,
 //!   where only reads are allowed (42N02); and nested GQL run through a
@@ -40,7 +42,10 @@
 //!
 //! [TS-24]: ../../docs/technical-spec/interfaces.md
 
+pub(crate) mod argument;
 pub(crate) mod builtin;
+
+pub use argument::TableRows;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -54,11 +59,24 @@ use crate::tx::Transaction;
 use crate::tx::status::Status;
 use crate::types::Value;
 
-/// A parameter of a routine: its name and, when an argument may be left
-/// out, its default.
+/// What a parameter takes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Kind {
+    /// Any value but a graph and a binding table.
+    Value,
+    /// A binding table (GP14) with these columns, each with the text of its
+    /// GQL type; with any columns when there are none here.
+    Table(Vec<(String, String)>),
+    /// A graph (GP15).
+    Graph,
+}
+
+/// A parameter of a routine: its name, what it takes and, when an argument
+/// may be left out, its default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     pub(crate) name: String,
+    pub(crate) kind: Kind,
     pub(crate) default: Option<Value>,
 }
 
@@ -68,6 +86,7 @@ impl Parameter {
     pub fn new(name: &str) -> Parameter {
         Parameter {
             name: name.to_string(),
+            kind: Kind::Value,
             default: None,
         }
     }
@@ -77,7 +96,104 @@ impl Parameter {
     pub fn with_default(name: &str, default: Value) -> Parameter {
         Parameter {
             name: name.to_string(),
+            kind: Kind::Value,
             default: Some(default),
+        }
+    }
+
+    /// A parameter that takes a binding table (GP14), which the routine gets
+    /// as [`Value::Table`] and reads with [`ReadContext::rows`].
+    ///
+    /// `columns` are the names and the GQL types of its columns, such as
+    /// `("id", "INT64 NOT NULL")`: a table with others is refused. Without
+    /// any, the parameter takes every table.
+    ///
+    /// # Examples
+    ///
+    /// A procedure that adds up a column:
+    ///
+    /// ```
+    /// use lpg::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
+    /// use lpg::{Error, Value};
+    ///
+    /// struct Total;
+    ///
+    /// impl ReadProcedure for Total {
+    ///     fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Rows, Error> {
+    ///         let mut total = 0;
+    ///         // The engine has checked the argument.
+    ///         if let Value::Table(sales) = &args[0] {
+    ///             for row in cx.rows(sales)? {
+    ///                 if let Value::Int(amount) = row?[0] {
+    ///                     total += amount;
+    ///                 }
+    ///             }
+    ///         }
+    ///         Ok(Box::new(std::iter::once(Ok(vec![Value::Int(total)]))))
+    ///     }
+    /// }
+    ///
+    /// // db.register_procedure(signature, Arc::new(Total))?;
+    /// // CALL shop.total(TABLE { MATCH (s:Sale) RETURN s.amount AS amount })
+    /// let sales = Parameter::table("sales", &[("amount", "INT64")]);
+    /// let signature = Signature::new("shop.total", vec![sales], &["total"]);
+    /// # let _ = signature;
+    /// ```
+    #[must_use]
+    pub fn table(name: &str, columns: &[(&str, &str)]) -> Parameter {
+        let column = |(c, t): &(&str, &str)| ((*c).to_string(), (*t).to_string());
+        Parameter {
+            name: name.to_string(),
+            kind: Kind::Table(columns.iter().map(column).collect()),
+            default: None,
+        }
+    }
+
+    /// A parameter that takes a graph (GP15), which the routine gets as
+    /// [`Value::Graph`] and reaches with [`ReadContext::query_on`] and
+    /// [`WriteContext::execute_on`]. The caller's principal must have the
+    /// action `READ` on it, or the routine is not called; the statements the
+    /// routine runs on it are authorised as the caller's own.
+    ///
+    /// # Examples
+    ///
+    /// A procedure that counts the nodes of a graph:
+    ///
+    /// ```
+    /// use lpg::proc::{Parameter, ReadContext, ReadProcedure, Rows, Signature};
+    /// use lpg::{Error, Parameters, Value};
+    ///
+    /// struct Order;
+    ///
+    /// impl ReadProcedure for Order {
+    ///     fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Rows, Error> {
+    ///         let gql = "MATCH (n) RETURN count(*) AS nodes";
+    ///         let rows = cx.query_on(&args[0], gql, &Parameters::new())?;
+    ///         Ok(Box::new(rows.into_iter().map(Ok)))
+    ///     }
+    /// }
+    ///
+    /// // db.register_procedure(signature, Arc::new(Order))?;
+    /// // CALL graph.order(GRAPH /shop/sales)
+    /// let signature = Signature::new("graph.order", vec![Parameter::graph("g")], &["nodes"]);
+    /// # let _ = signature;
+    /// ```
+    #[must_use]
+    pub fn graph(name: &str) -> Parameter {
+        Parameter {
+            name: name.to_string(),
+            kind: Kind::Graph,
+            default: None,
+        }
+    }
+
+    /// The parameter, taking NULL too, and NULL when its argument is left
+    /// out.
+    #[must_use]
+    pub fn or_null(self) -> Parameter {
+        Parameter {
+            default: Some(Value::Null),
+            ..self
         }
     }
 }
@@ -119,7 +235,8 @@ pub type Rows = Box<dyn Iterator<Item = Result<Vec<Value>, Error>> + Send>;
 /// A read-only procedure, implemented by the application (ABS-005).
 pub trait ReadProcedure: Send + Sync {
     /// Runs the procedure with `args`, one per parameter (defaults
-    /// filled in), and returns its rows.
+    /// filled in), and returns its rows, whose values are no graphs and no
+    /// binding tables.
     ///
     /// # Errors
     ///
@@ -172,7 +289,7 @@ impl ReadContext<'_> {
         gql: &str,
         params: &BTreeMap<String, Value>,
     ) -> Result<Vec<Vec<Value>>, Error> {
-        crate::query::exec::run_nested(gql, self.tx, self.st, params, true)
+        crate::query::exec::run_nested(gql, self.tx, self.st, params, None, true)
     }
 
     /// Fails once the statement is cancelled, terminated or timed out; a
@@ -250,7 +367,7 @@ impl WriteContext<'_> {
         gql: &str,
         params: &BTreeMap<String, Value>,
     ) -> Result<Vec<Vec<Value>>, Error> {
-        crate::query::exec::run_nested(gql, self.read.tx, self.read.st, params, false)
+        crate::query::exec::run_nested(gql, self.read.tx, self.read.st, params, None, false)
     }
 }
 
@@ -397,7 +514,8 @@ impl Registry {
     /// # Errors
     ///
     /// 22N11 if its name is taken, is empty or names a schema part (`/`),
-    /// or if a parameter with a default comes before one without.
+    /// if a parameter with a default comes before one without, or if one has
+    /// a type or a default that is none ([`argument::check`]).
     pub(crate) fn register(&mut self, routine: Routine) -> Result<(), Error> {
         let name = &routine.sig.name;
         if name.is_empty() || name.contains('/') {
@@ -406,6 +524,7 @@ impl Registry {
                 "invalid argument: a routine name must be non-empty and have no schema part",
             ));
         }
+        argument::check(&routine.sig)?;
         let mut defaults = false;
         for p in &routine.sig.params {
             if p.default.is_some() {
@@ -459,6 +578,20 @@ pub(crate) trait Host: Send + Sync {
         requests: &[Request],
         status: Option<&Arc<Status>>,
     ) -> Result<(), Error>;
+
+    /// The text of the graph type that the external object reference `uri`
+    /// means for `principal` (GH01), blocking the statement's thread until the
+    /// application answers or `status` is stopped; `None` if it means none.
+    ///
+    /// # Errors
+    ///
+    /// The error of the application's resolver; 25N14 for a stop.
+    fn graph_type(
+        &self,
+        principal: &str,
+        uri: &str,
+        status: Option<&Arc<Status>>,
+    ) -> Result<Option<String>, Error>;
 
     /// The `show_transactions` rows `principal` may see (FR-OBS-003); a
     /// stop of `status` ends the wait for the authoriser.
