@@ -464,6 +464,38 @@ impl Transaction {
         self.fail(e)
     }
 
+    /// Runs `f`, which reserves memory and changes nothing when it is
+    /// refused. A refusal merges the intervals of the read set tree by tree,
+    /// and `f` runs again (TS-15 Merging). It does not end the transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] when `f` is still refused with every tree at
+    /// one interval; other errors of `f`.
+    pub(crate) fn merging<T>(&mut self, mut f: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+        loop {
+            match f(self) {
+                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {
+                    #[cfg(test)]
+                    MERGES.with(|m| m.set(m.get() + 1));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Merges the read intervals of every tree into one per tree, and
+    /// returns whether that changed any (TS-15 Merging).
+    pub(crate) fn merge_reads(&mut self) -> bool {
+        let mut merged = false;
+        while self.reads.merge_largest() {
+            merged = true;
+            #[cfg(test)]
+            MERGES.with(|m| m.set(m.get() + 1));
+        }
+        merged
+    }
+
     /// Aborts the transaction if it is active, leaving it in place: its
     /// locks, snapshot, memory and writes are given back at once and every
     /// later operation fails with [`Error::Aborted`].
