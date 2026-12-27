@@ -6,3 +6,4 @@
 2026-12-26	c74e61d	LDBC queries in the forms of the reference: BI 1-20 and their precomputed edges; Interactive IC1-IC14, IS1-IS7, IU1-IU8; the micro-benchmark short reads IS2, IS6 and IS7
 2026-12-26	d82ae45	LDBC queries BI4 and BI13 in the form of the reference: patterns start from the elements of a list
 2026-12-27		LDBC query BI4 marks the members of the top forums instead of searching their list
+2026-12-27		LDBC query BI15 computes its weights from the forums of the window instead of from the pairs of friends

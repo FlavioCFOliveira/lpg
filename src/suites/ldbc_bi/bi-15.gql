@@ -1,6 +1,6 @@
 /*
  * LDBC SNB Business Intelligence query 15 (BI15: Weighted interaction paths)
- * in lpg GQL (rmp #515, #600).
+ * in lpg GQL (rmp #515, #600, #647).
  * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
  * neo4j/queries/bi-15.cypher. Copyright [2020-]2026 Linked Data Benchmark
  * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
@@ -11,20 +11,31 @@
  *   from a query, so the statement stores the weighted edges as
  *   BI15_INTERACTION edges, calls Dijkstra on them, and deletes them: it
  *   leaves the graph as it was, and no other transaction sees them.
+ * * The reference looks for the interactions of each pair of friends and then
+ *   tests the forum. lpg would read all messages of a person once per friend
+ *   (rmp #622), so the statement starts at the forums of the window and goes to
+ *   their messages, the replies and the friends. `UNION ALL` adds each pair of
+ *   friends with 0 points, which keeps the pairs without an interaction (rmp
+ *   #647).
  * * `1/(w+1)` divides FLOAT64 values, as in the reference.
  * Rules of every translation: GQL has no `IN` predicate on lists, so
  * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
  * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
  * are GQL identifiers.
  */
-MATCH (pA:Person)-[:KNOWS]-(pB:Person)
-OPTIONAL MATCH (pA)<-[:HAS_CREATOR]-(m1:Message)-[:REPLY_OF]-(m2:Message)-[:HAS_CREATOR]->(pB)
-OPTIONAL MATCH (m1)-[:REPLY_OF]->{0,}(:Post)<-[:CONTAINER_OF]-(forum:Forum)
+CALL {
+  MATCH (pA:Person)-[:KNOWS]-(pB:Person)
+  RETURN pA, pB, 0.0E0 AS points
+  UNION ALL
+  MATCH (forum:Forum)
   WHERE forum.creationDate >= $startDate AND forum.creationDate <= $endDate
-RETURN pA, pB,
-       SUM(CASE WHEN forum IS NULL THEN 0.0E0
-                WHEN m1 IS LABELED Post OR m2 IS LABELED Post THEN 1.0E0
-                ELSE 0.5E0 END) AS w
+  MATCH (forum)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(m1:Message)
+  MATCH (pA:Person)<-[:HAS_CREATOR]-(m1)-[:REPLY_OF]-(m2:Message)-[:HAS_CREATOR]->(pB:Person)
+  MATCH (pA)-[:KNOWS]-(pB)
+  RETURN pA, pB,
+         CASE WHEN m1 IS LABELED Post OR m2 IS LABELED Post THEN 1.0E0 ELSE 0.5E0 END AS points
+}
+RETURN pA, pB, SUM(points) AS w
 NEXT
 INSERT (pA)-[:BI15_INTERACTION {weight: 1 / (w + 1)}]->(pB)
 RETURN COUNT(*) AS interactions

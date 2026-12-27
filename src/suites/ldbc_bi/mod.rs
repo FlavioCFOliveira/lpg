@@ -22,6 +22,9 @@
 //!   equal `fixture.expected.jsonl`: the values that the reference's Cypher
 //!   gives on Neo4j 2026.09.0
 //!   (`tools/lpg-bench/algs/ldbc-bi/expected.py --fixture`).
+//! - **Weights of BI15** (every run): on the fixture, the edges that
+//!   `bi-15.gql` stores are those of the weights computed pair by pair, as in
+//!   the reference (rmp #647).
 //! - **SF1** (`LPG_TEST_DATASETS=full` and `LPG_TEST_MONSTER=1`, database
 //!   under `persistent_dir()`): the official data set and parameters. The
 //!   expected rows come from the reference's Cypher on Neo4j, written into
@@ -566,6 +569,39 @@ fn snapshot_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Loads the initial snapshot of the fixture at `dir` into [`GRAPH`]; the
+/// prepared files and the reports go under `base`.
+async fn load_fixture(s: &Session, dir: &Path, base: &Path) {
+    let files = snapshot_files(dir);
+    assert_eq!(files.len(), data::entities(), "a file per entity");
+    let sources: Vec<Source> = files
+        .iter()
+        .map(|p| Source {
+            path: p.clone(),
+            key: p.strip_prefix(dir).expect("under it").display().to_string(),
+            checksum: None,
+        })
+        .collect();
+    let p = prepare(&base.join("cache"), &BiConverter, &sources)
+        .unwrap_or_else(|e| panic!("prepare: {e}"));
+    ingest_bulk(s, &p, GRAPH, base)
+        .await
+        .unwrap_or_else(|e| panic!("load: {e}"));
+}
+
+/// The weights of BI15 in the form of the reference's projection
+/// (`cypher/BI15.cypher`): the interactions of each pair of friends, then
+/// their forum. `bi-15.gql` computes the same weights from the forums.
+const BI15_WEIGHTS_BY_PAIR: &str = "\
+MATCH (pA:Person)-[:KNOWS]-(pB:Person)
+OPTIONAL MATCH (pA)<-[:HAS_CREATOR]-(m1:Message)-[:REPLY_OF]-(m2:Message)-[:HAS_CREATOR]->(pB)
+OPTIONAL MATCH (m1)-[:REPLY_OF]->{0,}(:Post)<-[:CONTAINER_OF]-(forum:Forum)
+  WHERE forum.creationDate >= $startDate AND forum.creationDate <= $endDate
+RETURN pA, pB,
+       SUM(CASE WHEN forum IS NULL THEN 0.0E0
+                WHEN m1 IS LABELED Post OR m2 IS LABELED Post THEN 1.0E0
+                ELSE 0.5E0 END) AS w";
+
 lpg_test! {
     /// rmp #515: every translated query, precomputation and update binds with
     /// the parameters of the fixture; `bi.tasks` holds the queries of the `.gql` files.
@@ -690,25 +726,92 @@ lpg_test! {
         let base = ctx.temp_dir().to_path_buf();
         let dir = base.join("fixture");
         write_fixture(&dir);
-        let files = snapshot_files(&dir);
-        assert_eq!(files.len(), data::entities(), "a file per entity");
-        let sources: Vec<Source> = files
-            .iter()
-            .map(|p| Source {
-                path: p.clone(),
-                key: p.strip_prefix(&dir).expect("under it").display().to_string(),
-                checksum: None,
-            })
-            .collect();
-        let p = prepare(&base.join("cache"), &BiConverter, &sources)
-            .unwrap_or_else(|e| panic!("prepare: {e}"));
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
-        ingest_bulk(&s, &p, GRAPH, &base).await.unwrap_or_else(|e| panic!("load: {e}"));
+        load_fixture(&s, &dir, &base).await;
         let want = expected(include_str!("fixture.expected.jsonl"));
         let applied = check(&db, &s, &dir, &want, &dir.join("parameters")).await;
         assert_eq!((applied.inserts, applied.unmatched, applied.deletes), FIXTURE_ROWS);
         assert_eq!((applied.nodes_deleted, applied.edges_deleted), FIXTURE_DELETED);
+        drop(s);
+        db.close().await.expect("close");
+    }
+}
+
+lpg_test! {
+    /// rmp #647: BI15 stores the weights of the reference's projection. The
+    /// edges of its text and those of the weights computed pair by pair are
+    /// the same, for windows that have a forum at each end, at one end and at
+    /// neither. The first window is also compared with weights worked out by
+    /// hand.
+    async fn bi15_stores_the_weights_of_the_reference(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap)
+            .suppress(Suppress::CapBelow(16 << 20))
+            .suppress(Suppress::SpillQuota);
+        let base = ctx.temp_dir().to_path_buf();
+        let dir = base.join("fixture");
+        write_fixture(&dir);
+        let db = ctx.new_database().await;
+        let s = db.session(OWNER, None, None).await.expect("a session");
+        load_fixture(&s, &dir, &base).await;
+        // Forums 61, 62 and 63 were created on the first day of February,
+        // March and April 2010.
+        let windows = base.join("windows");
+        std::fs::create_dir_all(&windows).expect("create a directory");
+        std::fs::write(
+            windows.join("bi-15a.csv"),
+            "person1Id:ID|person2Id:ID|startDate:DATE|endDate:DATE\n\
+             1|5|2010-02-01|2010-03-01\n\
+             1|5|2010-02-01|2010-02-01\n\
+             1|5|2010-02-02|2010-03-01\n\
+             1|5|2010-02-02|2010-02-28\n\
+             1|5|2010-01-01|2012-12-31\n",
+        )
+        .expect("write the windows");
+        let (weights, rest) = QUERIES[14].split_once("\nNEXT\nINSERT").expect("the weights");
+        let end = "AS interactions\n";
+        let insert = &rest[..rest.find(end).expect("the count of the edges") + end.len()];
+        let run = Run;
+        let mut hits = Vec::new();
+        for (i, row) in parameters(&windows, "15a").expect("the windows").iter().enumerate() {
+            let mut stored = Vec::new();
+            for form in [weights, BI15_WEIGHTS_BY_PAIR] {
+                let text = format!("{form}\nNEXT\nINSERT{insert}");
+                run.write(&s, &text, row.params.clone()).await.unwrap_or_else(|e| panic!("{e}"));
+                let edges = "MATCH (a:Person)-[e:BI15_INTERACTION]->(b:Person) \
+                     RETURN a.id AS a, b.id AS b, e.weight AS w ORDER BY a, b, w";
+                let edges = run.read(&s, edges, Parameters::new()).await;
+                stored.push(edges.unwrap_or_else(|e| panic!("{e}")));
+                let drop = "MATCH ()-[e:BI15_INTERACTION]->() DELETE e";
+                run.write(&s, drop, Parameters::new()).await.unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert_eq!(stored[0], stored[1], "window {:?}", row.raw);
+            assert_eq!(stored[0].len(), 12, "6 pairs of friends, both ways");
+            if i == 0 {
+                // Pairs without an interaction, of a post and a comment, of
+                // two comments, and of both.
+                let by_hand: Vec<(i64, i64, f64)> = [
+                    (1, 2, 0.0),
+                    (1, 3, 1.0),
+                    (1, 4, 2.0),
+                    (2, 3, 1.0),
+                    (3, 4, 1.0),
+                    (4, 5, 0.5),
+                ]
+                .into_iter()
+                .flat_map(|(a, b, w)| [(a, b, 1.0 / (w + 1.0)), (b, a, 1.0 / (w + 1.0))])
+                .collect();
+                for (a, b, w) in by_hand {
+                    let want = [Value::Int(a), Value::Int(b), Value::Float(w)];
+                    assert!(stored[0].iter().any(|r| r[..] == want), "{want:?} in {:?}", stored[0]);
+                }
+            }
+            hits.push(stored[0].iter().filter(|r| r[2] != Value::Float(1.0)).count());
+        }
+        // The ordered pairs with an interaction in each window.
+        assert_eq!(hits, [10, 4, 6, 0, 10]);
         drop(s);
         db.close().await.expect("close");
     }
