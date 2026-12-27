@@ -237,14 +237,18 @@ pub(super) fn refusals(q: &Query) -> Vec<Refusal> {
 
 /// [`refusals`] for `q` after the variables `bound`.
 fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal>) {
-    let outer = bound.clone();
+    let mut outer = bound.clone();
     // The variables that every operand of a set operator starts with.
     let mut start = bound.clone();
     for c in &q.clauses {
         let before = bound.clone();
         match c {
             Clause::Match { rules, paths, .. } => {
-                bound.extend(super::eval::pattern_variables(paths));
+                let mut new = super::eval::pattern_variables(paths);
+                if let Some(only) = &rules.only {
+                    new.retain(|v| only.contains(v));
+                }
+                bound.extend(new);
                 if !isolated(rules, paths, |v| before.contains(v)) {
                     out.push(Refusal::Shares);
                 }
@@ -252,8 +256,29 @@ fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal
                     out.push(Refusal::Circle);
                 }
             }
-            Clause::Call { body, .. } | Clause::Braces(body) => {
+            Clause::Let(defs) => bound.extend(defs.iter().map(|(v, _)| v.clone())),
+            Clause::For(v, _, count) => {
+                bound.insert(v.clone());
+                bound.extend(count.iter().map(|(_, n)| n.clone()));
+            }
+            // In scope in all parts of the statement.
+            Clause::Define(defs) => {
+                outer.extend(defs.iter().map(|(v, _)| v.clone()));
+                bound.extend(outer.iter().cloned());
+                start.clone_from(bound);
+            }
+            Clause::Call { scope, body, .. } => {
+                let mut inner = before.clone();
+                if let Some(scope) = scope {
+                    inner.retain(|v| scope.contains(v));
+                }
+                refusals_after(body, &mut inner, out);
+                bound.extend(columns(body));
+            }
+            Clause::Braces(body) => {
                 refusals_after(body, &mut before.clone(), out);
+                bound.clone_from(&outer);
+                bound.extend(columns(body));
             }
             Clause::Block(body) => refusals_after(body, bound, out),
             Clause::Return(r) => {
@@ -281,6 +306,16 @@ fn refusals_after(q: &Query, bound: &mut BTreeSet<String>, out: &mut Vec<Refusal
             });
         }
     }
+}
+
+/// The columns of the result of `q`.
+fn columns(q: &Query) -> Vec<String> {
+    let result = q.clauses.iter().rev().find_map(|c| match c {
+        Clause::Return(r) => Some(r.items.iter().map(|(_, v)| v.clone()).collect()),
+        Clause::Braces(body) => Some(columns(body)),
+        _ => None,
+    });
+    result.unwrap_or_default()
 }
 
 /// The scopes of path modes that a walk is in, each with its first place.
