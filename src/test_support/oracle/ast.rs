@@ -311,6 +311,23 @@ pub(crate) struct Path {
     pub(crate) rich: Option<Box<(Prefix, Pat)>>,
 }
 
+impl Path {
+    /// The most edges of a match, with the iterations of [`Pat::length`].
+    fn length(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
+        let edges = |s: &Step| {
+            let (each, quant) = match s {
+                Step::Edge(_, _, q, _) => (1, q.as_ref()),
+                Step::Group(_, inner, q, _) => (inner.len() as u32, Some(q)),
+            };
+            each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or_else(|| open(q))))
+        };
+        match &self.rich {
+            Some(rich) => rich.1.length(open),
+            None => self.steps.iter().map(edges).fold(0, u32::saturating_add),
+        }
+    }
+}
+
 /// The direction of a sort key, and where NULL goes: by default it is the
 /// greatest value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2068,23 +2085,47 @@ impl Query {
         self.features().contains("G003")
     }
 
+    /// The path patterns that are joined with each other in the statement or
+    /// in one of its subqueries, those of consecutive `MATCH`es included. Of
+    /// each, the most edges that a search visits, and whether it may repeat
+    /// them.
+    pub(super) fn joins(&self) -> Vec<Vec<(u32, bool)>> {
+        fn block(q: &Query, out: &mut Vec<(u32, bool)>) {
+            for c in &q.clauses {
+                match c {
+                    Clause::Match { rules, paths, .. } => out.extend(paths.iter().map(|p| {
+                        match rules.repeats() && rules.prefix(p).walk() {
+                            true => (p.length(&|q| q.min.saturating_add(1)), true),
+                            false => (p.length(&|_| u32::MAX), false),
+                        }
+                    })),
+                    Clause::Call { body: q, .. } | Clause::Block(q) | Clause::Braces(q) => {
+                        block(q, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let of = |q: &Query| {
+            let mut out = Vec::new();
+            block(q, &mut out);
+            out
+        };
+        let mut all = vec![of(self)];
+        self.walk(&mut |e| {
+            if let Expr::Exists(q) | Expr::Scalar(q) | Expr::Rows(q) | Expr::Table(q) = e {
+                all.push(of(q));
+            }
+        });
+        all
+    }
+
     fn path_length(&self, open: &dyn Fn(&Quant) -> u32) -> u32 {
         let of = |q: &Query| {
             let mut all = Vec::new();
             q.patterns(&mut all);
-            let paths = all.into_iter();
-            let edges = |s: &Step| {
-                let (each, quant) = match s {
-                    Step::Edge(_, _, q, _) => (1, q.as_ref()),
-                    Step::Group(_, inner, q, _) => (inner.len() as u32, Some(q)),
-                };
-                each.saturating_mul(quant.map_or(1, |q| q.max.unwrap_or_else(|| open(q))))
-            };
-            let all = |p: &Path| match &p.rich {
-                Some(rich) => rich.1.length(open),
-                None => p.steps.iter().map(edges).fold(0, u32::saturating_add),
-            };
-            paths.flatten().map(all).max().unwrap_or(0)
+            let paths = all.into_iter().flatten();
+            paths.map(|p| p.length(open)).max().unwrap_or(0)
         };
         let mut longest = of(self);
         self.walk(&mut |e| {
