@@ -11,8 +11,11 @@
  *   one country, so the 100 forums are the ones with the largest
  *   `MAX(numberOfMembers)`, equal counts by forum id: the same set, without
  *   relying on DISTINCT to keep an order.
- * Rules of every translation: GQL has no `IN` predicate on lists, so
- * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * * The reference counts the messages whose creator is a member of one of the
+ *   100 forums, with `IN` on their list. Here the second branch marks these
+ *   members, and the persons without the mark are left out after the sum: the
+ *   same persons and counts, without a search of the list for each message.
+ * Rules of every translation: `WITH … MATCH` is `RETURN … NEXT MATCH`
  * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
  * are GQL identifiers.
  */
@@ -29,16 +32,16 @@ RETURN COLLECT_LIST(topForum) AS topForums
 NEXT
 CALL (topForums) {
   FOR topForum1 IN topForums
-  MATCH (topForum1)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(message:Message)-[:HAS_CREATOR]->(person:Person)<-[:HAS_MEMBER]-(topForum2:Forum)
-  WHERE EXISTS { FOR f IN topForums FILTER f = topForum2 RETURN f }
-  RETURN person, COUNT(DISTINCT message) AS messageCount
+  MATCH (topForum1)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(message:Message)-[:HAS_CREATOR]->(person:Person)
+  RETURN person, COUNT(DISTINCT message) AS messageCount, 0 AS member
   UNION ALL
   FOR topForum1 IN topForums
   MATCH (person:Person)<-[:HAS_MEMBER]-(topForum1:Forum)
-  RETURN person, 0 AS messageCount
+  RETURN DISTINCT person, 0 AS messageCount, 1 AS member
 }
-RETURN person, SUM(messageCount) AS messageCount
+RETURN person, SUM(messageCount) AS messageCount, MAX(member) AS member
 NEXT
+FILTER member = 1
 RETURN person.id AS personId, person.firstName AS personFirstName,
        person.lastName AS personLastName, person.creationDate AS personCreationDate,
        messageCount
