@@ -210,6 +210,120 @@ fn a_reservation_refused_after_the_merges_leaves_nothing_behind() {
     }
 }
 
+/// Where an index scan asks for memory for the transaction's own writes
+/// (rmp #641; `Transaction::index_scan_chunk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnPlace {
+    /// The cursor over a write set that spilled.
+    WriteSet,
+    /// The keys that the changed elements give.
+    Keys,
+    /// The cursor over those keys, spilled, in a later chunk.
+    KeysCursor,
+}
+
+const OWN_PLACES: [OwnPlace; 3] = [OwnPlace::WriteSet, OwnPlace::Keys, OwnPlace::KeysCursor];
+
+/// Nodes that the transaction creates before the scan.
+const CREATED: usize = 40;
+
+/// The refused scan of `place`, on a database of its own: its result, what
+/// it had to find, the transaction, and what the test holds. With
+/// `merged`, each tree has one read interval before the scan.
+fn own_scan(
+    e: &Engine,
+    t: Tree,
+    place: OwnPlace,
+    merged: bool,
+) -> (Result<Vec<u64>>, Vec<u64>, Transaction, Vec<Reservation>) {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::types::Value;
+
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let index = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    e.wait_index(index).unwrap();
+    // A quota that spills after a few entries.
+    let spill = |on: bool| FORCED_WS_QUOTA.with(|q| q.set(on.then_some(1_000)));
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    spill(place == OwnPlace::WriteSet);
+    let ids: Vec<u64> = (0..CREATED as i64)
+        .map(|i| tx.create_node(&g, &[l], &[(p, Value::Int(i))]).unwrap())
+        .collect();
+    assert_eq!(tx.writes.spilled(), place == OwnPlace::WriteSet);
+    // The scan reads the definition and the index, so that the refused one
+    // records no new read; its keys are those of the first chunk.
+    spill(place == OwnPlace::KeysCursor);
+    let mut own = None;
+    let first = tx.index_scan_chunk(&g, index, &[], None, usize::MAX, &mut own);
+    assert_eq!(first.unwrap(), (ids.clone(), None));
+    if place != OwnPlace::KeysCursor {
+        own = None;
+    }
+    for i in 0..POINTS {
+        assert_eq!(tx.get(t, &point(i)).unwrap(), None);
+    }
+    while merged && tx.reads.merge_largest() {}
+    // Enough for the read of the definition, which merges the reads when it
+    // is refused itself, and too little for each place.
+    let held = leave(e, 2_000);
+    let r = tx.index_scan_chunk(&g, index, &[], None, usize::MAX, &mut own);
+    spill(false);
+    (r.map(|(found, _)| found), ids, tx, held)
+}
+
+/// An index scan of a transaction that wrote merges the reads when the
+/// memory for its own writes is refused: it returns the same elements, and a
+/// concurrent write of a point read before still refuses the commit.
+#[test]
+fn an_index_scan_refused_the_memory_of_its_own_writes_merges_the_reads() {
+    for place in OWN_PLACES {
+        for write in [None, Some(0), Some(POINTS / 2), Some(POINTS - 1)] {
+            let what = format!("{place:?}, a write of {write:?}");
+            let (_d, e) = db_with_cap(32 << 20);
+            let t = tree(&e);
+            let (r, ids, tx, held) = own_scan(&e, t, place, false);
+            assert_eq!(r.unwrap_or_else(|e| panic!("{what}: {e}")), ids, "{what}");
+            assert!(
+                (intervals(&tx, t).len() as u64) < POINTS,
+                "{what}: no merge"
+            );
+            drop(held);
+            if let Some(i) = write {
+                let mut other = e.begin(Isolation::Snapshot).unwrap();
+                other.put(t, &point(i), b"other").unwrap();
+                other.commit().unwrap();
+                let r = tx.commit();
+                assert!(matches!(r, Err(Error::Serialization)), "{what}: {r:?}");
+            } else {
+                tx.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+        }
+    }
+}
+
+/// With every tree at one interval, the same scan fails with `MemoryLimit`
+/// and ends the transaction: no lock or charge stays.
+#[test]
+fn an_index_scan_refused_after_the_merges_ends_the_transaction() {
+    for place in OWN_PLACES {
+        let (_d, e) = db_with_cap(32 << 20);
+        let t = tree(&e);
+        let (r, _, tx, _held) = own_scan(&e, t, place, true);
+        assert!(
+            matches!(r, Err(Error::MemoryLimit { .. })),
+            "{place:?}: {r:?}"
+        );
+        assert!(!tx.is_active(), "{place:?}");
+        assert_eq!(accounted(&tx, &[]), 0, "{place:?}");
+        assert!(e.core().mvcc.locks.is_empty(), "{place:?}");
+    }
+}
+
 /// A snapshot transaction keeps no read set, so a merge finds nothing.
 #[test]
 fn a_snapshot_transaction_has_no_reads_to_merge() {
@@ -274,5 +388,90 @@ lpg_test! {
             let v = elle(&format!("merged-{model}"), &h.to_edn(), model, "serializable");
             assert!(v.valid, "{}\n{}", v.path.display(), v.output);
         }
+    }
+}
+
+/// A transaction that created nodes and read [`POINTS`] points, with no
+/// memory left. With `large`, its write set spilled, with values long enough
+/// that a cursor over its runs needs more than the write set gives back.
+fn commit_reader(e: &Engine, t: Tree, large: bool) -> (Transaction, Vec<Reservation>) {
+    FORCED_WS_QUOTA.with(|q| q.set(large.then_some(1_000)));
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    for k in 0..if large { 3 } else { 0 } {
+        // Keys that no point equals.
+        tx.put(t, &[0xFF, k], &[7; 40 << 10]).unwrap();
+    }
+    let g = tx.graph(crate::catalog::DEFAULT_GRAPH_ID).unwrap();
+    for _ in 0..CREATED {
+        tx.create_node(&g, &[], &[]).unwrap();
+    }
+    FORCED_WS_QUOTA.with(|q| q.set(None));
+    for i in 0..POINTS {
+        assert_eq!(tx.get(t, &point(i)).unwrap(), None);
+    }
+    assert_eq!(tx.writes.spilled(), large);
+    (tx, leave(e, 0))
+}
+
+/// A commit that is refused memory merges the reads and tries again (rmp
+/// #649), on the small path and at the first step of the large one. The
+/// large path then needs more than the reads held, and fails as it did.
+#[test]
+fn a_commit_refused_memory_merges_the_reads() {
+    for large in [false, true] {
+        let (_d, e) = db_with_cap(32 << 20);
+        let t = tree(&e);
+        let (tx, held) = commit_reader(&e, t, large);
+        let merges = MERGES.get();
+        let r = tx.commit();
+        assert!(MERGES.get() > merges, "large {large}: no merge");
+        if large {
+            assert!(matches!(r, Err(Error::MemoryLimit { .. })), "{r:?}");
+        } else {
+            assert!(matches!(r, Ok(Some(_))), "{r:?}");
+        }
+        drop(held);
+        assert!(e.core().mvcc.locks.is_empty(), "large {large}");
+        // The database stays usable.
+        let mut after = e.begin(Isolation::Serializable).unwrap();
+        after.put(t, &NEW, b"after").unwrap();
+        after.commit().unwrap();
+    }
+}
+
+/// A write of a point read that commits between the refusal and the second
+/// attempt of a small commit refuses that attempt.
+#[test]
+fn a_conflict_between_the_attempts_of_a_commit_is_found() {
+    for i in [0, POINTS / 2, POINTS - 1] {
+        let (_d, e) = db_with_cap(32 << 20);
+        let t = tree(&e);
+        let (tx, held) = commit_reader(&e, t, false);
+        // The hook runs once in each attempt that it is set for: the first
+        // one sets it for the second.
+        let hook = || &e.core().prelatch_hook;
+        let set = |h| *hook().lock().unwrap() = Some(h);
+        let merges = MERGES.get();
+        let other = Engine::handle(e.core_arc());
+        let again = Engine::handle(e.core_arc());
+        set(Box::new(move || {
+            assert_eq!(MERGES.get(), merges, "the first attempt");
+            *again.core().prelatch_hook.lock().unwrap() = Some(Box::new(move || {
+                assert!(MERGES.get() > merges, "the second attempt");
+                drop(held);
+                let mut w = other.begin(Isolation::Snapshot).unwrap();
+                w.put(t, &point(i), b"other").unwrap();
+                w.commit().unwrap();
+            }));
+        }));
+        let r = tx.commit();
+        assert!(hook().lock().unwrap().is_none(), "{i}: one attempt only");
+        assert!(matches!(r, Err(Error::Serialization)), "{i}: {r:?}");
+        let mut read = e.begin(Isolation::Serializable).unwrap();
+        assert_eq!(
+            read.get(t, &point(i)).unwrap().as_deref(),
+            Some(&b"other"[..])
+        );
+        read.abort();
     }
 }

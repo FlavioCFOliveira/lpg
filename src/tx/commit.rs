@@ -361,8 +361,8 @@ impl Engine {
     ///
     /// The commit takes the small path (TS-16) unless the write set spilled
     /// or the batch has more entries than one eighth of the pool's frames;
-    /// then, and when the small path's apply is refused memory, it takes
-    /// the large path ([`Engine::commit_large`]).
+    /// then, and when the small path is refused memory again after a merge
+    /// of the read set, it takes the large path ([`Engine::commit_large`]).
     ///
     /// # Errors
     ///
@@ -397,7 +397,20 @@ impl Engine {
                 })
             }
         } else {
-            match self.commit_small(tx, &mut charge, built) {
+            let held = charge.bytes();
+            let mut r = self.commit_small(tx, &mut charge, built);
+            // A refusal left nothing applied: the read set merges its
+            // intervals, the write set gets back what the attempt took of
+            // its charge, and the small path runs once more (TS-15 Merging).
+            if matches!(r, Err(Error::MemoryLimit { .. }))
+                && !no_retry(self.core())
+                && tx.merge_reads()
+                && let Ok(c) = self.core().pool.reserve(held - charge.bytes())
+            {
+                charge.absorb(c);
+                r = self.commit_small(tx, &mut charge, built);
+            }
+            match r {
                 Ok(Some(ts)) => Ok(ts),
                 Err(e @ Error::MemoryLimit { .. }) if no_retry(self.core()) => Err(e),
                 Ok(None) | Err(Error::MemoryLimit { .. }) if built.is_empty() => {
@@ -766,7 +779,7 @@ impl Engine {
         core.health.check()?;
         let store = core.store();
         // L1.
-        let estimate = large_estimate(core, &store, tx)?;
+        let estimate = tx.merging(|tx| large_estimate(core, &store, tx))?;
         if reserving(core) {
             core.data.ensure(estimate)?;
         }

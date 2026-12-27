@@ -2209,11 +2209,14 @@ impl Transaction {
             Entity::Edge => g.edges,
         };
         if own.is_none() {
-            *own = Some(self.own_keys(&def, elements)?);
+            match self.merging(|tx| tx.own_keys(&def, elements)) {
+                Ok(keys) => *own = Some(keys),
+                Err(e) => return Err(self.abort_with(e)),
+            }
         }
         let own = own.as_ref().expect("derived above");
         let core = self.engine().core_arc();
-        let mut derived = match own.added.cursor(&flo, &core.pool) {
+        let mut derived = match self.merging(|_| own.added.cursor(&flo, &core.pool)) {
             Ok(d) => d,
             Err(e) => return Err(self.abort_with(e)),
         };
