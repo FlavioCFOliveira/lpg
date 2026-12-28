@@ -80,6 +80,7 @@ use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::Detached;
 use crate::storage::memory::Reservation;
+use crate::storage::pool::GROUP;
 use crate::storage::spill::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -1230,6 +1231,49 @@ impl Transaction {
         match store.get_visible(tree, key, self.snapshot, &mut v) {
             Ok(found) => Ok(found.map(|_| v)),
             Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// The reads so far that ended in another leaf than the read before them
+    /// ([`Nearby::far`]).
+    #[inline]
+    pub(crate) fn far_reads(&self) -> u64 {
+        self.near.far()
+    }
+
+    /// Tests only: the reads that used a leaf found ahead.
+    #[cfg(test)]
+    pub(crate) fn used_ahead(&self) -> u64 {
+        self.near.used_ahead
+    }
+
+    /// Finds, for a batch whose row `i` reads keys of `tree` that start with
+    /// the `i`th of `ids` and are at or above that identifier followed by
+    /// `suffix`, the leaf each read goes to; whether it found any
+    /// ([`crate::storage::btree::ahead`]). It reads no entry, so it records
+    /// nothing in the read set, and it does not fail.
+    pub(crate) fn find_ahead(
+        &mut self,
+        set: usize,
+        tree: Tree,
+        suffix: &[u8],
+        ids: impl Iterator<Item = Option<u64>>,
+    ) -> bool {
+        if tree.is_pending() || self.hidden(tree.id()) {
+            return false;
+        }
+        let places = &mut self.near.ahead_mut()[set];
+        places.start(suffix, ids);
+        self.engine.store().find_ahead(tree, places)
+    }
+
+    /// The reads that follow are those of row `i` of the batch of `set`.
+    #[inline]
+    pub(crate) fn at_row(&mut self, set: usize, i: usize) {
+        let places = &mut self.near.ahead_mut()[set];
+        places.go_to(i);
+        if i.is_multiple_of(GROUP) {
+            self.engine.store().touch_ahead(places);
         }
     }
 

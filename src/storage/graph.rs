@@ -79,7 +79,7 @@ use crate::catalog::{Definition, Kind, TokenKind};
 use crate::index::build::{Phase, pause};
 use crate::index::{Derived, DerivedWrite, Element, Entity};
 use crate::storage::btree::node::{ADJ_KEY_LEN, Stamps};
-use crate::storage::btree::{Store, Tree};
+use crate::storage::btree::{Store, Tree, ahead};
 use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
@@ -1141,6 +1141,27 @@ impl Transaction {
         out: &mut Vec<Adj>,
     ) -> Result<Option<Vec<u8>>> {
         self.adj_chunk(g, &adj_prefix(node, Some(dir), ty), from, limit, out)
+    }
+
+    /// Finds the leaves of the records of the nodes `ids`, one per row, for
+    /// the reads that follow ([`Transaction::find_ahead`]).
+    pub(crate) fn find_nodes(&mut self, g: &Graph, ids: impl Iterator<Item = Option<u64>>) -> bool {
+        self.find_ahead(ahead::NODES, g.nodes, &[], ids)
+    }
+
+    /// Finds the leaves in which the adjacency of the nodes `ids`, one per
+    /// row, starts in direction `dir` with type `ty`, for the
+    /// [`Transaction::expand_chunk`] calls that follow
+    /// ([`Transaction::find_ahead`]).
+    pub(crate) fn find_edges(
+        &mut self,
+        g: &Graph,
+        dir: u8,
+        ty: Option<u64>,
+        ids: impl Iterator<Item = Option<u64>>,
+    ) -> bool {
+        let prefix = adj_prefix(0, Some(dir), ty);
+        self.find_ahead(ahead::EDGES, g.adj, &prefix[8..], ids)
     }
 
     /// As [`Transaction::expand_chunk`], for the entries of type `ty`

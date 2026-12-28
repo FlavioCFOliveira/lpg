@@ -33,6 +33,7 @@
 use crate::obs::names::indexes;
 
 use super::adjacency::EdgeCheck;
+use super::ahead::{Ahead, Reads};
 use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::deferred::Deferred;
 use super::profile::{Profiled, Profiler};
@@ -387,6 +388,7 @@ fn operator(
             resume: None,
             phase: OUT,
             left: Dirs::NONE,
+            ahead: Ahead::default(),
             out: Queue::default(),
             done: false,
         }),
@@ -404,6 +406,8 @@ fn operator(
         Op::Product(spec) => Box::new(super::product::Match::new(child(), *spec)),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
+            node: e.iter().find_map(property_of),
+            ahead: Ahead::default(),
             preds: e,
             keep: Vec::new(),
             after: Deferred::default(),
@@ -898,6 +902,7 @@ struct Expand {
     /// read: outgoing entries first, then incoming, then undirected ones.
     phase: u8,
     left: Dirs,
+    ahead: Ahead,
     out: Queue,
     done: bool,
 }
@@ -913,6 +918,7 @@ impl Expand {
         self.adj.clear();
         self.pos = 0;
         let dir = self.phase;
+        let before = cx.tx.far_reads();
         self.resume = match (self.ty, self.target) {
             (Some(ty), Some(nbr)) => {
                 cx.tx
@@ -932,11 +938,26 @@ impl Expand {
                     .expand_chunk(&g, self.node, dir, self.ty, from, BATCH, &mut self.adj)?
             }
         };
+        self.ahead.count(cx, before);
         Ok(())
     }
 }
 
 impl Expand {
+    /// Finds the leaves in which the adjacency of the nodes of `b`, the next
+    /// batch, starts. An `Expand(Into)` has [`super::adjacency`] instead.
+    fn look_ahead(&mut self, cx: &mut Cx<'_>, b: &Batch) {
+        let mut dirs = self.dirs;
+        // A graph that cannot be read fails at the first row that needs it.
+        if !self.into
+            && let Some(dir) = dirs.take()
+            && let Ok(g) = cx.st.graph(self.graph)
+        {
+            let reads = Reads::Edges(dir, self.ty);
+            self.ahead.start(cx, &g, reads, b, self.from);
+        }
+    }
+
     /// Queues rows until the queue is full or the input ends.
     fn fill(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         while !self.out.full(cx) && !self.done {
@@ -992,6 +1013,7 @@ impl Expand {
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
                         self.out.read(&b);
+                        self.look_ahead(cx, &b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -1001,6 +1023,7 @@ impl Expand {
                     }
                 }
             }
+            self.ahead.at_row(cx, self.row);
             let input = self.input.as_ref().expect("an input batch");
             let row = input.row(self.row);
             let from = row[self.from].clone();
@@ -1059,6 +1082,7 @@ impl Operator for Expand {
         self.pos = 0;
         self.phase = OUT;
         self.left = Dirs::NONE;
+        self.ahead = Ahead::default();
         self.out.clear();
         self.done = false;
     }
@@ -1068,10 +1092,27 @@ impl Operator for Expand {
     }
 }
 
+/// The slot of the first element whose property `e` reads. The record of an
+/// element read for its labels alone does not count.
+fn property_of(e: &Expr) -> Option<Slot> {
+    let mut slot = None;
+    e.walk(&mut |e| {
+        if let Expr::Prop(x, _) = e
+            && let Expr::Slot(s) = **x
+        {
+            slot = slot.or(Some(s));
+        }
+    });
+    slot
+}
+
 /// Keeps the rows whose predicates are all TRUE.
 struct Filter {
     child: Box<dyn Operator>,
     preds: Vec<Expr>,
+    /// The slot whose element's properties are read.
+    node: Option<Slot>,
+    ahead: Ahead,
     /// Whether each row of the current batch is kept, up to the first that
     /// failed.
     keep: Vec<bool>,
@@ -1082,8 +1123,15 @@ impl Filter {
     /// Tests the rows of `b` into `keep`, up to the first that fails.
     fn test(&mut self, cx: &mut Cx<'_>, b: &Batch) -> Result<(), Error> {
         self.keep.clear();
+        if let Some(s) = self.node
+            && let [Some(g)] = cx.st.graphs[..]
+        {
+            self.ahead.start(cx, &g, Reads::Nodes, b, s);
+        }
+        let before = cx.tx.far_reads();
         let mark = cx.mark();
-        for row in b.rows() {
+        for (i, row) in b.rows().enumerate() {
+            self.ahead.at_row(cx, i);
             let mut keep = true;
             for p in &self.preds {
                 cx.st.tick()?;
@@ -1096,6 +1144,7 @@ impl Filter {
             }
             self.keep.push(keep);
         }
+        self.ahead.count(cx, before);
         Ok(())
     }
 }
@@ -1124,6 +1173,7 @@ impl Operator for Filter {
 
     fn reset(&mut self) {
         self.child.reset();
+        self.ahead = Ahead::default();
         self.after = Deferred::default();
     }
 

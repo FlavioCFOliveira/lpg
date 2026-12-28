@@ -151,6 +151,7 @@ fn consecutive_operators_read_each_record_once_per_row() {
 /// the map's and the queue's slots.
 #[test]
 fn the_cache_is_bounded_and_charged() {
+    use super::label_sets::NO_LABEL;
     use super::spill_tests::state;
     use super::{Cx, ElementCache, ElementRecord, Kept};
     // The encoded record: its labels, then the property (header, key,
@@ -186,17 +187,27 @@ fn the_cache_is_bounded_and_charged() {
     };
     let mut c = ElementCache::default();
     let fits = ElementCache::MAX_RECORD_BYTES - over;
-    c.insert(&mut cx, true, 1, node(fits)).unwrap();
-    assert!(c.get(true, 1).is_some(), "a record of the bound is kept");
-    c.insert(&mut cx, true, 2, node(fits + 1)).unwrap();
-    assert!(c.get(true, 2).is_none(), "a record over the bound is not");
+    c.insert(&mut cx, true, 1, node(fits), NO_LABEL).unwrap();
+    assert!(
+        c.get(true, 1, NO_LABEL).is_some(),
+        "a record of the bound is kept"
+    );
+    c.insert(&mut cx, true, 2, node(fits + 1), NO_LABEL)
+        .unwrap();
+    assert!(
+        c.get(true, 2, NO_LABEL).is_none(),
+        "a record over the bound is not"
+    );
     let n = ElementCache::SIZE as u64 + 100;
     for id in 10..10 + n {
-        c.insert(&mut cx, true, id, node(8)).unwrap();
+        c.insert(&mut cx, true, id, node(8), NO_LABEL).unwrap();
     }
     assert_eq!(c.len(), ElementCache::SIZE);
-    assert!(c.get(true, 10 + n - 1).is_some(), "the newest is kept");
-    assert!(c.get(true, 10).is_none(), "the oldest is dropped");
+    assert!(
+        c.get(true, 10 + n - 1, NO_LABEL).is_some(),
+        "the newest is kept"
+    );
+    assert!(c.get(true, 10, NO_LABEL).is_none(), "the oldest is dropped");
     let small = (ElementCache::record_bytes(&node(8)) + ElementCache::ENTRY_BYTES) as u64;
     assert!(c.reserved() >= ElementCache::SIZE as u64 * small);
     drop(c);
@@ -204,11 +215,11 @@ fn the_cache_is_bounded_and_charged() {
     *e.core().spill_quota_override.lock().unwrap() = Some(16 << 10);
     let mut c = ElementCache::default();
     for id in 0..100 {
-        c.insert(&mut cx, false, id, node(1000)).unwrap();
+        c.insert(&mut cx, false, id, node(1000), NO_LABEL).unwrap();
     }
     assert!(c.reserved() <= 16 << 10, "{}", c.reserved());
     assert!(c.len() >= 10, "{} records kept", c.len());
-    assert!(c.get(false, 99).is_some() && c.get(false, 0).is_none());
+    assert!(c.get(false, 99, NO_LABEL).is_some() && c.get(false, 0, NO_LABEL).is_none());
 }
 
 /// rmp #243: a node record whose property bytes are malformed (a string
@@ -291,6 +302,7 @@ lpg_test! {
     /// that its quota holds, and charges what it holds.
     fn the_cache_keeps_the_newest_records_of_a_model(ctx) {
         use super::spill_tests::state;
+        use super::label_sets::NO_LABEL;
         use super::{Cx, ElementCache, ElementRecord};
         use rand::RngExt;
         let mut rng = ctx.stream("records");
@@ -308,7 +320,7 @@ lpg_test! {
             let mut model = std::collections::VecDeque::<((bool, u64), i64, u64)>::new();
             for step in 0..6000i64 {
                 let key = (rng.random_bool(0.5), rng.random_range(0..6000u64));
-                let found = c.get(key.0, key.1).map(|r| match r {
+                let found = c.get(key.0, key.1, NO_LABEL).map(|r| match r {
                     ElementRecord::Node(n) => (true, n.property(7)),
                     ElementRecord::Edge(e) => (false, Some(e.props[0].1.clone())),
                     ElementRecord::Missing => panic!("not inserted"),
@@ -338,7 +350,7 @@ lpg_test! {
                     })
                 };
                 let bytes = (ElementCache::record_bytes(&rec) + ElementCache::ENTRY_BYTES) as u64;
-                c.insert(&mut cx, key.0, key.1, rec).unwrap();
+                c.insert(&mut cx, key.0, key.1, rec, NO_LABEL).unwrap();
                 model.push_back((key, step, bytes));
                 while model.len() > c.len() {
                     model.pop_front();
@@ -348,7 +360,7 @@ lpg_test! {
                 let held: u64 = model.iter().map(|m| m.2).sum();
                 assert!(held <= c.reserved(), "step {step}: {held} bytes held");
             }
-            assert!(c.evict() && c.empty() && c.len() == 0);
+            assert!(c.evict(&mut cx).unwrap() && c.empty() && c.len() == 0);
         }
         assert!(dropped > 1000, "{dropped}");
     }

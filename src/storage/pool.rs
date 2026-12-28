@@ -726,6 +726,8 @@ pub(crate) struct Pool {
     reserve: Reserve,
     ring_frames: usize,
     floor_frames: u64,
+    /// The calls of [`Pool::look_at`] at work.
+    groups: AtomicU32,
     /// Bytes charged at creation: frame table, page-table estimate, floor.
     fixed_bytes: u64,
     accountant: Arc<MemoryAccountant>,
@@ -753,6 +755,23 @@ pub(crate) struct Pool {
     pub(crate) fail_copy: AtomicU64,
     #[cfg(test)]
     pub(crate) counts: Counts,
+}
+
+/// The most pages [`Pool::look_at`] holds at once.
+///
+/// PERF (rmp #681): in a prototype that touched the exact lines of each
+/// search, groups of 8, 16 and 32 leaves made LDBC SNB SF1 IC9 9.6, 10.2 and
+/// 11.1 % faster, and IC3 11.9, 12.1 and 12.6 %.
+pub(crate) const GROUP: usize = 16;
+
+/// Ends the count of one group in [`Pool::groups`].
+struct Group<'a>(&'a AtomicU32);
+
+impl Drop for Group<'_> {
+    fn drop(&mut self) {
+        // Relaxed: a bare count, which guards no memory.
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A pinned page. While it exists the frame is not evicted. Dropping it
@@ -877,6 +896,7 @@ impl Pool {
             reserve: Reserve::new(RESERVE_FRAMES.min(eighth)),
             ring_frames: RING_FRAMES.min(eighth).max(1),
             floor_frames,
+            groups: AtomicU32::new(0),
             fixed_bytes,
             accountant,
             data,
@@ -1231,6 +1251,66 @@ impl Pool {
             page::set_lsn(&mut g, lsn);
         }
         Ok(pinned)
+    }
+
+    /// [`Pool::fetch`] of a page the pool holds: `None`, having read and
+    /// counted nothing, when it does not, when the pin is not admitted or
+    /// when the database is unusable.
+    pub(crate) fn fetch_cached(&self, page_no: u64) -> Option<PinnedPage<'_>> {
+        self.health.check().ok()?;
+        let ticket = self.admitted_ticket(Pins::stripe())?;
+        let shard = self.shard(page_no);
+        let frame = self.pin_mapped(&read_map(shard), page_no)?;
+        self.mark_hit(shard, frame);
+        shard.hits.fetch_add(1, Ordering::Relaxed);
+        super::counters::hit();
+        Some(PinnedPage {
+            pool: self,
+            frame,
+            stripe: ticket.keep(),
+        })
+    }
+
+    /// Calls `look` with those of `pages`, at most [`GROUP`], that the pool
+    /// holds and whose shared latch is free, all at once. It counts no use
+    /// and no request: the reader comes back for each page.
+    ///
+    /// **Latches.** The pages are pinned first and their latches only tried,
+    /// so the caller waits for nothing while it holds one; it must hold none
+    /// when it calls, and `look` must take none.
+    ///
+    /// **Pins.** Everywhere else a thread pins one page at a time, so that a
+    /// pool at its floor serves as many threads as it has frames. The pins of
+    /// all groups together take at most an eighth of the floor; with that many
+    /// groups at work, `look` is not called. PostgreSQL limits the pins a
+    /// backend takes ahead of its reads in the same way
+    /// (`MaxProportionalPins`, module documentation, Admission).
+    pub(crate) fn look_at(
+        &self,
+        pages: &[u64],
+        look: impl FnOnce(&[Option<RwLockReadGuard<'_, Box<[u8]>>>]),
+    ) {
+        let most = self.floor_frames / (8 * GROUP as u64);
+        let _group = Group(&self.groups);
+        if u64::from(self.groups.fetch_add(1, Ordering::Relaxed)) >= most {
+            return;
+        }
+        let mut pins: [Option<PinnedPage<'_>>; GROUP] = std::array::from_fn(|_| None);
+        for (pin, &page_no) in pins.iter_mut().zip(pages) {
+            let Some(ticket) = self.admitted_ticket(Pins::stripe()) else {
+                return;
+            };
+            *pin = self
+                .pin_mapped_as(&read_map(self.shard(page_no)), page_no, false)
+                .map(|frame| PinnedPage {
+                    pool: self,
+                    frame,
+                    stripe: ticket.keep(),
+                });
+        }
+        let latched: [_; GROUP] =
+            std::array::from_fn(|i| pins[i].as_ref()?.frame().latch.try_read().ok());
+        look(&latched[..pages.len().min(GROUP)]);
     }
 
     /// Pins page `page_no` only if the pool holds it, and says whether it

@@ -1182,6 +1182,7 @@ mod limit_tests {
             algo_phases: Default::default(),
             elements: None,
             adjacency: Default::default(),
+            label_sets: Default::default(),
         }
     }
 

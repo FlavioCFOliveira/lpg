@@ -719,6 +719,9 @@ impl Env for Counting {
     fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
         Err(internal("a label read without a graph"))
     }
+    fn has_labels(&mut self, _: &Value, _: &LabelTest) -> Result<bool, Error> {
+        Err(internal("a label read without a graph"))
+    }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
         Err(internal("a subquery without a graph"))
     }

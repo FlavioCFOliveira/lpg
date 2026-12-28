@@ -328,6 +328,12 @@ pub(crate) trait Env {
     ///
     /// Storage errors.
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error>;
+    /// Whether the node or edge `element` satisfies `test`.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors.
+    fn has_labels(&mut self, element: &Value, test: &LabelTest) -> Result<bool, Error>;
     /// Whether `EXISTS` subquery `sub` has a row for `row`.
     ///
     /// # Errors
@@ -528,6 +534,9 @@ impl Env for NoEnv {
         Err(internal("a property read without a graph"))
     }
     fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
+        Err(internal("a label read without a graph"))
+    }
+    fn has_labels(&mut self, _: &Value, _: &LabelTest) -> Result<bool, Error> {
         Err(internal("a label read without a graph"))
     }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
@@ -979,10 +988,7 @@ fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Resu
 fn labeled(el: &Value, test: &LabelTest, env: &mut dyn Env) -> Result<Value, Error> {
     match el {
         Value::Null => Ok(Value::Null),
-        Value::Node(_) | Value::Edge(_) => {
-            let tokens = env.tokens(el)?;
-            Ok(Value::Bool(test.matches(&tokens, env)))
-        }
+        Value::Node(_) | Value::Edge(_) => Ok(Value::Bool(env.has_labels(el, test)?)),
         other => Err(invalid_type(&format!(
             "a label test of {}",
             type_name(other)

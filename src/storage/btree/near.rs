@@ -130,9 +130,18 @@ pub(crate) struct Nearby {
     /// The bounds of the leaves in `last` that are kept, allocated when the
     /// first one is: a transaction of a few point reads has none.
     kept: Option<Box<[Option<Bounds>; TREES]>>,
+    /// The reads that ended in another leaf than the read of the same tree
+    /// before them ([`Nearby::far`]).
+    far: u64,
+    /// The leaves found ahead, allocated for the first batch that needs
+    /// them.
+    ahead: Option<Box<[super::ahead::Places; super::ahead::SETS]>>,
     /// Tests only: the reads that needed no descent.
     #[cfg(test)]
     pub(crate) used: u64,
+    /// Tests only: the reads that used a leaf found ahead.
+    #[cfg(test)]
+    pub(crate) used_ahead: u64,
 }
 
 impl std::fmt::Debug for Nearby {
@@ -146,6 +155,38 @@ impl Nearby {
     #[inline]
     pub(super) fn keeps(&self) -> bool {
         self.kept.is_some()
+    }
+
+    /// The reads so far that ended in another leaf than the read of the same
+    /// tree before them: what finding leaves ahead can save.
+    #[inline]
+    pub(crate) fn far(&self) -> u64 {
+        self.far
+    }
+
+    /// The leaves found ahead, if any batch needed them.
+    #[inline]
+    pub(super) fn ahead(&self) -> Option<&[super::ahead::Places; super::ahead::SETS]> {
+        self.ahead.as_deref()
+    }
+
+    /// The leaves found ahead, to be found for a batch.
+    pub(crate) fn ahead_mut(&mut self) -> &mut [super::ahead::Places; super::ahead::SETS] {
+        self.ahead.get_or_insert_default()
+    }
+
+    /// Counts a read that used the leaf `page`, found ahead.
+    #[inline]
+    pub(super) fn hit_ahead(&mut self, set: usize, page: u64) {
+        if let Some(a) = &mut self.ahead
+            && a[set].is_another(page)
+        {
+            self.far += 1;
+        }
+        #[cfg(test)]
+        {
+            self.used_ahead += 1;
+        }
     }
 
     /// The leaf of `tree` whose range holds `key`, if it is kept and
@@ -185,6 +226,7 @@ impl Nearby {
         let score = if l.page == page {
             TOP.min(l.score + SAME)
         } else {
+            self.far += 1;
             l.score.saturating_sub(1)
         };
         *l = Last { tree, page, score };

@@ -56,6 +56,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         algo_phases: Default::default(),
         elements: None,
         adjacency: Default::default(),
+        label_sets: Default::default(),
     }
 }
 

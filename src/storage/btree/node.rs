@@ -786,6 +786,31 @@ fn find_group(p: &[u8], v: &LeafView, key: &[u8]) -> Option<usize> {
     Some(lo.saturating_sub(1))
 }
 
+/// The steps of [`look`].
+pub(crate) const LOOKS: usize = 5;
+
+/// Reads what step `step` of a search of leaf `p` reads, whatever its key:
+/// the header; the restart array; the middle restart entry; the two that the
+/// next step chooses from; the four after them. The bytes read, added up, mean
+/// nothing. Any page is accepted.
+pub(crate) fn look(p: &[u8], step: usize) -> usize {
+    let restarts = usize::from(u16_at(p, RESTARTS)).min(PAGE_SIZE / 2);
+    if step == 0 || restarts == 0 {
+        return restarts;
+    }
+    let entry = |eighths: usize| {
+        let i = eighths * restarts / 8;
+        usize::from(u16_at(p, PAGE_SIZE - 2 * (i + 1)))
+    };
+    let byte = |eighths: usize| p.get(entry(eighths)).map_or(0, |&b| usize::from(b));
+    match step {
+        1 => entry(4),
+        2 => byte(4),
+        3 => byte(2) + byte(6),
+        _ => byte(1) + byte(3) + byte(5) + byte(7),
+    }
+}
+
 /// Result of a leaf search.
 pub(crate) enum Found<'a> {
     /// The key is present with this value and these stamps.
@@ -1882,6 +1907,20 @@ fn cell_at(p: &[u8], start: usize, i: usize) -> Option<(usize, usize)> {
 /// The child of an inner page to follow for `key`, and its position
 /// (0 = left-most): the child after the last key at most `key`.
 pub(crate) fn inner_child(p: &[u8], key: &[u8]) -> Option<(usize, u64)> {
+    child_in(p, key, 0, false)
+}
+
+/// [`inner_child`] for a key at or above the one whose child is at position
+/// `from`: a search in growing steps from there, so that the next of many
+/// ascending keys costs a comparison or two (J. L. Bentley and A. C. Yao, "An
+/// almost optimal algorithm for unbounded searching", 1976).
+pub(crate) fn inner_child_from(p: &[u8], key: &[u8], from: usize) -> Option<(usize, u64)> {
+    child_in(p, key, from, true)
+}
+
+/// The search of [`inner_child`] and, if `near`, of [`inner_child_from`].
+#[inline(always)]
+fn child_in(p: &[u8], key: &[u8], from: usize, near: bool) -> Option<(usize, u64)> {
     let start = body_start(p)?;
     let n = count(p);
     if start + 2 * n > PAGE_SIZE {
@@ -1890,9 +1929,15 @@ pub(crate) fn inner_child(p: &[u8], key: &[u8]) -> Option<(usize, u64)> {
     // A length known to the compiler: most bounds checks below go.
     let p: &[u8; PAGE_SIZE] = p.try_into().ok()?;
     let probe = Probe::new(key);
-    let (mut lo, mut hi) = (0, n);
+    let (mut lo, mut hi) = (from, n);
+    // How far beyond `lo` to look, while no key above `key` was met.
+    let mut step = usize::from(near);
     while lo < hi {
-        let mid = (lo + hi) / 2;
+        let mid = if step > 0 {
+            (lo + step - 1).min(hi - 1)
+        } else {
+            (lo + hi) / 2
+        };
         let (at, len) = cell_at(p, start, mid)?;
         // The child follows the key, so eight bytes from its start are in
         // the page: those past a shorter key are cleared, as in `head`.
@@ -1902,8 +1947,10 @@ pub(crate) fn inner_child(p: &[u8], key: &[u8]) -> Option<(usize, u64)> {
         }
         if probe.is_at_or_above(&p[at..at + len], h) {
             lo = mid + 1;
+            step *= 2;
         } else {
             hi = mid;
+            step = 0;
         }
     }
     if lo == 0 {
@@ -2816,6 +2863,17 @@ mod tests {
             }
             let mut rng = ctx.stream("pages");
             let mut malformed = 0;
+            // rmp #681: any bytes may be looked at.
+            for _ in 0..200 {
+                let mut p = vec![0u8; PAGE_SIZE];
+                rng.fill(&mut p[..]);
+                if rng.random_bool(0.5) {
+                    put_u16(&mut p, RESTARTS, rng.random_range(0..200));
+                }
+                for step in 0..LOOKS {
+                    std::hint::black_box(look(&p, step));
+                }
+            }
             for trial in 0..300 {
                 let set: std::collections::BTreeSet<Vec<u8>> =
                     (0..rng.random_range(1..120)).map(|_| short_key(&mut rng)).collect();
@@ -2829,6 +2887,22 @@ mod tests {
                 let mut p = vec![0u8; PAGE_SIZE];
                 let at = Place { tree: 9, level: 1, high_key: None, right: NONE };
                 assert!(write_inner(&mut p, at, 1000, &pv, 0..keys.len()));
+                // rmp #681: ascending keys, each searched from the last one's
+                // child, find the children that searches of the page find.
+                let mut ascending: Vec<Vec<u8>> = (0..rng.random_range(1..60))
+                    .map(|_| if rng.random_bool(0.3) {
+                        keys[rng.random_range(0..keys.len())].clone()
+                    } else {
+                        short_key(&mut rng)
+                    })
+                    .collect();
+                ascending.sort();
+                let mut slot = 0;
+                for k in &ascending {
+                    let found = inner_child_from(&p, k, slot);
+                    assert_eq!(found, by_whole_keys(&p, k), "trial {trial}: {k:?} from {slot}");
+                    slot = found.unwrap().0;
+                }
                 for damage in 0..6 {
                     if damage > 0 {
                         // A slot or a cell.

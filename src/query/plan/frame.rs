@@ -57,38 +57,73 @@ pub(super) fn columns(root: &Node, subs: &[Node], slots: usize) -> (Vec<Slot>, u
     flow.assign()
 }
 
+/// The slots that a [`Set`] holds in place.
+const IN_PLACE: usize = 128;
+
 /// A set of slots.
+///
+/// PERF (rmp #685): the analysis makes several sets per operator and per
+/// expression. The first [`IN_PLACE`] slots are bits of the set itself, so
+/// the sets of a plan with no more slots allocate nothing.
 #[derive(Debug, Clone, PartialEq)]
-struct Set(Vec<u64>);
+struct Set {
+    first: [u64; IN_PLACE / 64],
+    /// The bits of the other slots.
+    rest: Vec<u64>,
+}
 
 impl Set {
     fn new(slots: usize) -> Set {
-        Set(vec![0; slots.div_ceil(64)])
+        Set {
+            first: [0; IN_PLACE / 64],
+            rest: vec![0; slots.saturating_sub(IN_PLACE).div_ceil(64)],
+        }
+    }
+
+    fn words(&self) -> impl Iterator<Item = u64> + '_ {
+        self.first.iter().chain(&self.rest).copied()
+    }
+
+    /// Changes each word with that of `o`, a set of as many slots.
+    fn merge(&mut self, o: &Set, f: impl Fn(u64, u64) -> u64) {
+        for (a, b) in self.first.iter_mut().zip(&o.first) {
+            *a = f(*a, *b);
+        }
+        for (a, b) in self.rest.iter_mut().zip(&o.rest) {
+            *a = f(*a, *b);
+        }
     }
 
     fn add(&mut self, s: Slot) {
-        self.0[s / 64] |= 1 << (s % 64);
+        match self.first.get_mut(s / 64) {
+            Some(w) => *w |= 1 << (s % 64),
+            None => self.rest[(s - IN_PLACE) / 64] |= 1 << (s % 64),
+        }
     }
 
     fn has(&self, s: Slot) -> bool {
-        self.0[s / 64] & (1 << (s % 64)) != 0
+        let w = match self.first.get(s / 64) {
+            Some(w) => *w,
+            None => self.rest[(s - IN_PLACE) / 64],
+        };
+        w & (1 << (s % 64)) != 0
     }
 
     fn add_all(&mut self, o: &Set) {
-        self.0.iter_mut().zip(&o.0).for_each(|(a, b)| *a |= b);
+        self.merge(o, |a, b| a | b);
     }
 
     fn remove_all(&mut self, o: &Set) {
-        self.0.iter_mut().zip(&o.0).for_each(|(a, b)| *a &= !b);
+        self.merge(o, |a, b| a & !b);
     }
 
     fn within(&self, o: &Set) -> bool {
-        self.0.iter().zip(&o.0).all(|(a, b)| a & !b == 0)
+        self.words().zip(o.words()).all(|(a, b)| a & !b == 0)
     }
 
     fn iter(&self) -> impl Iterator<Item = Slot> + '_ {
-        self.0.iter().enumerate().flat_map(|(i, w)| {
-            std::iter::successors((*w != 0).then_some(*w), |w| {
+        self.words().enumerate().flat_map(|(i, w)| {
+            std::iter::successors((w != 0).then_some(w), |w| {
                 let w = w & (w - 1);
                 (w != 0).then_some(w)
             })
@@ -439,8 +474,10 @@ impl Flow<'_> {
     /// The column of each slot, and their number.
     fn assign(mut self) -> (Vec<Slot>, usize) {
         for s in 0..self.slots {
-            let others: Vec<Slot> = self.clashes[s].iter().filter(|o| *o != s).collect();
-            others.into_iter().for_each(|o| self.clashes[o].add(s));
+            let others = self.clashes[s].clone();
+            for o in others.iter().filter(|o| *o != s) {
+                self.clashes[o].add(s);
+            }
         }
         let (mut out, mut width) = (Vec::with_capacity(self.slots), 1);
         for (s, clashes) in self.clashes.iter().enumerate() {
@@ -650,6 +687,49 @@ mod tests {
         );
         let root = node(Op::Produce(vec![("x".into(), 49)]), vec![chain]);
         assert_eq!(columns(&root, &[], 50), (vec![0; 50], 1));
+    }
+
+    /// A set answers as an ordered set does, for slots held in place and for
+    /// the others, on both sides of every word.
+    #[test]
+    fn a_set_holds_the_slots_in_place_and_the_others() {
+        use std::collections::BTreeSet;
+        for slots in [1, 64, 65, IN_PLACE, IN_PLACE + 1, IN_PLACE + 65, 300] {
+            let make = |step: usize| {
+                let model: BTreeSet<Slot> = (0..slots).step_by(step).chain([slots - 1]).collect();
+                let mut set = Set::new(slots);
+                model.iter().for_each(|s| set.add(*s));
+                (set, model)
+            };
+            for (x, y) in [(1, 3), (3, 1), (2, 5), (63, 64), (64, 63), (7, 7)] {
+                let ((a, ma), (b, mb)) = (make(x), make(y));
+                assert!(a.iter().eq(ma.iter().copied()), "{slots} slots, step {x}");
+                assert!((0..slots).all(|s| a.has(s) == ma.contains(&s)));
+                assert_eq!(a.within(&b), ma.is_subset(&mb));
+                let mut all = a.clone();
+                all.add_all(&b);
+                assert!(all.iter().eq(ma.union(&mb).copied()));
+                let mut less = a.clone();
+                less.remove_all(&b);
+                assert!(less.iter().eq(ma.difference(&mb).copied()));
+            }
+        }
+    }
+
+    /// Slots alive together have a column each, also those past the ones that
+    /// a set holds in place.
+    #[test]
+    fn slots_alive_together_past_those_in_place_share_nothing() {
+        let n = IN_PLACE + 70;
+        let set = node(
+            Op::Project((0..n).map(one).collect()),
+            vec![node(Op::Argument, vec![])],
+        );
+        let root = node(
+            Op::Produce((0..n).map(|s| ("x".into(), s)).collect()),
+            vec![set],
+        );
+        assert_eq!(columns(&root, &[], n), ((0..n).collect(), n));
     }
 
     /// More slots than are followed keep a column each.

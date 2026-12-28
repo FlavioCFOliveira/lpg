@@ -1691,3 +1691,70 @@ fn misses_below_the_watermark_wake_the_cleaner_and_never_wait() {
     );
     e.check().unwrap();
 }
+
+/// rmp #681: [`Pool::look_at`] gives the pages the pool holds, never waits
+/// for a latch, holds no pin afterwards, and leaves out a group once all
+/// groups together hold an eighth of the floor.
+#[test]
+fn pages_looked_at_together_are_never_waited_for_and_their_pins_are_bounded() {
+    let dir = &test_dirs()[0];
+    let e = quiet_engine(dir.path(), Arc::new(FsStorage), 512 << 20, false);
+    let pages = write_pages(e.data(), 40);
+    let held: Vec<u64> = pages.clone().take(20).collect();
+    fill(&e, pages.start..pages.start + 20);
+    let pool = e.pool();
+    let (requests, pins) = (pool.fetches(), pool.pins.sum());
+    let numbers = |pages: &[u64]| {
+        let mut seen = None;
+        pool.look_at(pages, |ps| {
+            let number =
+                |p: &[u8]| u64::from_le_bytes(p[HEADER_LEN..HEADER_LEN + 8].try_into().unwrap());
+            seen = Some(
+                ps.iter()
+                    .map(|p| p.as_ref().map(|p| number(p)))
+                    .collect::<Vec<_>>(),
+            );
+        });
+        seen
+    };
+    let absent = pages.end - 1;
+    let want = |ps: &[u64]| Some(ps.iter().map(|&p| Some(p)).collect::<Vec<_>>());
+    assert_eq!(numbers(&held[..3]), want(&held[..3]));
+    assert_eq!(numbers(&[held[0], absent]), Some(vec![Some(held[0]), None]));
+    // At most a group.
+    assert_eq!(numbers(&held), want(&held[..GROUP]));
+    {
+        // This thread holds the latch: waiting for it would never end.
+        let pin = pool.fetch(held[1]).unwrap();
+        let _g = pin.write().unwrap();
+        assert_eq!(
+            numbers(&held[..3]),
+            Some(vec![Some(held[0]), None, Some(held[2])])
+        );
+    }
+    assert_eq!(
+        pool.fetches(),
+        requests + 1,
+        "a page looked at counted as a request"
+    );
+    assert_eq!(pool.pins.sum(), pins);
+    assert!(pool.resident(absent).is_none(), "a page was read");
+
+    // Groups inside groups, until one is left out.
+    fn nest(pool: &Pool, page: u64, depth: u64) -> u64 {
+        let mut deepest = depth;
+        pool.look_at(&[page], |_| deepest = nest(pool, page, depth + 1));
+        deepest
+    }
+    let most = pool.floor_frames() / (8 * GROUP as u64);
+    assert!(most >= 2, "{most} groups");
+    assert_eq!(nest(pool, held[0], 0), most);
+    assert_eq!(nest(pool, held[0], 0), most, "the count did not go back");
+    assert_eq!(pool.pins.sum(), pins);
+
+    // A floor too small for one group.
+    let dir = &test_dirs()[0];
+    let e = quiet_engine(dir.path(), Arc::new(FsStorage), 16 << 20, false);
+    e.pool()
+        .look_at(&[0], |_| panic!("a group in a pool of a small floor"));
+}

@@ -49,6 +49,9 @@
 mod adjacency;
 #[cfg(test)]
 mod adjacency_tests;
+mod ahead;
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 pub(crate) mod asserting;
 #[cfg(test)]
@@ -75,6 +78,9 @@ mod for_tests;
 mod frame_tests;
 #[cfg(test)]
 mod group_tests;
+mod label_sets;
+#[cfg(test)]
+mod label_sets_tests;
 #[cfg(test)]
 mod late_tests;
 #[cfg(test)]
@@ -143,7 +149,7 @@ use std::collections::BTreeMap;
 use super::binder::{SessionCtx, SessionParams, bind};
 use super::bound::{Body, Path, SessionCmd, StatementKind, late_index};
 use super::cache::{PlanCache, Scope};
-use super::expr::{Env, Slot};
+use super::expr::{Env, LabelTest, Slot};
 use super::graph_type::GraphType;
 use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
@@ -395,6 +401,8 @@ pub(crate) struct State {
     /// The adjacency of the nodes whose edges `Expand(Into)` checks again
     /// and again (rmp #535).
     pub(crate) adjacency: adjacency::Adjacency,
+    /// The nodes of the labels it tests again and again (rmp #680).
+    pub(crate) label_sets: label_sets::LabelSets,
 }
 
 impl State {
@@ -480,6 +488,9 @@ pub(crate) struct ElementCache {
 struct Kept {
     key: (bool, u64),
     rec: ElementRecord,
+    /// The label it was read to test, until it serves something else;
+    /// [`label_sets::NO_LABEL`] then ([`label_sets`]).
+    label: u64,
     /// The bytes charged for it.
     bytes: u64,
 }
@@ -543,10 +554,24 @@ impl ElementCache {
         }
     }
 
-    /// The record of an element, if kept.
-    fn get(&self, node: bool, id: u64) -> Option<&ElementRecord> {
+    /// The record of an element, if kept, for a test of `label` or, with
+    /// [`label_sets::NO_LABEL`], for anything else.
+    fn get(&mut self, node: bool, id: u64, label: u64) -> Option<&ElementRecord> {
         let n = self.map.get(&(node, id))?;
-        self.kept.get((n - self.first) as usize).map(|k| &k.rec)
+        let k = self.kept.get_mut((n - self.first) as usize)?;
+        if label == label_sets::NO_LABEL {
+            k.label = label;
+        }
+        Some(&k.rec)
+    }
+
+    /// The most records kept: [`ElementCache::SIZE`], or what a test set.
+    fn most() -> usize {
+        #[cfg(test)]
+        if let Some((_, most)) = label_sets::TUNED.get() {
+            return most;
+        }
+        Self::SIZE
     }
 
     /// The number of records kept.
@@ -561,16 +586,18 @@ impl ElementCache {
         self.ws.reserved()
     }
 
-    /// Drops the oldest record and gives its bytes back; `false` when the
+    /// Drops the oldest record, gives its bytes back and counts it if it
+    /// served tests of one label alone ([`label_sets`]); `false` when the
     /// cache is empty.
-    fn evict(&mut self) -> bool {
+    fn evict(&mut self, cx: &mut Cx<'_>) -> Result<bool, Error> {
         let Some(old) = self.kept.pop_front() else {
-            return false;
+            return Ok(false);
         };
         self.first += 1;
         self.map.remove(&old.key);
         self.ws.give_back(old.bytes);
-        true
+        cx.count_label_read(old.label, old.key.1)?;
+        Ok(true)
     }
 
     /// Drops every record and gives the memory back; whether it held any.
@@ -580,7 +607,8 @@ impl ElementCache {
         had
     }
 
-    /// Keeps `rec`, charging it to the workspace (type documentation).
+    /// Keeps `rec`, read for a test of `label` or for anything else, charging
+    /// it to the workspace (type documentation).
     ///
     /// # Errors
     ///
@@ -591,25 +619,31 @@ impl ElementCache {
         node: bool,
         id: u64,
         rec: ElementRecord,
+        label: u64,
     ) -> Result<(), Error> {
         let size = Self::record_bytes(&rec);
         // A record is inserted only after a miss, so the key is new.
         debug_assert!(!self.map.contains_key(&(node, id)));
         if size > Self::MAX_RECORD_BYTES {
-            return Ok(());
+            return cx.count_label_read(label, id);
         }
-        if self.map.len() >= Self::SIZE {
-            self.evict();
+        if self.map.len() >= Self::most() {
+            self.evict(cx)?;
         }
         let bytes = (size + Self::ENTRY_BYTES) as u64;
         while !self.ws.try_grow(cx, bytes)? {
-            if !self.evict() {
+            if !self.evict(cx)? {
                 return Ok(());
             }
         }
         let key = (node, id);
         self.map.insert(key, self.first + self.kept.len() as u64);
-        self.kept.push_back(Kept { key, rec, bytes });
+        self.kept.push_back(Kept {
+            key,
+            rec,
+            label,
+            bytes,
+        });
         Ok(())
     }
 }
@@ -1152,11 +1186,12 @@ impl Cx<'_> {
                 .is_some_and(|l| self.tx.memory_held() > l / 2)
     }
 
-    /// Empties the element cache and the adjacency kept; whether that gave
-    /// memory back.
+    /// Empties the element cache, the adjacency and the label sets kept;
+    /// whether that gave memory back.
     fn drop_elements(&mut self) -> bool {
         let edges = self.st.adjacency.empty();
-        self.st.elements.as_mut().is_some_and(ElementCache::empty) || edges
+        let labels = self.st.label_sets.empty();
+        self.st.elements.as_mut().is_some_and(ElementCache::empty) || edges || labels
     }
 
     /// Puts back subplan `sub`, taken out to run, ready to run again. What it
@@ -1214,15 +1249,19 @@ impl Env for Cx<'_> {
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
-        let t = self.with_record(element, |r| match r {
-            ElementRecord::Node(n) => Some(n.labels()),
-            ElementRecord::Edge(e) => Some(Ok(vec![e.ty])),
-            ElementRecord::Missing => None,
-        })?;
-        match t {
-            Some(t) => Ok(t?),
-            None => self.referent(element).map(|()| Vec::new()),
+        self.tokens_for(element, label_sets::NO_LABEL)
+    }
+
+    fn has_labels(&mut self, element: &Value, test: &LabelTest) -> Result<bool, Error> {
+        let mut label = label_sets::NO_LABEL;
+        if let Value::Node(id) = *element {
+            match self.labels_in_sets(id, test)? {
+                Ok(known) => return Ok(known),
+                Err(l) => label = l,
+            }
         }
+        let tokens = self.tokens_for(element, label)?;
+        Ok(test.matches(&tokens, self))
     }
 
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error> {
@@ -1473,13 +1512,38 @@ impl Cx<'_> {
         Ok(())
     }
 
-    /// Reads the record of `element` from the first graph of the statement
-    /// that holds it and applies `f` to it; through the element cache when
-    /// the statement has one. A value that is not an element is
-    /// [`ElementRecord::Missing`].
+    /// The tokens of `element` ([`Env::tokens`]), read for a test of `label` or
+    /// for anything else.
+    fn tokens_for(&mut self, element: &Value, label: u64) -> Result<Vec<u64>, Error> {
+        let t = self.with_record_for(element, label, |r| match r {
+            ElementRecord::Node(n) => Some(n.labels()),
+            ElementRecord::Edge(e) => Some(Ok(vec![e.ty])),
+            ElementRecord::Missing => None,
+        })?;
+        match t {
+            Some(t) => Ok(t?),
+            None => self.referent(element).map(|()| Vec::new()),
+        }
+    }
+
+    /// [`Cx::with_record_for`] anything but a label test.
     fn with_record<R>(
         &mut self,
         element: &Value,
+        f: impl FnOnce(&ElementRecord) -> R,
+    ) -> Result<R, Error> {
+        self.with_record_for(element, label_sets::NO_LABEL, f)
+    }
+
+    /// Reads the record of `element` from the first graph of the statement
+    /// that holds it and applies `f` to it; through the element cache when
+    /// the statement has one. A value that is not an element is
+    /// [`ElementRecord::Missing`]. `label`: the label the record is read to
+    /// test, [`label_sets::NO_LABEL`] for any other reading.
+    fn with_record_for<R>(
+        &mut self,
+        element: &Value,
+        label: u64,
         f: impl FnOnce(&ElementRecord) -> R,
     ) -> Result<R, Error> {
         let (node, id) = match *element {
@@ -1487,7 +1551,12 @@ impl Cx<'_> {
             Value::Edge(id) => (false, id),
             _ => return Ok(f(&ElementRecord::Missing)),
         };
-        if let Some(rec) = self.st.elements.as_ref().and_then(|c| c.get(node, id)) {
+        if let Some(rec) = self
+            .st
+            .elements
+            .as_mut()
+            .and_then(|c| c.get(node, id, label))
+        {
             return Ok(f(rec));
         }
         let mut rec = ElementRecord::Missing;
@@ -1510,7 +1579,7 @@ impl Cx<'_> {
         // Taken out of the state while it charges the workspace, which
         // needs the whole context.
         if let Some(mut c) = self.st.elements.take() {
-            let r = c.insert(self, node, id, rec);
+            let r = c.insert(self, node, id, rec, label);
             self.st.elements = Some(c);
             r?;
         }
@@ -2263,6 +2332,7 @@ fn start_prepared(
         algo_phases: profile::AlgoPhases::default(),
         elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
         adjacency: adjacency::Adjacency::new(p.kind == StatementKind::Read && !p.catalog),
+        label_sets: label_sets::LabelSets::default(),
     };
     let mut columns = p.columns;
     for (_, s) in &mut columns {

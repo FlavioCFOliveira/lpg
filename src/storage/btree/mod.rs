@@ -32,6 +32,7 @@
 //!
 //! Keys are byte strings compared byte-wise, at most 1 024 bytes (TS-05).
 
+pub(crate) mod ahead;
 pub(crate) mod bulk;
 mod near;
 pub(crate) mod node;
@@ -1036,6 +1037,16 @@ impl<'e> Store<'e> {
             return self.at_leaf(tree, key, f);
         };
         let applied = self.applied();
+        let f = match near.find_ahead(tree.id, key, applied) {
+            None => f,
+            Some((set, page_no)) => match self.at_found_leaf(tree, key, page_no, f) {
+                Ok(r) => {
+                    near.hit_ahead(set, page_no);
+                    return r;
+                }
+                Err(f) => f,
+            },
+        };
         let f = if near.keeps() {
             match self.at_kept_leaf(tree, key, near, applied, f) {
                 Ok(r) => return r,
@@ -1070,6 +1081,22 @@ impl<'e> Store<'e> {
         let Some(page_no) = near.find(tree.id, key, applied) else {
             return Err(f);
         };
+        self.at_found_leaf(tree, key, page_no, f)
+            .inspect(|_| near.hit(tree.id))
+    }
+
+    /// Calls `f` with page `page_no`, where `key` was before, if it is still
+    /// a live leaf of `tree` whose range ends above `key`; else gives `f`
+    /// back. The caller holds a registration and has checked that no batch
+    /// was applied since the page was found ([`near`]).
+    #[inline]
+    fn at_found_leaf<R, F: FnOnce(&[u8], u64) -> Result<R>>(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        page_no: u64,
+        f: F,
+    ) -> std::result::Result<Result<R>, F> {
         let pin = match self.page(page_no, None) {
             Ok(p) => p,
             Err(e) => return Ok(Err(e)),
@@ -1083,7 +1110,6 @@ impl<'e> Store<'e> {
             && !node::is_deleted(&g)
             && !node::beyond_high_key(&g, key)
         {
-            near.hit(tree.id);
             return Ok(f(&g, page_no));
         }
         Err(f)

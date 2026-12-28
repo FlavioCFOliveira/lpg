@@ -6,7 +6,7 @@ use rand::RngExt;
 use super::{ArithOp, Builds, Func, IsoDuration, TABLE, call_in, temporal_arith};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::query::expr::Env;
+use crate::query::expr::{Env, LabelTest};
 use crate::test_support::lpg_test;
 use crate::types::Value;
 use crate::types::duration::tests::dur;
@@ -26,6 +26,9 @@ impl Env for Meter {
         unreachable!("no expression is evaluated")
     }
     fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
+        unreachable!("no expression is evaluated")
+    }
+    fn has_labels(&mut self, _: &Value, _: &LabelTest) -> Result<bool, Error> {
         unreachable!("no expression is evaluated")
     }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
