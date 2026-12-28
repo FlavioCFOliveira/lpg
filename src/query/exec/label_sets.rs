@@ -14,9 +14,11 @@
 //! else, and left the [`ElementCache`]. A record whose properties are read too
 //! would be read anyway, so it does not count: a filter on a label and a
 //! property of the same node builds a set only for the nodes that the label
-//! rejects. As the cache holds [`ElementCache::SIZE`] records, a statement that
-//! reads fewer counts and builds nothing, unless memory is too short for the
+//! rejects. As the cache holds at least [`ElementCache::SIZE`] records, a statement
+//! that reads fewer counts and builds nothing, unless memory is too short for the
 //! cache or the records are too large for it, which count when they are read.
+//! In a cache that grew (rmp #682) a record pays after as many others as in one
+//! that did not, although it stays.
 //!
 //! **What stays as it was.** The index has an entry for each label of each
 //! node that the snapshot sees, written by the commit that wrote the record, so
@@ -67,8 +69,11 @@ pub(super) const BLOCK: u64 = 4096;
 /// The words of a set.
 const WORDS: usize = (BLOCK / u64::BITS as u64) as usize;
 
-/// The records of a block read for a label alone before its set is.
-pub(super) const PAID: u32 = 128;
+/// The records of a block read for a label alone before its set is: about as
+/// many as cost what a set does, so that a set that is then not used at most
+/// doubles that cost. On LDBC SNB SF1, 128 made IC10, which ends soon after,
+/// up to 7 % slower than no sets; 256 made IC6 a fifth slower than 128.
+pub(super) const PAID: u32 = 192;
 
 /// The bytes of a counter or of a set besides its bits: at most 16/7 buckets
 /// of 33 bytes, and half as much for the table they move from.

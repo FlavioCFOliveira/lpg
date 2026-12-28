@@ -41,14 +41,21 @@ const MAX_SLOTS: usize = 2048;
 
 /// The column of each slot, and the number of columns.
 pub(super) fn columns(root: &Node, subs: &[Node], slots: usize) -> (Vec<Slot>, usize) {
-    if slots == 0 || slots > MAX_SLOTS {
-        return ((0..slots).collect(), slots);
+    match slots {
+        0 => (Vec::new(), 0),
+        1..=IN_WORD => choose::<u64>(root, subs, slots),
+        _ if slots <= MAX_SLOTS => choose::<Wide>(root, subs, slots),
+        _ => ((0..slots).collect(), slots),
     }
+}
+
+/// [`columns`], with the sets of slots kept as `S`.
+fn choose<S: Set>(root: &Node, subs: &[Node], slots: usize) -> (Vec<Slot>, usize) {
     let mut flow = Flow {
         subs,
-        clashes: vec![Set::new(slots); slots],
+        clashes: vec![S::new(slots); slots],
         read: vec![None; subs.len()],
-        args: Set::new(slots),
+        args: S::new(slots),
         tables: Vec::new(),
         slots,
     };
@@ -57,116 +64,135 @@ pub(super) fn columns(root: &Node, subs: &[Node], slots: usize) -> (Vec<Slot>, u
     flow.assign()
 }
 
-/// The slots that a [`Set`] holds in place.
-const IN_PLACE: usize = 128;
+/// The slots that a set of one word holds.
+const IN_WORD: usize = u64::BITS as usize;
 
 /// A set of slots.
 ///
 /// PERF (rmp #685): the analysis makes several sets per operator and per
-/// expression. The first [`IN_PLACE`] slots are bits of the set itself, so
-/// the sets of a plan with no more slots allocate nothing.
-#[derive(Debug, Clone, PartialEq)]
-struct Set {
-    first: [u64; IN_PLACE / 64],
-    /// The bits of the other slots.
-    rest: Vec<u64>,
+/// expression. Those of a plan of up to [`IN_WORD`] slots are one word, which
+/// takes no allocation and a few instructions to copy, join or drop; a plan
+/// with more slots takes [`Wide`].
+trait Set: Clone {
+    /// The empty set, for slots below `slots`.
+    fn new(slots: usize) -> Self;
+    fn add(&mut self, s: Slot);
+    fn add_all(&mut self, o: &Self);
+    fn remove_all(&mut self, o: &Self);
+    /// Whether `o` holds every slot of the set.
+    fn within(&self, o: &Self) -> bool;
+    /// Calls `f` on each slot, ascending.
+    fn each(&self, f: impl FnMut(Slot));
+    /// Whether the sets hold a slot in common.
+    fn meets(&self, o: &Self) -> bool;
 }
 
-impl Set {
-    fn new(slots: usize) -> Set {
-        Set {
-            first: [0; IN_PLACE / 64],
-            rest: vec![0; slots.saturating_sub(IN_PLACE).div_ceil(64)],
-        }
-    }
-
-    fn words(&self) -> impl Iterator<Item = u64> + '_ {
-        self.first.iter().chain(&self.rest).copied()
-    }
-
-    /// Changes each word with that of `o`, a set of as many slots.
-    fn merge(&mut self, o: &Set, f: impl Fn(u64, u64) -> u64) {
-        for (a, b) in self.first.iter_mut().zip(&o.first) {
-            *a = f(*a, *b);
-        }
-        for (a, b) in self.rest.iter_mut().zip(&o.rest) {
-            *a = f(*a, *b);
-        }
+impl Set for u64 {
+    fn new(_: usize) -> u64 {
+        0
     }
 
     fn add(&mut self, s: Slot) {
-        match self.first.get_mut(s / 64) {
-            Some(w) => *w |= 1 << (s % 64),
-            None => self.rest[(s - IN_PLACE) / 64] |= 1 << (s % 64),
+        *self |= 1 << s;
+    }
+
+    fn add_all(&mut self, o: &u64) {
+        *self |= o;
+    }
+
+    fn remove_all(&mut self, o: &u64) {
+        *self &= !o;
+    }
+
+    fn within(&self, o: &u64) -> bool {
+        self & !o == 0
+    }
+
+    fn each(&self, mut f: impl FnMut(Slot)) {
+        let mut left = *self;
+        while left != 0 {
+            f(left.trailing_zeros() as usize);
+            left &= left - 1;
         }
     }
 
-    fn has(&self, s: Slot) -> bool {
-        let w = match self.first.get(s / 64) {
-            Some(w) => *w,
-            None => self.rest[(s - IN_PLACE) / 64],
-        };
-        w & (1 << (s % 64)) != 0
-    }
-
-    fn add_all(&mut self, o: &Set) {
-        self.merge(o, |a, b| a | b);
-    }
-
-    fn remove_all(&mut self, o: &Set) {
-        self.merge(o, |a, b| a & !b);
-    }
-
-    fn within(&self, o: &Set) -> bool {
-        self.words().zip(o.words()).all(|(a, b)| a & !b == 0)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = Slot> + '_ {
-        self.words().enumerate().flat_map(|(i, w)| {
-            std::iter::successors((w != 0).then_some(w), |w| {
-                let w = w & (w - 1);
-                (w != 0).then_some(w)
-            })
-            .map(move |w| 64 * i + w.trailing_zeros() as usize)
-        })
+    fn meets(&self, o: &u64) -> bool {
+        self & o != 0
     }
 }
 
-struct Flow<'a> {
+/// A set of any number of slots, in words of [`IN_WORD`] each.
+#[derive(Debug, Clone)]
+struct Wide(Vec<u64>);
+
+impl Set for Wide {
+    fn new(slots: usize) -> Wide {
+        Wide(vec![0; slots.div_ceil(IN_WORD)])
+    }
+
+    fn add(&mut self, s: Slot) {
+        self.0[s / IN_WORD].add(s % IN_WORD);
+    }
+
+    fn add_all(&mut self, o: &Wide) {
+        self.0.iter_mut().zip(&o.0).for_each(|(a, b)| a.add_all(b));
+    }
+
+    fn remove_all(&mut self, o: &Wide) {
+        self.0
+            .iter_mut()
+            .zip(&o.0)
+            .for_each(|(a, b)| a.remove_all(b));
+    }
+
+    fn within(&self, o: &Wide) -> bool {
+        self.0.iter().zip(&o.0).all(|(a, b)| a.within(b))
+    }
+
+    fn each(&self, mut f: impl FnMut(Slot)) {
+        for (i, w) in self.0.iter().enumerate() {
+            w.each(|s| f(IN_WORD * i + s));
+        }
+    }
+
+    fn meets(&self, o: &Wide) -> bool {
+        self.0.iter().zip(&o.0).any(|(a, b)| a.meets(b))
+    }
+}
+
+struct Flow<'a, S> {
     subs: &'a [Node],
     /// Per slot, those that it clashes with, from one side or from both.
-    clashes: Vec<Set>,
+    clashes: Vec<S>,
     /// Per subplan, the slots of its rows that are read, and those that it
     /// reads of its argument row.
-    read: Vec<Option<(Set, Set)>>,
+    read: Vec<Option<(S, S)>>,
     /// The slots of the argument row that the body being followed reads.
-    args: Set,
+    args: S,
     /// Per table, the slots of its rows that are read.
-    tables: Vec<Set>,
+    tables: Vec<S>,
     slots: usize,
 }
 
-impl Flow<'_> {
-    fn none(&self) -> Set {
-        Set::new(self.slots)
+impl<S: Set> Flow<'_, S> {
+    fn none(&self) -> S {
+        S::new(self.slots)
     }
 
-    fn set(&self, slots: impl IntoIterator<Item = Slot>) -> Set {
+    fn set(&self, slots: impl IntoIterator<Item = Slot>) -> S {
         let mut out = self.none();
         slots.into_iter().for_each(|s| out.add(s));
         out
     }
 
     /// Each of `slots` clashes with each other slot of `with`.
-    fn clash(&mut self, slots: &Set, with: &Set) {
-        for s in slots.iter() {
-            self.clashes[s].add_all(with);
-        }
+    fn clash(&mut self, slots: &S, with: &S) {
+        slots.each(|s| self.clashes[s].add_all(with));
     }
 
     /// The slots of its argument row that the body `n` reads, when `out` of
     /// its rows are read.
-    fn body(&mut self, n: &Node, out: Set) -> Set {
+    fn body(&mut self, n: &Node, out: S) -> S {
         let none = self.none();
         let outer = std::mem::replace(&mut self.args, none);
         self.node(n, out);
@@ -174,7 +200,7 @@ impl Flow<'_> {
     }
 
     /// Follows `out`, the slots read of the rows of `n`, to the leaves.
-    fn node(&mut self, mut n: &Node, mut out: Set) {
+    fn node(&mut self, mut n: &Node, mut out: S) {
         // Without recursion along the first inputs: a plan may have
         // thousands of levels.
         loop {
@@ -227,44 +253,46 @@ impl Flow<'_> {
         }
     }
 
-    /// The slots that `es` read of the row they are evaluated on, with those
-    /// of the argument rows of their subqueries, and the slots that they set
-    /// in copies of it. These clash with all that is read, since any of it
-    /// may be read beside them.
-    fn exprs<'e>(&mut self, es: impl IntoIterator<Item = &'e Expr>) -> (Set, Set) {
+    /// The slots that the expressions `each` gives read of the row they are
+    /// evaluated on, with those of the argument rows of their subqueries, and
+    /// the slots that they set in copies of it. These clash with all that is
+    /// read, since any of it may be read beside them.
+    fn exprs<'e>(&mut self, each: impl FnOnce(&mut dyn FnMut(&'e Expr))) -> (S, S) {
         let (mut read, mut own) = (self.none(), self.none());
-        for e in es {
-            let mut here = self.none();
+        each(&mut |e| {
+            let (mut here, mut lets) = (self.none(), self.none());
+            // Followed after the walk, which may be deep in the expression.
             let mut subs = Vec::new();
             e.walk(&mut |x| match x {
                 Expr::Slot(s) => here.add(*s),
-                Expr::Exists(i) => subs.push((*i, Vec::new())),
-                Expr::ValueQuery(i, column) => subs.push((*i, vec![*column])),
+                Expr::Exists(i) => subs.push((*i, self.none())),
+                Expr::ValueQuery(i, column) => subs.push((*i, self.set([*column]))),
                 Expr::TableQuery(i, columns) => {
-                    subs.push((*i, columns.iter().map(|(_, s)| *s).collect()));
+                    subs.push((*i, self.set(columns.iter().map(|(_, s)| *s))));
+                }
+                Expr::Let(defs, _) | Expr::Each(defs, ..) => {
+                    defs.iter().for_each(|(s, _)| lets.add(*s));
                 }
                 _ => {}
             });
-            for (i, columns) in subs {
-                here.add_all(&self.sub(i, &columns));
+            for (i, out) in subs {
+                here.add_all(&self.sub(i, out));
             }
-            let lets = self.set(e.lets());
             here.remove_all(&lets);
             read.add_all(&here);
             own.add_all(&lets);
-        }
+        });
         self.clash(&own, &read);
         self.clash(&own, &own);
         (read, own)
     }
 
-    /// The slots that subplan `i` reads of its argument row, when `columns`
-    /// of its rows are read.
-    fn sub(&mut self, i: usize, columns: &[Slot]) -> Set {
+    /// The slots that subplan `i` reads of its argument row, when `out` of
+    /// its rows are read.
+    fn sub(&mut self, i: usize, mut out: S) -> S {
         let Some(n) = self.subs.get(i) else {
             return self.none();
         };
-        let mut out = self.set(columns.iter().copied());
         // Several operators may evaluate one, as both plans of the body of a
         // quantified step do.
         if let Some((known, read)) = &self.read[i] {
@@ -282,7 +310,7 @@ impl Flow<'_> {
     /// argument row for a leaf, when `out` of the rows of `n` are read. Every
     /// other input is followed here.
     #[inline(never)]
-    fn transfer(&mut self, n: &Node, mut out: Set) -> Set {
+    fn transfer(&mut self, n: &Node, mut out: S) -> S {
         match &n.op {
             Op::Argument | Op::Eager | Op::Catalog(_) | Op::Table(_) | Op::Combine { .. } => out,
             Op::AllNodesScan { .. }
@@ -303,7 +331,7 @@ impl Flow<'_> {
                 // They set their slots in a copy of the row that their
                 // expressions read, which may thus end in the same columns.
                 let (sets, reads) = self.own(&n.op);
-                let (read, _) = self.exprs(super::op_exprs_of(&n.op));
+                let (read, _) = self.exprs(|f| super::op_exprs(&n.op, f));
                 self.clash(&sets, &out);
                 out.remove_all(&sets);
                 out.add_all(&reads);
@@ -318,7 +346,7 @@ impl Flow<'_> {
                 // They set and read one row in turn: no two of its slots
                 // share a column.
                 let (sets, reads) = self.own(&n.op);
-                let (read, lets) = self.exprs(super::op_exprs_of(&n.op));
+                let (read, lets) = self.exprs(|f| super::op_exprs(&n.op, f));
                 out.add_all(&reads);
                 out.add_all(&read);
                 let mut all = out.clone();
@@ -343,15 +371,19 @@ impl Flow<'_> {
                 // aggregates and then the items over them.
                 let sets = keys.iter().chain(post).map(|(s, _)| *s);
                 let sets = self.set(sets.chain(aggs.iter().map(|(s, ..)| *s)));
-                let (read, lets) = self.exprs(post.iter().map(|(_, e)| e).chain(having));
+                let (read, lets) = self.exprs(|f| {
+                    post.iter().map(|(_, e)| e).chain(having).for_each(f);
+                });
                 out.add_all(&read);
                 let mut all = out.clone();
                 all.add_all(&sets);
                 all.add_all(&lets);
                 self.clash(&all, &all);
                 out.remove_all(&sets);
-                let inputs = keys.iter().map(|(_, e)| e);
-                let (read, _) = self.exprs(inputs.chain(aggs.iter().map(|(.., e)| e)));
+                let (read, _) = self.exprs(|f| {
+                    let inputs = keys.iter().map(|(_, e)| e);
+                    inputs.chain(aggs.iter().map(|(.., e)| e)).for_each(f);
+                });
                 out.add_all(&read);
                 out
             }
@@ -394,7 +426,7 @@ impl Flow<'_> {
 
     /// The slots that `op` sets and those that it reads, besides those of its
     /// expressions.
-    fn own(&self, op: &Op) -> (Set, Set) {
+    fn own(&self, op: &Op) -> (S, S) {
         let (mut sets, mut reads) = (self.none(), self.none());
         match op {
             Op::AllNodesScan { slot, .. }
@@ -447,11 +479,8 @@ impl Flow<'_> {
                         sets.add(p.to);
                     }
                 }
-                (**p).clone().own_slots(&mut |s| {
-                    if !sets.has(*s) {
-                        reads.add(*s);
-                    }
-                });
+                p.each_slot(&mut |s| reads.add(s));
+                reads.remove_all(&sets);
             }
             Op::Argument
             | Op::Define(_)
@@ -472,24 +501,25 @@ impl Flow<'_> {
     }
 
     /// The column of each slot, and their number.
-    fn assign(mut self) -> (Vec<Slot>, usize) {
-        for s in 0..self.slots {
-            let others = self.clashes[s].clone();
-            for o in others.iter().filter(|o| *o != s) {
-                self.clashes[o].add(s);
-            }
-        }
-        let (mut out, mut width) = (Vec::with_capacity(self.slots), 1);
+    fn assign(&self) -> (Vec<Slot>, usize) {
+        // Per column, its slots, and those that they clash with: a clash may
+        // be known from one side only.
+        let mut taken: Vec<(S, S)> = Vec::new();
+        let mut out = Vec::with_capacity(self.slots);
         for (s, clashes) in self.clashes.iter().enumerate() {
-            let mut taken = self.none();
-            for o in clashes.iter().take_while(|o| *o < s) {
-                taken.add(out[o]);
+            let one = self.set([s]);
+            let free = |(slots, against): &(S, S)| !slots.meets(clashes) && !against.meets(&one);
+            let column = taken.iter().position(free).unwrap_or(taken.len());
+            match taken.get_mut(column) {
+                Some((slots, against)) => {
+                    slots.add(s);
+                    against.add_all(clashes);
+                }
+                None => taken.push((one, clashes.clone())),
             }
-            let column = (0..self.slots).find(|c| !taken.has(*c)).unwrap_or(s);
-            width = width.max(column + 1);
             out.push(column);
         }
-        (out, width)
+        (out, taken.len())
     }
 }
 
@@ -567,6 +597,28 @@ impl Op {
             | Op::Catalog(_) => {}
         }
     }
+}
+
+/// Checks what the plan `p` of a statement does not show in its rows: sets of
+/// one word and of many choose the same columns, and both visitors of the
+/// slots of a [`Op::Product`] see the same ones. The number of those operators.
+#[cfg(test)]
+pub(crate) fn check(p: &super::Plan) -> usize {
+    fn products(n: &Node) -> usize {
+        let mut here = 0;
+        if let Op::Product(p) = &n.op {
+            let (mut read, mut changed) = (Vec::new(), Vec::new());
+            p.each_slot(&mut |s| read.push(s));
+            p.clone().own_slots(&mut |s| changed.push(*s));
+            assert_eq!(read, changed, "{p:?}");
+            here = 1;
+        }
+        here + n.children.iter().map(products).sum::<usize>()
+    }
+    let slots = p.names.len();
+    let wide = choose::<Wide>(&p.root, &p.subs, slots);
+    assert_eq!((&p.columns, p.width), (&wide.0, wide.1));
+    products(&p.root) + p.subs.iter().map(products).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -689,47 +741,76 @@ mod tests {
         assert_eq!(columns(&root, &[], 50), (vec![0; 50], 1));
     }
 
-    /// A set answers as an ordered set does, for slots held in place and for
-    /// the others, on both sides of every word.
-    #[test]
-    fn a_set_holds_the_slots_in_place_and_the_others() {
+    /// A set of kind `S` answers as an ordered set does, for `slots` slots.
+    fn answers_as_an_ordered_set<S: Set>(slots: usize) {
         use std::collections::BTreeSet;
-        for slots in [1, 64, 65, IN_PLACE, IN_PLACE + 1, IN_PLACE + 65, 300] {
-            let make = |step: usize| {
-                let model: BTreeSet<Slot> = (0..slots).step_by(step).chain([slots - 1]).collect();
-                let mut set = Set::new(slots);
-                model.iter().for_each(|s| set.add(*s));
-                (set, model)
-            };
-            for (x, y) in [(1, 3), (3, 1), (2, 5), (63, 64), (64, 63), (7, 7)] {
-                let ((a, ma), (b, mb)) = (make(x), make(y));
-                assert!(a.iter().eq(ma.iter().copied()), "{slots} slots, step {x}");
-                assert!((0..slots).all(|s| a.has(s) == ma.contains(&s)));
-                assert_eq!(a.within(&b), ma.is_subset(&mb));
-                let mut all = a.clone();
-                all.add_all(&b);
-                assert!(all.iter().eq(ma.union(&mb).copied()));
-                let mut less = a.clone();
-                less.remove_all(&b);
-                assert!(less.iter().eq(ma.difference(&mb).copied()));
-            }
+        let make = |step: usize| {
+            let model: BTreeSet<Slot> = (0..slots).step_by(step).chain([slots - 1]).collect();
+            let mut set = S::new(slots);
+            model.iter().for_each(|s| set.add(*s));
+            (set, model)
+        };
+        let listed = |set: &S| {
+            let mut out = Vec::new();
+            set.each(|s| out.push(s));
+            out
+        };
+        for (x, y) in [(1, 3), (3, 1), (2, 5), (63, 64), (64, 63), (7, 7)] {
+            let ((a, ma), (b, mb)) = (make(x), make(y));
+            assert!(listed(&a).iter().eq(&ma), "{slots} slots, step {x}");
+            assert_eq!(a.within(&b), ma.is_subset(&mb));
+            assert_eq!(a.meets(&b), !ma.is_disjoint(&mb));
+            let mut last = S::new(slots);
+            last.add(slots - 1);
+            assert!(a.meets(&last) && !S::new(slots).meets(&a));
+            let mut all = a.clone();
+            all.add_all(&b);
+            assert!(listed(&all).iter().eq(ma.union(&mb)));
+            let mut less = a.clone();
+            less.remove_all(&b);
+            assert!(listed(&less).iter().eq(ma.difference(&mb)));
         }
     }
 
-    /// Slots alive together have a column each, also those past the ones that
-    /// a set holds in place.
+    /// Both kinds of sets do, on both sides of every word.
     #[test]
-    fn slots_alive_together_past_those_in_place_share_nothing() {
-        let n = IN_PLACE + 70;
-        let set = node(
-            Op::Project((0..n).map(one).collect()),
-            vec![node(Op::Argument, vec![])],
-        );
-        let root = node(
-            Op::Produce((0..n).map(|s| ("x".into(), s)).collect()),
-            vec![set],
-        );
-        assert_eq!(columns(&root, &[], n), ((0..n).collect(), n));
+    fn a_set_holds_the_slots_of_a_word_and_of_many() {
+        for slots in [1, 2, IN_WORD - 1, IN_WORD] {
+            answers_as_an_ordered_set::<u64>(slots);
+        }
+        for slots in [1, IN_WORD, IN_WORD + 1, IN_WORD + 65, 2 * IN_WORD, 300] {
+            answers_as_an_ordered_set::<Wide>(slots);
+        }
+    }
+
+    /// A subplan that two operators evaluate, each for another column of the
+    /// row that it passes on, reads both of them.
+    #[test]
+    fn a_subplan_evaluated_for_two_columns_reads_both() {
+        let of = |s| Op::Filter(vec![Expr::ValueQuery(0, s)]);
+        let sets = [0, 1].into_iter().fold(node(Op::Argument, vec![]), |n, s| {
+            node(Op::Project(vec![one(s)]), vec![n])
+        });
+        let root = node(of(1), vec![node(of(0), vec![sets])]);
+        let (c, _) = columns(&root, &[node(Op::Argument, vec![])], 2);
+        assert_ne!(c[0], c[1]);
+    }
+
+    /// Slots alive together have a column each, also those past the ones that
+    /// one word holds.
+    #[test]
+    fn slots_alive_together_past_those_of_a_word_share_nothing() {
+        for n in [IN_WORD, IN_WORD + 1, IN_WORD + 70] {
+            let set = node(
+                Op::Project((0..n).map(one).collect()),
+                vec![node(Op::Argument, vec![])],
+            );
+            let root = node(
+                Op::Produce((0..n).map(|s| ("x".into(), s)).collect()),
+                vec![set],
+            );
+            assert_eq!(columns(&root, &[], n), ((0..n).collect(), n));
+        }
     }
 
     /// More slots than are followed keep a column each.

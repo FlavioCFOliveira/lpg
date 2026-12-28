@@ -22,12 +22,16 @@
 //! of the check in the tree: outgoing, incoming, undirected, each by type and
 //! edge. A serializable transaction records for each pair the intervals that
 //! the check would read, not the whole adjacency, so that it conflicts with
-//! the same writes.
+//! the same writes. The intervals of an untyped check are those of a skip scan
+//! ([`Transaction::read_into_any_type`]): they depend on the pair and on the
+//! first entry of each type of its first node, so these entries are kept too,
+//! per node and direction ([`Firsts`]), and are read once: one entry per type.
 //!
-//! **When it does not apply.** An untyped check of a transaction with a read
-//! set (its intervals depend on the types of the node); a statement that
-//! writes, once the transaction has written to the adjacency tree; a pair
-//! joined by more than [`BATCH`] edges. Each of them reads the tree.
+//! **When it does not apply.** A statement that writes, once the transaction
+//! has written to the adjacency tree; a pair joined by more than [`BATCH`]
+//! edges. Each of them reads the tree. A node with edges of more than
+//! [`BATCH`] types in one direction has its first entries read for every
+//! untyped check that records its read.
 //!
 //! **Counting.** The counts are in a table of fixed size ([`SLOTS`]), one
 //! counter per hash, so that counting costs one cache line and no insertion.
@@ -90,6 +94,10 @@ const LIST_BYTES: u64 = 400;
 /// The bytes of an edge of a list.
 const EDGE_BYTES: u64 = 16;
 
+/// The bytes of the first entries of a node besides themselves: at most 16/7
+/// buckets of 49 bytes, half as much for the table they move from.
+const FIRSTS_BYTES: u64 = 176;
+
 /// The entries of one node, in some directions, of one type or any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -116,6 +124,15 @@ struct List {
     resume: Option<Vec<u8>>,
     whole: bool,
     /// The bytes charged for it.
+    bytes: u64,
+}
+
+/// The first entry of each type of nodes, by tree, node and direction, which
+/// tell what an untyped check reads of its first node.
+#[derive(Debug, Default)]
+struct Firsts {
+    of: HashMap<(u64, u64, u8), Box<[Adj]>, IdHash>,
+    /// The bytes charged for them.
     bytes: u64,
 }
 
@@ -200,6 +217,7 @@ pub(crate) struct Adjacency {
     lost: usize,
     pace: Pace,
     lists: HashMap<Key, List, IdHash>,
+    firsts: Firsts,
     ws: Workspace,
 }
 
@@ -227,6 +245,19 @@ impl Adjacency {
     pub(super) fn held(&self) -> (usize, u64) {
         let whole = self.lists.values().filter(|l| l.whole).count();
         (whole, self.ws.reserved())
+    }
+
+    /// The nodes and directions whose first entries are kept, and their bytes
+    /// (tests).
+    #[cfg(test)]
+    pub(super) fn firsts(&self) -> (usize, u64) {
+        (self.firsts.of.len(), self.firsts.bytes)
+    }
+
+    /// Whether first entries of `node` are kept (tests).
+    #[cfg(test)]
+    pub(super) fn keeps_firsts_of(&self, node: u64) -> bool {
+        self.firsts.of.keys().any(|k| k.1 == node)
     }
 
     /// Counts a check of the node of `key`; the most entries to read of it when
@@ -350,9 +381,6 @@ impl Adjacency {
             }
             return Known::No;
         }
-        if p.ty.is_none() && tx.records_reads() {
-            return Known::No;
-        }
         let sides = p.sides(tree);
         match self.find(p, &sides, out) {
             Some(true) => return Known::Yes,
@@ -388,6 +416,26 @@ impl Adjacency {
             self.grow(cx)?;
         }
         Ok(false)
+    }
+
+    /// Keeps the first entries `of` the types of a node; when there is no
+    /// memory for them, in the place of those kept so far.
+    fn keep_firsts(
+        &mut self,
+        cx: &mut Cx<'_>,
+        key: (u64, u64, u8),
+        of: Vec<Adj>,
+    ) -> Result<(), Error> {
+        let bytes = FIRSTS_BYTES + (of.len() * size_of::<Adj>()) as u64;
+        if !self.ws.try_grow(cx, bytes)? {
+            self.ws.give_back(std::mem::take(&mut self.firsts).bytes);
+            if !self.ws.try_grow(cx, bytes)? {
+                return Ok(());
+            }
+        }
+        self.firsts.bytes += bytes;
+        self.firsts.of.insert(key, of.into_boxed_slice());
+        Ok(())
     }
 
     /// Adds the edges of `p` to `out` from the first of `sides`, each a node
@@ -540,15 +588,43 @@ impl Cx<'_> {
             }
         };
         self.st.adjacency.pace.answered += u32::from(known);
-        if known
-            && let Some(ty) = p.ty
-            && self.tx.records_reads()
-        {
+        if known && self.tx.records_reads() {
             let mut dirs = p.dirs;
             while let Some(dir) = dirs.take() {
-                self.tx.read_into(&g, p.from, dir, ty, p.to)?;
+                match p.ty {
+                    Some(ty) => self.tx.read_into(&g, p.from, dir, ty, p.to)?,
+                    None => self.read_any_type(&g, p, dir)?,
+                }
             }
         }
         Ok(known)
+    }
+
+    /// Records the read of the untyped check `p` in direction `dir`, from the
+    /// first entries of its first node, which are read and kept if they are
+    /// not.
+    fn read_any_type(&mut self, g: &Graph, p: EdgeCheck, dir: u8) -> Result<(), Error> {
+        let key = (g.adj.id(), p.from, dir);
+        if let Some(firsts) = self.st.adjacency.firsts.of.get(&key) {
+            self.tx
+                .read_into_any_type(g, p.from, dir, p.to, Some(firsts), |_| {})?;
+            return Ok(());
+        }
+        let mut firsts = Vec::new();
+        let mut n = 0;
+        self.tx
+            .read_into_any_type(g, p.from, dir, p.to, None, |a| {
+                n += 1;
+                if n <= BATCH {
+                    firsts.push(a);
+                }
+            })?;
+        if n <= BATCH {
+            let mut a = std::mem::take(&mut self.st.adjacency);
+            let r = a.keep_firsts(self, key, firsts);
+            self.st.adjacency = a;
+            r?;
+        }
+        Ok(())
     }
 }

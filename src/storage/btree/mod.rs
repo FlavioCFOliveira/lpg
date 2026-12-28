@@ -1037,15 +1037,13 @@ impl<'e> Store<'e> {
             return self.at_leaf(tree, key, f);
         };
         let applied = self.applied();
-        let f = match near.find_ahead(tree.id, key, applied) {
-            None => f,
-            Some((set, page_no)) => match self.at_found_leaf(tree, key, page_no, f) {
-                Ok(r) => {
-                    near.hit_ahead(set, page_no);
-                    return r;
-                }
+        let f = if near.ahead().is_some() {
+            match self.at_leaf_ahead(tree, key, near, applied, f) {
+                Ok(r) => return r,
                 Err(f) => f,
-            },
+            }
+        } else {
+            f
         };
         let f = if near.keeps() {
             match self.at_kept_leaf(tree, key, near, applied, f) {
@@ -1062,6 +1060,26 @@ impl<'e> Store<'e> {
             }
             f(p, page_no)
         })
+    }
+
+    /// Calls `f` with the leaf found ahead for `key`, if there is one and no
+    /// batch was applied since `applied` ([`ahead`]); else gives `f` back.
+    ///
+    /// Not inlined, as [`Store::at_kept_leaf`] is not.
+    #[inline(never)]
+    fn at_leaf_ahead<R, F: FnOnce(&[u8], u64) -> Result<R>>(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        near: &mut Nearby,
+        applied: u64,
+        f: F,
+    ) -> std::result::Result<Result<R>, F> {
+        let Some((set, page_no)) = near.find_ahead(tree.id, key, applied) else {
+            return Err(f);
+        };
+        self.at_found_leaf(tree, key, page_no, f)
+            .inspect(|_| near.hit_ahead(set, page_no))
     }
 
     /// Calls `f` with the leaf `near` keeps, if its range holds `key` and no
@@ -1089,7 +1107,11 @@ impl<'e> Store<'e> {
     /// a live leaf of `tree` whose range ends above `key`; else gives `f`
     /// back. The caller holds a registration and has checked that no batch
     /// was applied since the page was found ([`near`]).
-    #[inline]
+    ///
+    /// PERF (rmp #681): inlined in both callers. As a function of its own it
+    /// cost the reads in a kept leaf, half of those of the short read IS2, a
+    /// call and two moves of `f`.
+    #[inline(always)]
     fn at_found_leaf<R, F: FnOnce(&[u8], u64) -> Result<R>>(
         &self,
         tree: Tree,

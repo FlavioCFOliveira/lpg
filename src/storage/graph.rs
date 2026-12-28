@@ -1314,6 +1314,75 @@ impl Transaction {
         self.read_nothing(g.adj, &prefix)
     }
 
+    /// Records the read that [`Transaction::expand_into_any_type_chunk`] of
+    /// the same entries makes, for a caller that knows them, as
+    /// [`Transaction::read_into`] does.
+    ///
+    /// That read depends on `nbr` and on the first entry of each type of
+    /// `node` in `dir`: up to and with it, then the entries of the type
+    /// towards `nbr` unless it is past them. `firsts` holds these entries, in
+    /// key order; when it is `None` they are read here, one per type, and
+    /// given to `keep`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::expand_chunk`].
+    pub(crate) fn read_into_any_type(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        nbr: u64,
+        firsts: Option<&[Adj]>,
+        mut keep: impl FnMut(Adj),
+    ) -> Result<()> {
+        use crate::tx::conflict::Interval;
+        let all = Interval::prefix(&adj_prefix(node, Some(dir), None));
+        let mut known = firsts.map(<[Adj]>::iter);
+        let mut pos = all.lo;
+        loop {
+            let first = if let Some(known) = &mut known {
+                let a = known.next().copied();
+                let hi = match a {
+                    Some(a) => Interval::point(&adj_key(a)).hi,
+                    None => all.hi.clone(),
+                };
+                self.read_known(g.adj, Interval { lo: pos, hi })?;
+                a
+            } else {
+                let mut a = None;
+                self.scan_chunk(g.adj, &pos, all.hi.as_deref(), 1, |k, _| {
+                    a = Some(decode_adj(k));
+                    true
+                })?;
+                match a {
+                    Some(None) => return Err(corrupt("malformed adjacency key")),
+                    a => a.flatten().inspect(|a| keep(*a)),
+                }
+            };
+            let Some(a) = first else {
+                return Ok(());
+            };
+            let mut run = adj_prefix(node, Some(dir), Some(a.ty));
+            let type_end = Interval::prefix(&run).hi;
+            if a.nbr <= nbr {
+                run.extend_from_slice(&nbr.to_be_bytes());
+                let mut iv = Interval::prefix(&run);
+                if a.nbr == nbr {
+                    // The entry above is the first of the run, which goes on
+                    // after it.
+                    iv.lo = adj_key(a).to_vec();
+                    iv.lo.push(0);
+                }
+                self.read_known(g.adj, iv)?;
+            }
+            match type_end {
+                Some(end) => pos = end,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Appends to `out` the entries of `g` under `prefix`, whose end is `hi`,
     /// when they are fewer than `limit` and can be read in place; else
     /// `false`, and `out` is as it was.

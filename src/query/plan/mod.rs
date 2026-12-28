@@ -41,7 +41,7 @@
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 //! [TS-18]: ../../../../docs/technical-spec/catalog-and-indexes.md
 
-mod frame;
+pub(crate) mod frame;
 pub(crate) mod join;
 pub(crate) mod path;
 pub(crate) mod product;
@@ -1844,12 +1844,14 @@ impl Planner<'_> {
 /// many levels ([`MAX_PLAN_DEPTH`]).
 #[cfg(feature = "bench")]
 pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<Plan, Error> {
-    Ok(plan_with_deps(q, tx, params)?.0)
+    let names = q.slots.iter().map(|s| s.name.clone()).collect();
+    Ok(plan_with_deps(q, names, tx, params)?.0)
 }
 
 /// Plans the bound query `q` in `tx`; `params` are the statement's
-/// parameter values (read only to choose a point index or an estimate).
-/// Returns the plan with what it depends on ([`PlanDeps`]).
+/// parameter values (read only to choose a point index or an estimate), and
+/// `names` the names of its slots, which only the plan keeps. Returns the plan
+/// with what it depends on ([`PlanDeps`]).
 ///
 /// # Errors
 ///
@@ -1857,6 +1859,7 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
 /// many levels ([`MAX_PLAN_DEPTH`]).
 pub(crate) fn plan_with_deps(
     q: &Query,
+    names: Vec<Box<str>>,
     tx: &mut Transaction,
     params: &[Value],
 ) -> Result<(Plan, PlanDeps), Error> {
@@ -1909,7 +1912,7 @@ pub(crate) fn plan_with_deps(
             subs,
             columns,
             width,
-            names: q.slots.iter().map(|s| s.name.clone()).collect(),
+            names,
             once: (0..q.subqueries.len())
                 .map(|i| uncorrelated(q, i))
                 .collect(),
@@ -2548,13 +2551,6 @@ fn op_exprs<'a>(op: &'a Op, f: &mut dyn FnMut(&'a Expr)) {
         | Op::Catalog(_)
         | Op::Produce(_) => {}
     }
-}
-
-/// The expressions that `op` evaluates.
-fn op_exprs_of(op: &Op) -> Vec<&Expr> {
-    let mut out = Vec::new();
-    op_exprs(op, &mut |e| out.push(e));
-    out
 }
 
 /// [`op_exprs`], to change them.

@@ -46,9 +46,17 @@ fn outcome(e: &Engine, text: &str, whole: bool) -> Result<[Vec<Vec<u8>>; 2], Str
 
 /// The number of columns of the rows of `text`, and of its slots.
 fn widths(e: &Engine, text: &str) -> (usize, usize) {
+    let (columns, slots, _) = checked(e, text);
+    (columns, slots)
+}
+
+/// [`widths`], and the number of path matchers of the plan of `text`, which
+/// passes the checks of `query::plan::frame::check`.
+fn checked(e: &Engine, text: &str) -> (usize, usize, usize) {
     let mut tx = e.begin(Isolation::Snapshot).unwrap();
     let p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
-    (p.plan.width, p.plan.names.len())
+    let matchers = crate::query::plan::frame::check(&p.plan);
+    (p.plan.width, p.plan.names.len(), matchers)
 }
 
 /// A statement being generated, with the variables in scope by kind.
@@ -453,6 +461,7 @@ lpg_test! {
         tx.commit().unwrap();
         let mut rng = ctx.stream("statements");
         let (n, mut ran, mut rows, mut narrower, mut writes) = (1_500, 0, 0, 0, 0);
+        let mut matchers = 0;
         for _ in 0..n {
             let (text, write) = statement(&mut rng);
             let want = outcome(&e, &text, true);
@@ -462,12 +471,13 @@ lpg_test! {
                 ran += 1;
                 rows += r.len();
                 writes += usize::from(write);
-                let (columns, slots) = widths(&e, &text);
+                let (columns, slots, m) = checked(&e, &text);
+                matchers += m;
                 assert!(columns <= slots, "{text}");
                 narrower += usize::from(columns < slots);
             }
         }
-        println!("{ran} of {n} ran, {rows} rows, {narrower} narrower, {writes} writes");
+        println!("{ran} of {n} ran, {rows} rows, {narrower} narrower, {writes} writes, {matchers} matchers");
         assert!(ran > n / 2, "{ran} of {n} statements ran");
         assert!(narrower > ran / 2, "{narrower} of {ran} plans are narrower");
         assert!(rows > ran && writes > n / 20, "{rows} rows, {writes} writes");
@@ -477,7 +487,9 @@ lpg_test! {
 /// The slots that are read where the row is not the operator's own: in the
 /// iterations of a quantified step, whose argument row has the first node of
 /// each, and beside a variable of an `OPTIONAL` that nothing reads, which its
-/// row without a match sets to NULL.
+/// row without a match sets to NULL. Also those that an operator reads or leaves
+/// alone by itself (rmp #685: the generated statements miss both with some
+/// seeds).
 #[test]
 fn slots_read_in_other_rows_keep_their_columns() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
@@ -498,9 +510,41 @@ fn slots_read_in_other_rows_keep_their_columns() {
         &format!("LET v = 3 MATCH (a:N), (b:M) MATCH (a){step} RETURN a.k AS d, b.k AS c"),
         "LET v = 3 MATCH (a:N) OPTIONAL MATCH p = (a)-[:S]->(b) WHERE b.k > 90 RETURN v, a.k AS k",
         "LET v = 3 MATCH (a:N) OPTIONAL { MATCH p = (a)-[q:S]->(b) WHERE b.k > 90 } RETURN v, a.k AS k",
+        // Only the operator itself reads the columns that it compares.
+        "MATCH (n:N) RETURN n.k AS u, 1 AS v EXCEPT MATCH (m:M) RETURN m.k AS u, 1 AS v \
+         NEXT RETURN COUNT(*) AS c",
+        // An `Expand` into a node that is read for the last time: the last edge
+        // may take its column, and must still differ from the first one.
+        "MATCH (a:N)-[:R]->(b:N) MATCH (b)<-[e:R]-(c:M)-[:R]->(a) RETURN COUNT(*) AS n",
         "LET v = 3 MATCH (a:N) OPTIONAL CALL (a) { MATCH (a)-[q:S]->(b) WHERE b.k > 90 RETURN q, b, 1 AS o } \
          RETURN v, a.k AS k",
     ] {
+        let want = outcome(&e, text, true);
+        assert!(!want.as_ref().unwrap()[0].is_empty(), "{text}");
+        assert_eq!(outcome(&e, text, false), want, "{text}");
+    }
+}
+
+/// The path matcher reads slots of its input row that no expression names (its
+/// ends, and those of the conditions that it holds back), so they are alive
+/// below it, beside others.
+#[test]
+fn the_slots_that_a_path_matcher_reads_keep_their_columns() {
+    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let mut c = run(GRAPH, &mut tx, &session(), &Params::new()).unwrap();
+    collect(&mut c, &mut tx).unwrap();
+    drop(c);
+    tx.commit().unwrap();
+    for text in [
+        "MATCH (a:N) LET v = 3 MATCH (a)((x)-[:R]->(y))?(b) RETURN v, b.k AS k",
+        "MATCH (a:N) LET v = 3 MATCH (a)-[:R]->(b) | (a)-[:S]->(b) RETURN v, b.k AS k",
+        "MATCH (a:N), (b:M) LET v = 3 MATCH (a)-[:R]->(b) | (a)-[:S]->(b) RETURN v",
+        // The condition of the inner iterations waits for `z`, then for `c`.
+        "MATCH (a:N) LET v = 3 MATCH \
+         (a)((x)((p)-[]->(q) WHERE p.k < z.k + c.k){1,2}(z)-[]->(y)){1,2}(c) RETURN v, c.k AS k",
+    ] {
+        assert!(checked(&e, text).2 > 0, "no path matcher: {text}");
         let want = outcome(&e, text, true);
         assert!(!want.as_ref().unwrap()[0].is_empty(), "{text}");
         assert_eq!(outcome(&e, text, false), want, "{text}");
@@ -511,9 +555,14 @@ fn slots_read_in_other_rows_keep_their_columns() {
 #[test]
 fn the_parts_of_a_chain_use_the_same_columns() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let part = "MATCH (a)-[x]->(b)-[y]->(c) WHERE a.k < c.k RETURN COUNT(*) AS n NEXT ";
-    let one = widths(&e, &format!("{part}RETURN n"));
-    let ten = widths(&e, &format!("{}RETURN n", part.repeat(10)));
-    assert!(ten.1 > 5 * one.1, "{ten:?} slots of {one:?}");
-    assert!(ten.0 <= one.0 + 1, "{ten:?} columns of {one:?}");
+    for part in [
+        "MATCH (a)-[x]->(b)-[y]->(c) WHERE a.k < c.k RETURN COUNT(*) AS n NEXT ",
+        // What a path matcher sets is not alive before it.
+        "MATCH (a)-[x:R]->(b) | (a)-[y:S]->(b) WHERE a.k < b.k RETURN COUNT(*) AS n NEXT ",
+    ] {
+        let one = widths(&e, &format!("{part}RETURN n"));
+        let ten = widths(&e, &format!("{}RETURN n", part.repeat(10)));
+        assert!(ten.1 > 5 * one.1, "{ten:?} slots of {one:?}");
+        assert!(ten.0 <= one.0 + 1, "{ten:?} columns of {one:?}");
+    }
 }

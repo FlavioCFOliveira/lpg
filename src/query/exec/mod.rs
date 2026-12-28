@@ -397,7 +397,9 @@ pub(crate) struct State {
     pub(crate) ledger: Ledger,
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
-    pub(crate) elements: Option<ElementCache>,
+    ///
+    /// PERF (rmp #682): boxed, as each record kept moves it out and back.
+    pub(crate) elements: Option<Box<ElementCache>>,
     /// The adjacency of the nodes whose edges `Expand(Into)` checks again
     /// and again (rmp #535).
     pub(crate) adjacency: adjacency::Adjacency,
@@ -444,13 +446,28 @@ enum ElementRecord {
 /// expansion) each read every element of the batch before the next one
 /// starts. A cache smaller than a batch's elements (the 8 records of
 /// rmp #168) misses on each of them, and each operator read the record
-/// again: 3 reads per message in IC9. The cache keeps up to
-/// [`ElementCache::SIZE`] records, first in first out, which holds the
+/// again: 3 reads per message in IC9. The cache keeps, first in first out,
+/// [`ElementCache::SIZE`] records at first, which holds the
 /// elements of a batch of rows of up to four elements each. PostgreSQL
 /// and DuckDB carry the decoded values with the row instead (a slot per
 /// plan node; a vector per column); that changes every operator, while
 /// this keeps the operators and the [`super::expr::Env`] reads as they
 /// are.
+///
+/// **Growth** (rmp #682). A statement whose rows come back to the same
+/// elements, such as the forums of the messages of BI4, reads their records
+/// again and again when it has more of them than the cache holds; one that
+/// reads each record once gains nothing from a larger cache, and lost a fifth
+/// of its time to one (IC5 and IC9 with 131 072 records). What the full cache
+/// answers tells them apart: records that are asked for again after half of
+/// the cache was replaced would be asked for again after all of it was, too.
+/// So the limit doubles once the records of the older half that were asked
+/// for again are one [`ElementCache::GROWS`]-th of the limit, counted within
+/// as many insertions as the limit. Nothing is kept about the records
+/// dropped, so a loop over more records than the cache holds, always in the
+/// same order, gives no sign and is read again each time. A limit that grew
+/// stays until the cache is emptied; it does not grow while memory is short
+/// ([`Cx::memory_is_short`]).
 ///
 /// **Memory.** Every record kept is charged to a [`Workspace`] of the
 /// statement (TS-20 Memory: the transaction's memory limit and the
@@ -479,30 +496,64 @@ pub(crate) struct ElementCache {
     kept: std::collections::VecDeque<Kept>,
     /// The number of the first record of `kept`.
     first: u64,
+    /// How often the limit doubled.
+    doublings: u32,
+    /// The records dropped to make room for others since `again` was 0.
+    replaced: usize,
+    /// The records of the older half of a full cache asked for again.
+    again: usize,
+    /// How many of the first of `kept` are that older half: none while the
+    /// cache is not full.
+    old: usize,
     /// The memory charged for the records kept.
     ws: Workspace,
 }
 
 /// A record of [`ElementCache`].
+///
+/// PERF (rmp #680): a statement that reads a few thousand records allocates
+/// the queue again and copies it as it grows, and the page faults of that are
+/// a visible part of a short read, so what describes a record takes 16 bytes.
 #[derive(Debug)]
 struct Kept {
-    key: (bool, u64),
-    rec: ElementRecord,
-    /// The label it was read to test, until it serves something else;
-    /// [`label_sets::NO_LABEL`] then ([`label_sets`]).
-    label: u64,
+    id: u64,
+    /// The label it was read to test, until it serves something else or is
+    /// counted; [`Kept::NONE`] then ([`label_sets`]).
+    label: u32,
     /// The bytes charged for it.
-    bytes: u64,
+    bytes: u16,
+    node: bool,
+    /// Whether it is counted in [`ElementCache::again`].
+    again: bool,
+    rec: ElementRecord,
+}
+
+/// The largest charge of a record fits [`Kept::bytes`].
+const _: () =
+    assert!(ElementCache::MAX_RECORD_BYTES + ElementCache::ENTRY_BYTES <= u16::MAX as usize);
+
+impl Kept {
+    /// [`label_sets::NO_LABEL`], and any label whose number does not fit:
+    /// tests of that one read the records.
+    const NONE: u32 = u32::MAX;
+
+    /// The label whose tests alone it served, or [`label_sets::NO_LABEL`].
+    fn label(&self) -> u64 {
+        match self.label {
+            Kept::NONE => label_sets::NO_LABEL,
+            l => u64::from(l),
+        }
+    }
 }
 
 /// The hasher of [`ElementCache`]: FxHash's multiply-rotate step
 /// (rustc-hash 1.1.0 `src/lib.rs` `FxHasher::add_to_hash`, MIT or
 /// Apache-2.0, as rustc used it) over
 /// the key's words. The keys are element identifiers the engine assigns,
-/// not values a client chooses, and the map holds at most
-/// [`ElementCache::SIZE`] entries, so a collision-heavy key set costs at
-/// most a bounded scan; SipHash's per-key cost was measured at 2-3 % of
-/// an SNB IC5 replay whose records are each read once (rmp #181).
+/// not values a client chooses, and the operator quota bounds the entries
+/// of the map, so a collision-heavy key set costs at most a bounded scan;
+/// SipHash's per-key cost was measured at 2-3 % of an SNB IC5 replay whose
+/// records are each read once (rmp #181).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct IdHasher(u64);
 
@@ -530,9 +581,14 @@ impl std::hash::Hasher for IdHasher {
 type IdHash = std::hash::BuildHasherDefault<IdHasher>;
 
 impl ElementCache {
-    /// The most records kept: four per row of a batch (module
-    /// documentation of [`ElementCache`]).
+    /// The most records kept at first: four per row of a batch (type
+    /// documentation).
     pub(crate) const SIZE: usize = 4 * BATCH;
+
+    /// The limit doubles when one record in this many of it is asked for
+    /// again in the older half (type documentation). On LDBC SNB SF1, BI4 and
+    /// BI11 have 2 and 5 times that share, and IC3, IC5 and IC9 none.
+    const GROWS: usize = 16;
 
     /// The largest record kept, in the bytes [`ElementCache::record_bytes`]
     /// counts: a node's encoded record, an edge's decoded values.
@@ -541,8 +597,9 @@ impl ElementCache {
     /// The bytes charged for one entry besides its record: its share of
     /// the map's buckets (at most 16/7 slots of key, number and control
     /// byte) and of the queue (at most two records without what they point
-    /// to); checked by `the_cache_is_bounded_and_charged`.
-    const ENTRY_BYTES: usize = 240;
+    /// to, and one more in the buffer they move from while it doubles, when
+    /// the map has two slots); checked by `the_cache_is_bounded_and_charged`.
+    const ENTRY_BYTES: usize = 272;
 
     /// The bytes `rec` holds.
     fn record_bytes(rec: &ElementRecord) -> usize {
@@ -556,22 +613,60 @@ impl ElementCache {
 
     /// The record of an element, if kept, for a test of `label` or, with
     /// [`label_sets::NO_LABEL`], for anything else.
+    ///
+    /// PERF (rmp #682): one comparison more than without growth while the cache
+    /// is not full, as an expression calls it for each property it reads.
+    #[inline]
     fn get(&mut self, node: bool, id: u64, label: u64) -> Option<&ElementRecord> {
         let n = self.map.get(&(node, id))?;
-        let k = self.kept.get_mut((n - self.first) as usize)?;
+        let at = (n - self.first) as usize;
+        let k = self.kept.get_mut(at)?;
         if label == label_sets::NO_LABEL {
-            k.label = label;
+            k.label = Kept::NONE;
+        }
+        if at < self.old && !k.again {
+            k.again = true;
+            self.again += 1;
         }
         Some(&k.rec)
     }
 
-    /// The most records kept: [`ElementCache::SIZE`], or what a test set.
-    fn most() -> usize {
+    /// The most records kept now: [`ElementCache::SIZE`], or what a test set,
+    /// doubled as often as the statement gave reason to.
+    fn limit(&self) -> usize {
+        Self::first_limit() << self.doublings
+    }
+
+    /// [`ElementCache::SIZE`], or what a test set.
+    fn first_limit() -> usize {
         #[cfg(test)]
-        if let Some((_, most)) = label_sets::TUNED.get() {
-            return most;
+        if let Some((_, n)) = label_sets::TUNED.get() {
+            return n;
         }
         Self::SIZE
+    }
+
+    /// Makes room for one more record in a cache that holds as many as its
+    /// limit: doubles the limit, or drops the oldest record.
+    fn make_room(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let limit = self.limit();
+        let grows = self.again * Self::GROWS >= limit && self.again > 0;
+        if grows || self.replaced >= limit {
+            (self.replaced, self.again) = (0, 0);
+        }
+        if grows && !cx.memory_is_short() {
+            self.doublings += 1;
+            return Ok(());
+        }
+        self.replaced += 1;
+        self.evict(cx)?;
+        Ok(())
+    }
+
+    /// How often the limit doubled (tests).
+    #[cfg(test)]
+    pub(super) fn doublings(&self) -> u32 {
+        self.doublings
     }
 
     /// The number of records kept.
@@ -587,16 +682,23 @@ impl ElementCache {
     }
 
     /// Drops the oldest record, gives its bytes back and counts it if it
-    /// served tests of one label alone ([`label_sets`]); `false` when the
-    /// cache is empty.
+    /// served tests of one label alone and is not counted yet
+    /// ([`label_sets`]); `false` when the cache is empty.
     fn evict(&mut self, cx: &mut Cx<'_>) -> Result<bool, Error> {
         let Some(old) = self.kept.pop_front() else {
             return Ok(false);
         };
         self.first += 1;
-        self.map.remove(&old.key);
-        self.ws.give_back(old.bytes);
-        cx.count_label_read(old.label, old.key.1)?;
+        self.map.remove(&(old.node, old.id));
+        self.ws.give_back(u64::from(old.bytes));
+        // Large records replace many small ones when the quota is reached:
+        // the buffers follow, since only the records kept are charged.
+        let n = self.kept.len();
+        if 2 * n < self.kept.capacity() {
+            self.kept.shrink_to(n + n / 2);
+            self.map.shrink_to(n + n / 2);
+        }
+        cx.count_label_read(old.label(), old.id)?;
         Ok(true)
     }
 
@@ -627,23 +729,39 @@ impl ElementCache {
         if size > Self::MAX_RECORD_BYTES {
             return cx.count_label_read(label, id);
         }
-        if self.map.len() >= Self::most() {
-            self.evict(cx)?;
+        if self.map.len() >= self.limit() {
+            self.make_room(cx)?;
         }
-        let bytes = (size + Self::ENTRY_BYTES) as u64;
-        while !self.ws.try_grow(cx, bytes)? {
+        // At most `MAX_RECORD_BYTES` and `ENTRY_BYTES`, checked beside `Kept`.
+        let bytes = (size + Self::ENTRY_BYTES) as u16;
+        while !self.ws.try_grow(cx, u64::from(bytes))? {
             if !self.evict(cx)? {
                 return Ok(());
             }
         }
-        let key = (node, id);
-        self.map.insert(key, self.first + self.kept.len() as u64);
+        self.map
+            .insert((node, id), self.first + self.kept.len() as u64);
         self.kept.push_back(Kept {
-            key,
-            rec,
-            label,
+            id,
+            label: u32::try_from(label).unwrap_or(Kept::NONE),
             bytes,
+            node,
+            again: false,
+            rec,
         });
+        let (len, limit) = (self.kept.len(), self.limit());
+        self.old = if len >= limit { limit / 2 } else { 0 };
+        // Tests of a label pay for its set ([`label_sets`]) after as many
+        // other records as in a cache that did not grow: one that keeps its
+        // records longer would put the set off (IC6).
+        if let Some(at) = len.checked_sub(1 + Self::first_limit())
+            && let Some(k) = self.kept.get_mut(at)
+            && k.label != Kept::NONE
+        {
+            let (label, id) = (k.label(), k.id);
+            k.label = Kept::NONE;
+            cx.count_label_read(label, id)?;
+        }
         Ok(())
     }
 }
@@ -1191,7 +1309,7 @@ impl Cx<'_> {
     fn drop_elements(&mut self) -> bool {
         let edges = self.st.adjacency.empty();
         let labels = self.st.label_sets.empty();
-        self.st.elements.as_mut().is_some_and(ElementCache::empty) || edges || labels
+        self.st.elements.as_mut().is_some_and(|c| c.empty()) || edges || labels
     }
 
     /// Puts back subplan `sub`, taken out to run, ready to run again. What it
@@ -2107,22 +2225,25 @@ fn compile(
             },
             None,
         )),
-        Some(Body::Query(q)) => {
+        Some(Body::Query(mut q)) => {
             let values = param_values(&q.params, params, session)?;
-            let (plan, deps) = plan::plan_with_deps(&q, tx, &values)?;
+            // PERF (rmp #685): the bound form ends here, so what outlives it moves.
+            let slots = q.slots.iter_mut();
+            let names = slots.map(|s| std::mem::take(&mut s.name)).collect();
+            let (plan, deps) = plan::plan_with_deps(&q, names, tx, &values)?;
             Ok((
                 Prepared {
                     plan: std::sync::Arc::new(plan),
                     params: values,
-                    graph_ids: q.graphs.clone(),
-                    columns: q.columns.clone(),
+                    graph_ids: q.graphs,
+                    columns: q.columns,
                     kind: q.kind,
                     catalog: false,
                     control,
                 },
                 // The commands of a session program are not cached: whether one
                 // runs depends on the session's parameters.
-                program.session.is_empty().then(|| (deps, q.params.clone())),
+                program.session.is_empty().then_some((deps, q.params)),
             ))
         }
     }
@@ -2330,7 +2451,7 @@ fn start_prepared(
         peak_memory: 0,
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
-        elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
+        elements: (p.kind == StatementKind::Read && !p.catalog).then(Box::default),
         adjacency: adjacency::Adjacency::new(p.kind == StatementKind::Read && !p.catalog),
         label_sets: label_sets::LabelSets::default(),
     };

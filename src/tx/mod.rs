@@ -70,7 +70,7 @@ pub(crate) mod writeset;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
@@ -330,7 +330,13 @@ pub(crate) struct Transaction {
     /// The memory of the write set, write keys and lock
     /// entries (TS-14).
     pub(crate) charge: Option<Reservation>,
-    trees: HashMap<u64, TreeUse>,
+    /// The trees it used, sorted by identifier.
+    ///
+    /// PERF: every read looks its tree up here. A hash map costs a short
+    /// transaction more even with a cheap hasher, since each one builds it
+    /// for a few trees; a search from the first tree on grows with their
+    /// number, which has no bound (rmp #683).
+    trees: Vec<(u64, TreeUse)>,
     state: State,
     /// B+tree entries this transaction's reads received (PROFILE's
     /// independent check, rmp #45).
@@ -425,7 +431,7 @@ impl Engine {
                     .try_reserve(0)
                     .expect("zero bytes always fit"),
             ),
-            trees: HashMap::new(),
+            trees: Vec::new(),
             state: State::Active,
             entries_read: 0,
             memory_limit: None,
@@ -725,7 +731,9 @@ impl Transaction {
 
     /// Whether this transaction wrote an entry of tree `id`.
     pub(crate) fn writes_tree(&self, id: u64) -> bool {
-        self.trees.get(&id) == Some(&TreeUse::Write)
+        self.trees
+            .binary_search_by_key(&id, |t| t.0)
+            .is_ok_and(|i| self.trees[i].1 == TreeUse::Write)
     }
 
     /// Checks that `tree` exists at the snapshot. For a write, first locks
@@ -746,7 +754,8 @@ impl Transaction {
                 Err(Error::TreeDropped(tree.id()))
             };
         }
-        let known = self.trees.get(&tree.id()).copied();
+        let at = self.trees.binary_search_by_key(&tree.id(), |t| t.0);
+        let known = at.ok().map(|i| self.trees[i].1);
         if known == Some(TreeUse::Write) || (known == Some(TreeUse::Read) && !write) {
             return Ok(());
         }
@@ -776,10 +785,15 @@ impl Transaction {
             }
             _ => return Err(Error::TreeDropped(tree.id())),
         }
-        self.trees.insert(
+        let entry = (
             tree.id(),
             if write { TreeUse::Write } else { TreeUse::Read },
         );
+        // The place still holds: neither the lock nor the status used a tree.
+        match at {
+            Ok(i) => self.trees[i] = entry,
+            Err(i) => self.trees.insert(i, entry),
+        }
         Ok(())
     }
 
@@ -1324,6 +1338,18 @@ impl Transaction {
         self.active()?;
         self.use_tree(tree, false)?;
         self.record_with(tree, || Interval::prefix(prefix))
+    }
+
+    /// Records the read of the keys `iv` of `tree`, for a caller that knows
+    /// their entries from another read in the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_known(&mut self, tree: Tree, iv: Interval) -> Result<()> {
+        self.active()?;
+        self.use_tree(tree, false)?;
+        self.record(tree, iv)
     }
 
     /// Calls `f(key, value)` for every entry of `tree` whose key starts with

@@ -177,7 +177,38 @@ impl ProductOp {
         }
     }
 
-    /// Calls `f` on every slot besides those of the expressions.
+    /// Calls `f` on every slot besides those of the expressions, in the order
+    /// of [`Self::own_slots`].
+    pub(super) fn each_slot(&self, f: &mut dyn FnMut(Slot)) {
+        [self.from, self.to, self.path]
+            .iter()
+            .chain(&self.slots)
+            .chain(self.distinct.iter().flatten())
+            .chain(self.live.iter().flatten().flatten())
+            .chain(&self.mark)
+            .for_each(|s| f(*s));
+        for i in &self.code {
+            match i {
+                Inst::Node { slot, .. } => f(*slot),
+                Inst::Edge { slot, .. } | Inst::Close(slot) => slot.iter().for_each(|s| f(*s)),
+                Inst::Test(_, slots)
+                | Inst::Hold { keep: slots, .. }
+                | Inst::Release(_, slots)
+                | Inst::Next { clear: slots, .. }
+                | Inst::Again { take: slots, .. }
+                | Inst::Leave(slots) => slots.iter().for_each(|s| f(*s)),
+                Inst::Extend { add, keep, .. } => add.iter().chain(keep).for_each(|s| f(*s)),
+                Inst::Split(_)
+                | Inst::Jump(_)
+                | Inst::Place(_)
+                | Inst::Loop { .. }
+                | Inst::Open(..)
+                | Inst::Accept => {}
+            }
+        }
+    }
+
+    /// Calls `f` on every slot besides those of the expressions, to change it.
     pub(super) fn own_slots(&mut self, f: &mut dyn FnMut(&mut Slot)) {
         [&mut self.from, &mut self.to, &mut self.path]
             .into_iter()

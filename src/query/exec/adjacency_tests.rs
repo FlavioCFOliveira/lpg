@@ -10,12 +10,13 @@ use rand::seq::IndexedRandom;
 
 use super::adjacency::{Adjacency, Pace};
 use super::tests::support::{rows, rows_in, session};
-use super::{Params, collect, profile, run};
+use super::{BATCH, Params, collect, profile, run};
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::query::plan::Description;
 use crate::storage::engine::Engine;
 use crate::storage::graph::{Adj, IN, OUT, UND};
 use crate::test_support::lpg_test;
+use crate::tx::conflict::{Interval, ReadSet};
 use crate::tx::tests::{db, db_with_cap};
 use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
@@ -63,6 +64,49 @@ fn plain(
     out
 }
 
+/// The intervals that the checks of `pairs` in the tree record in the read set
+/// of `tx`, in their order; the read set is empty afterwards.
+fn plain_reads(
+    tx: &mut Transaction,
+    pairs: &[Vec<Value>],
+    dirs: &[u8],
+    ty: Option<u64>,
+) -> Vec<Interval> {
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    tx.reads = ReadSet::default();
+    let mut out = Vec::new();
+    for p in pairs {
+        let (Value::Node(a), Value::Node(b)) = (&p[0], &p[1]) else {
+            panic!("two nodes: {p:?}")
+        };
+        for &dir in dirs {
+            let mut from: Option<Vec<u8>> = None;
+            loop {
+                let at = from.as_deref();
+                from = match ty {
+                    Some(ty) => tx.expand_into_chunk(&g, *a, dir, ty, *b, at, BATCH, &mut out),
+                    None => tx.expand_into_any_type_chunk(&g, *a, dir, *b, at, BATCH, &mut out),
+                }
+                .unwrap();
+                if from.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    std::mem::take(&mut tx.reads).intervals(g.adj.id()).to_vec()
+}
+
+/// The rows of `q`, and the intervals of the adjacency tree that it records in
+/// the read set of `tx`, which is empty afterwards.
+fn rows_and_reads(tx: &mut Transaction, q: &str) -> (Vec<Vec<Value>>, Vec<Interval>) {
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    tx.reads = ReadSet::default();
+    let got = rows_in(tx, q, &Params::new()).unwrap();
+    let reads = std::mem::take(&mut tx.reads);
+    (got, reads.intervals(g.adj.id()).to_vec())
+}
+
 /// The edge check of a pattern of `dirs` and `ty` between the bound `a` and
 /// `b`.
 fn check(dirs: [&str; 2], ty: &str) -> String {
@@ -75,7 +119,8 @@ lpg_test! {
     /// typed and untyped, with parallel edges, self-loops and nodes of many
     /// edges, for the committed state and with the changes of the own
     /// transaction, with and without a read set, in a statement that reads and
-    /// in one that writes, with and without memory to keep the adjacency.
+    /// in one that writes, with and without memory to keep the adjacency. The
+    /// read set holds exactly the intervals of the checks in the tree.
     fn the_checks_return_what_a_plain_reading_returns(ctx) {
         let mut rng = ctx.stream("graph");
         for cap in [64 << 20, 2 << 20] {
@@ -145,8 +190,11 @@ lpg_test! {
                         let want =
                             plain(&mut tx, &pairs, read, ty.map(|t: usize| types[t]));
                         let q = format!("{set} RETURN a, b NEXT {text} RETURN a, b, e");
-                        let got = rows_in(&mut tx, &q, &Params::new()).unwrap();
+                        let (got, reads) = rows_and_reads(&mut tx, &q);
                         assert_eq!(got, want, "{q}, {isolation:?}, own changes: {own}");
+                        let plain = plain_reads(&mut tx, &pairs, read, ty.map(|t| types[t]));
+                        assert_eq!(plain.is_empty(), auto || isolation == Isolation::Snapshot);
+                        assert!(reads == plain, "{q}, own changes: {own}: the read set");
                         // A bound edge between bound nodes.
                         let q = format!("{set} RETURN a, b NEXT {text} RETURN a, b, e NEXT {text} RETURN a, b, e");
                         let got = rows_in(&mut tx, &q, &Params::new()).unwrap();
@@ -225,7 +273,6 @@ fn the_reads_grow_with_the_nodes_and_not_with_the_pairs() {
     for (dirs, read) in DIRS {
         for ty in ["", ":T"] {
             for from_b in [false, true] {
-                // In a transaction with a read set, only the typed check.
                 for auto in [true, false] {
                     let text = if from_b {
                         check(dirs, ty)
@@ -241,8 +288,12 @@ fn the_reads_grow_with_the_nodes_and_not_with_the_pairs() {
                         )
                     };
                     let (few, many) = (reads(&e, &q(120), auto), reads(&e, &q(480), auto));
-                    if !auto && ty.is_empty() {
-                        assert!(2 * many.1 > 3 * few.1, "{}: {few:?}, {many:?}", q(480));
+                    if !auto && ty.is_empty() && from_b {
+                        // The first entries of each source, read once: the
+                        // 360 more have none, which one descent finds.
+                        assert_eq!(few.0, many.0, "{}", q(480));
+                        let more = 360 * read.len() as u64 * 3;
+                        assert!(many.1 <= few.1 + more, "{}: {few:?}, {many:?}", q(480));
                         continue;
                     }
                     // A cursor for a chunk may stop at a leaf's end, so the
@@ -257,6 +308,132 @@ fn the_reads_grow_with_the_nodes_and_not_with_the_pairs() {
             }
         }
     }
+}
+
+/// The untyped checks of a transaction with a read set read as many entries and
+/// pages when every pair is checked 4 times as often, from either end of the
+/// pattern, and at most the adjacency of the nodes twice, the first entries of
+/// each type, and the checks before a node is kept.
+#[test]
+fn the_untyped_reads_of_a_serializable_transaction_grow_with_the_nodes() {
+    let (_d, e) = db();
+    let list = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    rows(&e, &format!("FOR i IN [{}] INSERT (:A {{i: i}})", list(12)));
+    rows(
+        &e,
+        &format!("FOR i IN [{}] INSERT (:B {{i: i}})", list(120)),
+    );
+    for edge in ["-[:T]->", "<-[:T]-", "~[:T]~", "-[:U]->"] {
+        rows(
+            &e,
+            &format!("MATCH (a:A), (b:B) WHERE MOD(a.i + b.i, 12) = 0 INSERT (a){edge}(b)"),
+        );
+    }
+    // Each edge of a node of `A` is one entry there: 40 of them.
+    for (dirs, read) in DIRS {
+        for (from, to) in [("a", "b"), ("b", "a")] {
+            let q = |times: usize| {
+                format!(
+                    "FOR t IN [{}] MATCH (a:A), (b:B) RETURN a, b, t \
+                     NEXT MATCH ({from}){}[e]{}({to}) RETURN e",
+                    list(times),
+                    dirs[0],
+                    dirs[1]
+                )
+            };
+            let (few, many) = (reads(&e, &q(4), false), reads(&e, &q(16), false));
+            assert_eq!(few, many, "{}", q(16));
+            let (nodes, types) = (12 + 120, 2 * read.len() as u64);
+            let most = 2 * 12 * 40 + nodes * types + 12 * 40 * (types + 4);
+            assert!(many.0 <= most, "{}: {many:?}, at most {most}", q(16));
+        }
+    }
+}
+
+/// A node with edges of more types than a batch has rows: its first entries
+/// are not kept, and the read set is that of the checks in the tree. With one
+/// type fewer they are kept.
+#[test]
+fn the_first_entries_of_too_many_types_are_not_kept() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A), (:B {i: 0}), (:B {i: 1})");
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let q = "MATCH (a:A), (b:B {i: 0}), (c:B {i: 1}) RETURN a, b, c";
+    let nodes = rows_in(&mut tx, q, &Params::new()).unwrap();
+    let [Value::Node(a), Value::Node(b), Value::Node(c)] = &nodes[0][..] else {
+        panic!("three nodes: {nodes:?}")
+    };
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    for i in 0..BATCH {
+        let ty = e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap();
+        tx.create_edge(&g, *a, *c, ty, &[]).unwrap();
+    }
+    tx.commit().unwrap();
+    let turns = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let set = format!("MATCH (a:A), (b:B {{i: 0}}) FOR t IN [{turns}] RETURN a, b");
+    for kept in [1, 0] {
+        if kept == 0 {
+            let ty = e.token(TokenKind::EdgeType, "One more").unwrap();
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            tx.create_edge(&g, *a, *b, ty, &[]).unwrap();
+            tx.commit().unwrap();
+        }
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        tx.reads = ReadSet::default();
+        let q = format!("{set} NEXT MATCH (a)-[e]->(b) RETURN COUNT(e) AS n");
+        let mut c = run(&q, &mut tx, &session(), &Params::new()).unwrap();
+        let n = 20 * (1 - kept) as i64;
+        assert_eq!(collect(&mut c, &mut tx).unwrap(), [[Value::Int(n)]]);
+        assert_eq!(c.st.adjacency.held().0, 1, "`b` is in memory");
+        assert_eq!(c.st.adjacency.firsts().0, kept);
+        drop(c);
+        let got = std::mem::take(&mut tx.reads).intervals(g.adj.id()).to_vec();
+        let pairs = rows_in(&mut tx, &set, &Params::new()).unwrap();
+        assert!(got == plain_reads(&mut tx, &pairs, &[OUT], None));
+        tx.abort();
+    }
+}
+
+/// The first entries that find no memory take the place of those kept before
+/// them: the adjacency stays, the quota holds, and the read set is that of the
+/// checks in the tree.
+#[test]
+fn the_first_entries_kept_stay_within_the_quota() {
+    const QUOTA: u64 = 128 << 10;
+    let (_d, e) = db();
+    let l: Vec<String> = (0..2000).map(|i| i.to_string()).collect();
+    rows(&e, "INSERT (:A)");
+    rows(
+        &e,
+        &format!("FOR i IN [{}] INSERT (:B {{i: i}})", l.join(",")),
+    );
+    rows(
+        &e,
+        "MATCH (a:A), (b:B) WHERE MOD(b.i, 10) = 0 INSERT (b)-[:T]->(a)",
+    );
+    *e.core().spill_quota_override.lock().unwrap() = Some(QUOTA);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let set = "MATCH (a:A), (b:B) RETURN b, a";
+    let pairs = rows_in(&mut tx, set, &Params::new()).unwrap();
+    tx.reads = ReadSet::default();
+    let q = format!("{set} NEXT MATCH (b)-[e]->(a) RETURN e");
+    let mut c = run(&q, &mut tx, &session(), &Params::new()).unwrap();
+    assert_eq!(collect(&mut c, &mut tx).unwrap().len(), 200);
+    let ((lists, bytes), (firsts, of)) = (c.st.adjacency.held(), c.st.adjacency.firsts());
+    assert_eq!(lists, 1, "the adjacency stays");
+    assert!(firsts > 0 && firsts < 1_000, "{firsts}");
+    let Value::Node(last) = pairs[1_999][0] else {
+        panic!("a node")
+    };
+    assert!(
+        c.st.adjacency.keeps_firsts_of(last),
+        "the last took a place"
+    );
+    assert!(of < bytes && bytes <= QUOTA, "{of} of {bytes}");
+    drop(c);
+    let got = std::mem::take(&mut tx.reads).intervals(g.adj.id()).to_vec();
+    assert!(got == plain_reads(&mut tx, &pairs, &[OUT], None));
 }
 
 /// A node of many edges is not read for a few checks of it, and is in memory
@@ -327,7 +504,7 @@ fn the_adjacency_kept_is_charged_and_given_back() {
 /// A serializable transaction that checked pairs from the adjacency it keeps
 /// conflicts with an edge that another transaction adds between a pair it
 /// checked, and not with one that joins the same node to a node it did not
-/// check.
+/// check: for the checks of a type and of any.
 #[test]
 fn a_kept_adjacency_conflicts_with_the_pairs_checked_only() {
     let (_d, e) = db();
@@ -345,16 +522,23 @@ fn a_kept_adjacency_conflicts_with_the_pairs_checked_only() {
     );
     // Among the last pairs, when the only `A` is in memory.
     for (other, conflicts) in [("(b:B {i: 38})", true), ("(b:C {i: 38})", false)] {
-        for edge in ["(a)-[:T]->(b)", "(b)-[:T]->(a)"] {
+        for (edge, ty) in [
+            ("(a)-[:T]->(b)", ":T"),
+            ("(b)-[:T]->(a)", ":T"),
+            ("(a)-[:T]->(b)", ""),
+            ("(b)-[:T]->(a)", ""),
+        ] {
             let mut tx = e.begin(Isolation::Serializable).unwrap();
-            let q = "MATCH (a:A), (b:B) RETURN a, b NEXT MATCH (a)-[e:T]-(b) RETURN e";
-            let mut c = run(q, &mut tx, &session(), &Params::new()).unwrap();
+            let q = format!("MATCH (a:A), (b:B) RETURN a, b NEXT MATCH (a)-[e{ty}]-(b) RETURN e");
+            let mut c = run(&q, &mut tx, &session(), &Params::new()).unwrap();
             assert!(collect(&mut c, &mut tx).unwrap().len() >= 4);
             assert_eq!(c.st.adjacency.held().0, 1);
+            let firsts = if ty.is_empty() { 3 } else { 0 };
+            assert_eq!(c.st.adjacency.firsts().0, firsts);
             drop(c);
             rows_in(&mut tx, "INSERT (:Z)", &Params::new()).unwrap();
             rows(&e, &format!("MATCH (a:A), {other} INSERT {edge}"));
-            assert_eq!(tx.commit().is_err(), conflicts, "{other} {edge}");
+            assert_eq!(tx.commit().is_err(), conflicts, "{other} {edge} {ty}");
         }
     }
 }
