@@ -148,7 +148,7 @@ pub(crate) struct ProductOp {
 
 impl ProductOp {
     /// Calls `f` on every expression the operator evaluates.
-    pub(crate) fn exprs(&self, f: &mut dyn FnMut(&Expr)) {
+    pub(crate) fn exprs<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         for i in &self.code {
             if let Inst::Test(e, _) | Inst::Hold { expr: e, .. } | Inst::Extend { expr: e, .. } = i
             {
@@ -159,6 +159,51 @@ impl ProductOp {
             &self.selector
         {
             f(e);
+        }
+    }
+
+    /// [`Self::exprs`], to change them.
+    pub(super) fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        for i in &mut self.code {
+            if let Inst::Test(e, _) | Inst::Hold { expr: e, .. } | Inst::Extend { expr: e, .. } = i
+            {
+                f(e);
+            }
+        }
+        if let Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) =
+            &mut self.selector
+        {
+            f(e);
+        }
+    }
+
+    /// Calls `f` on every slot besides those of the expressions.
+    pub(super) fn own_slots(&mut self, f: &mut dyn FnMut(&mut Slot)) {
+        [&mut self.from, &mut self.to, &mut self.path]
+            .into_iter()
+            .chain(&mut self.slots)
+            .chain(self.distinct.iter_mut().flatten())
+            .chain(self.live.iter_mut().flatten().flatten())
+            .chain(&mut self.mark)
+            .for_each(&mut *f);
+        for i in &mut self.code {
+            match i {
+                Inst::Node { slot, .. } => f(slot),
+                Inst::Edge { slot, .. } | Inst::Close(slot) => slot.iter_mut().for_each(&mut *f),
+                Inst::Test(_, slots)
+                | Inst::Hold { keep: slots, .. }
+                | Inst::Release(_, slots)
+                | Inst::Next { clear: slots, .. }
+                | Inst::Again { take: slots, .. }
+                | Inst::Leave(slots) => slots.iter_mut().for_each(&mut *f),
+                Inst::Extend { add, keep, .. } => add.iter_mut().chain(keep).for_each(&mut *f),
+                Inst::Split(_)
+                | Inst::Jump(_)
+                | Inst::Place(_)
+                | Inst::Loop { .. }
+                | Inst::Open(..)
+                | Inst::Accept => {}
+            }
         }
     }
 }

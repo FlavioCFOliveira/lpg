@@ -898,9 +898,11 @@ fn a_dropped_statement_holds_no_charge() {
     let vars: Vec<String> = (0..60)
         .map(|i| format!("(n{i}:Z {{i: {}}})", i % 20))
         .collect();
+    // Every variable is read at the end, so that the rows hold them all.
+    let sum: Vec<String> = (0..60).map(|i| format!("n{i}.i")).collect();
     let before = tx.memory_held();
     for text in [
-        format!("MATCH {} RETURN 1 AS x", vars.join(", ")),
+        format!("MATCH {} RETURN {} AS x", vars.join(", "), sum.join(" + ")),
         format!(
             "{} FOR i IN [1, 2, 3] RETURN v12 || 'a' AS x",
             doubled("'aaaaaaaa'", 12)

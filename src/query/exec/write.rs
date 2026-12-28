@@ -1360,6 +1360,10 @@ impl Write {
         }
         // The input is at its end: nothing below keeps its memory (rmp #656).
         self.child.reset();
+        // The writes reserve through the transaction, which cannot take back
+        // what the statement holds for the input that has ended: they were
+        // refused beside memory that nothing used any more (rmp #673).
+        cx.trim();
         // A failure from here on may leave writes behind. It ends the
         // transaction now, so that it cannot wait behind the rows of an
         // operator above ([`super::deferred`]) and an application that stops

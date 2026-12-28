@@ -1309,7 +1309,8 @@ fn each_of(
             }
             let v = eval(x, over, env)?;
             if let Some(acc) = &mut acc {
-                env.charge(acc.growth(&v))?;
+                let g = acc.growth(&v);
+                env.charge(g.ask.saturating_sub(g.back))?;
                 acc.update(&v)?;
             }
             v
@@ -1395,6 +1396,83 @@ impl Expr {
                 x.walk(f);
             }
         }
+    }
+
+    /// Calls `f` on each expression directly under this one.
+    fn operands_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Expr::Lit(_)
+            | Expr::Param(_)
+            | Expr::Slot(_)
+            | Expr::Exists(_)
+            | Expr::ValueQuery(..)
+            | Expr::TableQuery(..)
+            | Expr::Const(_)
+            | Expr::SessionUser => {}
+            Expr::Prop(x, _)
+            | Expr::Labels(x, _)
+            | Expr::Not(x)
+            | Expr::IsTruth(x, _, _)
+            | Expr::IsNull(x, _)
+            | Expr::IsNormalized(x, _, _)
+            | Expr::IsTyped(x, _, _)
+            | Expr::Convert(x, _, _)
+            | Expr::Neg(x)
+            | Expr::Pos(x) => f(x),
+            Expr::And(a, b)
+            | Expr::Or(a, b)
+            | Expr::Xor(a, b)
+            | Expr::Cmp(_, a, b)
+            | Expr::Arith(_, a, b)
+            | Expr::Concat(a, b)
+            | Expr::NullIf(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::Call(_, xs) | Expr::Graph(_, xs) | Expr::Coalesce(xs) => {
+                xs.iter_mut().for_each(f);
+            }
+            Expr::Case(ws, e) => {
+                for (c, r) in ws {
+                    f(c);
+                    f(r);
+                }
+                f(e);
+            }
+            Expr::Switch(x, ws, e) => {
+                f(x);
+                for (tests, r) in ws {
+                    for t in tests {
+                        if let When::Cmp(_, x) | When::Endpoint(_, _, x) = t {
+                            f(x);
+                        }
+                    }
+                    f(r);
+                }
+                f(e);
+            }
+            Expr::Record(fs) => fs.iter_mut().for_each(|(_, x)| f(x)),
+            Expr::Let(defs, x) | Expr::Each(defs, _, x) => {
+                defs.iter_mut().for_each(|(_, d)| f(d));
+                f(x);
+            }
+        }
+    }
+
+    /// Replaces each slot of a row by `f` of it: those read, those the
+    /// expression sets itself, and the columns of its subqueries.
+    pub(crate) fn map_slots(&mut self, f: &mut dyn FnMut(Slot) -> Slot) {
+        match self {
+            Expr::Slot(s) | Expr::ValueQuery(_, s) => *s = f(*s),
+            Expr::TableQuery(_, columns) => {
+                *columns = columns.iter().map(|(n, s)| (n.clone(), f(*s))).collect();
+            }
+            Expr::Let(defs, _) | Expr::Each(defs, ..) => {
+                defs.iter_mut().for_each(|(s, _)| *s = f(*s));
+            }
+            _ => {}
+        }
+        self.operands_mut(&mut |x| x.map_slots(f));
     }
 
     /// The slots that the expression sets itself: those of a `LET`, and the

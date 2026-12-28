@@ -72,6 +72,10 @@ mod flight_tests;
 #[cfg(test)]
 mod for_tests;
 #[cfg(test)]
+mod frame_tests;
+#[cfg(test)]
+mod group_tests;
+#[cfg(test)]
 mod late_tests;
 #[cfg(test)]
 mod limit_tests;
@@ -917,7 +921,6 @@ impl Workspace {
     }
 
     /// Bytes granted to the operator's buffers.
-    #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {
         self.used
     }
@@ -2182,6 +2185,22 @@ fn asserting_ops(_: &Transaction) -> bool {
     false
 }
 
+/// The column of each slot of the rows of `plan`, and their number.
+fn frame_of(plan: &crate::query::plan::Plan) -> (&[Slot], usize) {
+    #[cfg(test)]
+    if WHOLE_ROWS.with(std::cell::Cell::get) {
+        return (&[], plan.names.len());
+    }
+    (&plan.columns, plan.width)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the statements started on this thread keep a column per slot,
+    /// which the tests compare with those that share them (rmp #673).
+    pub(crate) static WHOLE_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The cursor of the prepared statement `p`, with the thread's statement
 /// mark as its identifier, or a new one outside a statement.
 fn start_prepared(
@@ -2202,18 +2221,19 @@ fn start_prepared(
     }
     let mut profiler = profiling.then(profile::Profiler::default);
     let asserting = asserting_ops(tx);
-    let root = Tree(ops::build(&p.plan.root, &mut profiler, asserting));
+    let (slots, width) = frame_of(&p.plan);
+    let root = Tree(ops::build(&p.plan.root, slots, &mut profiler, asserting));
     let subs = p
         .plan
         .subs
         .iter()
-        .map(|s| Some(Tree(ops::build(s, &mut profiler, asserting))))
+        .map(|s| Some(Tree(ops::build(s, slots, &mut profiler, asserting))))
         .collect();
     let cap = tx.engine().core().accountant.cap();
     let memory = tx.memory_limit.map_or(cap, |l| l.min(cap));
     let st = State {
-        ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
-        width: p.plan.width,
+        ledger: Ledger::sized(memory, p.plan.operators(), width),
+        width,
         levels: p.plan.levels,
         params: p.params,
         graphs,
@@ -2244,11 +2264,15 @@ fn start_prepared(
         elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
         adjacency: adjacency::Adjacency::new(p.kind == StatementKind::Read && !p.catalog),
     };
+    let mut columns = p.columns;
+    for (_, s) in &mut columns {
+        *s = ops::column(slots, *s);
+    }
     Ok(Cursor {
         root,
         st,
         plan: p.plan,
-        columns: p.columns,
+        columns,
         kind: p.kind,
         catalog: p.catalog,
         control: p.control,

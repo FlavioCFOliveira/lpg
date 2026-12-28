@@ -75,7 +75,7 @@ use std::collections::{HashMap, HashSet};
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
 
-use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, NewTree, Tree};
+use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, Nearby, NewTree, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::Detached;
@@ -350,6 +350,8 @@ pub(crate) struct Transaction {
     /// The ring of the last bulk cursor, which the next one continues
     /// (rmp #229): a whole-tree read is a cursor per chunk.
     pub(crate) bulk_ring: Option<crate::storage::pool::Ring>,
+    /// The leaves its point and one-leaf reads found last (rmp #501).
+    near: Nearby,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -430,6 +432,7 @@ impl Engine {
             read_log: None,
             cursor_bufs: Vec::new(),
             bulk_ring: None,
+            near: Nearby::default(),
         })
     }
 }
@@ -1212,7 +1215,7 @@ impl Transaction {
         }
         let store = self.engine.store();
         let mut v = Vec::new();
-        let stamps = match store.get_stamped(tree, key, &mut v) {
+        let stamps = match store.get_stamped_near(tree, key, &mut v, Some(&mut self.near)) {
             Ok(s) => s,
             Err(e) => return Err(self.fail(e)),
         };
@@ -1399,21 +1402,27 @@ impl Transaction {
         }
         self.use_tree(tree, false)?;
         let mut n = 0usize;
-        let r =
-            self.engine
-                .store()
-                .scan_leaf_visible(tree, prefix, prefix, hi, self.snapshot, |k| {
-                    // A cursor that returns `limit` entries reports a
-                    // resume key, which callers read as "the chunk is
-                    // full" ([`Transaction::scan_chunk`]): such a read
-                    // takes the cursor.
-                    n += 1;
-                    if n >= limit {
-                        return false;
-                    }
-                    f(k);
-                    true
-                });
+        let near = Some(&mut self.near);
+        let r = self.engine.store().scan_leaf_visible(
+            tree,
+            prefix,
+            prefix,
+            hi,
+            self.snapshot,
+            near,
+            |k| {
+                // A cursor that returns `limit` entries reports a
+                // resume key, which callers read as "the chunk is
+                // full" ([`Transaction::scan_chunk`]): such a read
+                // takes the cursor.
+                n += 1;
+                if n >= limit {
+                    return false;
+                }
+                f(k);
+                true
+            },
+        );
         let passed = match r {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(false),

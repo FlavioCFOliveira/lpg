@@ -33,6 +33,7 @@
 //! Keys are byte strings compared byte-wise, at most 1 024 bytes (TS-05).
 
 pub(crate) mod bulk;
+mod near;
 pub(crate) mod node;
 pub(crate) mod redo;
 pub(crate) mod scan;
@@ -49,12 +50,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
+pub(crate) use near::Nearby;
 use node::{Encoder, Entries, Found, NONE, Pivots, Value};
 
 pub(crate) use node::{Keys, Stamps};
 pub(crate) use write::{FREE_BATCH_PAGES, LeafChanges, copy_cap, frame_cap};
 #[cfg(test)]
-pub(crate) use write::{measured, root_splits_cap};
+pub(crate) use write::{SPARED, measured, root_splits_cap, with_eager_freeze};
 
 use super::datafile::{Datafile, Header};
 use super::error::{Error, Health, Result};
@@ -359,11 +361,6 @@ pub(crate) enum Cover {
 pub(crate) struct Touched {
     saved: Saved,
     cover: Cover,
-    /// The page is a leaf that holds no `created_ts` at or below the
-    /// batch's freeze horizon: set by [`write::Apply`]'s leaf change after
-    /// it changed the page, cleared by every other change of the page in
-    /// the batch ([`PageWriter::leaf_clean`]).
-    clean: bool,
 }
 
 /// The undo state of one batch (TS-16 step 6): the pages it changed, in
@@ -469,7 +466,6 @@ impl<'p> PageWriter<'p> {
     pub(crate) fn mark(&mut self, p: u64) -> Result<()> {
         if let Some(t) = self.undo.touched.get_mut(&p) {
             t.cover = Cover::Image;
-            t.clean = false;
             return Ok(());
         }
         self.first_change(p, false)
@@ -484,8 +480,7 @@ impl<'p> PageWriter<'p> {
     ///
     /// As [`PageWriter::mark`].
     fn mark_logged(&mut self, p: u64) -> Result<()> {
-        if let Some(t) = self.undo.touched.get_mut(&p) {
-            t.clean = false;
+        if self.undo.touched.contains_key(&p) {
             return Ok(());
         }
         self.first_change(p, true)
@@ -508,7 +503,6 @@ impl<'p> PageWriter<'p> {
             Touched {
                 saved: Saved::Copy(self.undo.copies.len() - 1),
                 cover,
-                clean: false,
             },
         );
         self.undo.order.push(p);
@@ -516,27 +510,6 @@ impl<'p> PageWriter<'p> {
             page::set_lsn(&mut g, self.provisional_lsn());
         }
         Ok(())
-    }
-
-    /// Whether page `p` is a leaf known, since this batch's last change of
-    /// it, to hold no `created_ts` at or below the batch's freeze horizon
-    /// ([`PageWriter::set_leaf_clean`]). Every other change of the page in
-    /// the batch ([`PageWriter::mark`], [`PageWriter::change_logged`],
-    /// [`PageWriter::create`]) clears it, and every tree page a batch
-    /// changes goes through one of them, so the answer equals that of
-    /// [`node::leaf_has_frozen`] on the page: no other writer runs while
-    /// the batch holds the commit latch, and the horizon is fixed for the
-    /// batch. `false` for a page the batch has not changed.
-    pub(crate) fn leaf_clean(&self, p: u64) -> bool {
-        self.undo.touched.get(&p).is_some_and(|t| t.clean)
-    }
-
-    /// Records that leaf `p`, just changed by the caller under its write
-    /// latch, holds no `created_ts` at or below the batch's freeze horizon.
-    pub(crate) fn set_leaf_clean(&mut self, p: u64) {
-        if let Some(t) = self.undo.touched.get_mut(&p) {
-            t.clean = true;
-        }
     }
 
     /// Records and pins page `p`, which the caller is about to change.
@@ -642,7 +615,6 @@ impl<'p> PageWriter<'p> {
     pub(crate) fn create(&mut self, p: u64) -> Result<PinnedPage<'p>> {
         if let Some(t) = self.undo.touched.get_mut(&p) {
             t.cover = Cover::Image;
-            t.clean = false;
         } else {
             let saved = if self.undo.freed.contains(&p) {
                 #[cfg(test)]
@@ -663,7 +635,6 @@ impl<'p> PageWriter<'p> {
                 Touched {
                     saved,
                     cover: Cover::Image,
-                    clean: false,
                 },
             );
             self.undo.order.push(p);
@@ -1051,6 +1022,73 @@ impl<'e> Store<'e> {
         }
     }
 
+    /// [`Store::at_leaf`], which goes straight to the leaf `near` keeps when
+    /// that is still the one whose range holds `key` ([`near`]). The caller
+    /// holds a registration ([`Store::reader`]).
+    fn at_leaf_near<R>(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        near: Option<&mut Nearby>,
+        f: impl FnOnce(&[u8], u64) -> Result<R>,
+    ) -> Result<R> {
+        let Some(near) = near else {
+            return self.at_leaf(tree, key, f);
+        };
+        let applied = self.applied();
+        let f = if near.keeps() {
+            match self.at_kept_leaf(tree, key, near, applied, f) {
+                Ok(r) => return r,
+                Err(f) => f,
+            }
+        } else {
+            f
+        };
+        self.at_leaf(tree, key, |p, page_no| {
+            // A tree of one leaf has no descent to save.
+            if page_no != tree.root {
+                near.reached(tree.id, page_no, p, key, applied);
+            }
+            f(p, page_no)
+        })
+    }
+
+    /// Calls `f` with the leaf `near` keeps, if its range holds `key` and no
+    /// batch was applied since `applied` ([`near`]); else gives `f` back.
+    ///
+    /// Not inlined, so that a read without a kept leaf does not pay for it
+    /// (rmp #501).
+    #[inline(never)]
+    fn at_kept_leaf<R, F: FnOnce(&[u8], u64) -> Result<R>>(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        near: &mut Nearby,
+        applied: u64,
+        f: F,
+    ) -> std::result::Result<Result<R>, F> {
+        let Some(page_no) = near.find(tree.id, key, applied) else {
+            return Err(f);
+        };
+        let pin = match self.page(page_no, None) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        let g = match pin.read() {
+            Ok(g) => g,
+            Err(e) => return Ok(Err(e)),
+        };
+        if page::tree(&g) == tree.id
+            && page::page_type(&g) == Some(PageType::Leaf)
+            && !node::is_deleted(&g)
+            && !node::beyond_high_key(&g, key)
+        {
+            near.hit(tree.id);
+            return Ok(f(&g, page_no));
+        }
+        Err(f)
+    }
+
     /// Keys that split `tree` into ranges of about equal numbers of
     /// leaves: the separator keys of its root page and, when the root holds
     /// fewer than `want`, of the root's inner children; ascending and
@@ -1160,13 +1198,28 @@ impl<'e> Store<'e> {
         key: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<Option<Stamps>> {
+        self.get_stamped_near(tree, key, out, None)
+    }
+
+    /// [`Store::get_stamped`] through the leaves `near` keeps.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn get_stamped_near(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        out: &mut Vec<u8>,
+        near: Option<&mut Nearby>,
+    ) -> Result<Option<Stamps>> {
         if key.len() > MAX_KEY {
             return Ok(None);
         }
         let _reg = self.reader()?;
         let hit = KEY_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
-            self.at_leaf(tree, key, |p, page_no| {
+            self.at_leaf_near(tree, key, near, |p, page_no| {
                 match node::leaf_get(p, key, &mut buf)
                     .ok_or_else(|| self.corrupt(page_no, "malformed leaf"))?
                 {
@@ -1200,7 +1253,7 @@ impl<'e> Store<'e> {
     /// each entry of `tree` with a key at or above `lo` and below `hi`,
     /// every key of that range starting with `prefix`, reading the one leaf
     /// whose key range holds `lo` in place under its latch: one descent, no
-    /// copy of the leaf, as [`Store::get_stamped`] reads one key.
+    /// copy of the leaf, as [`Store::get_stamped_near`] reads one key.
     ///
     /// Returns the current entries below `hi` it passed when that leaf held
     /// the whole range. Returns `None`, having counted nothing, when the
@@ -1220,6 +1273,7 @@ impl<'e> Store<'e> {
     /// # Errors
     ///
     /// As [`Store::get`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn scan_leaf_visible(
         &self,
         tree: Tree,
@@ -1227,6 +1281,7 @@ impl<'e> Store<'e> {
         lo: &[u8],
         hi: Option<&[u8]>,
         s: u64,
+        near: Option<&mut Nearby>,
         mut f: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<u64>> {
         debug_assert!(lo.starts_with(prefix));
@@ -1237,7 +1292,7 @@ impl<'e> Store<'e> {
         let mut vis = Visible::new(s);
         let passed = KEY_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
-            self.at_leaf(tree, lo, |p, page_no| {
+            self.at_leaf_near(tree, lo, near, |p, page_no| {
                 let mut past = false;
                 let mut refused = false;
                 node::leaf_for_each_from(p, lo, &mut buf, |k, _, st| {

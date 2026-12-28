@@ -265,6 +265,70 @@ mod graph {
         assert_intact(&e);
     }
 
+    /// rmp #501: a transaction that reads the nodes of a graph in the order of
+    /// their identifiers, with the edges of each in both directions, answers
+    /// as transactions of one read each, which keep no leaf, and makes about
+    /// one page request per read, not one per level: a node record and a
+    /// prefix of adjacency entries are read from the leaf of the last one.
+    #[test]
+    fn reads_of_neighbouring_elements_stay_in_the_leaf_of_the_last_one() {
+        const N: usize = 3_000;
+        let (_d, e) = db();
+        pause_gc(&e);
+        let l = labels(&e, 1);
+        let t = types(&e, 1);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = graph(&mut tx);
+        let nodes: Vec<u64> = (0..N)
+            .map(|i| {
+                let p = [(1, Value::Int(i as i64)), (2, Value::String("text".into()))];
+                tx.create_node(&g, &l, &p).unwrap()
+            })
+            .collect();
+        for i in 0..N {
+            for d in [1, 7] {
+                tx.create_edge(&g, nodes[i], nodes[(i + d) % N], t[0], &[])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let read = |tx: &mut Transaction, id: u64, what: usize| match what {
+            0 => format!("{:?}", tx.node(&g, id).unwrap().expect("a node")),
+            w => {
+                let r = tx.expand(&g, id, [OUT, IN][w - 1], Some(t[0])).unwrap();
+                assert_eq!(r.len(), 2);
+                format!("{r:?}")
+            }
+        };
+        let requests = |f: &mut dyn FnMut()| {
+            let before = e.pool().fetches();
+            f();
+            e.pool().fetches() - before
+        };
+        for what in 0..3 {
+            let mut alone = Vec::new();
+            let apart = requests(&mut || {
+                for &id in &nodes {
+                    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                    alone.push(read(&mut tx, id, what));
+                    tx.abort();
+                }
+            });
+            let mut same = Vec::new();
+            let together = requests(&mut || {
+                let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                for &id in &nodes {
+                    same.push(read(&mut tx, id, what));
+                }
+                tx.abort();
+            });
+            assert!(alone == same, "read {what}");
+            let n = N as u64;
+            assert!(apart >= 2 * n, "read {what}: {apart} requests, a flat tree");
+            assert!(together < n + n / 4, "read {what}: {together} of {apart}");
+        }
+    }
+
     /// FR-CAT-004: a transaction that creates a graph and inserts nodes
     /// and edges into it, then aborts, leaves neither the graph nor its
     /// trees nor any statistic; committed, the same transaction leaves all

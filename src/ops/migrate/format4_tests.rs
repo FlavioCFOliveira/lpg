@@ -5,6 +5,7 @@ use super::tests::{CAP, read_control, sink, write_sectors};
 use super::*;
 use crate::query::exec::tests::support::rows;
 use crate::storage::FsStorage;
+use crate::storage::btree::with_eager_freeze;
 use crate::storage::engine::Engine;
 use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::page::PageType;
@@ -306,6 +307,12 @@ fn timeless(d: &Path) -> Vec<u8> {
 /// whose arrow points to the left, which 0.1.0 stored the wrong way round (rmp
 /// #602). `CONTROL` has the same fields but for the version, the identifier and
 /// the WAL position of the checkpoint.
+///
+/// The writes drop the creation stamps that every snapshot sees at each change
+/// of a leaf, as 0.1.0 did. Without that, a leaf keeps them until it is full
+/// (rmp #500): the same form, with other stamps in it;
+/// `kept_stamps_change_nothing_a_database_of_the_old_forms_holds` compares the
+/// two.
 #[test]
 fn a_database_of_the_old_forms_has_the_bytes_of_0_1_0() {
     let dir = test_dirs().remove(0);
@@ -315,7 +322,7 @@ fn a_database_of_the_old_forms_has_the_bytes_of_0_1_0() {
     }
     write_sectors(&old, FORMAT_4);
     let e = Engine::create(&new, no_flush(), CAP, crate::test_support::OWNER, sink()).unwrap();
-    fill_format_4(&e);
+    with_eager_freeze(true, || fill_format_4(&e));
     e.close().unwrap();
     let (was, is) = (read_control(&old), read_control(&new));
     assert_eq!((was.format_version, is.format_version), (4, 5));
@@ -341,4 +348,84 @@ fn a_database_of_the_old_forms_has_the_bytes_of_0_1_0() {
     assert_eq!(a.len(), b.len());
     let differ: Vec<usize> = (0..a.len()).filter(|i| a[*i] != b[*i]).take(40).collect();
     assert!(differ.is_empty(), "the first bytes that differ: {differ:?}");
+}
+
+/// The entries of every tree of `e`, with their values and stamps, by tree
+/// identifier and key: no creation stamp at or below the last commit, which
+/// reads as none, but for the count of those found.
+#[allow(clippy::type_complexity)]
+fn entries(e: &Engine) -> (Vec<(u64, Vec<u8>, Vec<u8>, String)>, usize) {
+    use crate::storage::btree::{DIRECTORY, Tree, decode_directory_entry};
+    let store = e.store();
+    let mut trees = vec![DIRECTORY];
+    store
+        .scan_prefix(DIRECTORY, b"", |k, v| {
+            if let (Ok(id), Some((root, _))) = (<[u8; 8]>::try_from(k), decode_directory_entry(v)) {
+                trees.push(Tree::new(u64::from_be_bytes(id), root));
+            }
+            true
+        })
+        .unwrap();
+    let (mut out, mut kept) = (Vec::new(), 0);
+    let last = e.wal().published();
+    for t in trees {
+        store
+            .scan_prefix_all(t, b"", |k, v, mut st| {
+                if st.created != 0 && st.created <= last {
+                    (st.created, kept) = (0, kept + 1);
+                }
+                out.push((t.id(), k.to_vec(), v.to_vec(), format!("{st:?}")));
+                true
+            })
+            .unwrap();
+    }
+    (out, kept)
+}
+
+/// rmp #500: a database whose leaves keep their creation stamps until they are
+/// full holds what one that drops them at every change of a leaf does, as 0.1.0
+/// did: the same entries, values and delete stamps in every tree, the same
+/// answers, and the same dump, byte for byte.
+#[test]
+fn kept_stamps_change_nothing_a_database_of_the_old_forms_holds() {
+    let dir = test_dirs().remove(0);
+    let mut seen = Vec::new();
+    for eager in [false, true] {
+        let d = dir.path().join(format!("db-{eager}"));
+        std::fs::create_dir(&d).unwrap();
+        let e = Engine::create(&d, no_flush(), CAP, crate::test_support::OWNER, sink()).unwrap();
+        crate::tx::tests::pause_gc(&e);
+        with_eager_freeze(eager, || {
+            fill_format_4(&e);
+            crate::tx::gc::pass(e.core()).unwrap();
+        });
+        // The close writes the statistics too.
+        e.close().unwrap();
+        let e = Engine::open(&d, no_flush(), CAP, sink()).unwrap();
+        crate::tx::tests::pause_gc(&e);
+        let p = e.check_integrity().unwrap();
+        assert!(p.is_empty(), "eager {eager}: {p:?}");
+        let files = dir.path().join(format!("dump-{eager}"));
+        std::fs::create_dir(&files).unwrap();
+        crate::ops::bulk::export::stored(
+            &e,
+            crate::ops::bulk::export::Stored::Database,
+            crate::Format::Dump,
+            &files,
+            &["d"],
+            &crate::ops::bulk::tests::allow,
+        )
+        .unwrap();
+        let dump = std::fs::read(files.join("d")).unwrap();
+        seen.push((entries(&e), ask_format_4(&e), dump));
+        e.close().unwrap();
+    }
+    let (kept, dropped) = (&seen[0], &seen[1]);
+    assert!(kept.0.1 > dropped.0.1, "no stamp was kept");
+    assert_eq!(kept.0.0.len(), dropped.0.0.len());
+    for (a, b) in kept.0.0.iter().zip(&dropped.0.0) {
+        assert_eq!(a, b);
+    }
+    assert_eq!(kept.1, dropped.1);
+    assert!(kept.2 == dropped.2, "the dumps differ");
 }

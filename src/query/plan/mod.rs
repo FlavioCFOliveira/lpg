@@ -41,6 +41,7 @@
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 //! [TS-18]: ../../../../docs/technical-spec/catalog-and-indexes.md
 
+mod frame;
 pub(crate) mod join;
 pub(crate) mod path;
 pub(crate) mod product;
@@ -250,14 +251,17 @@ pub(crate) struct Node {
 }
 
 /// A planned statement: its root, the subplans of its `EXISTS` and value
-/// query subqueries, and the frame width.
+/// query subqueries, and the columns of its rows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     /// The root.
     pub(crate) root: Node,
     /// The `EXISTS` and value query subplans, by index.
     pub(crate) subs: Vec<Node>,
-    /// The number of slots.
+    /// The column of each slot in the rows, which several may share
+    /// ([`frame`]). The plan itself keeps the slots.
+    pub(crate) columns: Vec<Slot>,
+    /// The number of columns of a row.
     pub(crate) width: usize,
     /// The names of the slots, for plan descriptions.
     pub(crate) names: Vec<Box<str>>,
@@ -1898,11 +1902,13 @@ pub(crate) fn plan_with_deps(
         params: sniffed,
         stats: p.est.consulted.take(),
     };
+    let (columns, width) = frame::columns(&root, &subs, q.slots.len());
     Ok((
         Plan {
             root,
             subs,
-            width: q.slots.len(),
+            columns,
+            width,
             names: q.slots.iter().map(|s| s.name.clone()).collect(),
             once: (0..q.subqueries.len())
                 .map(|i| uncorrelated(q, i))
@@ -2245,6 +2251,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         levels: root.depth,
         root,
         subs: Vec::new(),
+        columns: Vec::new(),
         width: 0,
         names: Vec::new(),
         once: Vec::new(),
@@ -2470,7 +2477,7 @@ impl Plan {
 }
 
 /// Calls `f` on every expression of `op`.
-fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
+fn op_exprs<'a>(op: &'a Op, f: &mut dyn FnMut(&'a Expr)) {
     match op {
         Op::IndexSeek { seek, .. } => match seek {
             Seek::Eq(es) => es.iter().for_each(&mut *f),
@@ -2527,6 +2534,91 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
         }
         Op::Delete { items, .. } => items.iter().for_each(&mut *f),
         Op::ProcedureCall { args, .. } => args.iter().for_each(&mut *f),
+        Op::Argument
+        | Op::AllNodesScan { .. }
+        | Op::LabelScan { .. }
+        | Op::Expand { .. }
+        | Op::Repeat(_)
+        | Op::Apply { .. }
+        | Op::Eager
+        | Op::Table(_)
+        | Op::Combine { .. }
+        | Op::Distinct(_)
+        | Op::Remove { .. }
+        | Op::Catalog(_)
+        | Op::Produce(_) => {}
+    }
+}
+
+/// The expressions that `op` evaluates.
+fn op_exprs_of(op: &Op) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    op_exprs(op, &mut |e| out.push(e));
+    out
+}
+
+/// [`op_exprs`], to change them.
+fn op_exprs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Expr)) {
+    match op {
+        Op::IndexSeek { seek, .. } => match seek {
+            Seek::Eq(es) => es.iter_mut().for_each(&mut *f),
+            Seek::Range(lo, hi) => lo.iter_mut().chain(hi).for_each(&mut *f),
+            Seek::Point(e) => f(e),
+        },
+        Op::Filter(es) => es.iter_mut().for_each(&mut *f),
+        Op::Unwind { source: e, .. } => f(e),
+        Op::Select { selector, .. } => match selector {
+            Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
+            Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
+        },
+        Op::Product(p) => p.exprs_mut(f),
+        Op::Project(items) => items.iter_mut().for_each(|(_, e)| f(e)),
+        Op::Define(items) => {
+            let mut own = items.to_vec();
+            own.iter_mut().for_each(|(_, e)| f(e));
+            *items = own.into();
+        }
+        Op::Aggregate {
+            keys,
+            aggs,
+            post,
+            having,
+        } => {
+            keys.iter_mut().chain(post).for_each(|(_, e)| f(e));
+            aggs.iter_mut().for_each(|(_, _, _, e)| f(e));
+            having.iter_mut().for_each(&mut *f);
+        }
+        Op::Sort(keys) => keys.iter_mut().for_each(|(e, _)| f(e)),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            ..
+        } => {
+            keys.iter_mut().for_each(|(e, _)| f(e));
+            offset.iter_mut().for_each(&mut *f);
+            f(limit);
+        }
+        Op::Limit { offset, limit, .. } => offset.iter_mut().chain(limit).for_each(&mut *f),
+        Op::Insert { pattern, .. } => {
+            for n in &mut pattern.nodes {
+                n.props.iter_mut().for_each(|(_, e)| f(e));
+            }
+            for e in &mut pattern.edges {
+                e.props.iter_mut().for_each(|(_, x)| f(x));
+            }
+        }
+        Op::Set { items, .. } => {
+            for i in items {
+                match i {
+                    SetItem::Prop(_, _, e) => f(e),
+                    SetItem::All(_, ps) => ps.iter_mut().for_each(|(_, e)| f(e)),
+                    SetItem::Label(..) => {}
+                }
+            }
+        }
+        Op::Delete { items, .. } => items.iter_mut().for_each(&mut *f),
+        Op::ProcedureCall { args, .. } => args.iter_mut().for_each(&mut *f),
         Op::Argument
         | Op::AllNodesScan { .. }
         | Op::LabelScan { .. }
