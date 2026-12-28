@@ -836,3 +836,131 @@ fn planning_stops_with_the_request() {
         assert_eq!(spy::CHECKS.get(), 50);
     }
 }
+
+/// The components that planning `text` orders, with their orders.
+fn ordered(e: &Engine, text: &str) -> Vec<(JoinGraph, join::Order)> {
+    spy::ORDERED.take();
+    plan_of(e, text, &Params::new());
+    spy::ORDERED.take()
+}
+
+lpg_test! {
+    /// rmp #669: for a variable that an earlier part bound, the estimates and
+    /// the join order of a pattern are those of the same pattern with the
+    /// known labels written again. Generated graphs and patterns: the variable
+    /// comes from each kind of part that can bind it or tell its labels, and
+    /// goes through zero to two projections.
+    fn a_bound_variable_keeps_its_labels_in_the_estimates(ctx) {
+        const LABELS: [&str; 4] = ["A", "B", "C", "D"];
+        let mut rng = ctx.stream("rng");
+        let mut told = 0;
+        for _ in 0..4 {
+            let (_d, e) = db();
+            // Labels of different sizes, some nodes with two.
+            for (i, l) in LABELS.iter().enumerate() {
+                let n = rng.random_range(1..=6) * (1 << (2 * i));
+                let other = LABELS[rng.random_range(0..4)];
+                let list = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                rows(&e, &format!("FOR i IN [{list}] INSERT (:{l} {{i: i}})"));
+                rows(&e, &format!("MATCH (n:{l}) WHERE MOD(n.i, 3) = 0 SET n:{other}"));
+            }
+            for t in ["R", "S"] {
+                for _ in 0..3 {
+                    let (x, y) = (LABELS[rng.random_range(0..4)], LABELS[rng.random_range(0..4)]);
+                    let k = rng.random_range(2..6);
+                    let edge = if rng.random_bool(0.3) { format!("~[:{t}]~") } else { format!("-[:{t}]->") };
+                    rows(&e, &format!(
+                        "MATCH (a:{x}), (b:{y}) WHERE MOD(a.i + b.i, {k}) = 0 AND a.i < 20 AND b.i < 20 INSERT (a){edge}(b)"
+                    ));
+                }
+            }
+            for _ in 0..60 {
+                // The labels of `x` and `y`, one or two each.
+                let labels: Vec<Vec<&str>> = (0..2)
+                    .map(|_| {
+                        let mut l = vec![LABELS[rng.random_range(0..4)]];
+                        let more = LABELS[rng.random_range(0..4)];
+                        if rng.random_bool(0.4) && more != l[0] {
+                            l.push(more);
+                        }
+                        l
+                    })
+                    .collect();
+                let (x, y) = (labels[0].join("&"), labels[1].join("&"));
+                let first = match rng.random_range(0..7) {
+                    0 => format!("MATCH (x:{x})-[:R]->(y:{y}) RETURN x, y"),
+                    1 => format!("MATCH (x:{x}) OPTIONAL MATCH (x)-[:S]-(y:{y}) RETURN x, y"),
+                    2 => format!("MATCH (x), (y:{y}) FILTER x IS LABELED {x} AND x.i > 0 RETURN x, y"),
+                    3 => format!("MATCH (x:{x}), (y:{y}) RETURN x, y, COUNT(*) AS c GROUP BY x, y"),
+                    4 => format!("MATCH (x:{x}) CALL (x) {{ MATCH (y:{y}) RETURN y }} RETURN DISTINCT x, y"),
+                    5 => format!("MATCH (x:{x}) INSERT (y:{y})<-[:R]-(x) RETURN x, y"),
+                    _ => format!("MATCH (x:{x}), (y:{y}) RETURN x, y UNION ALL MATCH (x:{x})-[:R]-(y:{y}) RETURN x, y"),
+                };
+                let (mut a, mut b) = ("x", "y");
+                let mut text = first;
+                for (p, q) in [("p", "q"), ("v", "w")].into_iter().take(rng.random_range(0..3)) {
+                    text += &format!(" NEXT RETURN {a} AS {p}, {b} AS {q}");
+                    (a, b) = (p, q);
+                }
+                // Known labels written again, in any order, or not.
+                let again = |rng: &mut ChaCha8Rng, v: &str, l: &[&str]| {
+                    let mut l = l.to_vec();
+                    if rng.random_bool(0.5) {
+                        l.reverse();
+                    }
+                    format!("({v}:{})", l.join("&"))
+                };
+                let (la, lb) = (again(&mut rng, a, &labels[0]), again(&mut rng, b, &labels[1]));
+                let own = LABELS[rng.random_range(0..4)];
+                let edge = |rng: &mut ChaCha8Rng| {
+                    let t = ["", ":R", ":S"][rng.random_range(0..3)];
+                    let (l, r) = [("-", "->"), ("<-", "-"), ("-", "-"), ("~", "~")][rng.random_range(0..4)];
+                    format!("{l}[{t}]{r}")
+                };
+                let (e1, e2, e3) = (edge(&mut rng), edge(&mut rng), edge(&mut rng));
+                let shape = rng.random_range(0..4);
+                let pattern = |a: &str, b: &str| match shape {
+                    0 => format!("MATCH {a}{e1}(m:{own}){e2}{b}"),
+                    1 => format!("MATCH {a}{e1}(m){e2}(n:{own}){e3}{b}"),
+                    2 => format!("MATCH {a}{e1}{b}{e2}(m:{own}){e3}{a}"),
+                    _ => format!("MATCH {a} WHERE EXISTS {{ MATCH {a}{e1}(m:{own}){e2}{b} }}"),
+                };
+                let plain = format!("{text} NEXT {} RETURN COUNT(*) AS c", pattern(&format!("({a})"), &format!("({b})")));
+                let written = format!("{text} NEXT {} RETURN COUNT(*) AS c", pattern(&la, &lb));
+                let got = ordered(&e, &plain);
+                assert_eq!(got, ordered(&e, &written), "{plain}\n{written}");
+                // The labels change the estimates of most of these patterns.
+                let any = |l: &str| format!("({l})");
+                let bare = format!(
+                    "MATCH (x), (y) RETURN x AS {a}, y AS {b} NEXT {} RETURN COUNT(*) AS c",
+                    pattern(&any(a), &any(b))
+                );
+                told += usize::from(ordered(&e, &bare).last() != got.last());
+            }
+        }
+        assert!(told > 100, "the labels told something about {told} patterns");
+    }
+}
+
+/// rmp #669: the labels known are no filter: a node that lost its label in an
+/// earlier part, and a NULL of an `OPTIONAL MATCH`, are handled as before.
+#[test]
+fn a_known_label_adds_and_drops_no_filter() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A {i: 1})-[:R]->(:B {i: 2}), (:A {i: 3})");
+    let after =
+        "MATCH (x:A) REMOVE x:A RETURN x NEXT MATCH (x)-[:R]->(y) RETURN x.i AS i, y.i AS j";
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert_eq!(
+        rows_in(&mut tx, after, &Params::new()).unwrap(),
+        [[Value::Int(1), Value::Int(2)]]
+    );
+    tx.abort();
+    let again = after.replace("MATCH (x)-", "MATCH (x:A)-");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert!(rows_in(&mut tx, &again, &Params::new()).unwrap().is_empty());
+    tx.abort();
+    let null = "MATCH (x:A) OPTIONAL MATCH (x)-[:R]->(y:B) RETURN x, y \
+                NEXT MATCH (y)<-[:R]-(z) RETURN z.i AS i";
+    assert_eq!(rows(&e, null), [[Value::Int(1)]]);
+}

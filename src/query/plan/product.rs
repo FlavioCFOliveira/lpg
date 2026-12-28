@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, filter};
+use super::{Bound, Node, OTHER_SELECTIVITY, Op, Planner, filter};
 use crate::error::Error;
 use crate::query::ast::PathMode;
 use crate::query::bound::{Check, Dirs, PathExpr, Pattern, Product, SearchPattern, Selector};
@@ -176,7 +176,7 @@ struct Compiler<'a> {
     forward: bool,
     code: Vec<Inst>,
     /// The slots bound before the pattern.
-    outer: &'a BTreeSet<Slot>,
+    outer: &'a Bound,
     /// The slots of the pattern, those of iterations included.
     own: BTreeSet<Slot>,
     bound: BTreeSet<Slot>,
@@ -572,7 +572,7 @@ impl Planner<'_> {
         g: usize,
         sp: &SearchPattern,
         p: &Product,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<(Node, Option<ProductOp>), Error> {
         let (a, z) = sp.ends;
         let preds = &sp.pattern.predicates;

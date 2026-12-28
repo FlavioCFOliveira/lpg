@@ -7,6 +7,7 @@
 use super::tests::support::{rows, session};
 use super::{Params, collect, profile};
 use crate::query::plan::Description;
+use crate::test_support::lpg_test;
 use crate::tx::Isolation;
 use crate::tx::tests::db;
 use crate::types::Value;
@@ -151,8 +152,9 @@ fn consecutive_operators_read_each_record_once_per_row() {
 #[test]
 fn the_cache_is_bounded_and_charged() {
     use super::spill_tests::state;
-    use super::{Cx, ElementCache, ElementRecord};
-    // Labels 8 + the encoded properties (header, key, length, text).
+    use super::{Cx, ElementCache, ElementRecord, Kept};
+    // The encoded record: its labels, then the property (header, key,
+    // length, text).
     let node = |text_len: usize| {
         let mut v = Vec::new();
         crate::types::record::encode(
@@ -165,13 +167,13 @@ fn the_cache_is_bounded_and_charged() {
     };
     // From 256 bytes of text on, the length takes 2 bytes.
     let over = ElementCache::record_bytes(&node(256)) - 256;
-    let slot = std::mem::size_of::<((bool, u64), (ElementRecord, u64))>() + 1;
-    let key = std::mem::size_of::<(bool, u64)>();
+    let slot = std::mem::size_of::<((bool, u64), u64)>() + 1;
+    let kept = std::mem::size_of::<Kept>();
     // The map's buckets: a power of two at a load of at most 7/8, so at
-    // most 16/7 slots per entry; the queue at most two keys per entry.
+    // most 16/7 slots per entry; the queue at most two records per entry.
     assert!(
-        ElementCache::ENTRY_BYTES >= 16 * slot / 7 + 2 * key,
-        "slot {slot}, key {key}"
+        ElementCache::ENTRY_BYTES >= 16 * slot / 7 + 2 * kept,
+        "slot {slot}, record {kept}"
     );
     let (_d, e) = db();
     // A quota that holds `SIZE` small records whatever the test cap.
@@ -242,5 +244,112 @@ fn a_malformed_property_fails_a_label_test_that_rejects_the_node() {
             err.to_string().contains("malformed node record"),
             "{text}: {err}"
         );
+    }
+}
+
+/// rmp #670: a node record whose label bytes are malformed (the second label
+/// repeats the first) fails a read statement that reads only a property of
+/// the node, with the error of a label test: the labels are decoded when
+/// they are asked for, and checked when the record is read.
+#[test]
+fn malformed_label_bytes_fail_a_property_read() {
+    use super::tests::support::rows_in;
+    use crate::catalog::DEFAULT_GRAPH_ID;
+    use crate::storage::graph::element_key;
+    let (_d, e) = db();
+    rows(&e, "INSERT (:S)-[:T]->(:A&B {p: 'x'})");
+    let Value::Node(id) = rows(&e, "MATCH (n:A) RETURN n")[0][0] else {
+        panic!("a node");
+    };
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut v = tx.get(g.nodes, &element_key(id)).unwrap().unwrap();
+    // Two labels: their number, the first, and the difference to it.
+    assert_eq!(v[0], 2);
+    assert!(v[1] < 0x80 && v[2] > 0);
+    v[2] = 0;
+    assert!(crate::types::record::decode(&v).is_none());
+    tx.put(g.nodes, &element_key(id), &v).unwrap();
+    tx.commit().unwrap();
+    for text in [
+        "MATCH (:S)-[:T]->(m) RETURN m.p AS p",
+        "MATCH (:S)-[:T]->(m) WHERE m IS LABELED A RETURN 1 AS p",
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let err = rows_in(&mut tx, text, &Params::new()).expect_err(text);
+        assert!(
+            err.to_string().contains("malformed node record"),
+            "{text}: {err}"
+        );
+    }
+}
+
+lpg_test! {
+    /// rmp #670: random insertions and look-ups of nodes and edges with one
+    /// identifier against a model, a queue of the records kept: the cache
+    /// returns the record of that element or none, keeps the newest records
+    /// that its quota holds, and charges what it holds.
+    fn the_cache_keeps_the_newest_records_of_a_model(ctx) {
+        use super::spill_tests::state;
+        use super::{Cx, ElementCache, ElementRecord};
+        use rand::RngExt;
+        let mut rng = ctx.stream("records");
+        let (_d, e) = db();
+        let mut dropped = 0;
+        for quota in [16 << 10, 64 << 10, 4 << 20] {
+            *e.core().spill_quota_override.lock().unwrap() = Some(quota);
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let mut st = state(None);
+            let mut cx = Cx {
+                tx: &mut tx,
+                st: &mut st,
+            };
+            let mut c = ElementCache::default();
+            let mut model = std::collections::VecDeque::<((bool, u64), i64, u64)>::new();
+            for step in 0..6000i64 {
+                let key = (rng.random_bool(0.5), rng.random_range(0..6000u64));
+                let found = c.get(key.0, key.1).map(|r| match r {
+                    ElementRecord::Node(n) => (true, n.property(7)),
+                    ElementRecord::Edge(e) => (false, Some(e.props[0].1.clone())),
+                    ElementRecord::Missing => panic!("not inserted"),
+                });
+                let kept = model.iter().find(|m| m.0 == key);
+                assert_eq!(
+                    found,
+                    kept.map(|m| (key.0, Some(Value::Int(m.1)))),
+                    "step {step}, {key:?}"
+                );
+                if kept.is_some() {
+                    continue;
+                }
+                let text = Value::String("x".repeat(rng.random_range(0..600)).into());
+                let props = vec![(7, Value::Int(step)), (9, text)];
+                let rec = if key.0 {
+                    let mut v = Vec::new();
+                    crate::types::record::encode(&[1], &props, &mut v).unwrap();
+                    ElementRecord::Node(crate::storage::graph::NodeBytes::new(v).unwrap())
+                } else {
+                    ElementRecord::Edge(crate::storage::graph::EdgeRecord {
+                        src: 1,
+                        dst: 2,
+                        ty: 3,
+                        directed: true,
+                        props,
+                    })
+                };
+                let bytes = (ElementCache::record_bytes(&rec) + ElementCache::ENTRY_BYTES) as u64;
+                c.insert(&mut cx, key.0, key.1, rec).unwrap();
+                model.push_back((key, step, bytes));
+                while model.len() > c.len() {
+                    model.pop_front();
+                    dropped += 1;
+                }
+                assert_eq!(model.len(), c.len(), "step {step}");
+                let held: u64 = model.iter().map(|m| m.2).sum();
+                assert!(held <= c.reserved(), "step {step}: {held} bytes held");
+            }
+            assert!(c.evict() && c.empty() && c.len() == 0);
+        }
+        assert!(dropped > 1000, "{dropped}");
     }
 }

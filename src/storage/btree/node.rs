@@ -157,7 +157,25 @@ pub(crate) fn varint_len(v: u64) -> usize {
 
 /// Reads a varint at `*at`, advancing it. `None` if it runs past `end` or
 /// exceeds 64 bits.
+#[inline]
 fn get_varint(p: &[u8], at: &mut usize, end: usize) -> Option<u64> {
+    // PERF (rmp #670): one and two bytes, inline: the tag of every value of
+    // 8 to 1 023 bytes takes two.
+    if let Some(&[a, b, ..]) = p.get(*at..end) {
+        if a < 0x80 {
+            *at += 1;
+            return Some(u64::from(a));
+        }
+        if b < 0x80 {
+            *at += 2;
+            return Some(u64::from(a & 0x7F) | u64::from(b) << 7);
+        }
+    }
+    get_long_varint(p, at, end)
+}
+
+/// [`get_varint`] of any length.
+fn get_long_varint(p: &[u8], at: &mut usize, end: usize) -> Option<u64> {
     let mut v = 0u64;
     let mut shift = 0;
     loop {
@@ -326,6 +344,56 @@ fn rebuild_into(keys: Keys, prev: &[u8], p: &[u8], e: &RawEntry, out: &mut Vec<u
         Keys::Fields => {
             out.extend_from_slice(prev);
             rebuild(keys, out, p, e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key comparison of the searches.
+
+/// The first eight bytes of `k` as a big-endian number, a shorter key
+/// padded with zeros. Where the heads of two keys differ, they order the
+/// keys as their bytes do: the first difference is at a byte both have, or
+/// at one that only the key with the greater head has.
+fn head(k: &[u8]) -> u64 {
+    if let Some(h) = k.first_chunk() {
+        return u64::from_be_bytes(*h);
+    }
+    let mut b = [0; 8];
+    b[..k.len()].copy_from_slice(k);
+    u64::from_be_bytes(b)
+}
+
+/// A key searched for, with its [`head`].
+///
+/// PERF (rmp #670): a look-up compares its key with about 30 others. One
+/// integer comparison decides nearly all of them, an element identifier
+/// always, where each took a call of `memcmp`. PostgreSQL sorts with
+/// abbreviated keys in the same way (R-PG @ `9d8a5ab`
+/// `src/backend/utils/sort/tuplesort.c`, "abbreviated keys"), and SQLite
+/// compares the row identifiers of a table B-tree as integers
+/// (`sqlite3BtreeTableMoveto`).
+#[derive(Clone, Copy)]
+struct Probe<'k> {
+    key: &'k [u8],
+    head: u64,
+}
+
+impl<'k> Probe<'k> {
+    fn new(key: &'k [u8]) -> Probe<'k> {
+        Probe {
+            key,
+            head: head(key),
+        }
+    }
+
+    /// Whether `other`, whose [`head`] is `h`, is at or below the key.
+    #[inline]
+    fn is_at_or_above(&self, other: &[u8], h: u64) -> bool {
+        if h == self.head {
+            other <= self.key
+        } else {
+            h < self.head
         }
     }
 }
@@ -626,22 +694,22 @@ enum RawValue {
 }
 
 /// Decodes the entry at `at`, with the limit `end`.
+///
+/// PERF (rmp #670): inline, so that a search that passes over an entry
+/// keeps its lengths in registers and builds no [`RawEntry`] in memory.
+#[inline(always)]
 fn raw_entry(p: &[u8], at: usize, end: usize) -> Option<RawEntry> {
     let mut o = at;
-    // LevelDB's fast path: all three varints in one byte each.
-    let (shared, unshared, tag) = if o + 3 <= end && (p[o] | p[o + 1] | p[o + 2]) < 0x80 {
-        o += 3;
-        (
-            usize::from(p[o - 3]),
-            usize::from(p[o - 2]),
-            u64::from(p[o - 1]),
-        )
+    // LevelDB's fast path: the lengths of the key in one byte each.
+    let (shared, unshared) = if o + 2 <= end && (p[o] | p[o + 1]) < 0x80 {
+        o += 2;
+        (usize::from(p[o - 2]), usize::from(p[o - 1]))
     } else {
         let s = get_varint(p, &mut o, end)?;
         let u = get_varint(p, &mut o, end)?;
-        let t = get_varint(p, &mut o, end)?;
-        (usize::try_from(s).ok()?, usize::try_from(u).ok()?, t)
+        (usize::try_from(s).ok()?, usize::try_from(u).ok()?)
     };
+    let tag = get_varint(p, &mut o, end)?;
     let mut stamps = Stamps {
         version: tag & TAG_VERSION != 0,
         ..Stamps::NONE
@@ -698,6 +766,7 @@ fn value_of(p: &[u8], v: RawValue) -> Value<'_> {
 /// comparing the full keys of restart entries in place, as LevelDB's
 /// `Block::Iter::Seek` (R-LEVELDB `table/block.cc:164-210`).
 fn find_group(p: &[u8], v: &LeafView, key: &[u8]) -> Option<usize> {
+    let probe = Probe::new(key);
     let (mut lo, mut hi) = (0, v.restarts);
     // Invariant: groups < lo start at or below `key`; groups >= hi above it.
     while lo < hi {
@@ -707,7 +776,8 @@ fn find_group(p: &[u8], v: &LeafView, key: &[u8]) -> Option<usize> {
         if e.shared != 0 {
             return None;
         }
-        if &p[e.key] <= key {
+        let k = &p[e.key];
+        if probe.is_at_or_above(k, head(k)) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -733,15 +803,69 @@ pub(crate) fn leaf_get<'a>(p: &'a [u8], key: &[u8], buf: &mut Vec<u8>) -> Option
     let g = find_group(p, &v, key)?;
     let mut at = v.restart(p, g)?;
     let mode = keys(p);
-    buf.clear();
     let last = (g + 1) * RESTART_INTERVAL;
-    for _ in g * RESTART_INTERVAL..last.min(v.count) {
+    let entries = last.min(v.count) - g * RESTART_INTERVAL;
+    if mode == Keys::Prefix {
+        return find_prefixed(p, at, v.end, entries, key);
+    }
+    buf.clear();
+    for _ in 0..entries {
         let e = raw_entry(p, at, v.end)?;
         rebuild(mode, buf, p, &e)?;
         match buf.as_slice().cmp(key) {
             Ordering::Less => at = e.next,
             Ordering::Equal => return Some(Found::Hit(value_of(p, e.value), e.stamps)),
             Ordering::Greater => return Some(Found::Miss),
+        }
+    }
+    Some(Found::Miss)
+}
+
+/// Looks `key` up among the `entries` entries of a leaf of
+/// [`Keys::Prefix`] from the restart point at `at`, without rebuilding a
+/// key.
+///
+/// `matched` is the length of the prefix that `key` shares with the entry
+/// before, which is below `key`. An entry that shares more than that with
+/// the entry before differs from `key` at the same byte, so it is below
+/// `key` too, and its own bytes are not read. Any other entry has the first
+/// `shared` bytes of `key`, so its stored bytes alone decide. SQLite's FTS5
+/// searches its prefix-compressed leaves so (`fts5LeafSeek`, `nKeep` and
+/// `nMatch`, `ext/fts5/fts5_index.c`, public domain, studied in libSQL @
+/// `ebdb7b6`); unlike it, this search does not rely on `shared` being the
+/// longest common prefix.
+///
+/// PERF (rmp #670): rebuilding each key and comparing it whole was 30 % of
+/// the instructions of a node record read.
+fn find_prefixed<'a>(
+    p: &'a [u8],
+    mut at: usize,
+    end: usize,
+    entries: usize,
+    key: &[u8],
+) -> Option<Found<'a>> {
+    // A length known to the compiler: most bounds checks below go.
+    let p: &[u8; PAGE_SIZE] = p.try_into().ok()?;
+    let (mut before, mut matched) = (0, 0);
+    for _ in 0..entries {
+        let e = raw_entry(p, at, end)?;
+        // As in `rebuild`: malformed.
+        if e.shared > before {
+            return None;
+        }
+        before = e.shared + e.key.len();
+        at = e.next;
+        if e.shared > matched {
+            continue;
+        }
+        let (stored, rest) = (&p[e.key], &key[e.shared..]);
+        let n = common_prefix(stored, rest);
+        match (stored.get(n), rest.get(n)) {
+            (None, None) => return Some(Found::Hit(value_of(p, e.value), e.stamps)),
+            (Some(a), Some(b)) if a > b => return Some(Found::Miss),
+            // `key` is a proper prefix of the entry's key.
+            (Some(_), None) => return Some(Found::Miss),
+            _ => matched = e.shared + n,
         }
     }
     Some(Found::Miss)
@@ -1737,6 +1861,13 @@ pub(crate) fn inner_decode(p: &[u8], out: &mut Pivots) -> Option<()> {
 
 /// Key and child of slot `i`.
 fn inner_cell(p: &[u8], start: usize, i: usize) -> Option<(&[u8], u64)> {
+    let (at, len) = cell_at(p, start, i)?;
+    Some((&p[at..at + len], u64_at(p, at + len)))
+}
+
+/// Offset and length of the key of slot `i`, which the child follows.
+#[inline]
+fn cell_at(p: &[u8], start: usize, i: usize) -> Option<(usize, usize)> {
     let at = usize::from(u16_at(p, start + 2 * i));
     if at + 2 > PAGE_SIZE {
         return None;
@@ -1745,7 +1876,7 @@ fn inner_cell(p: &[u8], start: usize, i: usize) -> Option<(&[u8], u64)> {
     if len > MAX_KEY || at + 2 + len + 8 > PAGE_SIZE {
         return None;
     }
-    Some((&p[at + 2..at + 2 + len], u64_at(p, at + 2 + len)))
+    Some((at + 2, len))
 }
 
 /// The child of an inner page to follow for `key`, and its position
@@ -1756,11 +1887,20 @@ pub(crate) fn inner_child(p: &[u8], key: &[u8]) -> Option<(usize, u64)> {
     if start + 2 * n > PAGE_SIZE {
         return None;
     }
+    // A length known to the compiler: most bounds checks below go.
+    let p: &[u8; PAGE_SIZE] = p.try_into().ok()?;
+    let probe = Probe::new(key);
     let (mut lo, mut hi) = (0, n);
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let (k, _) = inner_cell(p, start, mid)?;
-        if k <= key {
+        let (at, len) = cell_at(p, start, mid)?;
+        // The child follows the key, so eight bytes from its start are in
+        // the page: those past a shorter key are cleared, as in `head`.
+        let mut h = u64::from_be_bytes(p[at..at + 8].try_into().expect("8 bytes"));
+        if len < 8 {
+            h &= !(u64::MAX >> (8 * len));
+        }
+        if probe.is_at_or_above(&p[at..at + len], h) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -2500,6 +2640,222 @@ mod tests {
                     assert!(*n > 0, "code {code} never stored: {codes:?}");
                 }
             }
+        }
+    }
+
+    /// A key of up to 12 bytes of an alphabet where a byte equals the
+    /// padding of [`head`], so that keys are often prefixes of others.
+    fn short_key(rng: &mut rand::rngs::ChaCha8Rng) -> Vec<u8> {
+        use rand::RngExt;
+        let n = rng.random_range(1..=12);
+        (0..n)
+            .map(|_| [0, 0, 1, 0x7F, 0xFF][rng.random_range(0..5)])
+            .collect()
+    }
+
+    /// The search that [`leaf_get`] replaced: every key rebuilt and
+    /// compared whole, the restart points compared as byte strings.
+    fn get_by_rebuilding<'a>(p: &'a [u8], key: &[u8]) -> Option<Found<'a>> {
+        let v = leaf_view(p)?;
+        if v.count == 0 {
+            return Some(Found::Miss);
+        }
+        let (mut lo, mut hi) = (0, v.restarts);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let e = raw_entry(p, v.restart(p, mid)?, v.end)?;
+            if e.shared != 0 {
+                return None;
+            }
+            if &p[e.key] <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let g = lo.saturating_sub(1);
+        let mut at = v.restart(p, g)?;
+        let mut buf = Vec::new();
+        for _ in g * RESTART_INTERVAL..((g + 1) * RESTART_INTERVAL).min(v.count) {
+            let e = raw_entry(p, at, v.end)?;
+            rebuild(keys(p), &mut buf, p, &e)?;
+            match buf.as_slice().cmp(key) {
+                Ordering::Less => at = e.next,
+                Ordering::Equal => return Some(Found::Hit(value_of(p, e.value), e.stamps)),
+                Ordering::Greater => return Some(Found::Miss),
+            }
+        }
+        Some(Found::Miss)
+    }
+
+    /// A leaf of `keys`, ascending, whose entries store a random part of the
+    /// prefix they share: the format does not ask for the longest.
+    fn leaf_sharing_less(keys: &[Vec<u8>], rng: &mut rand::rngs::ChaCha8Rng) -> Vec<u8> {
+        use rand::RngExt;
+        let (mut body, mut restarts) = (Vec::new(), Vec::new());
+        for (i, k) in keys.iter().enumerate() {
+            let shared = if i % RESTART_INTERVAL == 0 {
+                restarts.push((BODY + body.len()) as u16);
+                0
+            } else {
+                rng.random_range(0..=common_prefix(&keys[i - 1], k))
+            };
+            put_varint(&mut body, shared as u64);
+            put_varint(&mut body, (k.len() - shared) as u64);
+            put_varint(&mut body, 1 << TAG_SHIFT);
+            body.extend_from_slice(&k[shared..]);
+            body.push(i as u8);
+        }
+        let mut p = vec![0u8; PAGE_SIZE];
+        init_empty_leaf(&mut p, 9, Keys::Prefix);
+        p[BODY..BODY + body.len()].copy_from_slice(&body);
+        put_u16(&mut p, COUNT, keys.len() as u16);
+        put_u16(&mut p, RESTARTS, restarts.len() as u16);
+        put_u16(&mut p, DATA_END, (BODY + body.len()) as u16);
+        for (i, r) in restarts.iter().enumerate() {
+            put_u16(&mut p, PAGE_SIZE - 2 * (i + 1), *r);
+        }
+        p
+    }
+
+    lpg_test! {
+        /// rmp #670: [`leaf_get`] finds what a search that rebuilds every key
+        /// finds, and calls the same leaves malformed: leaves of keys that
+        /// are prefixes of each other or differ in bytes of the head's
+        /// padding, leaves that share less than they could, and leaves with
+        /// changed bytes. The keys looked up are those of the leaf and random
+        /// ones.
+        fn a_leaf_search_finds_what_rebuilding_every_key_finds(ctx) {
+            use rand::RngExt;
+            let mut rng = ctx.stream("leaves");
+            let (mut hits, mut misses, mut malformed) = (0, 0, 0);
+            for trial in 0..400 {
+                let n = rng.random_range(1..90);
+                let long: Vec<u8> = vec![7; rng.random_range(0..200)];
+                let set: std::collections::BTreeSet<Vec<u8>> = (0..n)
+                    .map(|_| match trial % 3 {
+                        0 => short_key(&mut rng),
+                        1 => (rng.random_range(0..300u64) + (1 << 20)).to_be_bytes().to_vec(),
+                        _ => [&long[..], &short_key(&mut rng)].concat(),
+                    })
+                    .collect();
+                let keys: Vec<Vec<u8>> = set.into_iter().take(if trial % 3 == 2 { 30 } else { 90 }).collect();
+                let mut p = if trial % 2 == 0 {
+                    leaf_sharing_less(&keys, &mut rng)
+                } else {
+                    leaf_with(&keys.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                };
+                for damage in 0..8 {
+                    if damage > 0 {
+                        // Mostly headers and keys: the start of the entries.
+                        let end = usize::from(u16_at(&p, DATA_END));
+                        let at = rng.random_range(BODY..end);
+                        p[at] = [0, 1, 2, 0x7F, 0x80, 0xFF, p[at] ^ 1][rng.random_range(0..7)];
+                    }
+                    let mut buf = Vec::new();
+                    for i in 0..40 {
+                        let k = if i % 2 == 0 {
+                            keys[rng.random_range(0..keys.len())].clone()
+                        } else if trial % 3 == 2 {
+                            [&long[..rng.random_range(0..=long.len())], &short_key(&mut rng)].concat()
+                        } else {
+                            short_key(&mut rng)
+                        };
+                        match (leaf_get(&p, &k, &mut buf), get_by_rebuilding(&p, &k)) {
+                            (Some(Found::Hit(v, st)), Some(Found::Hit(w, su))) => {
+                                assert_eq!((v, st), (w, su), "trial {trial}: {k:?}");
+                                hits += 1;
+                            }
+                            (Some(Found::Miss), Some(Found::Miss)) => {
+                                assert!(damage > 0 || !keys.contains(&k), "trial {trial}: {k:?}");
+                                misses += 1;
+                            }
+                            (None, None) => malformed += 1,
+                            (a, b) => panic!(
+                                "trial {trial}, {k:?}: malformed {} and {}, hit {} and {}",
+                                a.is_none(),
+                                b.is_none(),
+                                matches!(a, Some(Found::Hit(..))),
+                                matches!(b, Some(Found::Hit(..)))
+                            ),
+                        }
+                    }
+                }
+            }
+            assert!(hits > 5000 && misses > 5000 && malformed > 500, "{hits} {misses} {malformed}");
+        }
+    }
+
+    lpg_test! {
+        /// rmp #670: [`inner_child`] follows the child that a comparison of
+        /// whole keys follows, and calls the same pages malformed: separators
+        /// shorter than the eight bytes compared first, that are prefixes of
+        /// each other or end in zeros, and pages with changed bytes.
+        fn an_inner_search_follows_the_child_that_whole_keys_choose(ctx) {
+            use rand::RngExt;
+            fn by_whole_keys(p: &[u8], key: &[u8]) -> Option<(usize, u64)> {
+                let start = body_start(p)?;
+                let n = count(p);
+                if start + 2 * n > PAGE_SIZE {
+                    return None;
+                }
+                let (mut lo, mut hi) = (0, n);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if inner_cell(p, start, mid)?.0 <= key {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo == 0 {
+                    Some((0, u64_at(p, LEFTMOST)))
+                } else {
+                    Some((lo, inner_cell(p, start, lo - 1)?.1))
+                }
+            }
+            let mut rng = ctx.stream("pages");
+            let mut malformed = 0;
+            for trial in 0..300 {
+                let set: std::collections::BTreeSet<Vec<u8>> =
+                    (0..rng.random_range(1..120)).map(|_| short_key(&mut rng)).collect();
+                let keys: Vec<Vec<u8>> = set.into_iter().collect();
+                let mut pv = Pivots::default();
+                pv.reset(1000);
+                for k in &keys {
+                    // Children whose bytes would sort if they were read as key.
+                    pv.push(k, rng.random());
+                }
+                let mut p = vec![0u8; PAGE_SIZE];
+                let at = Place { tree: 9, level: 1, high_key: None, right: NONE };
+                assert!(write_inner(&mut p, at, 1000, &pv, 0..keys.len()));
+                for damage in 0..6 {
+                    if damage > 0 {
+                        // A slot or a cell.
+                        let at = if rng.random_bool(0.5) {
+                            BODY + rng.random_range(0..2 * keys.len())
+                        } else {
+                            let cell = usize::from(u16_at(&p, BODY + 2 * rng.random_range(0..keys.len())));
+                            cell.min(PAGE_SIZE - 4) + rng.random_range(0..4)
+                        };
+                        p[at] = rng.random();
+                    }
+                    for i in 0..40 {
+                        let k = if i % 2 == 0 {
+                            keys[rng.random_range(0..keys.len())].clone()
+                        } else {
+                            short_key(&mut rng)
+                        };
+                        let got = inner_child(&p, &k);
+                        assert_eq!(got, by_whole_keys(&p, &k), "trial {trial}: {k:?}");
+                        malformed += usize::from(got.is_none());
+                        if damage == 0 {
+                            assert_eq!(got.unwrap().0, keys.partition_point(|x| *x <= k));
+                        }
+                    }
+                }
+            }
+            assert!(malformed > 100, "{malformed}");
         }
     }
 

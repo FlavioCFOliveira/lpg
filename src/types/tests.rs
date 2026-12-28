@@ -526,7 +526,7 @@ fn a_graph_or_table_reference_in_a_record_is_malformed() {
         let mut b = Vec::new();
         record::encode(&[1], &[(3, v.clone())], &mut b).unwrap();
         assert_eq!(record::decode(&b), None, "{v:?}");
-        assert_eq!(record::check_labels(&b), None, "{v:?}");
+        assert_eq!(record::check(&b), None, "{v:?}");
         assert_eq!(record::decode_selected(&b, |_| &[]), None, "{v:?}");
     }
     // A table of no number that lives, as damage may write it (tag 29).
@@ -534,7 +534,7 @@ fn a_graph_or_table_reference_in_a_record_is_malformed() {
         let mut b = vec![0, 29 << 3 | class, 3];
         b.resize(3 + [0, 1, 2, 4, 8][usize::from(class)], 0xFF);
         assert_eq!(record::decode(&b), None, "class {class}");
-        assert_eq!(record::check_labels(&b), None, "class {class}");
+        assert_eq!(record::check(&b), None, "class {class}");
         assert_eq!(record::decode_selected(&b, |_| &[]), None, "class {class}");
     }
 }
@@ -1672,7 +1672,7 @@ lpg_test! {
     }
 }
 
-/// Checks [`record::decode_selected`], [`record::check_labels`] and
+/// Checks [`record::decode_selected`], [`record::check`] and
 /// [`record::property`] against [`record::decode`] on `b`, with a random
 /// selection of keys below 40.
 fn same_as_decode(b: &[u8], rng: &mut ChaCha8Rng) {
@@ -1684,7 +1684,7 @@ fn same_as_decode(b: &[u8], rng: &mut ChaCha8Rng) {
         &keys
     });
     assert_eq!(sel.is_some(), full.is_some(), "{b:?}");
-    let checked = record::check_labels(b);
+    let checked = record::check(b);
     assert_eq!(checked.is_some(), full.is_some(), "{b:?}");
     let Some((labels, props)) = full else {
         return;
@@ -1696,8 +1696,8 @@ fn same_as_decode(b: &[u8], rng: &mut ChaCha8Rng) {
     let got: Vec<_> = sp.iter().collect();
     // Debug text: a NaN float equals itself there.
     assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{b:?}");
-    let (cl, at) = checked.unwrap();
-    assert_eq!(cl, labels);
+    let at = checked.unwrap();
+    assert_eq!(record::decode_labels(b), Some(labels));
     for k in 0..40 {
         let want = props
             .iter()
@@ -1758,6 +1758,12 @@ lpg_test! {
             let n = rng.random_range(0..24);
             inputs.push((0..n).map(|_| rng.random()).collect());
         }
+        // Two labels whose sum passes 64 bits (rmp #670).
+        let mut overflow = vec![2];
+        overflow.extend([0xFF; 9]);
+        overflow.extend([1, 1]);
+        assert!(record::decode(&overflow).is_none());
+        inputs.push(overflow);
         let (mut ok, mut bad) = (0, 0);
         for b in &inputs {
             if record::decode(b).is_some() {

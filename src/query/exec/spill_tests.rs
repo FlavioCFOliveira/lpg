@@ -55,6 +55,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         profile: None,
         algo_phases: Default::default(),
         elements: None,
+        adjacency: Default::default(),
     }
 }
 

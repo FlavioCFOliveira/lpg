@@ -27,9 +27,9 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
-use std::collections::BTreeSet;
-
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, ProductOp, filter, leaf, over, prop_cmp};
+use super::{
+    Bound, Node, OTHER_SELECTIVITY, Op, Planner, Preds, ProductOp, filter, leaf, over, prop_cmp,
+};
 use crate::error::Error;
 use crate::query::bound::{Dirs, Pattern, Repeat, SearchPattern, Selector};
 use crate::query::expr::{CmpOp, Expr, Slot};
@@ -120,7 +120,7 @@ impl Planner<'_> {
         (from_slot, to_slot): (Slot, Slot),
         into: bool,
         forward: bool,
-        outer: &BTreeSet<Slot>,
+        outer: &Bound,
         est: f64,
         apart: Vec<Slot>,
     ) -> Result<Node, Error> {
@@ -154,7 +154,7 @@ impl Planner<'_> {
     pub(super) fn path_values(
         cur: Node,
         paths: &[(Slot, Vec<Slot>)],
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
         mut preds: Option<&mut Preds>,
     ) -> Node {
         if paths.is_empty() {
@@ -212,13 +212,7 @@ impl Planner<'_> {
     /// worth binding before a search (module documentation): an equality
     /// on one of its properties with a value that reads only `bound` slots,
     /// or an estimate of at most one row.
-    pub(super) fn pinned(
-        &self,
-        g: usize,
-        slot: Slot,
-        preds: &[Expr],
-        bound: &BTreeSet<Slot>,
-    ) -> bool {
+    pub(super) fn pinned(&self, g: usize, slot: Slot, preds: &[Expr], bound: &Bound) -> bool {
         preds.iter().any(
             |p| matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if Self::independent(e, bound)),
         ) || self.node_estimate(g, slot, preds, bound) <= 1.0
@@ -231,7 +225,7 @@ impl Planner<'_> {
         mut cur: Node,
         g: usize,
         p: &Pattern,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         // The checks that wait for a path pattern after theirs.
         let mut waiting: Vec<(&[Slot], ProductOp)> = Vec::new();
@@ -266,7 +260,7 @@ impl Planner<'_> {
         g: usize,
         sp: &SearchPattern,
         all: bool,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         let mut pat = sp.pattern.clone();
         if let Some(rep) = pat.edges[0].rep.as_mut() {
@@ -331,7 +325,7 @@ impl Planner<'_> {
         cur: Node,
         g: usize,
         sp: &SearchPattern,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         let mut inner = bound.clone();
         let right = self.pattern(leaf(Op::Argument, 1.0), g, &sp.pattern, &mut inner)?;

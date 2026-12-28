@@ -2004,9 +2004,16 @@ mod exists_cost {
         fn an_untyped_two_hop_exists_with_both_ends_bound_reads_types_plus_matches(ctx) {
             let mut rng = ctx.stream("rng");
             let mut dirs = BTreeSet::new();
-            for reverse in [false, true] {
-                for d in untyped_two_hop_exists(&mut rng, reverse) {
-                    dirs.insert(if d.contains("]->") { "OUTGOING" } else { "INCOMING" });
+            // The planner starts at the cheaper end, which the sizes of the
+            // generated graph choose (rmp #669).
+            for _ in 0..16 {
+                for reverse in [false, true] {
+                    for d in untyped_two_hop_exists(&mut rng, reverse) {
+                        dirs.insert(if d.contains("]->") { "OUTGOING" } else { "INCOMING" });
+                    }
+                }
+                if dirs.len() == 2 {
+                    break;
                 }
             }
             assert_eq!(dirs.len(), 2, "Expand(Into) directions {dirs:?}");

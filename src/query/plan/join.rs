@@ -65,7 +65,7 @@ pub(crate) const MAX_EXACT: usize = 7;
 pub(crate) static GREEDY_PLANS: AtomicU64 = AtomicU64::new(0);
 
 /// A connected component to order: node estimates and edges.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Graph {
     /// `n(v)` of each node.
     pub(crate) nodes: Vec<f64>,

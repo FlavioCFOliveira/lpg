@@ -74,7 +74,9 @@
 //!   from the accountant, else it fails with [`Error::MemoryLimit`]. Pins
 //!   are counted in striped counters ([`Pins`]), raised before a frame is
 //!   pinned and lowered after it is unpinned, so the count bounds the
-//!   frames other threads hold. A reservation for another user that would
+//!   frames other threads hold. A walk from page to page
+//!   ([`PinnedPage::release_and_fetch`]) is admitted and counted once. A
+//!   reservation for another user that would
 //!   free a buffer passes the same admission. Pattern: SQLite's page cache
 //!   refuses a new page once the pinned pages would eat into the minimum
 //!   other caches keep (`mxPinned`, R-SQLITE @ `1e167bc`
@@ -947,7 +949,17 @@ impl Pool {
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
-        let ticket = self.ticket()?;
+        self.fetch_admitted(page_no, ring, self.ticket()?)
+    }
+
+    /// [`Pool::fetch_in`] of a page in the file, for a pin that `ticket`
+    /// admits.
+    fn fetch_admitted<'a>(
+        &'a self,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+        ticket: Ticket<'a>,
+    ) -> Result<PinnedPage<'a>> {
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
             self.mark_hit(shard, frame);
@@ -2137,6 +2149,41 @@ impl PinnedPage<'_> {
         self.pool.health.check()?;
         self.frame().dirty.store(true, Ordering::Release);
         Ok(guard)
+    }
+}
+
+impl<'a> PinnedPage<'a> {
+    /// Unpins this page, then pins page `page_no` as [`Pool::fetch_in`]
+    /// does, under the admission of the pin just ended: a walk from page to
+    /// page is admitted once and counts as one pin all along (module
+    /// documentation, Admission). The count still bounds the frames pinned,
+    /// since the first unpin comes before the second pin.
+    ///
+    /// PERF (rmp #670): a descent uncounted and counted its pin again on
+    /// every level, two atomic updates each. PostgreSQL's
+    /// `ReleaseAndReadBuffer` joins the two steps for its B-tree descent
+    /// (R-PG @ `9d8a5ab` `src/backend/storage/buffer/bufmgr.c:3225-3271`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::fetch`], but for the admission.
+    pub(crate) fn release_and_fetch(
+        mut self,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+    ) -> Result<PinnedPage<'a>> {
+        let pool = self.pool;
+        // Dropping `self` unpins the frame and leaves the count to `ticket`.
+        let ticket = Ticket {
+            pins: &pool.pins,
+            stripe: std::mem::replace(&mut self.stripe, NO_STRIPE),
+        };
+        drop(self);
+        pool.health.check()?;
+        if page_no >= pool.data.reserved_pages() {
+            return Err(Error::InvalidArgument("page outside the data file"));
+        }
+        pool.fetch_admitted(page_no, ring, ticket)
     }
 }
 

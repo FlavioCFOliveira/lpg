@@ -1290,7 +1290,7 @@ fn labels_of<'a>(
         return Ok(Cow::Owned(BTreeSet::new()));
     };
     cx.walked(n.props_len() as u64)?;
-    Ok(Cow::Owned(names(cx, &n.labels)))
+    Ok(Cow::Owned(names(cx, &n.labels()?)))
 }
 
 /// Checks the edges at node `id` of `g`, whose labels the statement changed,
@@ -1315,7 +1315,7 @@ fn check_incident(
     let Some(node) = cx.tx.node_bytes(g, id)? else {
         return Ok(());
     };
-    let labels = names(cx, &node.labels);
+    let labels = names(cx, &node.labels()?);
     drop(node);
     let mut adj = Vec::with_capacity(INCIDENT);
     for dir in [OUT, IN, UND] {

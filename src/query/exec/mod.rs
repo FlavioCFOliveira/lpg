@@ -46,6 +46,9 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+mod adjacency;
+#[cfg(test)]
+mod adjacency_tests;
 #[cfg(test)]
 pub(crate) mod asserting;
 #[cfg(test)]
@@ -385,6 +388,9 @@ pub(crate) struct State {
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
+    /// The adjacency of the nodes whose edges `Expand(Into)` checks again
+    /// and again (rmp #535).
+    pub(crate) adjacency: adjacency::Adjacency,
 }
 
 impl State {
@@ -450,13 +456,28 @@ enum ElementRecord {
 /// record is the one a new read would return.
 #[derive(Debug, Default)]
 pub(crate) struct ElementCache {
-    /// The records and the bytes charged for each, by `(is a node,
-    /// identifier)`.
-    map: std::collections::HashMap<(bool, u64), (ElementRecord, u64), IdHash>,
-    /// The keys of `map`, oldest first.
-    order: std::collections::VecDeque<(bool, u64)>,
+    /// The number of each record kept, in the order of insertion, by `(is a
+    /// node, identifier)`.
+    map: std::collections::HashMap<(bool, u64), u64, IdHash>,
+    /// The records kept, oldest first.
+    ///
+    /// PERF (rmp #670): the records are in a queue, which fills and empties
+    /// in memory order, and not in the map, whose buckets a look-up, an
+    /// insertion and a removal each touch at random: a quarter of the bytes.
+    kept: std::collections::VecDeque<Kept>,
+    /// The number of the first record of `kept`.
+    first: u64,
     /// The memory charged for the records kept.
     ws: Workspace,
+}
+
+/// A record of [`ElementCache`].
+#[derive(Debug)]
+struct Kept {
+    key: (bool, u64),
+    rec: ElementRecord,
+    /// The bytes charged for it.
+    bytes: u64,
 }
 
 /// The hasher of [`ElementCache`]: FxHash's multiply-rotate step
@@ -499,21 +520,20 @@ impl ElementCache {
     pub(crate) const SIZE: usize = 4 * BATCH;
 
     /// The largest record kept, in the bytes [`ElementCache::record_bytes`]
-    /// counts: a node's labels and encoded properties, an edge's decoded
-    /// values.
+    /// counts: a node's encoded record, an edge's decoded values.
     pub(crate) const MAX_RECORD_BYTES: usize = 4 << 10;
 
     /// The bytes charged for one entry besides its record: its share of
-    /// the map's buckets (at most 16/7 slots of key, record and control
-    /// byte: 89 bytes each on x86-64) and of the queue (at most two keys
-    /// of 16 bytes); checked by `the_cache_is_bounded_and_charged`.
+    /// the map's buckets (at most 16/7 slots of key, number and control
+    /// byte) and of the queue (at most two records without what they point
+    /// to); checked by `the_cache_is_bounded_and_charged`.
     const ENTRY_BYTES: usize = 240;
 
     /// The bytes `rec` holds.
     fn record_bytes(rec: &ElementRecord) -> usize {
         let props = |p: &[(u64, Value)]| p.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         match rec {
-            ElementRecord::Node(n) => 8 * n.labels.len() + n.props_len(),
+            ElementRecord::Node(n) => n.len(),
             ElementRecord::Edge(e) => 24 + props(&e.props),
             ElementRecord::Missing => 0,
         }
@@ -521,7 +541,8 @@ impl ElementCache {
 
     /// The record of an element, if kept.
     fn get(&self, node: bool, id: u64) -> Option<&ElementRecord> {
-        self.map.get(&(node, id)).map(|(r, _)| r)
+        let n = self.map.get(&(node, id))?;
+        self.kept.get((n - self.first) as usize).map(|k| &k.rec)
     }
 
     /// The number of records kept.
@@ -539,12 +560,12 @@ impl ElementCache {
     /// Drops the oldest record and gives its bytes back; `false` when the
     /// cache is empty.
     fn evict(&mut self) -> bool {
-        let Some(key) = self.order.pop_front() else {
+        let Some(old) = self.kept.pop_front() else {
             return false;
         };
-        if let Some((_, bytes)) = self.map.remove(&key) {
-            self.ws.give_back(bytes);
-        }
+        self.first += 1;
+        self.map.remove(&old.key);
+        self.ws.give_back(old.bytes);
         true
     }
 
@@ -582,8 +603,9 @@ impl ElementCache {
                 return Ok(());
             }
         }
-        self.map.insert((node, id), (rec, bytes));
-        self.order.push_back((node, id));
+        let key = (node, id);
+        self.map.insert(key, self.first + self.kept.len() as u64);
+        self.kept.push_back(Kept { key, rec, bytes });
         Ok(())
     }
 }
@@ -1127,9 +1149,11 @@ impl Cx<'_> {
                 .is_some_and(|l| self.tx.memory_held() > l / 2)
     }
 
-    /// Empties the element cache; whether that gave memory back.
+    /// Empties the element cache and the adjacency kept; whether that gave
+    /// memory back.
     fn drop_elements(&mut self) -> bool {
-        self.st.elements.as_mut().is_some_and(ElementCache::empty)
+        let edges = self.st.adjacency.empty();
+        self.st.elements.as_mut().is_some_and(ElementCache::empty) || edges
     }
 
     /// Puts back subplan `sub`, taken out to run, ready to run again. What it
@@ -1188,12 +1212,12 @@ impl Env for Cx<'_> {
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
         let t = self.with_record(element, |r| match r {
-            ElementRecord::Node(n) => Some(n.labels.clone()),
-            ElementRecord::Edge(e) => Some(vec![e.ty]),
+            ElementRecord::Node(n) => Some(n.labels()),
+            ElementRecord::Edge(e) => Some(Ok(vec![e.ty])),
             ElementRecord::Missing => None,
         })?;
         match t {
-            Some(t) => Ok(t),
+            Some(t) => Ok(t?),
             None => self.referent(element).map(|()| Vec::new()),
         }
     }
@@ -2218,6 +2242,7 @@ fn start_prepared(
         profile: profiler,
         algo_phases: profile::AlgoPhases::default(),
         elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
+        adjacency: adjacency::Adjacency::new(p.kind == StatementKind::Read && !p.catalog),
     };
     Ok(Cursor {
         root,

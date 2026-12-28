@@ -1016,12 +1016,12 @@ impl<'e> Store<'e> {
         let mut page_no = tree.root;
         // A level or right-link chain longer than the file is a cycle.
         let mut steps = 0u64;
+        let mut pin = self.page(page_no, ring.as_deref_mut())?;
         loop {
             steps += 1;
             if steps > self.data.page_count() + 1 {
                 return Err(self.corrupt(page_no, "descent does not end"));
             }
-            let pin = self.page(page_no, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1032,17 +1032,22 @@ impl<'e> Store<'e> {
                     return Err(self.corrupt(page_no, "right-most page is deleted or bounded"));
                 }
                 page_no = r;
-                continue;
-            }
-            match page::page_type(&g) {
-                Some(PageType::Inner) => {
-                    page_no = node::inner_child(&g, key)
-                        .ok_or_else(|| self.corrupt(page_no, "malformed inner page"))?
-                        .1;
+            } else {
+                match page::page_type(&g) {
+                    Some(PageType::Inner) => {
+                        page_no = node::inner_child(&g, key)
+                            .ok_or_else(|| self.corrupt(page_no, "malformed inner page"))?
+                            .1;
+                    }
+                    Some(PageType::Leaf) => return f(&g, page_no),
+                    _ => return Err(self.corrupt(page_no, "not a tree page")),
                 }
-                Some(PageType::Leaf) => return f(&g, page_no),
-                _ => return Err(self.corrupt(page_no, "not a tree page")),
             }
+            // The latch and the pin of this page end before the next page is
+            // pinned: a descent holds one page at a time.
+            drop(g);
+            self.check_stopped()?;
+            pin = pin.release_and_fetch(page_no, ring.as_deref_mut())?;
         }
     }
 

@@ -1224,6 +1224,63 @@ fn a_frame_credit_admits_other_threads_pins_only_beside_its_need() {
     assert!(!e.core().health.is_unusable());
 }
 
+/// rmp #670: a walk from page to page holds one pin and one admission all
+/// along. Beside a credit with one spare frame it passes over every page and
+/// is never refused, while a second pin is; each page it leaves is unpinned,
+/// and the count ends with the walk, also when the walk ends in an error or
+/// began before the credit.
+#[test]
+fn a_walk_from_page_to_page_is_admitted_once() {
+    let (_dir, e, _hog, r, pages) = credit_engine(1, 0);
+    let pool = e.pool();
+    let (began_tx, began_rx) = std::sync::mpsc::channel();
+    let (set_tx, set_rx) = std::sync::mpsc::channel::<()>();
+    let start = pages.start;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut pin = pool.fetch(start).unwrap();
+            began_tx.send(()).unwrap();
+            set_rx.recv().unwrap();
+            for p in start + 1..start + 30 {
+                let left = pin.frame;
+                pin = pin.release_and_fetch(p, None).unwrap();
+                check(&pin.read().unwrap(), p);
+                assert_eq!(pool.pins.sum(), 1, "page {p}");
+                assert!(
+                    left == pin.frame
+                        || pool.frames[left as usize].pins.load(Ordering::Relaxed) != 1
+                );
+                if p % 7 == 0 {
+                    let refused = pool.fetch(start + 40).err().unwrap();
+                    assert!(matches!(refused, Error::MemoryLimit { .. }), "{refused}");
+                }
+            }
+            let misses = || -> u64 {
+                pool.shards
+                    .iter()
+                    .map(|s| s.misses.load(Ordering::Relaxed))
+                    .sum()
+            };
+            let before = misses();
+            let err = pin.release_and_fetch(u64::MAX, None).err().unwrap();
+            assert_eq!(misses(), before, "a page outside the file took a frame");
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+            assert_eq!(pool.pins.sum(), 0, "a failed walk kept its count");
+        });
+        began_rx.recv().unwrap();
+        pool.set_frame_credit(r, NEED).unwrap();
+        grow_credit(pool, &pages, NEED);
+        set_tx.send(()).unwrap();
+    });
+    assert_eq!(pool.pins.sum(), 0);
+    pool.clear_frame_credit();
+    assert!(
+        pool.frames
+            .iter()
+            .all(|f| matches!(f.pins.load(Ordering::Relaxed), 0 | FREE | EMPTY))
+    );
+}
+
 /// rmp #137: a pin that does not fit beside a frame credit takes one more
 /// buffer when the accountant has a free page, which pays for it, and is
 /// refused once there is none.

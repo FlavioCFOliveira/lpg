@@ -33,6 +33,7 @@
 use crate::obs::names::indexes;
 use std::collections::HashMap;
 
+use super::adjacency::EdgeCheck;
 use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::deferred::Deferred;
 use super::profile::{Profiled, Profiler};
@@ -1000,7 +1001,21 @@ impl Expand {
             if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
                 self.target = target;
-                self.left = self.dirs;
+                // The edges of a pair of nodes that repeat are in memory
+                // (`super::adjacency`).
+                let known = match target {
+                    Some(to) => {
+                        let pair = EdgeCheck {
+                            from: id,
+                            to,
+                            dirs: self.dirs,
+                            ty: self.ty,
+                        };
+                        cx.known_edges(self.graph, pair, &mut self.adj)?
+                    }
+                    None => false,
+                };
+                self.left = if known { Dirs::NONE } else { self.dirs };
             }
         }
         Ok(())
