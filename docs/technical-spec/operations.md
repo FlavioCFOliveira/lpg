@@ -59,7 +59,7 @@ related:
     - **Crash.** `CONTROL`, page 0 and the trailers hold the new UUID, synced, before the rename of step 5 makes the location a database.
     - **Replay.** The copied WAL can hold images of page 0 with the UUID of the source. Redo writes the UUID of `CONTROL` into each of them, under the latch of the page and before the page can reach the data file (`apply`, `src/storage/recovery.rs`). `HDR_SET` records do not reach the UUID, and the frames stay as they were copied.
     - **Damage.** The backup may have copied page 0 torn, for the WAL to repair. Restore computes the checksum of the changed page again only if the copied one was right, so a damaged page that no image replaces still fails the open.
-    - **Version 0.1.0** has the same format and does not write the UUID in redo. A restore that a crash interrupted during its first open must be opened with this version or a later one, not with 0.1.0, which would write the UUID of the source to page 0 and leave a copy that no version opens.
+    - **Version 0.1.0** does not write the UUID in redo. It cannot open a database that this version restored, whose format is newer ([TS-28](#ts-28-format-versioning-and-migration)).
 
     The result is the state of one commit point, with element identifiers unchanged. A restore interrupted before step 5 completes leaves no `CONTROL`, so the location holds no database; a new restore, after step 4 takes `LOCK`, removes `wal-temp` and every `data-<h>` and `wal-<h>-<lsn>` the artefact does not contain, of any generation, then overwrites the files it writes.
   - **Export layouts** (database, graph or query result, as FR-IMP-003 assigns):
