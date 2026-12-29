@@ -560,7 +560,21 @@ impl Reader<'_> {
         Some(s)
     }
 
+    /// PERF (rmp #670): one byte, the usual length of a count, a key delta
+    /// and a small number, inline.
+    #[inline]
     fn varint(&mut self) -> Option<u64> {
+        match self.b.get(self.at) {
+            Some(&b) if b < 0x80 => {
+                self.at += 1;
+                Some(u64::from(b))
+            }
+            _ => self.long_varint(),
+        }
+    }
+
+    /// [`Reader::varint`] of any length.
+    fn long_varint(&mut self) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.byte()?;
@@ -581,10 +595,16 @@ impl Reader<'_> {
         if class > 4 {
             return None;
         }
-        let mut buf = [0u8; 8];
-        let w = width(class);
-        buf[..w].copy_from_slice(self.take(w)?);
-        Some(u64::from_le_bytes(buf))
+        let s = self.take(width(class))?;
+        // PERF (rmp #670): a load per width, not a copy of a length the
+        // compiler does not know, which calls `memcpy`.
+        Some(match *s {
+            [] => 0,
+            [a] => u64::from(a),
+            [a, b] => u64::from(u16::from_le_bytes([a, b])),
+            [a, b, c, d] => u64::from(u32::from_le_bytes([a, b, c, d])),
+            _ => u64::from_le_bytes(s.try_into().ok()?),
+        })
     }
 
     /// A wide integer of at most `most`'s width.
@@ -1123,17 +1143,25 @@ pub(crate) fn count_items(b: &[u8], mut token: impl FnMut(u64)) -> Option<u64> {
     Some(items)
 }
 
-/// Checks a record as [`decode`] does and returns its labels and the
-/// offset of its properties, without building any property: `None`
-/// exactly when [`decode`] returns `None`. [`property`] then reads one
-/// property from the bytes at that offset.
-pub(crate) fn check_labels(b: &[u8]) -> Option<(Vec<u64>, usize)> {
+/// Checks a record as [`decode`] does and returns the offset of its
+/// properties, without building a label or a property: `None` exactly when
+/// [`decode`] returns `None`. [`decode_labels`] then reads the labels, and
+/// [`property`] one property from the bytes at that offset.
+pub(crate) fn check(b: &[u8]) -> Option<usize> {
     let mut r = Reader {
         b,
         at: 0,
         max_depth: RECORD_DEPTH,
     };
-    let labels = read_labels(&mut r)?;
+    // The checks of `read_labels`.
+    let mut label = 0u64;
+    for i in 0..r.varint()? {
+        let d = r.varint()?;
+        if i > 0 && d == 0 {
+            return None;
+        }
+        label = label.checked_add(d)?;
+    }
     let at = r.at;
     let mut prev: Option<u64> = None;
     while r.at < b.len() {
@@ -1141,13 +1169,13 @@ pub(crate) fn check_labels(b: &[u8]) -> Option<(Vec<u64>, usize)> {
         r.skip(h, 0, true)?;
         prev = Some(k);
     }
-    Some((labels, at))
+    Some(at)
 }
 
 /// The value of property `key` in `props`, the property bytes of a record
-/// that [`check_labels`] accepted (from its offset to the end): the value
+/// that [`check`] accepted (from its offset to the end): the value
 /// [`decode`] gives that key, or [`Value::Null`] if the record has none.
-/// `None` only for bytes [`check_labels`] did not accept. Keys ascend, so
+/// `None` only for bytes [`check`] did not accept. Keys ascend, so
 /// the walk stops at the first key above `key`.
 pub(crate) fn property(props: &[u8], key: u64) -> Option<Value> {
     let mut r = Reader {

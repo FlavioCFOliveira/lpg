@@ -1290,7 +1290,7 @@ fn labels_of<'a>(
         return Ok(Cow::Owned(BTreeSet::new()));
     };
     cx.walked(n.props_len() as u64)?;
-    Ok(Cow::Owned(names(cx, &n.labels)))
+    Ok(Cow::Owned(names(cx, &n.labels()?)))
 }
 
 /// Checks the edges at node `id` of `g`, whose labels the statement changed,
@@ -1315,7 +1315,7 @@ fn check_incident(
     let Some(node) = cx.tx.node_bytes(g, id)? else {
         return Ok(());
     };
-    let labels = names(cx, &node.labels);
+    let labels = names(cx, &node.labels()?);
     drop(node);
     let mut adj = Vec::with_capacity(INCIDENT);
     for dir in [OUT, IN, UND] {
@@ -1360,6 +1360,10 @@ impl Write {
         }
         // The input is at its end: nothing below keeps its memory (rmp #656).
         self.child.reset();
+        // The writes reserve through the transaction, which cannot take back
+        // what the statement holds for the input that has ended: they were
+        // refused beside memory that nothing used any more (rmp #673).
+        cx.trim();
         // A failure from here on may leave writes behind. It ends the
         // transaction now, so that it cannot wait behind the rows of an
         // operator above ([`super::deferred`]) and an application that stops

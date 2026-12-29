@@ -31,24 +31,27 @@
 //! sorted mode built on the same sorter.
 
 use crate::obs::names::indexes;
-use std::collections::HashMap;
 
+use super::adjacency::EdgeCheck;
+use super::ahead::{Ahead, Reads};
 use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::deferred::Deferred;
 use super::profile::{Profiled, Profiler};
 use super::write;
 use super::{
-    BATCH, Batch, Cx, Held, MIN_WORKSPACE, Operator, Workspace, row_bytes, take, value_bytes,
+    BATCH, Batch, CHUNK, Cx, Held, MIN_WORKSPACE, Operator, Workspace, row_bytes, take, value_bytes,
 };
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind, same_percentile, varying_percentile};
 use crate::query::bound::Dirs;
 use crate::query::expr::{Env, Expr, Slot, admit, condition, eval};
+use crate::query::groups::Groups;
 use crate::query::plan::{Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
+use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::types::record::{
     TooLarge, decode_value, encode_row, encode_value, value_built, value_size,
@@ -260,23 +263,30 @@ impl Queue {
 /// Builds the operator tree of `n`; with a profiler, each operator is
 /// wrapped in its decorator, numbered in pre-order. With `asserting`
 /// (tests only), each operator is first wrapped in an `AssertingOperator`
-/// ([`super::asserting`]).
-pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> Box<dyn Operator> {
+/// ([`super::asserting`]). `columns`: the column of each slot
+/// ([`crate::query::plan::Plan::columns`]).
+pub(super) fn build(
+    n: &Node,
+    columns: &[Slot],
+    prof: &mut Option<Profiler>,
+    asserting: bool,
+) -> Box<dyn Operator> {
     // The plan of the statement, or of a subquery: a body of its own.
-    build_in(n, prof, asserting, None)
+    build_in(n, columns, prof, asserting, None)
 }
 
 /// [`build`], within the body whose definitions go to `scope`; `None` for the
 /// root of a body.
 fn build_in(
     n: &Node,
+    columns: &[Slot],
     prof: &mut Option<Profiler>,
     asserting: bool,
     scope: Option<&Scope>,
 ) -> Box<dyn Operator> {
     let Some(scope) = scope else {
         let scope = Scope::default();
-        let child = build_in(n, prof, asserting, Some(&scope));
+        let child = build_in(n, columns, prof, asserting, Some(&scope));
         return if defines(n) {
             Box::new(Body { child, scope })
         } else {
@@ -287,9 +297,9 @@ fn build_in(
     let mut kids: Vec<Box<dyn Operator>> = Vec::with_capacity(n.children.len());
     for (i, c) in n.children.iter().enumerate() {
         let scope = (!is_body(n, i)).then_some(scope);
-        kids.push(build_in(c, prof, asserting, scope));
+        kids.push(build_in(c, columns, prof, asserting, scope));
     }
-    let op = operator(n, kids, scope);
+    let op = operator(n, columns, kids, scope);
     let op = if matches!(n.op, Op::Produce(_)) {
         op
     } else {
@@ -305,11 +315,18 @@ fn build_in(
 /// recursion of [`build`] takes a frame per level of the plan, which this
 /// one, with room for every operator, would make several times larger.
 #[inline(never)]
-fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dyn Operator> {
+fn operator(
+    n: &Node,
+    columns: &[Slot],
+    mut kids: Vec<Box<dyn Operator>>,
+    scope: &Scope,
+) -> Box<dyn Operator> {
+    let mut op = n.op.clone();
+    op.map_slots(&mut |s| column(columns, s));
     let mut child = || kids.remove(0);
-    match &n.op {
+    match op {
         Op::Argument => Box::new(Argument { done: false }),
-        Op::AllNodesScan { graph, slot } => Box::new(Scan::new(*graph, *slot, ScanKind::All)),
+        Op::AllNodesScan { graph, slot } => Box::new(Scan::new(graph, slot, ScanKind::All)),
         Op::LabelScan {
             graph,
             slot,
@@ -317,10 +334,10 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             index,
         } => Box::new(
             Scan::new(
-                *graph,
-                *slot,
+                graph,
+                slot,
                 ScanKind::Index {
-                    index: *index,
+                    index,
                     lo: label.to_be_bytes().to_vec(),
                     hi: label.checked_add(1).map(|l| l.to_be_bytes().to_vec()),
                 },
@@ -334,22 +351,15 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             seek,
             props,
             ..
-        } => Box::new(
-            Scan::new(
-                *graph,
-                *slot,
-                ScanKind::Seek {
-                    index: *index,
-                    seek: seek.clone(),
-                },
-            )
-            .counting(match seek {
+        } => {
+            let metric = match seek {
                 Seek::Point(_) => indexes::POINT_QUERIED,
                 Seek::Range(..) => indexes::RANGE_QUERIED,
                 Seek::Eq(_) if props.len() > 1 => indexes::COMPOSITE_QUERIED,
                 Seek::Eq(_) => indexes::SINGLE_PROPERTY_QUERIED,
-            }),
-        ),
+            };
+            Box::new(Scan::new(graph, slot, ScanKind::Seek { index, seek }).counting(metric))
+        }
         Op::Expand {
             graph,
             from,
@@ -361,14 +371,14 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             bound_edge,
         } => Box::new(Expand {
             child: child(),
-            graph: *graph,
-            from: *from,
-            edge: *edge,
-            to: *to,
-            dirs: *dirs,
-            ty: *ty,
-            into: *into,
-            bound_edge: *bound_edge,
+            graph,
+            from,
+            edge,
+            to,
+            dirs,
+            ty,
+            into,
+            bound_edge,
             input: None,
             row: 0,
             adj: Vec::new(),
@@ -378,6 +388,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             resume: None,
             phase: OUT,
             left: Dirs::NONE,
+            ahead: Ahead::default(),
             out: Queue::default(),
             done: false,
         }),
@@ -385,22 +396,19 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             let input = child();
             let fwd = child();
             let bwd = child();
-            Box::new(super::path::Repeat::new(input, fwd, bwd, (**spec).clone()))
+            Box::new(super::path::Repeat::new(input, fwd, bwd, *spec))
         }
         Op::Select {
             selector,
             ends,
             path,
-        } => Box::new(super::path::Select::new(
-            child(),
-            selector.clone(),
-            *ends,
-            *path,
-        )),
-        Op::Product(spec) => Box::new(super::product::Match::new(child(), (**spec).clone())),
+        } => Box::new(super::path::Select::new(child(), selector, ends, path)),
+        Op::Product(spec) => Box::new(super::product::Match::new(child(), *spec)),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
-            preds: e.clone(),
+            node: e.iter().find_map(property_of),
+            ahead: Ahead::default(),
+            preds: e,
             keep: Vec::new(),
             after: Deferred::default(),
         }),
@@ -410,8 +418,8 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             Box::new(Apply {
                 left,
                 right,
-                optional: *optional,
-                nulls: nulls.clone(),
+                optional,
+                nulls,
                 input: None,
                 row: 0,
                 active: None,
@@ -424,11 +432,11 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
         Op::Eager => super::combine::eager(child()),
         Op::Define(items) => Box::new(Define {
             child: child(),
-            items: items.clone(),
+            items,
             scope: scope.clone(),
             done: false,
         }),
-        Op::Table(t) => super::combine::table(*t),
+        Op::Table(t) => super::combine::table(t),
         Op::Combine {
             op,
             operands,
@@ -438,12 +446,12 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
         } => {
             let mut inputs = std::mem::take(&mut kids);
             let input = table.and_then(|t| Some((t, inputs.pop()?)));
-            let operands = inputs.into_iter().zip(operands.iter().cloned()).collect();
-            super::combine::combine(*op, operands, columns.clone(), input)
+            let operands = inputs.into_iter().zip(operands).collect();
+            super::combine::combine(op, operands, columns, input)
         }
         Op::Project(items) => Box::new(Project {
             child: child(),
-            items: items.clone(),
+            items,
             input: None,
             row: 0,
             after: Deferred::default(),
@@ -455,21 +463,23 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             having,
         } => Box::new(Aggregate {
             child: child(),
-            keys: keys.clone(),
-            aggs: aggs.clone(),
-            post: post.clone(),
-            having: having.clone(),
+            keys,
+            aggs,
+            post,
+            having,
             out: None,
             sorted: None,
             failed: None,
             after: Deferred::default(),
             ws: Workspace::default(),
+            room: Workspace::default(),
+            limit: None,
             peak: 0,
             done: false,
         }),
         Op::Distinct(slots) => Box::new(Distinct {
             child: child(),
-            slots: slots.clone(),
+            slots,
             seen: std::collections::HashSet::new(),
             ws: Workspace::default(),
             seq: 0,
@@ -479,7 +489,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
         }),
         Op::Sort(keys) => Box::new(Sort {
             child: child(),
-            keys: keys.clone(),
+            keys,
             ws: Workspace::default(),
             sorted: None,
             done: false,
@@ -491,11 +501,11 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             exhaustive,
         } => Box::new(Top {
             child: child(),
-            keys: keys.clone(),
-            offset: offset.clone(),
-            limit: limit.clone(),
-            exhaustive: *exhaustive,
-            defines: definitions(n),
+            keys,
+            offset,
+            limit,
+            exhaustive,
+            defines: definitions(n, columns),
             scope: scope.clone(),
             ws: Workspace::default(),
             out: TopOut::Start,
@@ -506,9 +516,9 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             position,
         } => Box::new(Unwind {
             child: child(),
-            slot: *slot,
-            source: source.clone(),
-            position: *position,
+            slot,
+            source,
+            position,
             input: None,
             row: 0,
             list: None,
@@ -524,25 +534,25 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             exhaustive,
         } => Box::new(Limit {
             child: child(),
-            offset: offset.clone(),
-            limit: limit.clone(),
-            exhaustive: *exhaustive,
-            defines: definitions(n),
+            offset,
+            limit,
+            exhaustive,
+            defines: definitions(n, columns),
             scope: scope.clone(),
             window: None,
             done: false,
         }),
-        Op::Insert { graph, pattern } => write::insert(child(), *graph, pattern.clone()),
-        Op::Set { graph, items } => write::set(child(), *graph, items.clone()),
-        Op::Remove { graph, items } => write::remove(child(), *graph, items.clone()),
+        Op::Insert { graph, pattern } => write::insert(child(), graph, pattern),
+        Op::Set { graph, items } => write::set(child(), graph, items),
+        Op::Remove { graph, items } => write::remove(child(), graph, items),
         Op::Delete {
             graph,
             detach,
             items,
-        } => write::delete(child(), *graph, *detach, items.clone()),
+        } => write::delete(child(), graph, detach, items),
         Op::Catalog(ops) => {
             let input = (!n.children.is_empty()).then(&mut child);
-            write::catalog(input, ops.clone())
+            write::catalog(input, ops)
         }
         Op::ProcedureCall {
             routine,
@@ -551,10 +561,10 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
             graph,
         } => Box::new(Call {
             child: child(),
-            routine: routine.clone(),
-            args: args.clone(),
-            yields: yields.clone(),
-            graph: *graph,
+            routine,
+            args,
+            yields,
+            graph,
             input: None,
             row: 0,
             current: None,
@@ -567,6 +577,11 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>, scope: &Scope) -> Box<dy
         // The child is already wrapped.
         Op::Produce(_) => child(),
     }
+}
+
+/// The column of slot `s`.
+pub(super) fn column(columns: &[Slot], s: Slot) -> Slot {
+    columns.get(s).copied().unwrap_or(s)
 }
 
 /// `op`, the operator of `n`, in an `AssertingOperator` when `asserting`.
@@ -887,6 +902,7 @@ struct Expand {
     /// read: outgoing entries first, then incoming, then undirected ones.
     phase: u8,
     left: Dirs,
+    ahead: Ahead,
     out: Queue,
     done: bool,
 }
@@ -902,6 +918,7 @@ impl Expand {
         self.adj.clear();
         self.pos = 0;
         let dir = self.phase;
+        let before = cx.tx.far_reads();
         self.resume = match (self.ty, self.target) {
             (Some(ty), Some(nbr)) => {
                 cx.tx
@@ -921,11 +938,26 @@ impl Expand {
                     .expand_chunk(&g, self.node, dir, self.ty, from, BATCH, &mut self.adj)?
             }
         };
+        self.ahead.count(cx, before);
         Ok(())
     }
 }
 
 impl Expand {
+    /// Finds the leaves in which the adjacency of the nodes of `b`, the next
+    /// batch, starts. An `Expand(Into)` has [`super::adjacency`] instead.
+    fn look_ahead(&mut self, cx: &mut Cx<'_>, b: &Batch) {
+        let mut dirs = self.dirs;
+        // A graph that cannot be read fails at the first row that needs it.
+        if !self.into
+            && let Some(dir) = dirs.take()
+            && let Ok(g) = cx.st.graph(self.graph)
+        {
+            let reads = Reads::Edges(dir, self.ty);
+            self.ahead.start(cx, &g, reads, b, self.from);
+        }
+    }
+
     /// Queues rows until the queue is full or the input ends.
     fn fill(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         while !self.out.full(cx) && !self.done {
@@ -958,10 +990,17 @@ impl Expand {
                 if self.bound_edge && row[self.edge] != Value::Edge(a.edge) {
                     continue;
                 }
-                let (edge, to) = (self.edge, self.to);
+                // Only the slots that this operator sets: a bound one may be
+                // read here for the last time, and share its column.
+                let edge = (!self.bound_edge).then_some(self.edge);
+                let to = (!self.into).then_some(self.to);
                 self.out.push_with(row, |r| {
-                    r[edge] = Value::Edge(a.edge);
-                    r[to] = Value::Node(a.nbr);
+                    if let Some(s) = edge {
+                        r[s] = Value::Edge(a.edge);
+                    }
+                    if let Some(s) = to {
+                        r[s] = Value::Node(a.nbr);
+                    }
                 });
                 continue;
             }
@@ -974,6 +1013,7 @@ impl Expand {
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
                         self.out.read(&b);
+                        self.look_ahead(cx, &b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -983,6 +1023,7 @@ impl Expand {
                     }
                 }
             }
+            self.ahead.at_row(cx, self.row);
             let input = self.input.as_ref().expect("an input batch");
             let row = input.row(self.row);
             let from = row[self.from].clone();
@@ -1000,7 +1041,21 @@ impl Expand {
             if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
                 self.target = target;
-                self.left = self.dirs;
+                // The edges of a pair of nodes that repeat are in memory
+                // (`super::adjacency`).
+                let known = match target {
+                    Some(to) => {
+                        let pair = EdgeCheck {
+                            from: id,
+                            to,
+                            dirs: self.dirs,
+                            ty: self.ty,
+                        };
+                        cx.known_edges(self.graph, pair, &mut self.adj)?
+                    }
+                    None => false,
+                };
+                self.left = if known { Dirs::NONE } else { self.dirs };
             }
         }
         Ok(())
@@ -1027,6 +1082,7 @@ impl Operator for Expand {
         self.pos = 0;
         self.phase = OUT;
         self.left = Dirs::NONE;
+        self.ahead = Ahead::default();
         self.out.clear();
         self.done = false;
     }
@@ -1036,10 +1092,27 @@ impl Operator for Expand {
     }
 }
 
+/// The slot of the first element whose property `e` reads. The record of an
+/// element read for its labels alone does not count.
+fn property_of(e: &Expr) -> Option<Slot> {
+    let mut slot = None;
+    e.walk(&mut |e| {
+        if let Expr::Prop(x, _) = e
+            && let Expr::Slot(s) = **x
+        {
+            slot = slot.or(Some(s));
+        }
+    });
+    slot
+}
+
 /// Keeps the rows whose predicates are all TRUE.
 struct Filter {
     child: Box<dyn Operator>,
     preds: Vec<Expr>,
+    /// The slot whose element's properties are read.
+    node: Option<Slot>,
+    ahead: Ahead,
     /// Whether each row of the current batch is kept, up to the first that
     /// failed.
     keep: Vec<bool>,
@@ -1050,8 +1123,15 @@ impl Filter {
     /// Tests the rows of `b` into `keep`, up to the first that fails.
     fn test(&mut self, cx: &mut Cx<'_>, b: &Batch) -> Result<(), Error> {
         self.keep.clear();
+        if let Some(s) = self.node
+            && let [Some(g)] = cx.st.graphs[..]
+        {
+            self.ahead.start(cx, &g, Reads::Nodes, b, s);
+        }
+        let before = cx.tx.far_reads();
         let mark = cx.mark();
-        for row in b.rows() {
+        for (i, row) in b.rows().enumerate() {
+            self.ahead.at_row(cx, i);
             let mut keep = true;
             for p in &self.preds {
                 cx.st.tick()?;
@@ -1064,6 +1144,7 @@ impl Filter {
             }
             self.keep.push(keep);
         }
+        self.ahead.count(cx, before);
         Ok(())
     }
 }
@@ -1092,6 +1173,7 @@ impl Operator for Filter {
 
     fn reset(&mut self) {
         self.child.reset();
+        self.ahead = Ahead::default();
         self.after = Deferred::default();
     }
 
@@ -1547,6 +1629,18 @@ pub(super) fn forced(_: u64) -> bool {
     false
 }
 
+/// Whether the tests refuse the table of an aggregation a new group at input
+/// row `seq`.
+#[cfg(test)]
+fn full_at(seq: u64) -> bool {
+    spy::FULL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n))
+}
+
+#[cfg(not(test))]
+fn full_at(_: u64) -> bool {
+    false
+}
+
 /// Counts an entry into a sorted mode (tests).
 pub(super) fn entered_sorted_mode() {
     #[cfg(test)]
@@ -1786,8 +1880,8 @@ fn grow_list(wg: &mut Workspace, bytes: u64, mark: u64, cx: &mut Cx<'_>) -> Resu
     wg.must_grow(cx, bytes)
 }
 
-/// One group of an aggregation: its key values, its accumulators and the
-/// input row number of its first row.
+/// One group read back in the sorted mode of an aggregation: its key values,
+/// its accumulators and the number that orders it among the groups.
 struct Group {
     kv: Vec<Value>,
     accs: Vec<Accumulator>,
@@ -1815,18 +1909,22 @@ const ROW: u8 = 1;
 /// computes the aggregates, the items over them and `HAVING`.
 ///
 /// Groups and accumulators live in a hash table charged to a workspace
-/// (TS-20 Memory). When the workspace refuses to grow, the operator
-/// switches for good to its sorted mode (rmp #90; TS-20 Aggregation
-/// spill), as PostgreSQL's hash aggregation enters its spill mode
-/// (R-PG @ `71e406c` `src/backend/executor/nodeAgg.c:197-227, 1870-1912`)
-/// but without merging partial states, so that every accumulator sees
+/// (TS-20 Memory; [`Groups`]). When the workspace refuses a new group, the
+/// table takes no more of them, and its groups still take their rows; the
+/// rows of the other groups go to a spool, as in the spill mode of
+/// PostgreSQL's hash aggregation (rmp #674; R-PG @ `9d8a5ab`
+/// `src/backend/executor/nodeAgg.c:1916-1945, 2211-2240`
+/// `hash_agg_enter_spill_mode`, `lookup_hash_entries`; studied). At the end of
+/// the input, or once an accumulator is refused what a row adds to it, the
+/// operator switches for good to its sorted mode (rmp #90; TS-20 Aggregation
+/// spill), which merges no partial states, so that every accumulator sees
 /// exactly the inputs of the in-memory path, in the same order:
 ///
 /// * each group becomes a continuation state in sorter B, keyed
 ///   `K ‖ 0 ‖ BE64(0)` (`K` the key encoding of its key values), and each
 ///   key of its `DISTINCT` sets a marker in sorter A, keyed
 ///   `K ‖ BE32(i) ‖ vk ‖ BE64(0)`;
-/// * each later row (number `n`) goes to B keyed `K ‖ 0 ‖ BE64(n)` with
+/// * each row of the spool and each later row (number `n`) goes to B keyed `K ‖ 0 ‖ BE64(n)` with
 ///   the inputs of the other aggregates, and each non-null input of a
 ///   `DISTINCT` aggregate `i` to A keyed `K ‖ BE32(i) ‖ vk ‖ BE64(n)`;
 /// * at the end of the input, the first record of each `(K, i, vk)` of A
@@ -1849,9 +1947,9 @@ struct Aggregate {
     aggs: Vec<(Slot, AggKind, bool, Expr)>,
     post: Vec<(Slot, Expr)>,
     having: Option<Expr>,
-    /// The output of the hash mode: the groups not yet returned, and the
-    /// argument row.
-    out: Option<(std::vec::IntoIter<Group>, Vec<Value>)>,
+    /// The output of the hash mode: the groups, the place of the next one, and
+    /// the argument row.
+    out: Option<(Groups, (usize, usize), Vec<Value>)>,
     /// The output of the sorted mode: sorter C and its workspace.
     sorted: Option<(Sorted, Workspace)>,
     /// The first group, by its first row number, whose output row failed in
@@ -1860,15 +1958,36 @@ struct Aggregate {
     after: Deferred,
     /// The workspace of the hash table.
     ws: Workspace,
+    /// The workspace of the spool, reserved once the table is large
+    /// ([`Aggregate::reserve_room`]), and the bytes that the table then keeps
+    /// to, so that both fit the quota.
+    room: Workspace,
+    limit: Option<u64>,
     /// The most bytes the operator's workspaces reserved at once.
     peak: u64,
     done: bool,
 }
 
+/// Where the rows of an aggregation go.
+struct Grouping {
+    /// The hash table; empty in the sorted mode.
+    groups: Groups,
+    /// The rows of the groups that a full table does not hold.
+    spool: Option<RowSpool>,
+    /// The sorters, in the sorted mode.
+    sorted: Option<Pair>,
+}
+
+/// The bytes of a hash table from which on an aggregation reserves room for a
+/// spool. A smaller one is soon written out whole.
+const LARGE_TABLE: u64 = 512 << 10;
+
 impl Aggregate {
     /// Records the bytes reserved now: the hash table's and `extra`.
     fn sample(&mut self, extra: u64) {
-        self.peak = self.peak.max(self.ws.reserved() + extra);
+        self.peak = self
+            .peak
+            .max(self.ws.reserved() + self.room.reserved() + extra);
     }
 
     /// The output row of a group, `None` if `HAVING` rejects it. `built`:
@@ -1925,149 +2044,298 @@ impl Aggregate {
         Ok(Some(row))
     }
 
+    /// The accumulators of a new group.
+    fn fresh(&self) -> impl Iterator<Item = Accumulator> {
+        self.aggs
+            .iter()
+            .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
+    }
+
     /// Reads the whole input, `next` its first batch, and prepares the
     /// output.
     #[inline(never)]
     fn run(&mut self, cx: &mut Cx<'_>, mut next: Option<Batch>) -> Result<(), Error> {
-        // Groups in order of first appearance, by the order keys of their
-        // key values (equal values have equal keys).
-        let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut groups: Vec<Group> = Vec::new();
-        let mut spill: Option<Pair> = None;
+        let kinds = self.aggs.iter().map(|(_, kind, d, _)| (*kind, *d));
+        let mut to = Grouping {
+            groups: Groups::new(self.keys.len(), kinds),
+            spool: None,
+            sorted: None,
+        };
         let mut seq = 0u64;
-        let mut buf = Vec::new();
+        let mut kv = Vec::with_capacity(self.keys.len());
+        let (mut k, mut buf) = (Vec::new(), Vec::new());
         let mark = cx.mark();
         while let Some(b) = next {
             for row in b.rows() {
-                cx.forget(mark);
+                kv.clear();
+                end_row(cx, mark, [&mut k]);
                 cx.st.tick()?;
                 seq += 1;
-                let mut kv = Vec::with_capacity(self.keys.len());
                 for (_, e) in &self.keys {
                     kv.push(eval(e, row, cx)?);
                 }
-                let k = group_key(&kv, 0, cx)?;
-                // The first aggregate whose input of this row goes to the
-                // sorted mode: 0 unless the switch comes in the middle of
-                // the row.
-                let mut from = 0;
-                if spill.is_none() && forced(seq) {
-                    spill = Some(self.switch(cx, &mut index, &mut groups)?);
+                cx.room(&mut k, key::size(&kv))?;
+                for v in &kv {
+                    key::encode(v, &mut k);
                 }
-                if spill.is_none() {
-                    let at = match index.get(&k) {
-                        Some(i) => Some(*i),
-                        None => {
-                            let bytes =
-                                row_bytes(&kv) + k.len() as u64 + 64 * self.aggs.len() as u64 + 48;
-                            if self.ws.try_grow(cx, bytes)? {
-                                let accs = self
-                                    .aggs
-                                    .iter()
-                                    .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
-                                    .collect();
-                                index.insert(k.clone(), groups.len());
-                                groups.push(Group {
-                                    kv: kv.clone(),
-                                    accs,
-                                    first: seq,
-                                });
-                                Some(groups.len() - 1)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let Some(at) = at {
-                        // The growth of an accumulator (a new DISTINCT
-                        // value, a larger MIN or MAX value) is asked before
-                        // its update. If it is refused, the aggregates
-                        // before it keep this row's input in the state and
-                        // the row's other inputs go to the sorted mode.
-                        let mut split = None;
-                        for (i, (_, kind, d, e)) in self.aggs.iter().enumerate() {
-                            let before = cx.mark();
-                            let v = eval(e, row, cx)?;
-                            if kind.skips(&v) {
-                                cx.st.warn(codes::C01G11);
-                            }
-                            cx.walked(value_size(&v))?;
-                            if kind.dedupes(*d) {
-                                // `growth` and `update` each encode its key.
-                                cx.growing(key::size(std::slice::from_ref(&v)))?;
-                            }
-                            let acc = &mut groups[at].accs[i];
-                            let g = acc.growth(&v);
-                            if g > 0 && !self.ws.try_grow(cx, g)? {
-                                split = Some(i);
-                                break;
-                            }
-                            acc.update(&v)?;
-                            // What the accumulator keeps is in the workspace.
-                            drop(v);
-                            cx.forget(before);
-                        }
-                        let Some(i) = split else {
-                            continue;
-                        };
-                        from = i;
-                    }
-                    spill = Some(self.switch(cx, &mut index, &mut groups)?);
-                }
-                let s = spill.as_mut().expect("the sorted mode");
-                self.route(cx, s, &k, &kv, row, seq, from, &mut buf)?;
+                self.take_row(cx, &mut to, (&k, &kv), row, seq, &mut buf)?;
             }
-            if let Some(s) = &spill {
-                let extra = s.wa.reserved() + s.wb.reserved();
-                self.sample(extra);
+            if let Some(s) = &to.sorted {
+                self.sample(s.wa.reserved() + s.wb.reserved());
             }
-            cx.forget(mark);
+            kv.clear();
+            end_row(cx, mark, [&mut k]);
             drop(b);
             next = cx.pull(&mut *self.child)?;
         }
         // The input is at its end: nothing below keeps its memory (rmp #656).
         self.child.reset();
-        match spill {
-            Some(s) => self.finish_sorted(cx, s),
-            None => {
-                self.finish_hash(cx, groups);
-                Ok(())
+        let s = match (to.sorted, to.spool) {
+            (Some(s), _) => s,
+            (None, Some(rows)) => self.switch(cx, to.groups, Some(rows))?,
+            (None, None) => {
+                self.finish_hash(cx, to.groups);
+                return Ok(());
+            }
+        };
+        self.finish_sorted(cx, s)
+    }
+
+    /// Takes input row `seq`, of the group key `k` and its values `kv`.
+    fn take_row(
+        &mut self,
+        cx: &mut Cx<'_>,
+        to: &mut Grouping,
+        (k, kv): (&[u8], &[Value]),
+        row: &[Value],
+        seq: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        // The first aggregate whose input of this row goes to the sorted mode:
+        // 0 unless the switch comes in the middle of the row.
+        let mut from = 0;
+        if to.sorted.is_none() && !forced(seq) {
+            let at = match to.groups.find(k) {
+                None if to.spool.is_none() => self.admit(cx, &mut to.groups, k, kv, seq)?,
+                at => at,
+            };
+            if let Some(at) = at {
+                match self.advance(cx, to.groups.accs(at), row)? {
+                    None => return Ok(()),
+                    Some(i) => from = i,
+                }
+            } else {
+                if to.spool.is_none() && self.limit.is_some() {
+                    #[cfg(test)]
+                    spy::FULL_TABLES.with(|c| c.set(c.get() + 1));
+                    to.spool = Some(RowSpool::new(cx.tx.engine().spill_dir(OP_KIND)));
+                }
+                if let Some(rows) = &mut to.spool {
+                    return self.spool(cx, rows, kv, row, seq, buf);
+                }
             }
         }
+        let s = match &mut to.sorted {
+            Some(s) => s,
+            none => {
+                let empty = Groups::new(0, std::iter::empty());
+                let groups = std::mem::replace(&mut to.groups, empty);
+                none.insert(self.switch(cx, groups, to.spool.take())?)
+            }
+        };
+        let mut input = |i: usize, cx: &mut Cx<'_>| self.input(i, row, cx);
+        self.route(cx, s, k, kv, &mut input, seq, from, buf)
+    }
+
+    /// The input of aggregate `i` in `row`.
+    fn input(&self, i: usize, row: &[Value], cx: &mut Cx<'_>) -> Result<Value, Error> {
+        let (_, kind, _, e) = &self.aggs[i];
+        let v = eval(e, row, cx)?;
+        if kind.skips(&v) {
+            cx.st.warn(codes::C01G11);
+        }
+        Ok(v)
+    }
+
+    /// Asks the workspace of the table for `bytes` more.
+    fn grant(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<bool, Error> {
+        if self
+            .limit
+            .is_some_and(|l| self.ws.used().saturating_add(bytes) > l)
+        {
+            return Ok(false);
+        }
+        self.ws.try_grow(cx, bytes)
+    }
+
+    /// Reserves what the spool of a full table writes with, while there is
+    /// memory: a spool reserved then could be refused, and the table is to stay.
+    fn reserve_room(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let quota = Workspace::quota(cx);
+        // At least a chunk and less than two of them.
+        self.room = Workspace::part(quota / CHUNK);
+        if self.room.try_grow(cx, CHUNK)? {
+            self.room.give_back(CHUNK);
+            // The table's reservation is up to a chunk above what it uses.
+            self.limit = Some(quota.saturating_sub(3 * CHUNK));
+        }
+        Ok(())
+    }
+
+    /// Adds the group of input row `seq` to the table and returns its number;
+    /// `None` when the workspace refuses.
+    fn admit(
+        &mut self,
+        cx: &mut Cx<'_>,
+        groups: &mut Groups,
+        k: &[u8],
+        kv: &[Value],
+        seq: u64,
+    ) -> Result<Option<usize>, Error> {
+        let used = self.ws.used();
+        if full_at(seq) {
+            if self.limit.is_none() {
+                self.room.must_grow(cx, 0)?;
+                self.limit = Some(u64::MAX);
+            }
+            return Ok(None);
+        }
+        let g = groups.growth(k.len(), kv);
+        if used < LARGE_TABLE && used.saturating_add(g.ask) >= LARGE_TABLE && self.limit.is_none() {
+            self.reserve_room(cx)?;
+        }
+        if !self.grant(cx, g.ask)? {
+            return Ok(None);
+        }
+        let at = groups.add(k, kv, self.fresh());
+        self.ws.give_back(g.back);
+        Ok(Some(at))
+    }
+
+    /// Adds the inputs of `row` to the accumulators `accs` of its group.
+    ///
+    /// The growth of an accumulator (a new DISTINCT value, a larger MIN or MAX
+    /// value) is asked before its update. If it is refused, the number of its
+    /// aggregate is returned: those before it keep this row's input in the
+    /// state, and the row's other inputs go to the sorted mode.
+    fn advance(
+        &mut self,
+        cx: &mut Cx<'_>,
+        accs: &mut [Accumulator],
+        row: &[Value],
+    ) -> Result<Option<usize>, Error> {
+        for (i, acc) in accs.iter_mut().enumerate() {
+            let before = cx.mark();
+            let v = self.input(i, row, cx)?;
+            cx.walked(value_size(&v))?;
+            let (_, kind, d, _) = &self.aggs[i];
+            if kind.dedupes(*d) {
+                // `growth` and `update` each encode its key.
+                cx.growing(key::size(std::slice::from_ref(&v)))?;
+            }
+            let g = acc.growth(&v);
+            if g.ask > 0 && !self.grant(cx, g.ask)? {
+                return Ok(Some(i));
+            }
+            acc.update(&v)?;
+            self.ws.give_back(g.back);
+            // What the accumulator keeps is in the workspace.
+            drop(v);
+            cx.forget(before);
+        }
+        Ok(None)
+    }
+
+    /// Writes input row `seq`, whose group is not in the full table, to
+    /// `rows`: its number, its key values and the inputs of the aggregates.
+    fn spool(
+        &mut self,
+        cx: &mut Cx<'_>,
+        rows: &mut RowSpool,
+        kv: &[Value],
+        row: &[Value],
+        seq: u64,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let mark = cx.mark();
+        let mut inputs = Vec::with_capacity(self.aggs.len());
+        for (i, (_, kind, _, _)) in self.aggs.iter().enumerate() {
+            let v = self.input(i, row, cx)?;
+            if kind.ranks() && !v.is_null() {
+                // Its errors come with the row, as in the table.
+                kind.ranked(&v)?;
+            }
+            inputs.push(v);
+        }
+        // A number, a length and two slot counts besides the values.
+        let size = 32 + kv.iter().chain(&inputs).map(value_size).sum::<u64>();
+        cx.room(buf, size)?;
+        buf.extend_from_slice(&seq.to_le_bytes());
+        put_row(buf, kv)?;
+        encode_row(&inputs, buf).map_err(too_large)?;
+        rows.push(buf, &mut self.room.budget(cx))?;
+        #[cfg(test)]
+        spy::SPOOLED.with(|c| c.set(c.get() + 1));
+        drop(inputs);
+        end_row(cx, mark, [buf]);
+        Ok(())
+    }
+
+    /// Sends the rows of `rows` to the sorted mode `s`.
+    fn replay(&mut self, cx: &mut Cx<'_>, s: &mut Pair, mut rows: RowSpool) -> Result<(), Error> {
+        let (mut k, mut buf) = (Vec::new(), Vec::new());
+        let mark = cx.mark();
+        while let Some(rec) = rows.next(&mut self.room.budget(cx))? {
+            cx.st.tick()?;
+            let (seq, rest) = split_off(rec, 8)?;
+            let seq = u64::from_le_bytes(seq.try_into().map_err(|_| corrupt())?);
+            let (n, rest) = read_len(rest)?;
+            let (kv, inputs) = split_off(rest, n)?;
+            let kv = cx.decode_row(kv)?;
+            let mut inputs = cx.decode_row(inputs)?;
+            cx.room(&mut k, key::size(&kv))?;
+            for v in &kv {
+                key::encode(v, &mut k);
+            }
+            let mut input = |i: usize, _: &mut Cx<'_>| {
+                let v = inputs.get_mut(i).ok_or_else(corrupt)?;
+                Ok(std::mem::replace(v, Value::Null))
+            };
+            self.route(cx, s, &k, &kv, &mut input, seq, 0, &mut buf)?;
+            drop((kv, inputs));
+            end_row(cx, mark, [&mut k]);
+        }
+        Ok(())
     }
 
     /// Hands the groups of the hash table over to be emitted.
-    fn finish_hash(&mut self, cx: &mut Cx<'_>, mut groups: Vec<Group>) {
-        if groups.is_empty() && self.keys.is_empty() {
-            groups.push(Group {
-                kv: Vec::new(),
-                accs: self
-                    .aggs
-                    .iter()
-                    .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
-                    .collect(),
-                first: 0,
-            });
+    fn finish_hash(&mut self, cx: &mut Cx<'_>, mut groups: Groups) {
+        self.sample(0);
+        self.room.release();
+        if groups.len() == 0 && self.keys.is_empty() {
+            groups.add(&[], &[], self.fresh());
         }
-        self.out = Some((groups.into_iter(), cx.st.argument()));
+        self.out = Some((groups, (0, 0), cx.st.argument()));
     }
 
-    /// The next batch of the groups of the hash table; each is freed once
-    /// its row is built, the table's charge with the last one.
+    /// The next batch of the groups of the hash table, which is freed with the
+    /// last one.
     fn emit_hash(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        let Some((mut groups, base)) = self.out.take() else {
+        let Some((groups, mut at, base)) = self.out.take() else {
             return Ok(None);
         };
         let mark = cx.mark();
         let mut b = Batch::new(cx.st.width);
-        while !cx.full(b.len(), mark) {
-            let Some(g) = groups.next() else {
-                self.ws.release();
-                return Ok((!b.is_empty()).then_some(b));
+        let mut last = groups.len() == 0;
+        while !last && !cx.full(b.len(), mark) {
+            let Some((g, next)) = groups.read(at) else {
+                break;
             };
+            at = next;
+            last = g.number + 1 == groups.len();
             cx.st.tick()?;
             let before = cx.mark();
-            match self.output(g.kv, &g.accs, &base, false, cx) {
+            match self.output(g.values, g.accs, &base, false, cx) {
                 Ok(Some(row)) => b.push_owned(row),
                 // Its values are gone: the batch is full of rows, never of
                 // the bytes of groups it does not hold.
@@ -2081,19 +2349,20 @@ impl Aggregate {
                 }
             }
         }
-        if groups.len() == 0 {
+        if last {
             // The operators above may run long before they ask again (rmp
             // #656).
+            drop(groups);
             self.ws.release();
-        } else {
-            self.out = Some((groups, base));
+            return Ok((!b.is_empty()).then_some(b));
         }
+        self.out = Some((groups, at, base));
         Ok(Some(b))
     }
 
     /// Switches to the sorted mode: writes every group as a continuation
     /// state to B and the keys of its `DISTINCT` sets as markers to A, and
-    /// frees the hash table.
+    /// frees the hash table; the rows of its spool `rows` follow.
     ///
     /// The hash table's reservation is given back first and the minimum
     /// workspaces of A and B are reserved before either grows: the switch
@@ -2104,8 +2373,8 @@ impl Aggregate {
     fn switch(
         &mut self,
         cx: &mut Cx<'_>,
-        index: &mut HashMap<Vec<u8>, usize>,
-        groups: &mut Vec<Group>,
+        groups: Groups,
+        rows: Option<RowSpool>,
     ) -> Result<Pair, Error> {
         self.sample(0);
         self.ws.release();
@@ -2116,21 +2385,25 @@ impl Aggregate {
         let mut s = Pair { a, wa, b, wb };
         let mut k = Vec::new();
         let mut v = Vec::new();
-        for (gk, at) in index.drain() {
-            let g = &groups[at];
+        let mut at = (0, 0);
+        while let Some((g, next)) = groups.read(at) {
+            at = next;
+            let gk = g.key;
             k.clear();
-            k.extend_from_slice(&gk);
+            k.extend_from_slice(gk);
             put_be32(&mut k, 0)?;
             k.extend_from_slice(&0u64.to_be_bytes());
             v.clear();
             v.push(STATE);
-            put_row(&mut v, &g.kv)?;
-            v.extend_from_slice(&g.first.to_le_bytes());
-            for acc in &g.accs {
+            put_row(&mut v, &g.values)?;
+            // Its place among the groups, below the number of every row that
+            // is not in the table.
+            v.extend_from_slice(&(g.number as u64 + 1).to_le_bytes());
+            for acc in g.accs {
                 acc.encode_state(&mut v).map_err(too_large)?;
             }
             s.b.push_in(&k, &v, &mut s.wb.budget(cx))?;
-            let klen = key_len(&gk)?;
+            let klen = key_len(gk)?;
             for (i, acc) in g.accs.iter().enumerate() {
                 if let Some((p, values)) = acc.unranked() {
                     // Not markers: the sorted mode ranks them with the later
@@ -2144,7 +2417,7 @@ impl Aggregate {
                     for (n, x) in (1u64..).zip(values) {
                         cx.st.tick()?;
                         k.clear();
-                        k.extend_from_slice(&gk);
+                        k.extend_from_slice(gk);
                         put_be32(&mut k, i)?;
                         key::encode(x, &mut k);
                         k.extend_from_slice(&n.to_be_bytes());
@@ -2158,7 +2431,7 @@ impl Aggregate {
                 }
                 for vk in acc.distinct_keys() {
                     k.clear();
-                    k.extend_from_slice(&gk);
+                    k.extend_from_slice(gk);
                     put_be32(&mut k, i)?;
                     k.extend_from_slice(vk);
                     k.extend_from_slice(&0u64.to_be_bytes());
@@ -2166,15 +2439,20 @@ impl Aggregate {
                 }
             }
         }
-        *groups = Vec::new();
-        *index = HashMap::new();
+        drop(groups);
+        drop((k, v));
+        if let Some(rows) = rows {
+            self.replay(cx, &mut s, rows)?;
+        }
         self.sample(s.wa.reserved() + s.wb.reserved());
+        self.room.release();
         entered_sorted_mode();
         Ok(s)
     }
 
     /// Writes input row `seq` of the sorted mode, from aggregate `from`
-    /// on (the earlier ones took this row in the hash table): its key
+    /// on (the earlier ones took this row in the hash table), `input` the
+    /// input of an aggregate in it: its key
     /// values and the inputs of the aggregates without a distinct set to
     /// B, each non-null input of a `DISTINCT` aggregate to A, and each pair
     /// of a percentile, also one of a null value, whose `p` must be that of
@@ -2189,7 +2467,7 @@ impl Aggregate {
         s: &mut Pair,
         gk: &[u8],
         kv: &[Value],
-        row: &[Value],
+        input: &mut dyn FnMut(usize, &mut Cx<'_>) -> Result<Value, Error>,
         seq: u64,
         from: usize,
         buf: &mut Vec<u8>,
@@ -2199,12 +2477,9 @@ impl Aggregate {
         let klen = key_len(gk)?;
         let key_bytes = gk.len() as u64;
         let mut inputs = Vec::new();
-        for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
+        for (i, (_, kind, d, _)) in self.aggs.iter().enumerate().skip(from) {
             let mark = cx.mark();
-            let v = eval(e, row, cx)?;
-            if kind.skips(&v) {
-                cx.st.warn(codes::C01G11);
-            }
+            let v = input(i, cx)?;
             if kind.apart(*d) {
                 if v.is_null() {
                     continue;
@@ -2424,11 +2699,7 @@ impl Aggregate {
                         Group { kv, accs, first }
                     }
                     ROW => {
-                        let mut accs: Vec<Accumulator> = self
-                            .aggs
-                            .iter()
-                            .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
-                            .collect();
+                        let mut accs: Vec<Accumulator> = self.fresh().collect();
                         self.apply_row(&mut accs, v, &mut wg, cx)?;
                         Group {
                             kv,
@@ -2562,6 +2833,8 @@ impl Operator for Aggregate {
         self.failed = None;
         self.after = Deferred::default();
         self.ws.release();
+        self.room.release();
+        self.limit = None;
         self.done = false;
     }
 
@@ -3286,10 +3559,16 @@ fn defines(n: &Node) -> bool {
 
 /// The definitions that the input of the page `n` evaluates, in their order,
 /// for the page that does not pull it.
-fn definitions(n: &Node) -> Vec<Definitions> {
+fn definitions(n: &Node, columns: &[Slot]) -> Vec<Definitions> {
     let mut found: Vec<_> = std::iter::successors(input(n), |n| input(n))
         .filter_map(|n| match &n.op {
-            Op::Define(items) => Some(items.clone()),
+            Op::Define(items) => {
+                let mut items = items.to_vec();
+                for (_, e) in &mut items {
+                    e.map_slots(&mut |s| column(columns, s));
+                }
+                Some(items.into())
+            }
             _ => None,
         })
         .collect();
@@ -3585,6 +3864,13 @@ pub(crate) mod spy {
         /// [`SORTED_MODES`] means that no switch came earlier from a
         /// refused growth.
         pub(crate) static FORCED: Cell<u64> = const { Cell::new(0) };
+        /// The table of an `Aggregate` takes no new group from this input row
+        /// on, as if its workspace had refused it.
+        pub(crate) static FULL_AT_ROW: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Tables of an `Aggregate` that took no more groups and kept those
+        /// they had, and the rows that went to their spools.
+        pub(crate) static FULL_TABLES: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static SPOOLED: Cell<u64> = const { Cell::new(0) };
         /// Runs written by the operators' sorters, counted when each ends
         /// its input.
         pub(crate) static RUNS: Cell<u64> = const { Cell::new(0) };

@@ -264,9 +264,10 @@ fn a_group_of_only_collector_changes_is_durable_and_replayed() {
     e.close().unwrap();
 }
 
-/// After a leaf is rewritten, it holds no `created_ts` at or below the
-/// horizon of the rewrite: decoded from the page, every entry the rewrite
-/// kept is frozen, and only the newer entry carries its stamp. While an
+/// A leaf with room is changed in place and keeps its stamps; once one has
+/// no room it is rewritten (rmp #500), and holds no `created_ts` at or below
+/// the horizon of the rewrite: decoded from the page, every entry the
+/// rewrite kept is frozen, and only the newer entry carries its stamp. While an
 /// older snapshot runs, the horizon is below the stamps, which stay.
 #[test]
 fn a_rewritten_leaf_holds_no_created_stamp_at_or_below_the_horizon() {
@@ -298,24 +299,123 @@ fn a_rewritten_leaf_holds_no_created_stamp_at_or_below_the_horizon() {
             .all(|(_, s)| s.created == ts1)
     );
     drop(old);
-    // No snapshot is left: the horizon of the next rewrite is ts2.
-    let horizon = e.wal().published();
-    assert_eq!(horizon, ts2);
+    // No snapshot is left, so the horizon is ts2, but the leaf has room: it
+    // is changed in place and keeps its stamps.
+    assert_eq!(e.wal().published(), ts2);
     let ts3 = commit_puts(&e, t, &[(b"zy", b"z")]);
-    let l = leaf(&e);
-    for (k, s) in &l {
-        assert!(s.created == 0 || s.created > horizon, "{k:?} {s:?}");
-    }
-    let stamped: Vec<&Vec<u8>> = l
-        .iter()
-        .filter(|(_, s)| s.created != 0)
-        .map(|(k, _)| k)
-        .collect();
-    assert_eq!(stamped, vec![&b"zy".to_vec()]);
-    assert!(l.iter().any(|(k, s)| k == b"zy" && s.created == ts3));
+    assert!(leaf(&e).iter().any(|(k, s)| k == b"zy" && s.created == ts3));
+    assert_eq!(
+        leaf(&e).iter().filter(|(_, s)| s.created == ts1).count(),
+        50
+    );
+    // The first commit that finds it full rewrites it, and only its own
+    // entry is above the horizon then, the last commit before it.
+    let mut n = 0u16;
+    let l = loop {
+        let horizon = e.wal().published();
+        let k = [b"zz", &n.to_be_bytes()[..]].concat();
+        let ts = commit_puts(&e, t, &[(&k, &[7; 20])]);
+        n += 1;
+        let l = leaf(&e);
+        if l.iter().any(|(_, s)| s.created == ts1) {
+            continue;
+        }
+        assert_eq!(horizon, ts - 1);
+        let stamped: Vec<_> = l.iter().filter(|(_, s)| s.created != 0).collect();
+        assert_eq!(stamped.len(), 1, "{stamped:?}");
+        assert_eq!((&stamped[0].0, stamped[0].1.created), (&k, ts));
+        break l;
+    };
+    assert_eq!(l.len(), 52 + usize::from(n));
     // Frozen entries are visible to every snapshot.
     let mut r = e.begin(Isolation::Serializable).unwrap();
-    assert_eq!(all(&mut r, t).len(), 52);
+    assert_eq!(all(&mut r, t).len(), l.len());
+}
+
+/// rmp #500: the version entry of a value whose creation stamp every snapshot
+/// sees starts without that stamp, while the entries beside it, which the
+/// update does not touch, keep theirs. A stamp above the horizon stays.
+#[test]
+fn a_new_version_entry_takes_no_frozen_stamp() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = tree(&e);
+    let ts1 = commit_puts(&e, t, &[(b"a", b"1"), (b"b", b"1")]);
+    let versions = |e: &Engine| -> Vec<(u64, u64)> {
+        raw(e, t)
+            .iter()
+            .filter(|(.., s)| s.version)
+            .map(|(.., s)| (s.created, s.deleted))
+            .collect()
+    };
+    let ts2 = commit_puts(&e, t, &[(b"a", b"2")]);
+    assert_eq!(versions(&e), [(0, ts2)]);
+    let beside = raw(&e, t).into_iter().find(|(k, ..)| k == b"b").unwrap();
+    assert_eq!(beside.2.created, ts1);
+    // A snapshot at `ts2` holds the horizon at `ts2`, below the next stamp.
+    let old = e.begin(Isolation::Snapshot).unwrap();
+    let ts3 = commit_puts(&e, t, &[(b"a", b"3")]);
+    let ts4 = commit_puts(&e, t, &[(b"a", b"4")]);
+    assert_eq!(versions(&e), [(ts3, ts4), (0, ts3), (0, ts2)]);
+    drop(old);
+}
+
+/// rmp #500: updates that keep the stamps of a leaf until it is full use no
+/// more pages than updates that drop them at every change of the leaf. The
+/// same commits run on two databases, with collector passes between them:
+/// the pages in use are counted after each round, and the entries that a
+/// reader sees are the same.
+#[test]
+fn kept_stamps_take_no_page_that_dropped_ones_would_not() {
+    use crate::storage::btree::with_eager_freeze;
+    const KEYS: u32 = 6_000;
+    let dbs = [db(), db()];
+    let mut trees = Vec::new();
+    for (_, e) in &dbs {
+        pause_gc(e);
+        let t = tree(e);
+        write_range(e, t, 0..KEYS, false);
+        trees.push(t);
+    }
+    let used = |e: &Engine| e.data().page_count() - free_pages(e).len() as u64;
+    let start = used(&dbs[0].1);
+    let mut kept = 0;
+    for round in 0..12u32 {
+        let mut counts = Vec::new();
+        for (i, (_, e)) in dbs.iter().enumerate() {
+            with_eager_freeze(i == 1, || {
+                for c in 0..200u32 {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    for j in 0..5u32 {
+                        let k = (round * 1_009 + c * 37 + j * 1_201) % KEYS;
+                        let v = vec![j as u8; ((k + round * 13) % 60) as usize];
+                        tx.put(trees[i], &k.to_be_bytes(), &v).unwrap();
+                    }
+                    tx.commit().unwrap();
+                }
+                gc(e);
+            });
+            counts.push(used(e));
+        }
+        assert!(counts[0] <= counts[1], "round {round}: {counts:?}");
+        let stamped = |e: &Engine, t| raw(e, t).iter().filter(|(.., s)| s.created != 0).count();
+        kept = kept.max(stamped(&dbs[0].1, trees[0]) - stamped(&dbs[1].1, trees[1]));
+        eprintln!("round {round}: pages in use {counts:?}, {start} at first");
+    }
+    assert!(kept > 1_000, "only {kept} stamps were kept");
+    let seen: Vec<_> = (0..2)
+        .map(|i| {
+            all(
+                &mut dbs[i].1.begin(Isolation::Serializable).unwrap(),
+                trees[i],
+            )
+        })
+        .collect();
+    assert!(seen[0] == seen[1], "the entries differ");
+    assert!(used(&dbs[0].1) > start, "no leaf split");
+    for (_, e) in &dbs {
+        check(e);
+    }
 }
 
 /// The pages of a dropped tree return to the free list once the horizon

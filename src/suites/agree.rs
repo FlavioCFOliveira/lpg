@@ -809,7 +809,8 @@ fn plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static s
     let to = nodes
         .iter()
         .map(|n| id_of(&n.0))
-        .find(|n| *n != x.dst)
+        // Neither end, or the record with another source could be the same.
+        .find(|n| *n != x.src && *n != x.dst)
         .expect("another node");
     for (what, src, dst, ty) in [
         ("target", x.src, to, x.ty),

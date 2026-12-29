@@ -1181,6 +1181,8 @@ mod limit_tests {
             profile: None,
             algo_phases: Default::default(),
             elements: None,
+            adjacency: Default::default(),
+            label_sets: Default::default(),
         }
     }
 

@@ -235,7 +235,7 @@ impl Tasks {
     /// `proc_task_getattr` adds `get_nr_threads`), so that a thread that
     /// starts during the listing changes the count the next call reads.
     fn list(&mut self) -> rustix::io::Result<()> {
-        self.nlink = rustix::fs::fstat(&self.fd)?.st_nlink;
+        self.nlink = self.links()?;
         self.tids.clear();
         rustix::fs::seek(&self.fd, rustix::fs::SeekFrom::Start(0))?;
         let mut dir = rustix::fs::RawDir::new(&self.fd, self.buf.spare_capacity_mut());
@@ -261,7 +261,14 @@ impl Tasks {
 
     /// Whether the number of threads has changed since the last listing.
     fn changed(&self) -> bool {
-        rustix::fs::fstat(&self.fd).map_or(true, |st| st.st_nlink != self.nlink)
+        self.links() != Ok(self.nlink)
+    }
+
+    /// The link count of the directory.
+    // `st_nlink` has 64 bits on x86-64 and 32 on AArch64.
+    #[allow(clippy::useless_conversion)]
+    fn links(&self) -> rustix::io::Result<u64> {
+        Ok(u64::from(rustix::fs::fstat(&self.fd)?.st_nlink))
     }
 
     /// Reads the CPU clock of every listed thread but those `skip` names;

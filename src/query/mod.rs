@@ -25,6 +25,7 @@ pub(crate) mod expr;
 pub(crate) mod features;
 pub(crate) mod functions;
 pub(crate) mod graph_type;
+pub(crate) mod groups;
 pub(crate) mod lexer;
 pub(crate) mod parser;
 pub(crate) mod plan;

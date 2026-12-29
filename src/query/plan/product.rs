@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, filter};
+use super::{Bound, Node, OTHER_SELECTIVITY, Op, Planner, filter};
 use crate::error::Error;
 use crate::query::ast::PathMode;
 use crate::query::bound::{Check, Dirs, PathExpr, Pattern, Product, SearchPattern, Selector};
@@ -148,7 +148,7 @@ pub(crate) struct ProductOp {
 
 impl ProductOp {
     /// Calls `f` on every expression the operator evaluates.
-    pub(crate) fn exprs(&self, f: &mut dyn FnMut(&Expr)) {
+    pub(crate) fn exprs<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
         for i in &self.code {
             if let Inst::Test(e, _) | Inst::Hold { expr: e, .. } | Inst::Extend { expr: e, .. } = i
             {
@@ -159,6 +159,82 @@ impl ProductOp {
             &self.selector
         {
             f(e);
+        }
+    }
+
+    /// [`Self::exprs`], to change them.
+    pub(super) fn exprs_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        for i in &mut self.code {
+            if let Inst::Test(e, _) | Inst::Hold { expr: e, .. } | Inst::Extend { expr: e, .. } = i
+            {
+                f(e);
+            }
+        }
+        if let Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) =
+            &mut self.selector
+        {
+            f(e);
+        }
+    }
+
+    /// Calls `f` on every slot besides those of the expressions, in the order
+    /// of [`Self::own_slots`].
+    pub(super) fn each_slot(&self, f: &mut dyn FnMut(Slot)) {
+        [self.from, self.to, self.path]
+            .iter()
+            .chain(&self.slots)
+            .chain(self.distinct.iter().flatten())
+            .chain(self.live.iter().flatten().flatten())
+            .chain(&self.mark)
+            .for_each(|s| f(*s));
+        for i in &self.code {
+            match i {
+                Inst::Node { slot, .. } => f(*slot),
+                Inst::Edge { slot, .. } | Inst::Close(slot) => slot.iter().for_each(|s| f(*s)),
+                Inst::Test(_, slots)
+                | Inst::Hold { keep: slots, .. }
+                | Inst::Release(_, slots)
+                | Inst::Next { clear: slots, .. }
+                | Inst::Again { take: slots, .. }
+                | Inst::Leave(slots) => slots.iter().for_each(|s| f(*s)),
+                Inst::Extend { add, keep, .. } => add.iter().chain(keep).for_each(|s| f(*s)),
+                Inst::Split(_)
+                | Inst::Jump(_)
+                | Inst::Place(_)
+                | Inst::Loop { .. }
+                | Inst::Open(..)
+                | Inst::Accept => {}
+            }
+        }
+    }
+
+    /// Calls `f` on every slot besides those of the expressions, to change it.
+    pub(super) fn own_slots(&mut self, f: &mut dyn FnMut(&mut Slot)) {
+        [&mut self.from, &mut self.to, &mut self.path]
+            .into_iter()
+            .chain(&mut self.slots)
+            .chain(self.distinct.iter_mut().flatten())
+            .chain(self.live.iter_mut().flatten().flatten())
+            .chain(&mut self.mark)
+            .for_each(&mut *f);
+        for i in &mut self.code {
+            match i {
+                Inst::Node { slot, .. } => f(slot),
+                Inst::Edge { slot, .. } | Inst::Close(slot) => slot.iter_mut().for_each(&mut *f),
+                Inst::Test(_, slots)
+                | Inst::Hold { keep: slots, .. }
+                | Inst::Release(_, slots)
+                | Inst::Next { clear: slots, .. }
+                | Inst::Again { take: slots, .. }
+                | Inst::Leave(slots) => slots.iter_mut().for_each(&mut *f),
+                Inst::Extend { add, keep, .. } => add.iter_mut().chain(keep).for_each(&mut *f),
+                Inst::Split(_)
+                | Inst::Jump(_)
+                | Inst::Place(_)
+                | Inst::Loop { .. }
+                | Inst::Open(..)
+                | Inst::Accept => {}
+            }
         }
     }
 }
@@ -176,7 +252,7 @@ struct Compiler<'a> {
     forward: bool,
     code: Vec<Inst>,
     /// The slots bound before the pattern.
-    outer: &'a BTreeSet<Slot>,
+    outer: &'a Bound,
     /// The slots of the pattern, those of iterations included.
     own: BTreeSet<Slot>,
     bound: BTreeSet<Slot>,
@@ -572,7 +648,7 @@ impl Planner<'_> {
         g: usize,
         sp: &SearchPattern,
         p: &Product,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<(Node, Option<ProductOp>), Error> {
         let (a, z) = sp.ends;
         let preds = &sp.pattern.predicates;

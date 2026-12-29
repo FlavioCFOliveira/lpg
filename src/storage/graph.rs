@@ -79,7 +79,7 @@ use crate::catalog::{Definition, Kind, TokenKind};
 use crate::index::build::{Phase, pause};
 use crate::index::{Derived, DerivedWrite, Element, Entity};
 use crate::storage::btree::node::{ADJ_KEY_LEN, Stamps};
-use crate::storage::btree::{Store, Tree};
+use crate::storage::btree::{Store, Tree, ahead};
 use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
@@ -181,9 +181,9 @@ impl EdgeRecord {
 /// A node's labels and properties.
 pub(crate) type NodeRecord = (Vec<u64>, Vec<(u64, Value)>);
 
-/// A node record checked as [`record::decode`] checks it, with its labels
-/// decoded and its properties kept encoded: each property is decoded when
-/// it is read ([`NodeBytes::property`]).
+/// A node record checked as [`record::decode`] checks it and kept encoded:
+/// its labels and each property are decoded when they are read
+/// ([`NodeBytes::labels`], [`NodeBytes::property`]).
 ///
 /// PERF (rmp #243): a label test decoded every property of the node,
 /// though a node the filter rejects has no property read, and a row reads
@@ -194,8 +194,6 @@ pub(crate) type NodeRecord = (Vec<u64>, Vec<(u64, Value)>);
 /// `tts_nvalid`).
 #[derive(Debug)]
 pub(crate) struct NodeBytes {
-    /// The labels.
-    pub(crate) labels: Vec<u64>,
     bytes: Vec<u8>,
     /// Where the properties start in `bytes`.
     at: usize,
@@ -204,12 +202,21 @@ pub(crate) struct NodeBytes {
 impl NodeBytes {
     /// The record `v`, or `None` where [`record::decode`] returns `None`.
     pub(crate) fn new(v: Vec<u8>) -> Option<NodeBytes> {
-        let (labels, at) = record::check_labels(&v)?;
-        Some(NodeBytes {
-            labels,
-            bytes: v,
-            at,
-        })
+        let at = record::check(&v)?;
+        Some(NodeBytes { bytes: v, at })
+    }
+
+    /// The labels, in ascending order.
+    ///
+    /// PERF (rmp #670): decoded here and not in [`NodeBytes::new`], where
+    /// every read of a property allocated them too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corruption`] for bytes [`NodeBytes::new`] did not accept:
+    /// never reached.
+    pub(crate) fn labels(&self) -> Result<Vec<u64>> {
+        record::decode_labels(&self.bytes).ok_or_else(|| corrupt("malformed node record"))
     }
 
     /// The value of property `key`, [`Value::Null`] if absent: the value
@@ -221,6 +228,11 @@ impl NodeBytes {
     /// The bytes of the encoded properties.
     pub(crate) fn props_len(&self) -> usize {
         self.bytes.len() - self.at
+    }
+
+    /// The bytes of the encoded record.
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
     }
 }
 
@@ -881,7 +893,7 @@ impl Transaction {
         let r = self.engine().store().get_stamped(g.nodes, &key, &mut v);
         match r {
             Ok(Some(st)) if st.created > self.snapshot() && st.deleted == 0 => NodeBytes::new(v)
-                .map(|n| Some(n.labels))
+                .and_then(|n| n.labels().ok().map(Some))
                 .ok_or_else(|| corrupt("malformed node record")),
             Ok(_) => Ok(None),
             Err(e) => Err(self.abort_with(e)),
@@ -1131,6 +1143,27 @@ impl Transaction {
         self.adj_chunk(g, &adj_prefix(node, Some(dir), ty), from, limit, out)
     }
 
+    /// Finds the leaves of the records of the nodes `ids`, one per row, for
+    /// the reads that follow ([`Transaction::find_ahead`]).
+    pub(crate) fn find_nodes(&mut self, g: &Graph, ids: impl Iterator<Item = Option<u64>>) -> bool {
+        self.find_ahead(ahead::NODES, g.nodes, &[], ids)
+    }
+
+    /// Finds the leaves in which the adjacency of the nodes `ids`, one per
+    /// row, starts in direction `dir` with type `ty`, for the
+    /// [`Transaction::expand_chunk`] calls that follow
+    /// ([`Transaction::find_ahead`]).
+    pub(crate) fn find_edges(
+        &mut self,
+        g: &Graph,
+        dir: u8,
+        ty: Option<u64>,
+        ids: impl Iterator<Item = Option<u64>>,
+    ) -> bool {
+        let prefix = adj_prefix(0, Some(dir), ty);
+        self.find_ahead(ahead::EDGES, g.adj, &prefix[8..], ids)
+    }
+
     /// As [`Transaction::expand_chunk`], for the entries of type `ty`
     /// whose other endpoint is `nbr`: a scan of the prefix `(node, dir,
     /// ty, nbr)`, the point lookup of TS-20 `ExpandInto` (rmp #144).
@@ -1238,6 +1271,147 @@ impl Transaction {
         }
     }
 
+    /// Appends to `out` the entries that [`Transaction::expand_chunk`] reads,
+    /// when they are fewer than `limit` and in one leaf, and the transaction
+    /// wrote nothing to the tree: one descent. Else `false`, and `out` is as
+    /// it was.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::expand_chunk`].
+    pub(crate) fn expand_in_place(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        ty: Option<u64>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<bool> {
+        let prefix = adj_prefix(node, Some(dir), ty);
+        let mut end = [0u8; 32];
+        let hi = prefix_end(&prefix, &mut end);
+        self.adj_in_place(g, &prefix, hi.as_deref(), limit, out)
+    }
+
+    /// Records the read that [`Transaction::expand_into_chunk`] of the same
+    /// entries makes, for a caller that knows them from the adjacency of
+    /// `node` or of `nbr` in the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_into(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        ty: u64,
+        nbr: u64,
+    ) -> Result<()> {
+        let mut prefix = adj_prefix(node, Some(dir), Some(ty));
+        prefix.extend_from_slice(&nbr.to_be_bytes());
+        self.read_nothing(g.adj, &prefix)
+    }
+
+    /// Records the read that [`Transaction::expand_into_any_type_chunk`] of
+    /// the same entries makes, for a caller that knows them, as
+    /// [`Transaction::read_into`] does.
+    ///
+    /// That read depends on `nbr` and on the first entry of each type of
+    /// `node` in `dir`: up to and with it, then the entries of the type
+    /// towards `nbr` unless it is past them. `firsts` holds these entries, in
+    /// key order; when it is `None` they are read here, one per type, and
+    /// given to `keep`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::expand_chunk`].
+    pub(crate) fn read_into_any_type(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        nbr: u64,
+        firsts: Option<&[Adj]>,
+        mut keep: impl FnMut(Adj),
+    ) -> Result<()> {
+        use crate::tx::conflict::Interval;
+        let all = Interval::prefix(&adj_prefix(node, Some(dir), None));
+        let mut known = firsts.map(<[Adj]>::iter);
+        let mut pos = all.lo;
+        loop {
+            let first = if let Some(known) = &mut known {
+                let a = known.next().copied();
+                let hi = match a {
+                    Some(a) => Interval::point(&adj_key(a)).hi,
+                    None => all.hi.clone(),
+                };
+                self.read_known(g.adj, Interval { lo: pos, hi })?;
+                a
+            } else {
+                let mut a = None;
+                self.scan_chunk(g.adj, &pos, all.hi.as_deref(), 1, |k, _| {
+                    a = Some(decode_adj(k));
+                    true
+                })?;
+                match a {
+                    Some(None) => return Err(corrupt("malformed adjacency key")),
+                    a => a.flatten().inspect(|a| keep(*a)),
+                }
+            };
+            let Some(a) = first else {
+                return Ok(());
+            };
+            let mut run = adj_prefix(node, Some(dir), Some(a.ty));
+            let type_end = Interval::prefix(&run).hi;
+            if a.nbr <= nbr {
+                run.extend_from_slice(&nbr.to_be_bytes());
+                let mut iv = Interval::prefix(&run);
+                if a.nbr == nbr {
+                    // The entry above is the first of the run, which goes on
+                    // after it.
+                    iv.lo = adj_key(a).to_vec();
+                    iv.lo.push(0);
+                }
+                self.read_known(g.adj, iv)?;
+            }
+            match type_end {
+                Some(end) => pos = end,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Appends to `out` the entries of `g` under `prefix`, whose end is `hi`,
+    /// when they are fewer than `limit` and can be read in place; else
+    /// `false`, and `out` is as it was.
+    ///
+    /// PERF: a prefix whose entries fit in one leaf is read without a cursor
+    /// (rmp #243, `Transaction::scan_prefix_in_leaf`).
+    fn adj_in_place(
+        &mut self,
+        g: &Graph,
+        prefix: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<bool> {
+        let start = out.len();
+        let mut bad = false;
+        let done = self.scan_prefix_in_leaf(g.adj, prefix, hi, limit, |k| match decode_adj(k) {
+            Some(a) => out.push(a),
+            None => bad = true,
+        })?;
+        if bad {
+            return Err(corrupt("malformed adjacency key"));
+        }
+        if !done {
+            out.truncate(start);
+        }
+        Ok(done)
+    }
+
     /// Appends to `out` at most `limit` adjacency entries of `g` under
     /// `prefix`, from key `from` (`None`: the first); returns the key to
     /// resume from, `None` when the prefix is done.
@@ -1254,28 +1428,8 @@ impl Transaction {
         let mut end = [0u8; 32];
         let hi = prefix_end(prefix, &mut end);
         let mut bad = false;
-        // PERF: a prefix whose entries fit in one leaf is read in place,
-        // without a cursor (rmp #243, `Transaction::scan_prefix_in_leaf`).
-        if from.is_none() {
-            let start = out.len();
-            let done =
-                self.scan_prefix_in_leaf(
-                    g.adj,
-                    prefix,
-                    hi.as_deref(),
-                    limit,
-                    |k| match decode_adj(k) {
-                        Some(a) => out.push(a),
-                        None => bad = true,
-                    },
-                )?;
-            if bad {
-                return Err(corrupt("malformed adjacency key"));
-            }
-            if done {
-                return Ok(None);
-            }
-            out.truncate(start);
+        if from.is_none() && self.adj_in_place(g, prefix, hi.as_deref(), limit, out)? {
+            return Ok(None);
         }
         let resume = self.scan_chunk(
             g.adj,

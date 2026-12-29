@@ -70,16 +70,17 @@ pub(crate) mod writeset;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
 
-use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, NewTree, Tree};
+use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, Nearby, NewTree, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::Detached;
 use crate::storage::memory::Reservation;
+use crate::storage::pool::GROUP;
 use crate::storage::spill::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -329,7 +330,13 @@ pub(crate) struct Transaction {
     /// The memory of the write set, write keys and lock
     /// entries (TS-14).
     pub(crate) charge: Option<Reservation>,
-    trees: HashMap<u64, TreeUse>,
+    /// The trees it used, sorted by identifier.
+    ///
+    /// PERF: every read looks its tree up here. A hash map costs a short
+    /// transaction more even with a cheap hasher, since each one builds it
+    /// for a few trees; a search from the first tree on grows with their
+    /// number, which has no bound (rmp #683).
+    trees: Vec<(u64, TreeUse)>,
     state: State,
     /// B+tree entries this transaction's reads received (PROFILE's
     /// independent check, rmp #45).
@@ -350,6 +357,8 @@ pub(crate) struct Transaction {
     /// The ring of the last bulk cursor, which the next one continues
     /// (rmp #229): a whole-tree read is a cursor per chunk.
     pub(crate) bulk_ring: Option<crate::storage::pool::Ring>,
+    /// The leaves its point and one-leaf reads found last (rmp #501).
+    near: Nearby,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -422,7 +431,7 @@ impl Engine {
                     .try_reserve(0)
                     .expect("zero bytes always fit"),
             ),
-            trees: HashMap::new(),
+            trees: Vec::new(),
             state: State::Active,
             entries_read: 0,
             memory_limit: None,
@@ -430,6 +439,7 @@ impl Engine {
             read_log: None,
             cursor_bufs: Vec::new(),
             bulk_ring: None,
+            near: Nearby::default(),
         })
     }
 }
@@ -721,7 +731,9 @@ impl Transaction {
 
     /// Whether this transaction wrote an entry of tree `id`.
     pub(crate) fn writes_tree(&self, id: u64) -> bool {
-        self.trees.get(&id) == Some(&TreeUse::Write)
+        self.trees
+            .binary_search_by_key(&id, |t| t.0)
+            .is_ok_and(|i| self.trees[i].1 == TreeUse::Write)
     }
 
     /// Checks that `tree` exists at the snapshot. For a write, first locks
@@ -742,7 +754,8 @@ impl Transaction {
                 Err(Error::TreeDropped(tree.id()))
             };
         }
-        let known = self.trees.get(&tree.id()).copied();
+        let at = self.trees.binary_search_by_key(&tree.id(), |t| t.0);
+        let known = at.ok().map(|i| self.trees[i].1);
         if known == Some(TreeUse::Write) || (known == Some(TreeUse::Read) && !write) {
             return Ok(());
         }
@@ -772,10 +785,15 @@ impl Transaction {
             }
             _ => return Err(Error::TreeDropped(tree.id())),
         }
-        self.trees.insert(
+        let entry = (
             tree.id(),
             if write { TreeUse::Write } else { TreeUse::Read },
         );
+        // The place still holds: neither the lock nor the status used a tree.
+        match at {
+            Ok(i) => self.trees[i] = entry,
+            Err(i) => self.trees.insert(i, entry),
+        }
         Ok(())
     }
 
@@ -1212,7 +1230,7 @@ impl Transaction {
         }
         let store = self.engine.store();
         let mut v = Vec::new();
-        let stamps = match store.get_stamped(tree, key, &mut v) {
+        let stamps = match store.get_stamped_near(tree, key, &mut v, Some(&mut self.near)) {
             Ok(s) => s,
             Err(e) => return Err(self.fail(e)),
         };
@@ -1227,6 +1245,49 @@ impl Transaction {
         match store.get_visible(tree, key, self.snapshot, &mut v) {
             Ok(found) => Ok(found.map(|_| v)),
             Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// The reads so far that ended in another leaf than the read before them
+    /// ([`Nearby::far`]).
+    #[inline]
+    pub(crate) fn far_reads(&self) -> u64 {
+        self.near.far()
+    }
+
+    /// Tests only: the reads that used a leaf found ahead.
+    #[cfg(test)]
+    pub(crate) fn used_ahead(&self) -> u64 {
+        self.near.used_ahead
+    }
+
+    /// Finds, for a batch whose row `i` reads keys of `tree` that start with
+    /// the `i`th of `ids` and are at or above that identifier followed by
+    /// `suffix`, the leaf each read goes to; whether it found any
+    /// ([`crate::storage::btree::ahead`]). It reads no entry, so it records
+    /// nothing in the read set, and it does not fail.
+    pub(crate) fn find_ahead(
+        &mut self,
+        set: usize,
+        tree: Tree,
+        suffix: &[u8],
+        ids: impl Iterator<Item = Option<u64>>,
+    ) -> bool {
+        if tree.is_pending() || self.hidden(tree.id()) {
+            return false;
+        }
+        let places = &mut self.near.ahead_mut()[set];
+        places.start(suffix, ids);
+        self.engine.store().find_ahead(tree, places)
+    }
+
+    /// The reads that follow are those of row `i` of the batch of `set`.
+    #[inline]
+    pub(crate) fn at_row(&mut self, set: usize, i: usize) {
+        let places = &mut self.near.ahead_mut()[set];
+        places.go_to(i);
+        if i.is_multiple_of(GROUP) {
+            self.engine.store().touch_ahead(places);
         }
     }
 
@@ -1277,6 +1338,18 @@ impl Transaction {
         self.active()?;
         self.use_tree(tree, false)?;
         self.record_with(tree, || Interval::prefix(prefix))
+    }
+
+    /// Records the read of the keys `iv` of `tree`, for a caller that knows
+    /// their entries from another read in the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_known(&mut self, tree: Tree, iv: Interval) -> Result<()> {
+        self.active()?;
+        self.use_tree(tree, false)?;
+        self.record(tree, iv)
     }
 
     /// Calls `f(key, value)` for every entry of `tree` whose key starts with
@@ -1399,21 +1472,27 @@ impl Transaction {
         }
         self.use_tree(tree, false)?;
         let mut n = 0usize;
-        let r =
-            self.engine
-                .store()
-                .scan_leaf_visible(tree, prefix, prefix, hi, self.snapshot, |k| {
-                    // A cursor that returns `limit` entries reports a
-                    // resume key, which callers read as "the chunk is
-                    // full" ([`Transaction::scan_chunk`]): such a read
-                    // takes the cursor.
-                    n += 1;
-                    if n >= limit {
-                        return false;
-                    }
-                    f(k);
-                    true
-                });
+        let near = Some(&mut self.near);
+        let r = self.engine.store().scan_leaf_visible(
+            tree,
+            prefix,
+            prefix,
+            hi,
+            self.snapshot,
+            near,
+            |k| {
+                // A cursor that returns `limit` entries reports a
+                // resume key, which callers read as "the chunk is
+                // full" ([`Transaction::scan_chunk`]): such a read
+                // takes the cursor.
+                n += 1;
+                if n >= limit {
+                    return false;
+                }
+                f(k);
+                true
+            },
+        );
         let passed = match r {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(false),
