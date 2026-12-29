@@ -6,13 +6,13 @@ An embeddable Rust library (crate) for Labeled Property Graph (LPG) databases, q
 
 - A library that an application links into its own process. The primary interface is an in-process, asynchronous Rust API that runs GQL and returns results.
 - A persistent graph database engine: on-disk storage with an in-memory cache, ACID transactions and a full, persistent GQL catalog.
-- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are behind the cargo feature `bolt`, which is off by default. Version 0.1.0 does not contain them. The documentation of the module `bolt` shows how to use them, and lists the differences from Neo4j that a driver can see.
+- Optionally, the Bolt protocol endpoints, both server-side and client-side, layered on top of the Rust API. They are behind the cargo feature `bolt`, which is off by default. The documentation of the module `bolt` shows how to use them, and lists the differences from Neo4j that a driver can see.
 
 The crate is not a server process. It does not open sockets, negotiate TLS or accept connections; the application does, and hands the crate a connection through an abstraction the crate defines.
 
 ## Status
 
-Version 0.1.0 is the first release. The API and the on-disk format may change in any 0.x release. [CHANGELOG.md](CHANGELOG.md) lists what each version contains, and [`docs/releases/`](docs/releases/0.1.0.md) holds the release notes, with a minimal program and the known limitations. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports, and [`docs/gql-conformance.md`](docs/gql-conformance.md) states how it conforms to the standard, and the limits of that statement. Both describe the current sources: version 0.1.0 supports 44 of the 228 optional features.
+The current version is 0.2.0. The API and the on-disk format may change in any 0.x release, and `lpg` is not ready for critical production data yet: the [release notes](docs/releases/0.2.0.md) say why, and hold a minimal program, the upgrade from version 0.1.0 and the known limitations. [CHANGELOG.md](CHANGELOG.md) lists what each version contains. [`docs/supported-features.md`](docs/supported-features.md) lists the optional GQL features that the crate supports, and [`docs/gql-conformance.md`](docs/gql-conformance.md) states how it conforms to the standard, and the limits of that statement. Version 0.2.0 supports the 228 optional features of the 2024 edition, within those limits; version 0.1.0 supports 44.
 
 ## Scope
 
