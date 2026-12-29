@@ -171,6 +171,8 @@ fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
         }
         for mut e in es {
             set(&mut e.props, "eid", edges.len());
+            // The datasets hold directed edges only.
+            e.directed = true;
             e.src += offset;
             e.dst += offset;
             edges.push(e);
@@ -189,6 +191,7 @@ fn generate_giant(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
     let (mut nodes, mut edges) = property_graph(rng.random(), n, m, rng.random_bool(0.5));
     for i in 1..n {
         edges.push(GenEdge {
+            directed: true,
             src: rng.random_range(0..i),
             dst: i,
             ty: EDGE_TYPES_NAMED[rng.random_range(0..EDGE_TYPES_NAMED.len())].to_owned(),
@@ -199,6 +202,7 @@ fn generate_giant(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
         set(&mut node.props, "uid", i);
     }
     for (i, e) in edges.iter_mut().enumerate() {
+        e.directed = true;
         set(&mut e.props, "eid", i);
     }
     (nodes, edges)
@@ -890,6 +894,27 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #515: keys longer than a file name, equal but for their end, give
+    /// each source a directory of its own, which is found again.
+    fn long_source_keys_have_directories_of_their_own(ctx) {
+        let work = work_dir();
+        let mut rng = ctx.stream("dataset");
+        let (nodes, edges) = generate(&mut rng);
+        let (conv, mut sources) = write_sources(&mut rng, &work.path().join("src"), &nodes, &edges);
+        let n = sources.len();
+        for (i, s) in sources.iter_mut().enumerate() {
+            s.key = format!("{}/part-{i}", "initial_snapshot/".repeat(30));
+        }
+        let cache = work.path().join("cache");
+        let p = prepare(&cache, &conv, &sources).expect("prepared");
+        assert_eq!(p.converted, n);
+        let again = prepare(&cache, &conv, &sources).expect("prepared again");
+        assert_eq!((again.converted, again.merge_reused), (0, true));
+        assert_eq!(again.merged.total(), p.merged.total());
+    }
+}
+
 // ---------------------------------------------------------------------
 // The equivalence of the bulk and parallel paths.
 // ---------------------------------------------------------------------
@@ -1068,14 +1093,15 @@ lpg_test! {
 /// sprint 9 DECISION 99 and 103: Portal BASE (contracts, announcements and
 /// modifications of 2012 to 2026, entities; SHA-1, `other-pd`), LDBC SNB
 /// SF0.1 with the validation parameters and SF1, and Graphalytics' 14
-/// small graphs, wiki-Talk, kgs and dota-league (SHA-256).
+/// small graphs, wiki-Talk, kgs and dota-league (SHA-256). rmp #515 adds
+/// LDBC SNB Business Intelligence SF1 and its parameters.
 #[test]
 fn the_catalogue_is_valid_and_lists_the_datasets_of_decisions_99_and_103() {
     let c = Catalogue::load();
     let datasets: BTreeSet<&str> = c.files.iter().map(|e| e.dataset.as_str()).collect();
     assert_eq!(
         datasets,
-        BTreeSet::from(["graphalytics", "portal-base", "snb"])
+        BTreeSet::from(["graphalytics", "portal-base", "snb", "snb-bi"])
     );
     let names = |ds: &str, tier: Tier| -> Vec<&str> {
         c.files
@@ -1127,6 +1153,13 @@ fn the_catalogue_is_valid_and_lists_the_datasets_of_decisions_99_and_103() {
     assert_eq!(
         names("snb", Tier::Monster),
         ["social_network-sf1-CsvComposite-LongDateFormatter.tar.zst"]
+    );
+    assert_eq!(
+        names("snb-bi", Tier::Monster),
+        [
+            "bi-sf1-composite-projected-fk-with-quotes-without-headers.tar.zst",
+            "ldbc-snb-bi-parameters-sf1-to-sf30000.zip"
+        ]
     );
     for e in &c.files {
         match e.dataset.as_str() {

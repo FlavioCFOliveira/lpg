@@ -587,6 +587,942 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #501: a read through [`Nearby`] answers as one that descends,
+    /// whatever batches ran since the leaf was kept: splits, emptied leaves
+    /// that are unlinked, and freed pages taken again for other key ranges
+    /// and for another tree. Keys move through two trees in windows. Of
+    /// several [`Nearby`] a few read in each step, first where they read last,
+    /// so that their leaves are many batches old: their pages hold another
+    /// range of the same tree by then, and the keys are back in other
+    /// pages. Each read is compared with the model, for keys that are
+    /// present and absent.
+    fn reads_through_kept_leaves_match_the_model_across_splits_and_page_reuse(ctx) {
+        const READERS: usize = 24;
+        let dir = &test_dirs()[0];
+        let e = engine(dir.path(), 4 << 20);
+        let s = e.store();
+        let trees = [s.create_tree().unwrap(), s.create_tree().unwrap()];
+        let mut models = [BTreeMap::new(), BTreeMap::<u64, Vec<u8>>::new()];
+        let mut rng = ctx.stream("windows");
+        let mut nears: Vec<(Nearby, u64)> = (0..READERS).map(|_| Default::default()).collect();
+        let (mut out, mut max_listed) = (Vec::new(), 0);
+        for round in 0..400u64 {
+            // A window of keys filled in one tree and emptied in the other.
+            let t = (round / 7 % 2) as usize;
+            let at = rng.random_range(0..40u64) * 500;
+            for (tree, fill) in [(t, true), (1 - t, false)] {
+                let keys: Vec<[u8; 8]> = (at..at + 500)
+                    .filter(|_| !fill || rng.random_range(0..4) > 0)
+                    .map(u64::to_be_bytes)
+                    .collect();
+                let v = vec![round as u8; rng.random_range(1..120)];
+                let batch: Vec<Write<'_>> = keys
+                    .iter()
+                    .map(|k| Write {
+                        tree: trees[tree],
+                        key: k,
+                        value: fill.then_some(v.as_slice()),
+                        stamp: 0,
+                    })
+                    .collect();
+                s.apply(&batch).unwrap();
+                for k in keys {
+                    let k = u64::from_be_bytes(k);
+                    if fill {
+                        models[tree].insert(k, v.clone());
+                    } else {
+                        models[tree].remove(&k);
+                    }
+                }
+                max_listed = max_listed.max(s.lock().free_list().pages().count());
+                // Four of the readers each read on from their last key, where
+                // only the first read meets an old leaf, and then a run of
+                // ascending keys from the window or from anywhere.
+                for i in 0..4 {
+                    let (near, last) = &mut nears[rng.random_range(0..READERS)];
+                    let from = if i == 0 {
+                        at
+                    } else {
+                        rng.random_range(0..20_000)
+                    };
+                    let run = (from..from + 45).step_by(3);
+                    for k in [*last, *last + 1].into_iter().chain(run) {
+                        for (tree, model) in trees.iter().zip(&models) {
+                            let key = k.to_be_bytes();
+                            let hit = s
+                                .get_stamped_near(*tree, &key, &mut out, Some(&mut *near))
+                                .unwrap();
+                            let got = hit.map(|_| out.clone());
+                            assert_eq!(got.as_ref(), model.get(&k), "round {round} key {k}");
+                        }
+                    }
+                    // The run ended at this key: its leaves are the ones kept.
+                    *last = from + 42;
+                }
+            }
+        }
+        let used: u64 = nears.iter().map(|(n, _)| n.used).sum();
+        assert!(used > 20_000, "only {used} reads found their leaf kept");
+        assert!(max_listed > 20, "only {max_listed} pages were free at once");
+        assert_check_ok(&s);
+    }
+}
+
+lpg_test! {
+    /// rmp #501: readers that walk the stable keys in ascending order
+    /// through [`Nearby`], while a writer fills and empties the ranges
+    /// between them, find every stable key. A leaf that holds one splits
+    /// but is never freed, so the writer also takes blocks of stable keys
+    /// out and puts them back after other batches, which frees kept leaves
+    /// and takes their pages again. A block's counter is odd while its keys
+    /// are out: a key must be found when the counter was even and the same
+    /// before and after the read. Each reader walks again where it walked
+    /// some batches ago.
+    fn concurrent_reads_through_kept_leaves_miss_no_key(ctx) {
+        const STABLE: u64 = 4_000;
+        // About four leaves of stable keys.
+        const BLOCK: u64 = 400;
+        let dir = &test_dirs()[0];
+        let e = engine(dir.path(), 4 << 20);
+        let s = e.store();
+        let tree = s.create_tree().unwrap();
+        let stable = |i: u64| (i * 1_000).to_be_bytes();
+        let value = |k: [u8; 8]| k.repeat(8);
+        for i in 0..STABLE {
+            put(&s, tree, &stable(i), &value(stable(i)));
+        }
+        let stop = AtomicBool::new(false);
+        let used = AtomicUsize::new(0);
+        let blocks: Vec<AtomicUsize> = (0..STABLE / BLOCK).map(|_| AtomicUsize::new(0)).collect();
+        std::thread::scope(|sc| {
+            for r in 0..3 {
+                let (stop, used, blocks) = (&stop, &used, &blocks);
+                let mut rng = ctx.stream(&format!("reader-{r}"));
+                sc.spawn(move || {
+                    let mut nears: Vec<(Nearby, u64)> =
+                        (0..8).map(|_| Default::default()).collect();
+                    let mut out = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let (near, last) = &mut nears[rng.random_range(0..8)];
+                        let from = rng.random_range(0..STABLE - 200);
+                        let again = std::mem::replace(last, from + 199);
+                        for i in (again..STABLE.min(again + 20)).chain(from..from + 200) {
+                            let block = &blocks[(i / BLOCK) as usize];
+                            let before = block.load(Ordering::SeqCst);
+                            let k = stable(i);
+                            let hit = s
+                                .get_stamped_near(tree, &k, &mut out, Some(&mut *near))
+                                .unwrap();
+                            if before % 2 == 0 && block.load(Ordering::SeqCst) == before {
+                                assert!(hit.is_some(), "stable key {i} missing");
+                            }
+                            if hit.is_some() {
+                                assert_eq!(out, value(k));
+                            }
+                        }
+                    }
+                    let n: u64 = nears.iter().map(|(n, _)| n.used).sum();
+                    used.fetch_add(n as usize, Ordering::Relaxed);
+                });
+            }
+            let mut rng = ctx.stream("writer");
+            let mut full: Vec<u64> = Vec::new();
+            let mut out_block: Option<u64> = None;
+            for round in 0..1_500 {
+                if round % 5 == 0 {
+                    // Puts back the block that is out, or takes one out.
+                    let (b, back) = match out_block.take() {
+                        Some(b) => (b, true),
+                        None => (rng.random_range(0..STABLE / BLOCK), false),
+                    };
+                    let keys: Vec<([u8; 8], Vec<u8>)> = (b * BLOCK..(b + 1) * BLOCK)
+                        .map(|i| (stable(i), value(stable(i))))
+                        .collect();
+                    let batch: Vec<Write<'_>> = keys
+                        .iter()
+                        .map(|(k, v)| Write {
+                            tree,
+                            key: k,
+                            value: back.then_some(v.as_slice()),
+                            stamp: 0,
+                        })
+                        .collect();
+                    if back {
+                        s.apply(&batch).unwrap();
+                        blocks[b as usize].fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        blocks[b as usize].fetch_add(1, Ordering::SeqCst);
+                        s.apply(&batch).unwrap();
+                        out_block = Some(b);
+                    }
+                }
+                let fill = full.len() < 8 || (full.len() < 40 && round % 2 == 0);
+                let at = if fill {
+                    rng.random_range(0..STABLE)
+                } else {
+                    full.swap_remove(rng.random_range(0..full.len()))
+                };
+                if fill {
+                    full.push(at);
+                }
+                let keys: Vec<[u8; 8]> = (1..400).map(|j| (at * 1_000 + j).to_be_bytes()).collect();
+                let batch: Vec<Write<'_>> = keys
+                    .iter()
+                    .map(|k| Write {
+                        tree,
+                        key: k,
+                        value: fill.then_some(&[7u8; 60][..]),
+                        stamp: 0,
+                    })
+                    .collect();
+                s.apply(&batch).unwrap();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        assert!(used.load(Ordering::Relaxed) > 1_000, "no leaf was kept");
+        assert_check_ok(&s);
+    }
+}
+
+/// A tree of `n` keys `10 i`, each with itself as its value, and a
+/// [`Nearby`] that keeps the leaf of key `10 at`.
+fn kept_leaf(s: &Store<'_>, n: u64, at: u64) -> (Tree, Nearby, u64) {
+    let tree = s.create_tree().unwrap();
+    for i in 0..n {
+        let k = (10 * i).to_be_bytes();
+        put(s, tree, &k, &k);
+    }
+    let mut near = Nearby::default();
+    let key = (10 * at).to_be_bytes();
+    for _ in 0..3 {
+        assert_eq!(near_get(s, tree, &mut near, 10 * at), Some(key.to_vec()));
+    }
+    let page = near.find(tree.id, &key, s.applied()).expect("a kept leaf");
+    assert_ne!(page, tree.root);
+    (tree, near, page)
+}
+
+/// The value of key `k` in `tree`, read through `near`.
+fn near_get(s: &Store<'_>, tree: Tree, near: &mut Nearby, k: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    s.get_stamped_near(tree, &k.to_be_bytes(), &mut out, Some(near))
+        .unwrap()
+        .map(|_| out)
+}
+
+/// rmp #501: each check a read makes of the leaf it kept, under the latch,
+/// alone. The batch that changes the leaf counts as one still running
+/// ([`Nearby::assume_applied`]), which the number of the last applied batch
+/// does not show: a leaf that split, one that was emptied and unlinked, a
+/// page of another tree and one that is no leaf.
+#[test]
+fn a_kept_leaf_is_left_once_it_split_or_was_freed_or_is_another_page() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let write = |tree: Tree, keys: std::ops::Range<u64>, put: bool| {
+        let keys: Vec<[u8; 8]> = keys.map(u64::to_be_bytes).collect();
+        let batch: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: put.then_some(&k[..]),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    };
+    let high = |page: u64| {
+        let pin = e.pool().fetch(page).unwrap();
+        let g = pin.read().unwrap();
+        u64::from_be_bytes(padded(node::high_key(&g).unwrap()))
+    };
+    // A split: the leaf keeps the lower keys, and those moved are found.
+    let (tree, mut near, page) = kept_leaf(&s, 3_000, 1_500);
+    let was = high(page);
+    write(tree, 15_001..15_009, true);
+    write(tree, was - 2_000..was, true);
+    assert!(high(page) < was, "the leaf did not split");
+    near.assume_applied(s.applied());
+    for k in [was - 1, high(page), 15_000] {
+        assert_eq!(
+            near_get(&s, tree, &mut near, k),
+            Some(k.to_be_bytes().to_vec()),
+            "{k}"
+        );
+    }
+    // Every key of the leaf deleted: its range joins the leaf to its right,
+    // where a new key of the range is.
+    let (tree, mut near, page) = kept_leaf(&s, 3_000, 1_500);
+    write(tree, 0..high(page), false);
+    assert!(node::is_deleted(
+        &e.pool().fetch(page).unwrap().read().unwrap()
+    ));
+    write(tree, 15_000..15_001, true);
+    near.assume_applied(s.applied());
+    assert_eq!(
+        near_get(&s, tree, &mut near, 15_000),
+        Some(15_000u64.to_be_bytes().to_vec())
+    );
+    // The page holds a leaf of another tree, which has other keys.
+    let (tree, mut near, _) = kept_leaf(&s, 3_000, 1_500);
+    let other = s.create_tree().unwrap();
+    put(&s, other, &1u64.to_be_bytes(), b"other");
+    near.assume_applied(s.applied());
+    near.replace_page(tree.id, other.root);
+    assert_eq!(
+        near_get(&s, tree, &mut near, 15_000),
+        Some(15_000u64.to_be_bytes().to_vec())
+    );
+    // The page is an inner page of the same tree.
+    let (tree, mut near, _) = kept_leaf(&s, 3_000, 1_500);
+    near.replace_page(tree.id, tree.root);
+    assert_eq!(
+        near_get(&s, tree, &mut near, 15_000),
+        Some(15_000u64.to_be_bytes().to_vec())
+    );
+    // No read reported a damaged page.
+    assert_check_ok(&s);
+}
+
+/// rmp #501: a kept leaf is used only while no batch was applied since. Its
+/// page is freed and then holds a leaf of the same tree for higher keys, which
+/// passes every check under the latch; the key read is in another page.
+#[test]
+fn a_kept_leaf_whose_page_was_taken_again_is_not_read() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let (tree, mut near, page) = kept_leaf(&s, 3_000, 1_500);
+    let write = |keys: std::ops::Range<u64>, put: bool| {
+        let keys: Vec<[u8; 8]> = keys.map(u64::to_be_bytes).collect();
+        let batch: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: put.then_some(&k[..]),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    };
+    write(0..20_000, false);
+    write(15_000..15_001, true);
+    write(100_000..140_000, true);
+    {
+        let pin = e.pool().fetch(page).unwrap();
+        let g = pin.read().unwrap();
+        assert_eq!(page::tree(&g), tree.id);
+        assert_eq!(page::page_type(&g), Some(PageType::Leaf));
+        assert!(!node::is_deleted(&g) && !node::beyond_high_key(&g, &15_000u64.to_be_bytes()));
+        let mut found = Vec::new();
+        node::leaf_for_each_from(&g, &[], &mut Vec::new(), |k, _, _| {
+            found.push(k.to_vec());
+            true
+        })
+        .unwrap();
+        assert!(
+            found[0] >= 100_000u64.to_be_bytes().to_vec(),
+            "not taken again"
+        );
+    }
+    assert_eq!(
+        near_get(&s, tree, &mut near, 15_000),
+        Some(15_000u64.to_be_bytes().to_vec())
+    );
+}
+
+/// rmp #501: a descent that ends in another leaf and does not keep it
+/// forgets the bounds of the one kept before: they are not the bounds of the
+/// leaf the read ended in.
+#[test]
+fn a_descent_to_another_leaf_forgets_the_bounds_of_the_last_one() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let (tree, mut near, _) = kept_leaf(&s, 3_000, 500);
+    // The first of two far reads still keeps its leaf, the second does not.
+    for (k, kept) in [(15_000, true), (25_000, false)] {
+        assert_eq!(
+            near_get(&s, tree, &mut near, k),
+            Some(k.to_be_bytes().to_vec())
+        );
+        let found = near.find(tree.id, &k.to_be_bytes(), s.applied());
+        assert_eq!(found.is_some(), kept, "{k}");
+    }
+    for k in [15_000u64, 5_000, 25_000] {
+        assert_eq!(
+            near_get(&s, tree, &mut near, k),
+            Some(k.to_be_bytes().to_vec())
+        );
+    }
+}
+
+/// The first 8 bytes of `k`, zeros after its end: a separator is cut short.
+fn padded(k: &[u8]) -> [u8; 8] {
+    let mut b = [0; 8];
+    b[..k.len()].copy_from_slice(k);
+    b
+}
+
+/// rmp #501: what a kept leaf saves, and what it costs where it saves
+/// nothing, in page requests of a tree of three levels. Ascending keys take
+/// one request each and one descent per leaf; two reads in each of
+/// many leaves take one descent and one request; reads of keys far apart
+/// take their descent alone, and no leaf's bounds are ever copied for them,
+/// nor for a tree whose root is its only leaf.
+#[test]
+fn neighbouring_reads_make_one_descent_per_leaf_and_far_reads_keep_nothing() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 64 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    let keys: Vec<Vec<u8>> = (0..12_000u64)
+        .map(|i| [&(i / 2).to_be_bytes()[..], &(i % 2).to_be_bytes(), &[7; 16]].concat())
+        .collect();
+    let value = [5u8; 300];
+    for part in keys.chunks(500) {
+        let batch: Vec<Write<'_>> = part
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: Some(&value),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    }
+    let stats = assert_check_ok(&s);
+    let (height, leaves) = {
+        let t = tree_stats(&stats, tree.id());
+        (t.height, t.leaves)
+    };
+    assert_eq!(height, 3);
+    let requests = |near: &mut Nearby, which: &[usize]| {
+        let before = e.pool().fetches();
+        let mut out = Vec::new();
+        for &i in which {
+            let hit = s.get_stamped_near(tree, &keys[i], &mut out, Some(&mut *near));
+            assert!(hit.unwrap().is_some());
+        }
+        e.pool().fetches() - before
+    };
+    let n = keys.len() as u64;
+    let all: Vec<usize> = (0..keys.len()).collect();
+    let mut near = Nearby::default();
+    let got = requests(&mut near, &all);
+    // A read that leaves a kept leaf knows it from the bounds: it descends
+    // without a request for that leaf.
+    assert!(
+        got <= n + 2 * leaves + 2 * 2,
+        "{got} requests, {leaves} leaves"
+    );
+    assert!(near.used >= n - leaves - 2, "{} of {n}", near.used);
+
+    // Pairs of neighbours, 101 pairs apart: never two pairs in one leaf.
+    let pairs: Vec<usize> = (0..2_000)
+        .flat_map(|i| {
+            let first = 2 * (i * 101 % 6_000);
+            [first, first + 1]
+        })
+        .collect();
+    let mut near = Nearby::default();
+    let got = requests(&mut near, &pairs);
+    // A pair that two leaves share takes two descents.
+    assert!(
+        (8_000..8_800).contains(&got),
+        "{got} requests for 2 000 pairs"
+    );
+
+    let far: Vec<usize> = (0..4_000).map(|i| i * 1_009 % keys.len()).collect();
+    let mut near = Nearby::default();
+    assert_eq!(requests(&mut near, &far), 3 * 4_000);
+    assert!(!near.keeps(), "the bounds of a leaf were kept");
+
+    // A tree of one leaf: the descent is one request already.
+    let small = s.create_tree().unwrap();
+    put(&s, small, &1u64.to_be_bytes(), b"v");
+    for _ in 0..5 {
+        assert_eq!(near_get(&s, small, &mut near, 1), Some(b"v".to_vec()));
+    }
+    assert!(!near.keeps(), "the leaf of a tree of one leaf was kept");
+}
+
+/// Finds the leaves of a batch of `ids` in `tree` for keys at or above
+/// `suffix`, in the first set of `near`.
+fn find_ahead(s: &Store<'_>, tree: Tree, near: &mut Nearby, suffix: &[u8], ids: &[u64]) -> bool {
+    let places = &mut near.ahead_mut()[0];
+    places.start(suffix, ids.iter().copied().map(Some));
+    s.find_ahead(tree, places)
+}
+
+lpg_test! {
+    /// rmp #681: a read at a leaf found ahead answers as one that descends,
+    /// whatever batches ran since: splits, emptied leaves that are unlinked,
+    /// and freed pages taken again for other keys and for another tree. Keys of
+    /// an identifier and a direction move through two trees in windows. A
+    /// batch of rows is read long after its leaves were found, or at once, in
+    /// the order of its rows, in every direction, below and above the one its
+    /// leaves were found for, and with pages touched together or not.
+    fn reads_at_leaves_found_ahead_match_the_model_across_splits_and_page_reuse(ctx) {
+        const IDS: u64 = 8_000;
+        // Pages are touched together only in the larger pool.
+        for cap in [4 << 20, 512 << 20] {
+            let dir = &test_dirs()[0];
+            let sub = dir.path().join(cap.to_string());
+            std::fs::create_dir(&sub).unwrap();
+            let e = engine(&sub, cap);
+            let s = e.store();
+            let trees = [s.create_tree().unwrap(), s.create_tree().unwrap()];
+            let mut models = [Model::new(), Model::new()];
+            let mut rng = ctx.stream("windows");
+            let mut batches: Vec<(Nearby, usize, Vec<u64>)> =
+                (0..12).map(|_| Default::default()).collect();
+            let (mut out, mut max_listed) = (Vec::new(), 0);
+            let key = |id: u64, dir: u8| [&id.to_be_bytes()[..], &[dir]].concat();
+            for round in 0..300u64 {
+                let t = (round / 7 % 2) as usize;
+                let at = rng.random_range(0..IDS / 200) * 200;
+                for (tree, fill) in [(t, true), (1 - t, false)] {
+                    let keys: Vec<Vec<u8>> = (at..at + 200)
+                        .flat_map(|id| [key(id, 0), key(id, 1), key(id, 2)])
+                        .filter(|_| !fill || rng.random_range(0..4) > 0)
+                        .collect();
+                    let v = vec![round as u8; rng.random_range(1..120)];
+                    let batch: Vec<Write<'_>> = keys
+                        .iter()
+                        .map(|k| Write {
+                            tree: trees[tree],
+                            key: k,
+                            value: fill.then_some(v.as_slice()),
+                            stamp: 0,
+                        })
+                        .collect();
+                    s.apply(&batch).unwrap();
+                    for k in keys {
+                        if fill {
+                            models[tree].insert(k, v.clone());
+                        } else {
+                            models[tree].remove(&k);
+                        }
+                    }
+                    max_listed = max_listed.max(s.lock().free_list().pages().count());
+                    let (near, tree, ids) = &mut batches[rng.random_range(0..12)];
+                    for again in [false, true] {
+                        if again {
+                            *tree = rng.random_range(0..2);
+                            *ids = (0..rng.random_range(1..60))
+                                .map(|_| if rng.random_bool(0.3) {
+                                    at + rng.random_range(0..200)
+                                } else {
+                                    rng.random_range(0..IDS)
+                                })
+                                .collect();
+                            find_ahead(&s, trees[*tree], near, &[rng.random_range(0..3)], ids);
+                        }
+                        for (i, id) in ids.iter().enumerate() {
+                            let places = &mut near.ahead_mut()[0];
+                            places.go_to(i);
+                            if i % 16 == 0 {
+                                s.touch_ahead(places);
+                            }
+                            // Now and then a key of another row or tree.
+                            let id = if rng.random_range(0..20) == 0 { rng.random_range(0..IDS) } else { *id };
+                            let tree = if rng.random_range(0..20) == 0 { 1 - *tree } else { *tree };
+                            for d in 0..3 {
+                                let k = key(id, d);
+                                let hit = s
+                                    .get_stamped_near(trees[tree], &k, &mut out, Some(&mut *near))
+                                    .unwrap();
+                                let got = hit.map(|_| out.clone());
+                                assert_eq!(
+                                    got.as_ref(),
+                                    models[tree].get(&k),
+                                    "round {round}, again {again}, row {i}, key {k:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let used: u64 = batches.iter().map(|(n, ..)| n.used_ahead).sum();
+            assert!(used > 10_000, "only {used} reads used a leaf found ahead");
+            assert!(max_listed > 20, "only {max_listed} pages were free at once");
+            assert_check_ok(&s);
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #681: readers that find the leaves of batches of keys, in any
+    /// order, and touch them together, find every key that stayed, while a
+    /// writer takes blocks of keys out, which frees their leaves, and puts
+    /// others back, which takes the pages again. A block's counter is odd while
+    /// its keys are out, as in
+    /// [`concurrent_reads_through_kept_leaves_miss_no_key`].
+    fn concurrent_reads_at_leaves_found_ahead_miss_no_key(ctx) {
+        const KEYS: u64 = 8_000;
+        // About four leaves.
+        const BLOCK: u64 = 400;
+        let dir = &test_dirs()[0];
+        let e = engine(dir.path(), 512 << 20);
+        let s = e.store();
+        let tree = s.create_tree().unwrap();
+        let value = |k: u64| k.to_be_bytes().repeat(8);
+        let write = |block: u64, put: bool| {
+            let keys: Vec<([u8; 8], Vec<u8>)> = (block * BLOCK..(block + 1) * BLOCK)
+                .map(|k| (k.to_be_bytes(), value(k)))
+                .collect();
+            let batch: Vec<Write<'_>> = keys
+                .iter()
+                .map(|(k, v)| Write {
+                    tree,
+                    key: k,
+                    value: put.then_some(v.as_slice()),
+                    stamp: 0,
+                })
+                .collect();
+            s.apply(&batch).unwrap();
+        };
+        (0..KEYS / BLOCK).for_each(|b| write(b, true));
+        let stop = AtomicBool::new(false);
+        let used = AtomicUsize::new(0);
+        let blocks: Vec<AtomicUsize> = (0..KEYS / BLOCK).map(|_| AtomicUsize::new(0)).collect();
+        std::thread::scope(|sc| {
+            for r in 0..3 {
+                let (stop, used, blocks) = (&stop, &used, &blocks);
+                let mut rng = ctx.stream(&format!("reader-{r}"));
+                sc.spawn(move || {
+                    let mut near = Nearby::default();
+                    let mut out = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let ids: Vec<u64> =
+                            (0..rng.random_range(1..60)).map(|_| rng.random_range(0..KEYS)).collect();
+                        find_ahead(&s, tree, &mut near, &[], &ids);
+                        for (i, id) in ids.iter().enumerate() {
+                            let places = &mut near.ahead_mut()[0];
+                            places.go_to(i);
+                            if i % 16 == 0 {
+                                s.touch_ahead(places);
+                            }
+                            let block = &blocks[(id / BLOCK) as usize];
+                            let before = block.load(Ordering::SeqCst);
+                            let hit = s
+                                .get_stamped_near(tree, &id.to_be_bytes(), &mut out, Some(&mut near))
+                                .unwrap();
+                            if before % 2 == 0 && block.load(Ordering::SeqCst) == before {
+                                assert!(hit.is_some(), "key {id} missing");
+                            }
+                            if hit.is_some() {
+                                assert_eq!(out, value(*id));
+                            }
+                        }
+                    }
+                    used.fetch_add(near.used_ahead as usize, Ordering::Relaxed);
+                });
+            }
+            let mut rng = ctx.stream("writer");
+            let mut away: Vec<u64> = Vec::new();
+            for _ in 0..3_000 {
+                // Up to six blocks are out at a time.
+                if away.len() == 6 || (!away.is_empty() && rng.random_bool(0.5)) {
+                    let b = away.swap_remove(rng.random_range(0..away.len()));
+                    write(b, true);
+                    blocks[b as usize].fetch_add(1, Ordering::SeqCst);
+                } else {
+                    let b = rng.random_range(0..KEYS / BLOCK);
+                    if !away.contains(&b) {
+                        blocks[b as usize].fetch_add(1, Ordering::SeqCst);
+                        write(b, false);
+                        away.push(b);
+                    }
+                }
+            }
+            stop.store(true, Ordering::Release);
+        });
+        let used = used.load(Ordering::Relaxed);
+        assert!(used > 1_000, "only {used} reads used a leaf found ahead");
+        assert_check_ok(&s);
+    }
+}
+
+/// A tree of the keys `10 i` below `10 n`, each its own value, and a
+/// [`Nearby`] with the leaf of key `10 at` found ahead, which is returned.
+fn found_leaf(s: &Store<'_>, n: u64, at: u64) -> (Tree, Nearby, u64) {
+    let tree = s.create_tree().unwrap();
+    for i in 0..n {
+        let k = (10 * i).to_be_bytes();
+        put(s, tree, &k, &k);
+    }
+    let mut near = Nearby::default();
+    assert!(find_ahead(s, tree, &mut near, &[], &[10 * at]));
+    let page = near.ahead_mut()[0].leaf(None);
+    assert_ne!(page, 0);
+    (tree, near, page)
+}
+
+/// rmp #681: each check a read makes of the leaf found ahead, alone, as
+/// [`a_kept_leaf_is_left_once_it_split_or_was_freed_or_is_another_page`] for
+/// a kept one: the batch that changed the leaf counts as still running.
+#[test]
+fn a_leaf_found_ahead_is_left_once_it_split_or_was_freed_or_is_another_page() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let write = |tree: Tree, keys: std::ops::Range<u64>, put: bool| {
+        let keys: Vec<[u8; 8]> = keys.map(u64::to_be_bytes).collect();
+        let batch: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: put.then_some(&k[..]),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    };
+    let high = |page: u64| {
+        let pin = e.pool().fetch(page).unwrap();
+        let g = pin.read().unwrap();
+        u64::from_be_bytes(padded(node::high_key(&g).unwrap()))
+    };
+    let value = Some(15_000u64.to_be_bytes().to_vec());
+    // Used while nothing changed.
+    let (tree, mut near, page) = found_leaf(&s, 3_000, 1_500);
+    assert_eq!(near_get(&s, tree, &mut near, 15_000), value);
+    assert_eq!(near.used_ahead, 1);
+    // A split that moves the key to the page to the right.
+    write(tree, 14_000..15_000, true);
+    assert!(high(page) <= 15_000, "the key did not move");
+    near.ahead_mut()[0].assume_applied(s.applied());
+    assert_eq!(near_get(&s, tree, &mut near, 15_000), value);
+    // The leaf is emptied: its range joins the leaf to its right.
+    let (tree, mut near, page) = found_leaf(&s, 3_000, 1_500);
+    write(tree, 0..high(page), false);
+    assert!(node::is_deleted(
+        &e.pool().fetch(page).unwrap().read().unwrap()
+    ));
+    write(tree, 15_000..15_001, true);
+    near.ahead_mut()[0].assume_applied(s.applied());
+    assert_eq!(near_get(&s, tree, &mut near, 15_000), value);
+    // The page holds a leaf of another tree.
+    let (tree, mut near, _) = found_leaf(&s, 3_000, 1_500);
+    let other = s.create_tree().unwrap();
+    put(&s, other, &1u64.to_be_bytes(), b"other");
+    near.ahead_mut()[0].assume_applied(s.applied());
+    near.ahead_mut()[0].leaf(Some(other.root));
+    assert_eq!(near_get(&s, tree, &mut near, 15_000), value);
+    // The page is an inner page of the same tree.
+    let (tree, mut near, _) = found_leaf(&s, 3_000, 1_500);
+    near.ahead_mut()[0].leaf(Some(tree.root));
+    assert_eq!(near_get(&s, tree, &mut near, 15_000), value);
+    assert_eq!(near.used_ahead, 0);
+    assert_check_ok(&s);
+}
+
+/// rmp #681: a leaf found ahead is used only while no batch was applied
+/// since ([`a_kept_leaf_whose_page_was_taken_again_is_not_read`]).
+#[test]
+fn a_leaf_found_ahead_whose_page_was_taken_again_is_not_read() {
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let (tree, mut near, page) = found_leaf(&s, 3_000, 1_500);
+    let write = |keys: std::ops::Range<u64>, put: bool| {
+        let keys: Vec<[u8; 8]> = keys.map(u64::to_be_bytes).collect();
+        let batch: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: put.then_some(&k[..]),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    };
+    write(0..20_000, false);
+    write(15_000..15_001, true);
+    write(100_000..140_000, true);
+    {
+        let pin = e.pool().fetch(page).unwrap();
+        let g = pin.read().unwrap();
+        assert_eq!(page::tree(&g), tree.id);
+        assert_eq!(page::page_type(&g), Some(PageType::Leaf));
+        assert!(!node::is_deleted(&g) && !node::beyond_high_key(&g, &15_000u64.to_be_bytes()));
+        let mut found = Vec::new();
+        node::leaf_for_each_from(&g, &[], &mut Vec::new(), |k, _, _| {
+            found.push(k.to_vec());
+            true
+        })
+        .unwrap();
+        assert!(
+            found[0] >= 100_000u64.to_be_bytes().to_vec(),
+            "not taken again"
+        );
+    }
+    assert_eq!(
+        near_get(&s, tree, &mut near, 15_000),
+        Some(15_000u64.to_be_bytes().to_vec())
+    );
+}
+
+/// rmp #681: the page requests of far reads whose leaves were found ahead,
+/// in a tree of three levels, and the keys a found leaf serves. A batch
+/// requests each inner page it needs a few times and each read one leaf; the
+/// pages touched count nothing. The leaves of the keys `(id, 1)` also serve
+/// `(id, 2)` or are left, and never serve `(id, 0)`, which the leaf before may
+/// hold. In a database opened again nothing is in the cache: nothing is
+/// found, and nothing is read.
+#[test]
+fn far_reads_of_a_batch_share_the_inner_pages_and_read_nothing_ahead() {
+    const IDS: u64 = 6_000;
+    // This thread's requests: the engine's own threads read pages too.
+    let requests = || {
+        let c = crate::storage::counters::current();
+        c.hits + c.misses
+    };
+    let dir = &test_dirs()[0];
+    let e = engine(dir.path(), 512 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    let key = |id: u64, dir: u64| {
+        let mut k = [&id.to_be_bytes()[..], &dir.to_be_bytes()].concat();
+        k.extend([7; 16]);
+        k
+    };
+    let keys: Vec<Vec<u8>> = (0..IDS)
+        .flat_map(|id| (0..3).map(move |dir| key(id, dir)))
+        .collect();
+    let value = [5u8; 300];
+    for part in keys.chunks(500) {
+        let batch: Vec<Write<'_>> = part
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: Some(&value),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&batch).unwrap();
+    }
+    let stats = assert_check_ok(&s);
+    let (height, inners) = {
+        let t = tree_stats(&stats, tree.id());
+        (t.height, t.inner)
+    };
+    assert_eq!(height, 3);
+    let suffix = 1u64.to_be_bytes();
+    let read = |near: &mut Nearby, ids: &[u64], dirs: &[u64]| {
+        let mut out = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let places = &mut near.ahead_mut()[0];
+            places.go_to(i);
+            if i % 16 == 0 {
+                s.touch_ahead(places);
+            }
+            for &d in dirs {
+                let hit = s.get_stamped_near(tree, &key(id, d), &mut out, Some(&mut *near));
+                assert!(hit.unwrap().is_some(), "({id}, {d})");
+            }
+        }
+    };
+    let far: Vec<u64> = (0..IDS).map(|i| i * 1_009 % IDS).collect();
+    let mut near = Nearby::default();
+    let before = requests();
+    for batch in far.chunks(1_000) {
+        assert!(find_ahead(&s, tree, &mut near, &suffix, batch));
+        read(&mut near, batch, &[1]);
+    }
+    let got = requests() - before;
+    assert_eq!(near.used_ahead, IDS);
+    // Six batches, each with a descent to each of the lowest inner pages.
+    assert!(
+        got <= IDS + 6 * 2 * inners,
+        "{got} requests, {inners} inner pages"
+    );
+    assert_eq!(near.far(), IDS, "each read is in another leaf");
+
+    // Every direction of every node.
+    for batch in far.chunks(1_000) {
+        assert!(find_ahead(&s, tree, &mut near, &suffix, batch));
+        read(&mut near, batch, &[0, 1, 2]);
+    }
+
+    // More rows than a batch has places: the others descend.
+    let mut near = Nearby::default();
+    assert!(find_ahead(&s, tree, &mut near, &suffix, &far[..1_500]));
+    read(&mut near, &far[..1_500], &[1]);
+    assert_eq!(near.used_ahead, ahead::ROWS as u64);
+
+    // A tree of one leaf has no inner page.
+    let small = s.create_tree().unwrap();
+    put(&s, small, &1u64.to_be_bytes(), b"v");
+    assert!(!find_ahead(&s, small, &mut near, &[], &[1]));
+
+    // A key of another tree, and a row without a leaf, cost their descent.
+    let cost = |near: &mut Nearby, tree: Tree, id: u64| {
+        let before = requests();
+        s.get_stamped_near(tree, &key(id, 1), &mut Vec::new(), Some(near))
+            .unwrap();
+        requests() - before
+    };
+    let mut near = Nearby::default();
+    let places = &mut near.ahead_mut()[0];
+    places.start(&suffix, [Some(3_000), None].into_iter());
+    assert!(s.find_ahead(tree, places));
+    assert_eq!(cost(&mut near, small, 3_000), 1);
+    near.ahead_mut()[0].go_to(1);
+    assert_eq!(cost(&mut near, tree, 0), 3);
+    near.ahead_mut()[0].go_to(0);
+    assert_eq!(cost(&mut near, tree, 3_000), 1);
+
+    // A search that comes to an inner page left of its key, as it does while
+    // a split has not reached the parent, goes on to the right.
+    let left = {
+        let pin = e.pool().fetch(tree.root).unwrap();
+        let g = pin.read().unwrap();
+        node::inner_child(&g, &[]).unwrap().1
+    };
+    let mut near = Nearby::default();
+    let places = &mut near.ahead_mut()[0];
+    places.start(&suffix, [Some(IDS - 1)].into_iter());
+    assert!(s.find_ahead(Tree { root: left, ..tree }, places));
+    assert_eq!(cost(&mut near, tree, IDS - 1), 1);
+
+    // The leaves are those of the batch applied before the search, whatever
+    // was applied during it.
+    ahead::SEARCHED.set(Some(|s| {
+        s.create_tree().unwrap();
+    }));
+    let applied = s.applied();
+    assert!(find_ahead(&s, tree, &mut near, &suffix, &[3_000]));
+    assert!(s.applied() > applied);
+    read(&mut near, &[3_000], &[1]);
+    assert_eq!(near.used_ahead, 1, "a leaf of an unknown batch was used");
+
+    let root = tree;
+    drop(e);
+    let e = Engine::open(
+        dir.path(),
+        crate::test_support::no_flush(),
+        512 << 20,
+        Arc::new(RecordingSink::default()),
+    )
+    .unwrap();
+    let s = e.store();
+    let before = requests();
+    assert!(!find_ahead(&s, root, &mut near, &suffix, &far[..100]));
+    assert_eq!(requests(), before);
+    assert!(e.pool().resident(root.root).is_none());
+}
+
 /// #14: the scan keeps its key-space position. After the scan has copied
 /// the first leaf, every leaf but the last is emptied and freed, so their
 /// ranges join the last leaf (TS-05 Underflow), and a key is inserted
@@ -1175,7 +2111,7 @@ lpg_test! {
         let key = |rng: &mut ChaCha8Rng| {
             adj_key(Adj {
                 node: rng.random_range(0..40),
-                dir: rng.random_range(0..2),
+                dir: rng.random_range(0..3),
                 ty: rng.random_range(0..3),
                 nbr: rng.random_range(0..400),
                 edge: rng.random_range(0..100_000),
@@ -1427,19 +2363,18 @@ fn version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one() {
 }
 
 lpg_test! {
-    /// rmp #170: a leaf that a batch already changed, and left without a
-    /// stamp at or below the batch's freeze horizon, skips the scan for one
-    /// on its next change in the batch ([`PageWriter::leaf_clean`]). Two
-    /// databases run the same batches of stamped and unstamped puts,
-    /// deletes and delete stamps under random horizons, many on the same
-    /// leaves, one with the skip and one scanning every change
-    /// (`write::NO_CLEAN_LEAVES`): every page is equal byte for byte after
-    /// each batch. The stamped puts over entries stamped at or below the
-    /// horizon add version entries with a frozen `created_ts` to leaves
-    /// the batch changed before, which the next change must rewrite.
-    fn a_batch_skips_the_frozen_scan_only_where_it_finds_nothing(ctx) {
+    /// rmp #500: a leaf keeps the stamps at or below the freeze horizon
+    /// until it is full, and that changes no entry, no page and no split.
+    /// Two databases run the same batches of stamped and unstamped puts,
+    /// deletes and delete stamps under rising horizons, many on the same
+    /// leaves, one dropping the stamps at every change of a leaf
+    /// ([`with_eager_freeze`]). After each batch every page that is not a
+    /// leaf is equal byte for byte, and every leaf holds the same entries,
+    /// values and right link, but for creation stamps at or below the
+    /// horizon, which both read as none.
+    fn keeping_frozen_stamps_changes_no_entry_and_no_split(ctx) {
         use crate::tx::commit::Ids;
-        let dirs = [ctx.temp_dir().join("skip"), ctx.temp_dir().join("scan")];
+        let dirs = [ctx.temp_dir().join("keep"), ctx.temp_dir().join("drop")];
         let es: Vec<Engine> = dirs
             .iter()
             .map(|d| {
@@ -1465,8 +2400,8 @@ lpg_test! {
         // The last commit timestamp: the stamps of a batch are its own.
         let mut ts = es[0].store().lock().log_ref().counters.commit_ts;
         let first_ts = ts;
-        let mut commits = 0;
-        for b in 0..80 {
+        let (mut freeze, mut kept, mut splits) = (0, 0u32, 0);
+        for b in 0..160 {
             // A run of neighbouring keys, so that one leaf takes several
             // changes in the batch.
             let first = rng.random_range(0..keys.len() - 60);
@@ -1492,30 +2427,26 @@ lpg_test! {
                     stamp,
                 });
             }
-            let freeze = if ts == first_ts || rng.random_bool(0.3) {
-                0
-            } else {
-                rng.random_range(1..=ts)
-            };
+            if ts > first_ts && rng.random_bool(0.7) {
+                freeze = rng.random_range(freeze.max(1)..=ts);
+            }
             let mut got = Vec::new();
-            for (e, scan) in es.iter().zip([false, true]) {
-                super::write::NO_CLEAN_LEAVES.with(|c| c.set(scan));
-                let c = e
-                    .commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
+            for (e, eager) in es.iter().zip([false, true]) {
+                let c = with_eager_freeze(eager, || {
+                    e.commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
                         st.set_freeze_horizon(freeze);
                         let r = store.apply_batch(st, Some(wal), &batch, 0);
                         st.set_freeze_horizon(0);
                         r
                     })
                     .unwrap()
-                    .commit_ts;
+                    .commit_ts
+                });
                 got.push(c);
             }
-            super::write::NO_CLEAN_LEAVES.with(|c| c.set(false));
             assert_eq!(got[0], got[1], "batch {b}");
             assert_eq!(got[0], ts + 1, "batch {b}: the stamps are the commit's");
             ts = got[0];
-            commits += 1;
             state = next;
             let n = es[0].data().page_count();
             assert_eq!(n, es[1].data().page_count(), "batch {b}");
@@ -1527,7 +2458,25 @@ lpg_test! {
                 };
                 let (a, s) = (page(&es[0]), page(&es[1]));
                 if let (Some(a), Some(s)) = (&a, &s) {
-                    assert!(a[4..] == s[4..], "batch {b}: page {p} differs");
+                    if page::page_type(a) == Some(PageType::Leaf) && page::tree(a) == tree.id() {
+                        let entries = |page: &[u8], kept: &mut u32| {
+                            let (mut buf, mut out) = (Vec::new(), Vec::new());
+                            node::leaf_for_each_from(page, &[], &mut buf, |k, v, mut st| {
+                                if st.created != 0 && st.created <= freeze {
+                                    (st.created, *kept) = (0, *kept + 1);
+                                }
+                                out.push((k.to_vec(), format!("{v:?} {st:?}")));
+                                true
+                            })
+                            .unwrap();
+                            (out, node::right(page), node::high_key(page).map(<[u8]>::to_vec))
+                        };
+                        let none = &mut 0;
+                        assert_eq!(entries(a, &mut kept), entries(s, none), "batch {b} page {p}");
+                        splits = splits.max(p);
+                    } else {
+                        assert!(a[4..] == s[4..], "batch {b}: page {p} differs");
+                    }
                 } else {
                     assert_eq!(a.is_some(), s.is_some(), "batch {b}: page {p} residency");
                 }
@@ -1536,7 +2485,8 @@ lpg_test! {
         // No integrity check: an unstamped delete of a key with version
         // entries leaves them without a current entry, as in
         // `version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one`.
-        assert_eq!(commits, 80);
+        assert!(kept > 1_000, "only {kept} stamps were kept past the horizon");
+        assert!(splits > tree.root + 3, "the leaves never split");
     }
 }
 
@@ -1760,7 +2710,7 @@ fn a_leaf_whose_links_disagree_is_corruption() {
                     n <= keys.len()
                 })
             } else {
-                s.scan_leaf_visible(tree, b"", &at, None, u64::MAX - 1, |_| true)
+                s.scan_leaf_visible(tree, b"", &at, None, u64::MAX - 1, None, |_| true)
                     .map(drop)
             };
             assert!(matches!(r, Err(Error::Corruption(_))), "{what}: {n} {r:?}");

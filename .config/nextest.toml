@@ -32,6 +32,8 @@ disk-heavy = { max-threads = 3 }
 # slowest legitimate test, `suites::fault::restore_` in full on both lab
 # file systems, took 189.9 s (2026-10-08, docs/evidence/lab-sprint-2), and
 # 221.0 s before and 141.5 s after its runs went parallel (2026-10-11).
+# Since b03d13a it also fails each of its calls with EIO, 2 819 runs for each
+# file system instead of 666, and has a limit of its own, below.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 10 }
 
@@ -66,10 +68,29 @@ priority = 100
 [[profile.default.overrides]]
 filter = 'test(=suites::fault::restore_)'
 priority = 90
+# 311.3 s on ext4 and 374.0 s on XFS, one after the other on a machine that
+# also ran other work (2026-12-26): 25 minutes leave a factor of two.
+slow-timeout = { period = "60s", terminate-after = 25 }
 
 [[profile.default.overrides]]
 filter = 'test(=suites::fault::commits)'
 priority = 80
+
+# The nightly profile runs 40 times the rounds of the default one: 360 rounds
+# took 466 s alone on ext4 with seed FB5D5C6A1456C683, and more than 600 s
+# beside the suite (2026-12-26). So it starts early, and has 25 minutes.
+[[profile.default.overrides]]
+filter = 'test(=suites::agree::indexes_and_counts_agree_with_a_scan_after_random_work)'
+priority = 80
+slow-timeout = { period = "60s", terminate-after = 25 }
+
+# It measures how long a message holds the caller's runtime, at most 15 ms:
+# 7 ms at worst in 16 runs alone, and 18.5 ms beside the other test runs of
+# the gates, at a load of more than 60 on 16 processors (2026-12-26). So it
+# runs alone.
+[[profile.default.overrides]]
+filter = 'test(/^bolt::server::tests::bolt_large_messages_do_not_hold_the_runtime/)'
+threads-required = "num-test-threads"
 
 # The dataset profile (`.config/datasets-run.sh`, rmp #179): the dataset
 # suites run for hours (the SNB SF0.1 validation replay alone ≈ 2-3 h on a

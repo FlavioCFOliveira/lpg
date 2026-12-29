@@ -1,0 +1,20 @@
+/*
+ * LDBC SNB Business Intelligence query 18 (BI18: Friend recommendation) in lpg
+ * GQL (rmp #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-18.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (tag:Tag {name: $tag})<-[:HAS_INTEREST]-(person1:Person)-[:KNOWS]-(mutualFriend:Person)-[:KNOWS]-(person2:Person)-[:HAS_INTEREST]->(tag)
+WHERE person1 <> person2
+  AND NOT EXISTS { (person1)-[:KNOWS]-(person2) }
+RETURN person1.id AS person1Id, person2.id AS person2Id,
+       COUNT(DISTINCT mutualFriend) AS mutualFriendCount
+ORDER BY mutualFriendCount DESC, person1Id ASC, person2Id ASC
+LIMIT 20

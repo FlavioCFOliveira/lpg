@@ -354,11 +354,11 @@ fn explain_names_the_page_operators() {
     assert_eq!(find(&d, "Limit").unwrap().details, "LIMIT 3");
 }
 
-/// rmp #164: a value of `OFFSET` or `LIMIT` that is not a non-negative
-/// INT64 fails with 22G03 when the statement runs; a missing parameter is
-/// 42002.
+/// rmp #164 and #593: a negative value of `OFFSET` or `LIMIT` fails with
+/// 22G02 when the statement runs, and one that is no INT64 with 22G03; a
+/// missing parameter is 42002.
 #[test]
-fn a_page_value_that_is_not_a_non_negative_integer_fails_with_22g03() {
+fn a_page_value_that_is_not_a_non_negative_integer_fails() {
     let (_d, e) = db_with_cap(CAP);
     insert(&e, &[(Value::Int(1), Value::Int(1))]);
     for text in [
@@ -376,7 +376,12 @@ fn a_page_value_that_is_not_a_non_negative_integer_fails_with_22g03() {
         ] {
             let params = Params::from([("p".to_string(), v.clone())]);
             let err = try_rows(&e, text, &params).expect_err(text);
-            assert_eq!(err.code(), "22G03", "{text} {v:?}: {err}");
+            let code = if matches!(v, Value::Int(_)) {
+                "22G02"
+            } else {
+                "22G03"
+            };
+            assert_eq!(err.code(), code, "{text} {v:?}: {err}");
         }
         let err = try_rows(&e, text, &Params::new()).expect_err(text);
         assert_eq!(err.code(), "42002", "{text}: {err}");

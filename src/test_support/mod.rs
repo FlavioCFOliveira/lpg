@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::storage::{FsStorage, Storage, StorageFile, StorageLock};
 
 pub(crate) mod algo;
+#[cfg(feature = "bolt")]
+pub(crate) mod bolt;
 pub(crate) mod child;
 pub(crate) mod concurrent;
 pub(crate) mod conformance;
@@ -17,6 +19,7 @@ pub(crate) mod env;
 mod framework_tests;
 pub(crate) mod r#gen;
 pub(crate) mod generator;
+pub(crate) mod graphs;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;

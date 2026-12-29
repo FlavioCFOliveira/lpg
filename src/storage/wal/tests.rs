@@ -890,3 +890,61 @@ fn loom_no_commit_waits_for_a_stopped_writer() {
         assert_eq!(writer.join().unwrap() == 1, durable);
     });
 }
+
+/// rmp #520: after a failure, the outcome of the commits is unknown only in
+/// the groups whose commit frame began to be written, and no later frame is
+/// written.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn a_failure_leaves_only_the_groups_begun_in_doubt() {
+    let p = Progress::new(Arc::new(AtomicU64::new(0)), Counters::default());
+    p.note_join(1);
+    p.begin_commit_frame(1).unwrap();
+    // This one joined while group 1 was written.
+    p.note_join(2);
+    p.fail_waiters(io::ErrorKind::Other, "the device is gone".into());
+    let failure = |seq| p.outcome(seq, p.wait_durable(seq).unwrap_err());
+    assert!(matches!(failure(1), Error::CommitUnknown(e) if matches!(*e, Error::Io(_))));
+    assert!(matches!(failure(2), Error::Io(_)));
+    let e = p.begin_commit_frame(2).unwrap_err();
+    assert!(e.to_string().contains("the device is gone"), "{e}");
+    assert!(matches!(failure(2), Error::Io(_)));
+}
+
+/// `loom` model of a commit frame about to be written while the waiters are
+/// failed (rmp #520), over the real [`Progress`]: a committer that is told a
+/// failure other than [`Error::CommitUnknown`] is one whose frame is never
+/// written.
+#[cfg(loom)]
+#[test]
+fn loom_a_commit_that_failed_for_good_is_never_written() {
+    use crate::sync::Arc;
+    use crate::sync::atomic::AtomicBool;
+    loom::model(|| {
+        let progress = Arc::new(Progress::new(
+            Arc::new(AtomicU64::new(0)),
+            Counters::default(),
+        ));
+        progress.note_join(1);
+        let written = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (p, written) = (Arc::clone(&progress), Arc::clone(&written));
+            loom::thread::spawn(move || {
+                if p.begin_commit_frame(1).is_ok() {
+                    written.store(true, Ordering::SeqCst);
+                }
+            })
+        };
+        let committer = {
+            let p = Arc::clone(&progress);
+            loom::thread::spawn(move || {
+                let e = p.wait_durable(1).unwrap_err();
+                matches!(p.outcome(1, e), Error::CommitUnknown(_))
+            })
+        };
+        progress.fail_waiters(io::ErrorKind::Other, "another failure".into());
+        let unknown = committer.join().unwrap();
+        writer.join().unwrap();
+        assert!(unknown || !written.load(Ordering::SeqCst));
+    });
+}

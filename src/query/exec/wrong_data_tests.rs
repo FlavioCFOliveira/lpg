@@ -82,6 +82,12 @@ fn a_temporal_text_is_the_same_value_in_a_literal_and_in_a_function() {
             let expected = expected.clone().and_then(|v| {
                 if v.starts_with(kind) {
                     Ok(v)
+                } else if let Some(local) =
+                    v.strip_prefix("LOCAL ").filter(|_| f.starts_with("ZONED_"))
+                {
+                    // A text without a zone is in the session's, the offset
+                    // 0 here (GS15, rmp #551).
+                    Ok(format!("ZONED {local}+00:00"))
                 } else {
                     Err(refused.to_owned())
                 }
@@ -97,7 +103,8 @@ fn a_temporal_text_is_the_same_value_in_a_literal_and_in_a_function() {
 
 /// rmp #437: a field given twice to a temporal function, in any case, fails
 /// with 22G05, or 22G07 for `DURATION`, from a literal and from a
-/// parameter. A record that enters with a repeated name fails with 22N11
+/// parameter; the same name twice is no record at all, and fails with 42000
+/// (rmp #559). A record that enters with a repeated name fails with 22N11
 /// whatever the statement does with it.
 #[test]
 fn a_repeated_record_field_is_refused() {
@@ -114,6 +121,7 @@ fn a_repeated_record_field_is_refused() {
     ] {
         for (a, b) in [(field, field), (field, upper)] {
             let text = format!("INSERT (:T {{v: {f}({{\"{a}\": 1, \"{b}\": 2}})}})");
+            let code = if a == b { "42000" } else { code };
             let err = error(&e, &text);
             assert_eq!(err.code(), code, "{text}: {err}");
         }
@@ -121,6 +129,7 @@ fn a_repeated_record_field_is_refused() {
         // fields may be parameters, and no parameter as the record.
         for (a, b) in [(field, field), (field, upper)] {
             let text = format!("INSERT (:T {{v: {f}({{\"{a}\": $p, \"{b}\": $p}})}})");
+            let code = if a == b { "42000" } else { code };
             assert_eq!(
                 attempt(&e, &text, &params(one.clone())),
                 Err(code.into()),
@@ -591,6 +600,7 @@ fn a_malformed_timezone_field_is_refused() {
         ("+0130", Some("+01:30")),
         ("+01", Some("+01:00")),
         ("Z", Some("+00:00")),
+        ("UTC", Some("+00:00[UTC]")),
         (":30+01:00", None),
         (":30:30+01:00", None),
         (".5+01:00", None),
@@ -599,6 +609,8 @@ fn a_malformed_timezone_field_is_refused() {
         ("01:00", None),
         ("", None),
         ("Mars/Phobos", None),
+        ("localtime", None),
+        ("posixrules", None),
     ] {
         for (record, at) in [
             (
@@ -611,8 +623,12 @@ fn a_malformed_timezone_field_is_refused() {
             ),
         ] {
             let text = record.replace("'Z'", &format!("'{zone}'"));
+            // A time keeps the offset of a zone, not its name.
             let want = offset
-                .map(|o| format!("{at}{o}"))
+                .map(|o| match o.split_once('[') {
+                    Some((o, _)) if record.starts_with("ZONED_TIME") => format!("{at}{o}"),
+                    _ => format!("{at}{o}"),
+                })
                 .ok_or("22G06".to_string());
             assert_eq!(value(&e, &text), want, "{text}");
         }
@@ -829,10 +845,10 @@ fn a_let_does_not_read_its_own_definitions() {
     ] {
         assert_eq!(rows(&e, text), [[Value::Int(1)]], "{text}");
     }
-    // `LET … IN … END` is not supported, so no definition of one is read.
+    // The same in `LET … IN … END` (GE03, rmp #568).
     assert_eq!(
         error(&e, "RETURN LET a = 1, b = a IN b END AS x").code(),
-        "42001"
+        "42002"
     );
 }
 
@@ -871,20 +887,19 @@ fn an_integer_literal_with_a_leading_zero_is_refused() {
         let r = rows(&e, &format!("RETURN {n} AS x"));
         assert_eq!(r, [[Value::Float(want)]], "{n}");
     }
-    // lpg does not support these forms: they fail for that reason, and not
-    // for their first digit.
-    for (n, feature) in [
-        ("0x1F", "GL01"),
-        ("0o17", "GL02"),
-        ("0b11", "GL03"),
-        ("0.5", "GL04"),
-        ("00.5", "GL04"),
-        ("01.5", "GL04"),
-        ("01m", "GL05"),
-        ("01d", "GL07"),
+    // The first digit of the other forms may be zero (GL01 to GL07, rmp #545
+    // and #561).
+    for (n, want) in [
+        ("0x1F", "INTEGER:31"),
+        ("0o17", "INTEGER:15"),
+        ("0b11", "INTEGER:3"),
+        ("0.5", "DECIMAL:0.5"),
+        ("00.5", "DECIMAL:0.5"),
+        ("01.5", "DECIMAL:1.5"),
+        ("01m", "DECIMAL:1"),
+        ("01d", "FLOAT:1.0"),
     ] {
-        let err = error(&e, &format!("RETURN {n} AS x"));
-        assert!(err.to_string().contains(feature), "{n}: {err}");
+        assert_eq!(value(&e, n), Ok(want.into()), "{n}");
     }
 }
 
@@ -948,4 +963,437 @@ fn the_labels_of_inserted_nodes_are_counted_as_neo4j_counts_them() {
         assert_eq!(c.counters().labels_added, want, "{text}");
         tx.commit().unwrap();
     }
+}
+
+/// rmp #650: a name that the statement itself creates is the same name in
+/// its later parts. Each statement runs on a new database, whose token table
+/// has none of the names; `REMOVE` did nothing there.
+#[test]
+fn a_name_that_the_statement_creates_is_known_to_its_later_parts() {
+    let elements = "MATCH (n) OPTIONAL MATCH (n)-[e]->() \
+                    RETURN n IS LABELED New OR n IS LABELED B AS l, n.k AS k, e.k AS ek";
+    let (f, null) = (Value::Bool(false), Value::Null);
+    for write in [
+        "INSERT (n) SET n:New REMOVE n:New",
+        "INSERT (n) SET n IS New REMOVE n IS New",
+        "INSERT (n:New) REMOVE n:New",
+        "INSERT (n:New&B) REMOVE n:New, n:B",
+        "INSERT (n) SET n.k = 1 REMOVE n.k",
+        "INSERT (n {k: 1}) REMOVE n.k",
+        "INSERT (n) SET n = {k: 1} REMOVE n.k",
+        "INSERT (n)-[e:T]->(n) SET e.k = 1 REMOVE e.k",
+        "INSERT (n)-[e:T {k: 1}]->(n) REMOVE e.k",
+        "INSERT (n:New {k: 1}) RETURN n NEXT REMOVE n:New, n.k",
+        "INSERT (:New {k: 1}) NEXT MATCH (n:New WHERE n.k = 1) REMOVE n:New, n.k",
+    ] {
+        let (_d, e) = db();
+        attempt(&e, write, &Params::new()).unwrap_or_else(|c| panic!("{write}: {c}"));
+        let want = vec![vec![f.clone(), null.clone(), null.clone()]];
+        assert_eq!(rows(&e, elements), want, "{write}");
+    }
+    for (read, want) in [
+        ("INSERT (:New) NEXT MATCH (n:New) RETURN count(*) AS c", 1),
+        ("INSERT (:New) NEXT MATCH (n:!New) RETURN count(*) AS c", 0),
+        ("INSERT (n {k: 7}) RETURN n.k AS c", 7),
+        (
+            "INSERT (n {k: 7}) RETURN n NEXT MATCH (m WHERE m.k = 7) RETURN count(m) AS c",
+            1,
+        ),
+        (
+            "INSERT ()-[:T]->() NEXT MATCH ()-[e:T]->() RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "INSERT ()-[:T]->()-[:T]->() NEXT MATCH ()-[:T]->{2}() RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "INSERT ()-[:T]->() NEXT MATCH ANY SHORTEST ()-[:T]->+() RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "INSERT ()-[:T]->() NEXT MATCH ()-/T/->() RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "INSERT ()~[:T]~() NEXT MATCH ()~[:T]~() RETURN count(*) AS c",
+            2,
+        ),
+    ] {
+        let (_d, e) = db();
+        let got = attempt(&e, read, &Params::new());
+        assert_eq!(got, Ok(vec![vec![Value::Int(want)]]), "{read}");
+    }
+}
+
+/// Reads of the names of [`NEW_NAMES`], each with one sorted result.
+const READS_OF_NEW_NAMES: &[&str] = &[
+    "MATCH (n:New) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:!New) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:New|Other) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:New&Other) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:New&!Other) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:%) RETURN n.k AS c ORDER BY c",
+    "MATCH (n:!%) RETURN n.k AS c ORDER BY c",
+    "MATCH (n) RETURN n.k AS k, n IS LABELED New AS l, n IS NOT LABELED Other AS o ORDER BY k",
+    "MATCH (n) WHERE n.k IS NULL RETURN count(*) AS c",
+    "MATCH (n) RETURN n.k AS k, PROPERTY_EXISTS(n, k) AS p, PROPERTY_EXISTS(n, w) AS w ORDER BY k",
+    "MATCH (n {k: 2}) RETURN count(*) AS c",
+    "MATCH (n:New WHERE n.k > 1) RETURN n.k AS c",
+    "MATCH (n) FILTER n.k >= 2 RETURN n.k AS c ORDER BY c",
+    "MATCH (n) RETURN max(n.k) AS m, count(n.none) AS c",
+    "MATCH (n) RETURN n.k AS k, count(*) AS c GROUP BY k ORDER BY k",
+    "MATCH ()-[e:T]->() RETURN e.w AS c ORDER BY c",
+    "MATCH ()-[e:!T]-() RETURN e.w AS c ORDER BY c",
+    "MATCH ()-[e:T|U]-() RETURN e.w AS c ORDER BY c",
+    "MATCH ()-[e:T&U]-() RETURN count(*) AS c",
+    "MATCH ()-[e WHERE e.w = 2]->() RETURN count(*) AS c",
+    "MATCH ()-[e:T {w: 1}]->(m:Other) RETURN m.k AS c",
+    "MATCH ()~[e:U]~(n:New) RETURN n.k AS c",
+    "MATCH (a)-[e]-(b) WHERE e IS LABELED U RETURN count(*) AS c",
+    "MATCH (a:New)-[:T]->(b:Other)-[:T]->(c:!New) RETURN a.k + b.k + c.k AS c",
+    "MATCH (a:New)-[:T]->{1,2}(b) RETURN a.k AS a, b.k AS b ORDER BY a, b",
+    "MATCH ((x:New)-[e:T WHERE e.w > 0]->(y)){1,3} RETURN count(*) AS c",
+    "MATCH (a)-[:T|U]-{1,2}(b) RETURN count(*) AS c",
+    "MATCH TRAIL (a {k: 1})-[:!U]-*(b) RETURN count(*) AS c",
+    "MATCH p = ANY SHORTEST (a:New)-[:T]->+(b) RETURN PATH_LENGTH(p) AS c ORDER BY c",
+    "MATCH ALL SHORTEST (a:New)-[:T]->*(b:!New) RETURN a.k AS c ORDER BY c",
+    "MATCH SHORTEST 2 (a {k: 1})-[:T|U]-+(b {k: 3}) RETURN count(*) AS c",
+    "MATCH ((a)-[:T]->(b) | (a)~[:U]~(b)) RETURN count(*) AS c",
+    "MATCH ((a)-[:T]->(b) |+| (a)-[:T]->(b:Other)) RETURN count(*) AS c",
+    "MATCH (a)-/T/->(b) RETURN count(*) AS c",
+    "MATCH (a)-/!T/-(b) RETURN count(*) AS c",
+    "MATCH (n) WHERE EXISTS { MATCH (n)-[:T]->(:Other) } RETURN n.k AS c",
+    "MATCH (n) WHERE NOT EXISTS { MATCH (n)-[:T]->() } RETURN n.k AS c",
+    "RETURN VALUE { MATCH (m:New) RETURN sum(m.k) } AS c",
+    "MATCH (n) CALL (n) { MATCH (n)-[:T]->(m:!New) RETURN m.k AS k } RETURN k",
+    "MATCH (n:Other) OPTIONAL MATCH (n)-[:U]-(m:New) RETURN n.k AS n, m.k AS m",
+    "MATCH (n:New) RETURN COLLECT_LIST(n) AS l NEXT FOR x IN l RETURN x.k AS c ORDER BY c",
+    "MATCH (n:New) RETURN n NEXT MATCH (n)-[:T]->(m) RETURN m.k AS c ORDER BY c",
+    "MATCH (n:New) RETURN n.k AS c UNION ALL MATCH (n:!New) RETURN n.k AS c",
+    "MATCH (n:%) RETURN n.k AS c EXCEPT MATCH (n:Other) RETURN n.k AS c",
+    "CALL gds.degree.stream({nodeLabels: ['New'], relationshipTypes: ['T']}) \
+     YIELD nodeId, score RETURN sum(score) AS c",
+];
+
+/// Statements that create the graph of [`READS_OF_NEW_NAMES`] in several ways.
+const NEW_NAMES: &[&str] = &[
+    "INSERT (a:New {k: 1})-[:T {w: 1}]->(b:New&Other {k: 2})-[:T {w: 2}]->(c {k: 3}), \
+     (a)~[:U {w: 3}]~(c)",
+    "INSERT (a)-[e:T]->(b)-[f:T]->(c), (a)~[g:U]~(c) \
+     SET a:New, b:New, b:Other, a.k = 1, b = {k: 2}, c.k = 3, e.w = 1, f = {w: 2}, g.w = 3",
+];
+
+/// The rows of `text` in `tx`, or the error's GQLSTATUS.
+fn answer(tx: &mut crate::tx::Transaction, text: &str) -> Result<Vec<Vec<Value>>, String> {
+    // A point enters only as a parameter.
+    let at = Point::new(Srid::Cartesian2D, &[1.0, 1.0]).unwrap();
+    rows_in(tx, text, &params(Value::Point(Box::new(at)))).map_err(|e| format!("{}: {e}", e.code()))
+}
+
+/// The answer of `text` in a transaction of its own, committed if it succeeds.
+fn alone(e: &Engine, text: &str) -> Result<Vec<Vec<Value>>, String> {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let r = answer(&mut tx, text);
+    if r.is_ok() {
+        tx.commit().unwrap();
+    }
+    r
+}
+
+/// rmp #650: a read gives the same rows whether the database knew its names
+/// before the statement, or before the transaction, that created them. The
+/// reference is a database that held them all when the read was bound.
+#[test]
+fn a_read_of_a_name_that_was_new_when_it_was_bound_gives_the_same_rows() {
+    let known = db();
+    alone(&known.1, NEW_NAMES[0]).unwrap();
+    let empty = db();
+    alone(&empty.1, NEW_NAMES[0]).unwrap();
+    alone(&empty.1, "MATCH (n) DETACH DELETE n").unwrap();
+    let mut wrong = Vec::new();
+    let mut is = |how: &str, got, want: &Result<_, String>| {
+        if got != *want {
+            wrong.push(format!("{how}\n  got  {got:?}\n  want {want:?}"));
+        }
+    };
+    for read in READS_OF_NEW_NAMES {
+        let want = alone(&known.1, read);
+        assert!(want.is_ok(), "{read}: {want:?}");
+        for write in NEW_NAMES {
+            // In one statement.
+            let text = format!("{write} NEXT {read}");
+            let (_d, e) = db();
+            is(&text, alone(&e, &text), &want);
+            // In one transaction, whose first run of the read may be cached;
+            // then rolled back, and again.
+            let (_d, e) = db();
+            let before = alone(&empty.1, read);
+            // An algorithm refuses a name that the database does not hold.
+            let refused = read.contains("gds.");
+            for run in 0..3 {
+                let how = |at: &str| format!("run {run}, {at} `{write}`: {read}");
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                if !refused {
+                    is(&how("before"), answer(&mut tx, read), &before);
+                }
+                answer(&mut tx, write).unwrap();
+                is(&how("after"), answer(&mut tx, read), &want);
+                if run < 2 {
+                    tx.abort();
+                } else {
+                    tx.commit().unwrap();
+                }
+            }
+            is(&format!("committed: {read}"), alone(&e, read), &want);
+        }
+        // In a graph that the same program creates.
+        let one = ["NEXT", "UNION", "EXCEPT"]
+            .iter()
+            .all(|w| !read.contains(w));
+        if one && read.starts_with("MATCH") {
+            let g = "NEXT USE /public/g";
+            let text = format!("CREATE GRAPH /public/g ANY {g} {} {g} {read}", NEW_NAMES[0]);
+            let (_d, e) = db();
+            is(&text, alone(&e, &text), &want);
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// rmp #650: a program that writes gives the same rows and leaves the same
+/// graph in a new database and in one that knew all its names.
+#[test]
+fn a_program_that_writes_new_names_does_what_it_does_with_known_ones() {
+    let state = "MATCH (n) OPTIONAL MATCH (n)-[e]->(m) \
+                 RETURN n IS LABELED New AS a, n IS LABELED B AS b, n.k AS k, n.j AS j, \
+                        e IS LABELED T AS t, e.w AS w, m.k AS m ORDER BY k, j, w, m, a, b";
+    let mut wrong = Vec::new();
+    for text in [
+        "INSERT (n) SET n:New, n.k = 1 NEXT MATCH (n:New) SET n.k = n.k + 1, n:B REMOVE n:New",
+        "INSERT (n {k: 1}) SET n = {j: n.k}",
+        "INSERT (n {k: 1}) SET n = {} RETURN n.k AS k",
+        "INSERT (n {k: 1}) SET n.k = NULL RETURN n.k AS k",
+        "INSERT (a:New {k: 1})-[:T]->(b:B) NEXT MATCH (:New)-[e:T]->(b:B) DELETE e, b",
+        "INSERT (:New {k: 1}), (:B {k: 2}) NEXT MATCH (n:!New) DETACH DELETE n",
+        "INSERT (:New {k: 1})-[:T]->() NEXT MATCH (n WHERE EXISTS {(n)-[:T]->()}) DETACH DELETE n",
+        "FOR i IN [1, 2, 3] INSERT (:New {k: i}) NEXT MATCH (m:New WHERE m.k < 3) DELETE m",
+        "FOR i IN [1, 2, 3] CALL (i) { MATCH (m:New) RETURN count(*) AS c \
+         NEXT INSERT (:New {k: c}) RETURN c AS d } RETURN sum(d) AS s",
+        "FOR i IN [1, 2, 3] CALL (i) { \
+         RETURN VALUE { MATCH (m:New) RETURN count(*) } AS c NEXT INSERT (:New {k: c}) \
+         RETURN c AS d } RETURN sum(d) AS s",
+        "FOR i IN [1, 2, 3] CALL (i) { OPTIONAL MATCH (m:New WHERE m.k = i - 1) REMOVE m:New, m.k \
+         INSERT (:New&B {k: i}) }",
+        "FOR i IN [1, 2, 3] CALL (i) { OPTIONAL MATCH (m) SET m.j = i INSERT (:New {k: i}) }",
+        "FOR i IN [1, 2] CALL (i) { OPTIONAL MATCH ()-[e:T]->() DELETE e INSERT (:New {k: i})-[:T {w: i}]->() }",
+        "INSERT (a:New {k: 1}), (b:B {k: 2}) NEXT MATCH (a:New), (b:B) INSERT (a)-[:T {w: a.k}]->(b) \
+         NEXT MATCH ()-[e:T]->() SET e.w = e.w + 1 REMOVE e.k",
+        "INSERT (n:New {k: 1}) RETURN n AS x NEXT FOR y IN [x] SET y:B, y.j = y.k REMOVE y:New",
+        "INSERT (n:New {k: 1}) RETURN n NEXT CALL (n) { REMOVE n:New, n.k SET n:B }",
+        "INSERT (n:New) REMOVE n:New SET n:New REMOVE n:New",
+        "INSERT (n:New {k: 1}) NEXT OPTIONAL MATCH (m:B) REMOVE m:New, m.k",
+    ] {
+        let (_d, new) = db();
+        let (_d, known) = db();
+        for (kind, name) in [
+            (TokenKind::Label, "New"),
+            (TokenKind::Label, "B"),
+            (TokenKind::EdgeType, "T"),
+            (TokenKind::PropertyKey, "k"),
+            (TokenKind::PropertyKey, "j"),
+            (TokenKind::PropertyKey, "w"),
+        ] {
+            known.token(kind, name).unwrap();
+        }
+        let [got, want] = [&new, &known].map(|e| (alone(e, text), alone(e, state)));
+        assert!(want.0.is_ok(), "{text}: {want:?}");
+        if got != want {
+            wrong.push(format!("{text}\n  got  {got:?}\n  want {want:?}"));
+        }
+        println!("{text}\n  {want:?}");
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A plan that seeks an index is not used where the transaction dropped the
+/// index, and one made without the index serves neither after a rollback.
+#[test]
+fn a_plan_follows_an_index_dropped_and_restored_in_a_transaction() {
+    use crate::catalog::DEFAULT_GRAPH_ID;
+    use crate::index::{Entity, SchemaKind};
+    let (_d, e) = db();
+    let q = "MATCH (n:P WHERE n.k = 2) RETURN n.j AS j ORDER BY j";
+    let ints = |l: &[i64]| -> Vec<Vec<Value>> { l.iter().map(|i| vec![Value::Int(*i)]).collect() };
+    assert_eq!(rows(&e, q), ints(&[]));
+    rows(
+        &e,
+        "INSERT (:P {k: 1, j: 1}), (:P {k: 2, j: 2}), (:P {j: 3})",
+    );
+    let label = e.token(TokenKind::Label, "P").unwrap();
+    let key = e.token(TokenKind::PropertyKey, "k").unwrap();
+    let ix = e
+        .create_index(
+            DEFAULT_GRAPH_ID,
+            SchemaKind::Range,
+            Entity::Node,
+            label,
+            &[key],
+        )
+        .unwrap();
+    e.wait_index(ix).unwrap();
+    for _ in 0..2 {
+        assert_eq!(rows(&e, q), ints(&[2]), "by the index");
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert_eq!(answer(&mut tx, q), Ok(ints(&[2])));
+        assert!(tx.drop_schema(DEFAULT_GRAPH_ID, ix).unwrap());
+        answer(&mut tx, "INSERT (:P {k: 2, j: 4})").unwrap();
+        assert_eq!(answer(&mut tx, q), Ok(ints(&[2, 4])), "without the index");
+        tx.abort();
+        assert_eq!(rows(&e, q), ints(&[2]), "after the rollback");
+    }
+    // A plan that was made before the commit of the drop.
+    let mut old = e.begin(Isolation::Snapshot).unwrap();
+    assert_eq!(answer(&mut old, q), Ok(ints(&[2])));
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert!(tx.drop_schema(DEFAULT_GRAPH_ID, ix).unwrap());
+    tx.commit().unwrap();
+    rows(&e, "INSERT (:P {k: 2, j: 5})");
+    assert_eq!(answer(&mut old, q), Ok(ints(&[2])), "an older snapshot");
+    assert_eq!(rows(&e, q), ints(&[2, 5]), "after the drop");
+}
+
+/// A name of the catalog means the object that has it when the statement
+/// runs: a graph dropped and created again, in one transaction or in several,
+/// and one whose creation was rolled back.
+#[test]
+fn a_plan_follows_the_graph_that_has_the_name() {
+    let (_d, e) = db();
+    let q = "USE /public/g MATCH (n:N) RETURN count(*) AS c";
+    let c = |n| Ok(vec![vec![Value::Int(n)]]);
+    let missing = |r: Result<Vec<Vec<Value>>, String>| assert!(r.unwrap_err().starts_with("42002"));
+    missing(alone(&e, q));
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    answer(&mut tx, "CREATE GRAPH /public/g ANY").unwrap();
+    answer(&mut tx, "USE /public/g INSERT (:N)").unwrap();
+    assert_eq!(answer(&mut tx, q), c(1));
+    tx.abort();
+    missing(alone(&e, q));
+    alone(&e, "CREATE GRAPH /public/g ANY").unwrap();
+    assert_eq!(alone(&e, q), c(0));
+    alone(&e, "USE /public/g INSERT (:N), (:N)").unwrap();
+    for _ in 0..2 {
+        assert_eq!(alone(&e, q), c(2));
+    }
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert_eq!(answer(&mut tx, q), c(2));
+    answer(&mut tx, "DROP GRAPH /public/g").unwrap();
+    answer(&mut tx, "CREATE GRAPH /public/g { (:N) }").unwrap();
+    assert_eq!(answer(&mut tx, q), c(0));
+    answer(&mut tx, "USE /public/g INSERT (:N), (:N), (:N)").unwrap();
+    assert_eq!(answer(&mut tx, q), c(3));
+    tx.abort();
+    assert_eq!(alone(&e, q), c(2), "after the rollback");
+    alone(&e, "CREATE OR REPLACE GRAPH /public/g { (:M) }").unwrap();
+    assert_eq!(alone(&e, q), c(0));
+    let insert = alone(&e, "USE /public/g INSERT (:N)");
+    assert!(insert.unwrap_err().starts_with("G2000"), "the new type");
+}
+
+/// Two transactions that each read what the other writes do not both commit,
+/// also when no name of the reads was in the database when they were bound.
+#[test]
+fn a_read_of_an_unknown_name_conflicts_with_its_first_element() {
+    let one = Ok(vec![vec![Value::Int(0)]]);
+    for (read, write) in [
+        ("MATCH (n:New) RETURN count(*) AS c", "INSERT (:New)"),
+        (
+            "MATCH (n:Old&New) RETURN count(*) AS c",
+            "MATCH (n:Old) SET n:New",
+        ),
+        ("MATCH (n {k: 1}) RETURN count(*) AS c", "INSERT ({k: 1})"),
+        (
+            "MATCH (n:Old {k: 1}) RETURN count(*) AS c",
+            "MATCH (n:Old) SET n.k = 1",
+        ),
+        (
+            "MATCH ()-[e:T]->() RETURN count(*) AS c",
+            "MATCH (n:Old) INSERT (n)-[:T]->(n)",
+        ),
+        (
+            "MATCH (n:Old) WHERE EXISTS { MATCH (n)-[:T]->{1,2}() } RETURN count(*) AS c",
+            "MATCH (n:Old) INSERT (n)-[:T]->(n)",
+        ),
+        (
+            "MATCH p = ANY SHORTEST (n:Old)-[:T]->+() RETURN count(*) AS c",
+            "MATCH (n:Old) INSERT (n)-[:T]->(n)",
+        ),
+        (
+            "MATCH (n)-/T/->() RETURN count(*) AS c",
+            "MATCH (n:Old) INSERT (n)-[:T]->(n)",
+        ),
+        (
+            "CALL point.nodesWithinDistance('New', 'loc', $p, 1.0) \
+             YIELD node RETURN count(*) AS c",
+            "INSERT (:New {loc: $p})",
+        ),
+    ] {
+        // The first read compiles, the second one takes the cached plan.
+        for cached in [false, true] {
+            let (_d, e) = db();
+            rows(&e, "INSERT (:Old), (:Mark {m: 0})");
+            if cached {
+                assert_eq!(alone(&e, read), one, "{read}");
+            }
+            let mut a = e.begin(Isolation::Serializable).unwrap();
+            let mut b = e.begin(Isolation::Serializable).unwrap();
+            assert_eq!(answer(&mut a, read), one, "{read}");
+            answer(&mut b, "MATCH (m:Mark) RETURN m.m AS m").unwrap();
+            let end = |mut tx: crate::tx::Transaction, text| {
+                answer(&mut tx, text)?;
+                tx.commit().map(drop).map_err(|e| format!("commit: {e}"))
+            };
+            let first = end(b, write);
+            let second = end(a, "MATCH (m:Mark) SET m.m = 1");
+            assert_eq!(first, Ok(()), "{read} (cached: {cached})");
+            let e = second.unwrap_err();
+            assert!(
+                e.contains("could not be serialized"),
+                "{read} (cached: {cached}): {e}"
+            );
+        }
+    }
+}
+
+/// What a cached plan does not hold is what the database has when it runs: a
+/// constraint created later, the graph that a parameter names, and the names
+/// of another graph.
+#[test]
+fn a_cached_plan_meets_later_constraints_and_the_graph_of_a_parameter() {
+    use crate::catalog::DEFAULT_GRAPH_ID;
+    use crate::index::{Entity, SchemaKind};
+    let (_d, e) = db();
+    let int = |n| Ok(vec![vec![Value::Int(n)]]);
+    alone(&e, "CREATE GRAPH /public/g ANY").unwrap();
+    alone(&e, "CREATE GRAPH /public/h ANY").unwrap();
+    // The names are new to the database, and only the graph written has them.
+    let text = "USE /public/g INSERT (:New {k: 1}) \
+                NEXT USE CURRENT_GRAPH MATCH (n:New) RETURN count(*) AS c";
+    assert_eq!(alone(&e, text), int(0));
+    let q = "USE $$p MATCH (n:New {k: 1}) RETURN count(*) AS c";
+    for _ in 0..2 {
+        assert_eq!(attempt(&e, q, &params(Value::string("/public/g"))), int(1));
+        assert_eq!(attempt(&e, q, &params(Value::string("/public/h"))), int(0));
+    }
+    let insert = "INSERT (:U {v: 1})";
+    alone(&e, insert).unwrap();
+    alone(&e, insert).unwrap();
+    alone(&e, "MATCH (u:U) DELETE u").unwrap();
+    let u = e.token(TokenKind::Label, "U").unwrap();
+    let v = e.token(TokenKind::PropertyKey, "v").unwrap();
+    e.create_constraint(DEFAULT_GRAPH_ID, SchemaKind::Unique, Entity::Node, u, &[v])
+        .unwrap();
+    alone(&e, insert).unwrap();
+    assert!(alone(&e, insert).is_err(), "the constraint holds");
+    assert_eq!(alone(&e, "MATCH (u:U {v: 1}) RETURN count(*) AS c"), int(1));
 }

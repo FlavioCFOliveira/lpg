@@ -585,3 +585,64 @@ fn a_failed_garbage_collection_pass_is_counted_and_reported() {
     crate::tx::gc::pass(e.core()).unwrap();
     assert!(e.check_integrity_except(&[t.id()]).unwrap().is_empty());
 }
+
+/// FR-OBS-002: no event, and no answer but the rows, holds the credentials,
+/// a parameter or a bookmark that a Bolt client sent.
+#[cfg(feature = "bolt")]
+#[test]
+fn no_bolt_event_holds_what_the_client_sent() {
+    use rand::SeedableRng;
+
+    use crate::bolt::{Server, Version, tag};
+    use crate::test_support::bolt::{Accounts, PASSWORD, Peer, at, map, text};
+
+    let r = Recorder::default();
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let said = answers.clone();
+    recorded(&r, async move {
+        let d = graph_dir();
+        let db = create(d.path(), &TestAuth::new()).await;
+        let auth = Arc::new(Accounts::default());
+        let server = Server::new(db.clone(), "a:1", crate::Limits::default(), auth);
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(1);
+        let v = Version::new(6, 1);
+        let mut p = Peer::connect(&server, v, OWNER, &mut rng).await;
+        let secret = || param("p", s_("secret-42"));
+        for gql in ["RETURN $p + 1 AS x", "CALL point($p, 1)"] {
+            let r = p.query(gql, &secret(), map(&[])).await.unwrap_err();
+            said.lock().unwrap().push(format!("{r:?}"));
+            p.reset().await;
+        }
+        let of = |name, v| map(&[(name, v)]);
+        for extra in [
+            of("bookmarks", Value::List([text("secret-42")].into())),
+            of("mode", text("secret-42")),
+            of("db", text("secret-42")),
+            of("imp_user", text("nobody")),
+        ] {
+            let r = p.ask(tag::BEGIN, &[extra]).await;
+            assert!(at(&r.clone().failure(), "gql_status").is_some());
+            said.lock().unwrap().push(format!("{r:?}"));
+            p.reset().await;
+        }
+        p.leave().await;
+        let mut p = Peer::shake(&server, v, &mut rng).await;
+        p.ask(tag::HELLO, &[map(&Peer::agent())]).await.success();
+        let wrong = map(&[
+            ("scheme", text("basic")),
+            ("principal", text("secret-42")),
+            ("credentials", text("wrong-secret-42")),
+        ]);
+        let r = p.ask(tag::LOGON, &[wrong]).await;
+        said.lock().unwrap().push(format!("{r:?}"));
+        p.closed().await;
+        drop(server);
+        db.close().await.unwrap();
+    });
+    let lines = r.lines();
+    assert!(lines.iter().any(|l| l.contains("event lpg::bolt")));
+    let answers = answers.lock().unwrap();
+    for l in lines.iter().chain(answers.iter()) {
+        assert!(!l.contains("secret-42") && !l.contains(PASSWORD), "{l}");
+    }
+}

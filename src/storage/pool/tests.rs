@@ -1224,6 +1224,63 @@ fn a_frame_credit_admits_other_threads_pins_only_beside_its_need() {
     assert!(!e.core().health.is_unusable());
 }
 
+/// rmp #670: a walk from page to page holds one pin and one admission all
+/// along. Beside a credit with one spare frame it passes over every page and
+/// is never refused, while a second pin is; each page it leaves is unpinned,
+/// and the count ends with the walk, also when the walk ends in an error or
+/// began before the credit.
+#[test]
+fn a_walk_from_page_to_page_is_admitted_once() {
+    let (_dir, e, _hog, r, pages) = credit_engine(1, 0);
+    let pool = e.pool();
+    let (began_tx, began_rx) = std::sync::mpsc::channel();
+    let (set_tx, set_rx) = std::sync::mpsc::channel::<()>();
+    let start = pages.start;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let mut pin = pool.fetch(start).unwrap();
+            began_tx.send(()).unwrap();
+            set_rx.recv().unwrap();
+            for p in start + 1..start + 30 {
+                let left = pin.frame;
+                pin = pin.release_and_fetch(p, None).unwrap();
+                check(&pin.read().unwrap(), p);
+                assert_eq!(pool.pins.sum(), 1, "page {p}");
+                assert!(
+                    left == pin.frame
+                        || pool.frames[left as usize].pins.load(Ordering::Relaxed) != 1
+                );
+                if p % 7 == 0 {
+                    let refused = pool.fetch(start + 40).err().unwrap();
+                    assert!(matches!(refused, Error::MemoryLimit { .. }), "{refused}");
+                }
+            }
+            let misses = || -> u64 {
+                pool.shards
+                    .iter()
+                    .map(|s| s.misses.load(Ordering::Relaxed))
+                    .sum()
+            };
+            let before = misses();
+            let err = pin.release_and_fetch(u64::MAX, None).err().unwrap();
+            assert_eq!(misses(), before, "a page outside the file took a frame");
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+            assert_eq!(pool.pins.sum(), 0, "a failed walk kept its count");
+        });
+        began_rx.recv().unwrap();
+        pool.set_frame_credit(r, NEED).unwrap();
+        grow_credit(pool, &pages, NEED);
+        set_tx.send(()).unwrap();
+    });
+    assert_eq!(pool.pins.sum(), 0);
+    pool.clear_frame_credit();
+    assert!(
+        pool.frames
+            .iter()
+            .all(|f| matches!(f.pins.load(Ordering::Relaxed), 0 | FREE | EMPTY))
+    );
+}
+
 /// rmp #137: a pin that does not fit beside a frame credit takes one more
 /// buffer when the accountant has a free page, which pays for it, and is
 /// refused once there is none.
@@ -1633,4 +1690,71 @@ fn misses_below_the_watermark_wake_the_cleaner_and_never_wait() {
         e.pool().free_frames()
     );
     e.check().unwrap();
+}
+
+/// rmp #681: [`Pool::look_at`] gives the pages the pool holds, never waits
+/// for a latch, holds no pin afterwards, and leaves out a group once all
+/// groups together hold an eighth of the floor.
+#[test]
+fn pages_looked_at_together_are_never_waited_for_and_their_pins_are_bounded() {
+    let dir = &test_dirs()[0];
+    let e = quiet_engine(dir.path(), Arc::new(FsStorage), 512 << 20, false);
+    let pages = write_pages(e.data(), 40);
+    let held: Vec<u64> = pages.clone().take(20).collect();
+    fill(&e, pages.start..pages.start + 20);
+    let pool = e.pool();
+    let (requests, pins) = (pool.fetches(), pool.pins.sum());
+    let numbers = |pages: &[u64]| {
+        let mut seen = None;
+        pool.look_at(pages, |ps| {
+            let number =
+                |p: &[u8]| u64::from_le_bytes(p[HEADER_LEN..HEADER_LEN + 8].try_into().unwrap());
+            seen = Some(
+                ps.iter()
+                    .map(|p| p.as_ref().map(|p| number(p)))
+                    .collect::<Vec<_>>(),
+            );
+        });
+        seen
+    };
+    let absent = pages.end - 1;
+    let want = |ps: &[u64]| Some(ps.iter().map(|&p| Some(p)).collect::<Vec<_>>());
+    assert_eq!(numbers(&held[..3]), want(&held[..3]));
+    assert_eq!(numbers(&[held[0], absent]), Some(vec![Some(held[0]), None]));
+    // At most a group.
+    assert_eq!(numbers(&held), want(&held[..GROUP]));
+    {
+        // This thread holds the latch: waiting for it would never end.
+        let pin = pool.fetch(held[1]).unwrap();
+        let _g = pin.write().unwrap();
+        assert_eq!(
+            numbers(&held[..3]),
+            Some(vec![Some(held[0]), None, Some(held[2])])
+        );
+    }
+    assert_eq!(
+        pool.fetches(),
+        requests + 1,
+        "a page looked at counted as a request"
+    );
+    assert_eq!(pool.pins.sum(), pins);
+    assert!(pool.resident(absent).is_none(), "a page was read");
+
+    // Groups inside groups, until one is left out.
+    fn nest(pool: &Pool, page: u64, depth: u64) -> u64 {
+        let mut deepest = depth;
+        pool.look_at(&[page], |_| deepest = nest(pool, page, depth + 1));
+        deepest
+    }
+    let most = pool.floor_frames() / (8 * GROUP as u64);
+    assert!(most >= 2, "{most} groups");
+    assert_eq!(nest(pool, held[0], 0), most);
+    assert_eq!(nest(pool, held[0], 0), most, "the count did not go back");
+    assert_eq!(pool.pins.sum(), pins);
+
+    // A floor too small for one group.
+    let dir = &test_dirs()[0];
+    let e = quiet_engine(dir.path(), Arc::new(FsStorage), 16 << 20, false);
+    e.pool()
+        .look_at(&[0], |_| panic!("a group in a pool of a small floor"));
 }

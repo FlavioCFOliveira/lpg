@@ -41,6 +41,7 @@ pub mod digest;
 pub mod env;
 pub(crate) mod exec;
 pub mod ext;
+pub mod external;
 pub mod feeds;
 pub mod history;
 pub mod micro;

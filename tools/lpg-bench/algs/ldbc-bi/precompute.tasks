@@ -1,0 +1,19 @@
+# ldbc-bi/precompute.tasks - the precomputations of BI19 and BI20 in lpg GQL (rmp #515, #600).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0): Category: <GQL>, one line each.
+# Translated from https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+# neo4j/queries/bi-19-create-graph.cypher and bi-20-create-graph.cypher, Copyright [2020-]2026 Linked
+# Data Benchmark Council, Apache License 2.0. The reference projects a weighted graph into memory; lpg
+# has no projection from a query, so these statements store each edge of that graph, with its weight, as
+# an edge BI19_INTERACTION or BI20_INTERACTION. No other query reads these types.
+#
+# `round(x)` is FLOOR(x + 0.5): GQL has no ROUND, and Cypher rounds a half up. A weight is a FLOAT64.
+#
+# Order, before the first query and after every batch: PRE_PERSONS returns the ids of the persons;
+# then PRE19_EDGES and PRE20_EDGES, for lists $personIds of a few dozen ids that together cover all
+# persons, so that the write set of a statement stays small. Run the PRE19_DROP and PRE20_DROP
+# categories, for the same lists, BEFORE a batch of updates: the batch changes the weights.
+PRE_PERSONS: MATCH (p:Person) RETURN p.id AS personId ORDER BY personId ASC
+PRE19_DROP_EDGES: FOR personId IN $personIds MATCH (:Person {id: personId})-[e:BI19_INTERACTION]->(:Person) DELETE e
+PRE20_DROP_EDGES: FOR personId IN $personIds MATCH (:Person {id: personId})-[e:BI20_INTERACTION]->(:Person) DELETE e
+PRE19_EDGES: FOR personId IN $personIds MATCH (personA:Person {id: personId})-[:KNOWS]-(personB:Person), (personA)<-[:HAS_CREATOR]-(:Message)-[replyOf:REPLY_OF]-(:Message)-[:HAS_CREATOR]->(personB) RETURN personA, personB, COUNT(replyOf) AS numInteractions NEXT LET rounded = FLOOR(40.5E0 - SQRT(numInteractions)) INSERT (personA)-[:BI19_INTERACTION {weight: CASE WHEN rounded > 1 THEN rounded ELSE 1.0E0 END}]->(personB)
+PRE20_EDGES: FOR personId IN $personIds MATCH (personA:Person {id: personId})-[:KNOWS]-(personB:Person), (personA)-[saA:STUDY_AT]->(u:University)<-[saB:STUDY_AT]-(personB) RETURN personA, personB, MIN(ABS(saA.classYear - saB.classYear)) + 1 AS weight NEXT INSERT (personA)-[:BI20_INTERACTION {weight: CAST(weight AS FLOAT64)}]->(personB)

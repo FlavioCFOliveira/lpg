@@ -13,7 +13,7 @@ use super::{Orientation, Spec, Vectors};
 use crate::algo::mem::Mem;
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_of};
+use crate::storage::graph::{Graph, IN, OUT, UND, decode_adj, decode_edge, element_of};
 use crate::types::Value;
 use crate::types::record;
 
@@ -68,11 +68,7 @@ pub(crate) enum Any {
 /// A property value as a projection holds it: NaN when absent or not a
 /// number.
 fn number(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Float(f)) => *f,
-        _ => f64::NAN,
-    }
+    v.and_then(Value::number).unwrap_or(f64::NAN)
 }
 
 fn corrupt(what: &str) -> Error {
@@ -185,9 +181,7 @@ pub(crate) fn build(
                 let at = vs.val.len();
                 mem.push(&mut vs.row, at)?;
                 match key.and_then(|key| ps.iter().find(|(p, _)| *p == key).map(|(_, x)| x)) {
-                    Some(x @ (Value::Int(_) | Value::Float(_))) => {
-                        mem.push(&mut vs.val, number(Some(x)))?
-                    }
+                    Some(x) if x.number().is_some() => mem.push(&mut vs.val, number(Some(x)))?,
                     Some(Value::List(xs)) => {
                         vs.scalar = false;
                         for x in xs.iter() {
@@ -236,7 +230,8 @@ pub(crate) fn build(
     }
 
     // The adjacency tree: forward rows from OUT entries, reverse rows from
-    // IN entries.
+    // IN entries; an UND entry is in both, but in one of them in `UNDIRECTED`
+    // unless it is a self-loop's (rmp #580; `super`, "Undirected edges").
     let n = ids.len();
     let dense = |id: u64| ids.binary_search(&id).ok();
     let mut fwd_row: Vec<usize> = Vec::new();
@@ -244,7 +239,8 @@ pub(crate) fn build(
     let mut edge_ids: Vec<u64> = Vec::new();
     let mut rev_row: Vec<usize> = Vec::new();
     let mut rev_col: Vec<usize> = Vec::new();
-    let mut rev_edge: Vec<u64> = Vec::new();
+    // The edge and the source of each reverse entry.
+    let mut rev_edge: Vec<(u64, usize)> = Vec::new();
     let mut edge_types: Vec<u64> = Vec::new();
     scan(mem, g.adj, |mem, k, _| {
         let a = decode_adj(k).ok_or_else(|| corrupt("a malformed adjacency key"))?;
@@ -254,25 +250,35 @@ pub(crate) fn build(
         let (Some(u), Some(w)) = (dense(a.node), dense(a.nbr)) else {
             return Ok(());
         };
-        let (row, col) = if a.dir == OUT {
-            (&mut fwd_row, &mut fwd_col)
-        } else {
-            debug_assert_eq!(a.dir, IN);
-            (&mut rev_row, &mut rev_col)
+        let (forward, reverse) = match (a.dir, orientation) {
+            (OUT, _) => (true, false),
+            (IN, _) => (false, true),
+            (UND, Orientation::Undirected) => (u <= w, u >= w),
+            (UND, _) => (true, true),
+            _ => return Err(corrupt("a malformed adjacency key")),
         };
-        while row.len() <= u {
-            let at = col.len();
-            mem.push(row, at)?;
+        for (row, col, holds) in [
+            (&mut fwd_row, &mut fwd_col, forward),
+            (&mut rev_row, &mut rev_col, reverse),
+        ] {
+            if holds {
+                while row.len() <= u {
+                    let at = col.len();
+                    mem.push(row, at)?;
+                }
+                mem.push(col, w)?;
+            }
         }
-        mem.push(col, w)?;
-        if a.dir == OUT && spec.edge_types {
-            mem.push(&mut edge_types, a.ty)?;
+        if forward {
+            if spec.edge_types {
+                mem.push(&mut edge_types, a.ty)?;
+            }
+            mem.push(&mut edge_ids, a.edge)?;
         }
-        if a.dir == OUT {
-            mem.push(&mut edge_ids, a.edge)
-        } else {
-            mem.push(&mut rev_edge, a.edge)
+        if reverse {
+            mem.push(&mut rev_edge, (a.edge, w))?;
         }
+        Ok(())
     })?;
     for (row, len) in [(&mut fwd_row, fwd_col.len()), (&mut rev_row, rev_col.len())] {
         while row.len() <= n {
@@ -284,11 +290,14 @@ pub(crate) fn build(
     }
 
     // The forward position of each reverse entry, through the edge
-    // identifiers.
+    // identifiers and the sources, which tell the two entries of an undirected
+    // edge apart.
     let m = edge_ids.len();
-    mem.grow(m * size_of::<(u64, usize)>())?;
-    let mut by_id: Vec<(u64, usize)> = Vec::with_capacity(m);
-    by_id.extend(edge_ids.iter().enumerate().map(|(i, e)| (*e, i)));
+    mem.grow(m * size_of::<((u64, usize), usize)>())?;
+    let mut by_id: Vec<((u64, usize), usize)> = Vec::with_capacity(m);
+    for (u, r) in fwd_row.windows(2).enumerate() {
+        by_id.extend((r[0]..r[1]).map(|i| ((edge_ids[i], u), i)));
+    }
     by_id.sort_unstable();
     let mut rev_slot = mem.vec(m, 0usize)?;
     for (slot, e) in rev_slot.iter_mut().zip(&rev_edge) {

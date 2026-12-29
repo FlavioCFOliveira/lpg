@@ -226,7 +226,16 @@ impl ReadSet {
                 }
             }
             (h, Some(new)) => {
-                let r = reserve(new.len() as u64)?;
+                let r = match reserve(new.len() as u64) {
+                    Ok(r) => r,
+                    // The merge may have moved or raised the interval.
+                    Err(Error::MemoryLimit { .. }) if self.merge_largest() => {
+                        #[cfg(test)]
+                        super::MERGES.with(|m| m.set(m.get() + 1));
+                        return self.extend_last(reserve, tree, hi);
+                    }
+                    Err(e) => return Err(e),
+                };
                 match &mut self.charge {
                     Some(c) => c.absorb(r),
                     None => self.charge = Some(r),
@@ -815,6 +824,44 @@ mod tests {
         assert_eq!(r.intervals(2).len(), 1);
         drop(r);
         assert_eq!(acct.used(), 0);
+    }
+
+    /// A raised bound that needs a longer buffer merges too (rmp #636): the
+    /// interval raised may be one of those merged, and only widens.
+    #[test]
+    fn a_refused_raise_merges_then_fails() {
+        let one = Interval::point(b"k0").charge();
+        let long = [b'k'; 40];
+        // Tree 1 holds the most intervals, then tree 2; no byte is free.
+        for raised in [1, 2] {
+            let acct = MemoryAccountant::new(5 * one + 2 * (TREE_NODE + 4 * SLOT));
+            let mut r = ReadSet::default();
+            for (tree, k) in [(1, b"k1"), (1, b"k5"), (1, b"k9"), (2, b"a1"), (2, b"a3")] {
+                r.add(from(&acct), tree, Interval::point(k)).unwrap();
+            }
+            assert_eq!(acct.used(), acct.cap());
+            r.extend_last(from(&acct), raised, Some(b"z")).unwrap();
+            assert_eq!(r.intervals(1).len(), 3, "a bound that fits its buffer");
+            r.extend_last(from(&acct), raised, Some(&[&b"z"[..], &long].concat()))
+                .unwrap();
+            assert_eq!(r.intervals(1).len(), 1);
+            for (tree, k) in [
+                (1, &b"k1"[..]),
+                (1, b"k9"),
+                (2, b"a1"),
+                (2, b"a3"),
+                (raised, b"zk"),
+            ] {
+                let keys = WriteKeys::new(vec![(tree, k.into())]);
+                assert!(r.overlaps(&keys), "raised {raised}: tree {tree}, {k:?}");
+            }
+            assert!(matches!(
+                r.extend_last(from(&acct), raised, Some(&[0xFF; 4096])),
+                Err(Error::MemoryLimit { .. })
+            ));
+            drop(r);
+            assert_eq!(acct.used(), 0);
+        }
     }
 
     /// rmp #136: the read set's heap (allocation counter) stays within the

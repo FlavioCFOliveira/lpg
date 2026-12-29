@@ -15,3 +15,12 @@ allow = [
     # foldhash 0.1.5 (petgraph -> hashbrown 0.15.5), Sprint 5 (TS-31).
     "Zlib",
 ]
+# BSD-3-Clause is on the list, and only this crate needs it: the runtime of the
+# ANTLR parser in tools/gql-oracle, which is never part of lpg (TS-31).
+# NCSA is not on the list: the user accepted it on 2026-12-26 for the runtime of
+# libFuzzer alone, which only the workspace `fuzz/` uses and which is never part
+# of lpg (NFR-DEP-002, TS-31).
+exceptions = [
+    { crate = "antlr4rust", allow = ["BSD-3-Clause"] },
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]

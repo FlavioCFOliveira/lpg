@@ -32,8 +32,9 @@
 //!   inserts its own marker key first, so a failed batch that came back is
 //!   seen even though later batches rewrite the same keys. For backup, restore
 //!   and migration, each location opens as the old or the new database and
-//!   matches that database's model; a backup without a valid `MANIFEST`
-//!   is refused by restore. A target a restore left without `CONTROL`
+//!   matches that database's model; a restored one has a UUID that is not
+//!   the source's, and opens twice with it (rmp #528); a backup without a
+//!   valid `MANIFEST` is refused by restore. A target a restore left without `CONTROL`
 //!   then takes, on alternate runs, a second restore or a create, whose
 //!   database is empty and passes the integrity check.
 //!
@@ -426,11 +427,20 @@ fn setup(w: Workload, r: &Run) -> State {
                     commit(&e, tree, &b).unwrap();
                     apply(&mut s.base, &b);
                 }
+                // An overflow value takes new pages, so the log also holds
+                // page 0, with the UUID of this database (rmp #528).
+                let long = [(b"overflow".to_vec(), Some(vec![9; 3_000]))];
+                commit(&e, tree, &long).unwrap();
+                apply(&mut s.base, &long);
                 go_tx.send(()).unwrap();
                 let st = b.join().unwrap();
                 assert!(
                     st.manifest.stop > st.manifest.start,
                     "precondition: commits in the backup's WAL"
+                );
+                assert!(
+                    crate::ops::restore::tests::wal_names(r.target.path(), &st.manifest.uuid),
+                    "precondition: page 0 in the backup's WAL"
                 );
             });
             *e.wal().points.backup_started.lock().unwrap() = None;
@@ -619,6 +629,12 @@ fn assert_prefix(e: &Engine, s: &State, what: &str) {
     assert_intact(e, what);
 }
 
+/// The database UUID in the `MANIFEST` of the backup of `r`.
+fn source(r: &Run) -> [u8; 16] {
+    let b = std::fs::read(r.target.path().join(MANIFEST)).unwrap();
+    crate::ops::backup::Manifest::decode(&b).unwrap().uuid
+}
+
 /// The oracle after the crash or failure (module documentation).
 fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
     let has = |dir: &Path, name: &str| FsStorage.list(dir).unwrap().iter().any(|n| n == name);
@@ -741,6 +757,16 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                     .unwrap_or_else(|e| panic!("{what}: open restored: {e}"));
                 assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
                 assert_intact(&e, what);
+                // Every file names one database, which is not the source: the
+                // next open reads what this one wrote.
+                let id = e.wal().database_uuid();
+                assert_ne!(id, source(r), "{what}: the UUID of the source");
+                drop(e);
+                let e = r
+                    .open(r.restored.path())
+                    .unwrap_or_else(|e| panic!("{what}: open restored again: {e}"));
+                assert_eq!(e.wal().database_uuid(), id, "{what}: another UUID");
+                assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
             } else {
                 assert!(matches!(r.open(r.restored.path()), Err(Error::NoDatabase)));
                 // A location without `CONTROL` holds no database (TS-05):
@@ -770,6 +796,7 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                     let e = restore(r.target.path(), r.restored.path(), r.storage(), CAP, sink())
                         .unwrap_or_else(|e| panic!("{what}: second restore: {e}"));
                     assert!(entries(&e, s.tree) == s.base, "{what}: restored state");
+                    assert_ne!(e.wal().database_uuid(), source(r), "{what}");
                 }
             }
         }
@@ -813,6 +840,9 @@ fn once(w: Workload, base: &Path, arm: Arm) -> u64 {
         _ => Crash::DropAll,
     };
     r.fault.crash(mode).unwrap();
+    // The calls of a run vary with its background work, so a run may end
+    // before the call that was to fail: the oracle must not meet the failure.
+    r.fault.clear_faults();
     verify(w, &r, &s, arm, &format!("{w:?} {arm:?}"));
     points
 }
@@ -1037,6 +1067,29 @@ fn tx_tokens(e: &Engine) -> (u64, u64, u64) {
     )
 }
 
+/// Whether the `i`-th edge of a workload's graph is directed: every second
+/// one, for each kind to pass every fault.
+fn is_directed(i: usize) -> bool {
+    i.is_multiple_of(2)
+}
+
+/// Creates the `i`-th edge, of type `ty`, between the two nodes `ends`.
+fn add_edge(
+    tx: &mut crate::tx::Transaction,
+    g: &crate::storage::graph::Graph,
+    i: usize,
+    ends: &[u64],
+    ty: u64,
+    props: &[(u64, crate::types::Value)],
+) -> Result<u64, Error> {
+    if is_directed(i) {
+        tx.create_edge(g, ends[0], ends[1], ty, props)
+    } else {
+        // Written against the order of the stored ends.
+        tx.create_undirected_edge(g, ends[1], ends[0], ty, props)
+    }
+}
+
 fn create_rows(e: &Engine) -> Rows {
     use crate::types::Value;
     let (l, t, p) = tx_tokens(e);
@@ -1047,10 +1100,8 @@ fn create_rows(e: &Engine) -> Rows {
         .collect();
     let edges = nodes
         .windows(2)
-        .map(|w| {
-            tx.create_edge(&g, w[0], w[1], t, &[(p, Value::Int(0))])
-                .unwrap()
-        })
+        .enumerate()
+        .map(|(i, w)| add_edge(&mut tx, &g, i, w, t, &[(p, Value::Int(0))]).unwrap())
         .collect();
     tx.commit().unwrap();
     Rows { nodes, edges }
@@ -1089,10 +1140,10 @@ fn tx_graph(
         let id = tx.create_graph(DEFAULT_SCHEMA_ID, "g", crate::test_support::OWNER, None)?;
         let g = tx.graph(id)?;
         let mut prev = None;
-        for _ in 0..GRAPH_NODES {
+        for i in 0..GRAPH_NODES {
             let n = tx.create_node(&g, &[tokens.0], &[])?;
             if let Some(p) = prev {
-                tx.create_edge(&g, p, n, tokens.1, &[])?;
+                add_edge(tx, &g, i, &[p, n], tokens.1, &[])?;
             }
             prev = Some(n);
         }
@@ -1112,15 +1163,17 @@ fn tx_graph(
     Ok(())
 }
 
-/// What snapshots see of the graphs: graph `g`'s nodes and edges, if it
-/// exists; the default graph's node count; and property `P` of its row
-/// nodes and row edges, by identifier.
+/// What snapshots see of the graphs: graph `g`'s nodes, edges and adjacency
+/// entries, if it exists; the default graph's node count and adjacency
+/// entries; and property `P` of its row nodes and row edges, by identifier,
+/// with whether the edge is directed.
 #[derive(Debug, PartialEq, Eq)]
 struct Graphs {
-    g: Option<(usize, usize)>,
+    g: Option<(usize, usize, usize)>,
     default_nodes: usize,
+    default_adj: usize,
     nodes: BTreeMap<u64, i64>,
-    edges: BTreeMap<u64, i64>,
+    edges: BTreeMap<u64, (i64, bool)>,
 }
 
 /// What the graph changes of the batches `done` leave ([`Graphs`]).
@@ -1129,18 +1182,22 @@ fn graph_model(rows: &Rows, done: &[u32]) -> Graphs {
     let dropped = done.contains(&TX_GRAPH_DROP);
     let deleted = done.contains(&TX_DELETE);
     let mut nodes: BTreeMap<u64, i64> = rows.nodes.iter().map(|&n| (n, 0)).collect();
-    let mut edges: BTreeMap<u64, i64> = rows.edges.iter().map(|&n| (n, 0)).collect();
+    let mut edges: BTreeMap<u64, (i64, bool)> = (rows.edges.iter().enumerate())
+        .map(|(i, &n)| (n, (0, is_directed(i))))
+        .collect();
     for &c in done {
         let (n, e) = row_targets(rows, c);
         nodes.insert(n, c.into());
-        edges.insert(e, c.into());
+        edges.get_mut(&e).expect("a row edge").0 = c.into();
     }
     if deleted {
         nodes.remove(&rows.nodes[ROWS - 1]);
         edges.remove(&rows.edges[ROWS - 2]);
     }
     Graphs {
-        g: (created && !dropped).then_some((GRAPH_NODES, GRAPH_NODES - 1)),
+        // No edge is a self-loop: each has an entry at each end.
+        g: (created && !dropped).then_some((GRAPH_NODES, GRAPH_NODES - 1, 2 * (GRAPH_NODES - 1))),
+        default_adj: 2 * edges.len(),
         default_nodes: ROWS + usize::from(created) - usize::from(deleted),
         nodes,
         edges,
@@ -1166,11 +1223,16 @@ fn graph_visible(e: &Engine) -> Graphs {
     let g = match tx.lookup(DEFAULT_SCHEMA_ID, "g").unwrap() {
         Some(o) => {
             let g = tx.graph(o.id).unwrap();
-            Some((count(&mut tx, g.nodes), count(&mut tx, g.edges)))
+            Some((
+                count(&mut tx, g.nodes),
+                count(&mut tx, g.edges),
+                count(&mut tx, g.adj),
+            ))
         }
         None => None,
     };
     let d = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let default_adj = count(&mut tx, d.adj);
     let prop = |props: &[(u64, Value)]| {
         props.iter().find(|x| x.0 == p).map(|x| match x.1 {
             Value::Int(v) => v,
@@ -1188,8 +1250,9 @@ fn graph_visible(e: &Engine) -> Graphs {
     })
     .unwrap();
     tx.scan_prefix(d.edges, b"", |k, v| {
-        if let Some(x) = prop(&decode_edge(v).expect("an edge record").props) {
-            edges.insert(element_of(k).unwrap(), x);
+        let r = decode_edge(v).expect("an edge record");
+        if let Some(x) = prop(&r.props) {
+            edges.insert(element_of(k).unwrap(), (x, r.directed));
         }
         true
     })
@@ -1198,6 +1261,7 @@ fn graph_visible(e: &Engine) -> Graphs {
     Graphs {
         g,
         default_nodes,
+        default_adj,
         nodes,
         edges,
     }
@@ -1440,7 +1504,8 @@ fn fast_setup(e: &Engine) {
 
 /// The records of [`Workload::FastLoad`], in memory: nodes `uid` 0 to
 /// [`FAST_NODES`] with label `L` and a property `p`, every tenth with a
-/// value long enough for an overflow chain; edges between them.
+/// value long enough for an overflow chain; edges between them, every second
+/// one undirected.
 struct FastSource;
 
 impl crate::ops::bulk::model::Source for FastSource {
@@ -1487,6 +1552,7 @@ impl crate::ops::bulk::model::Source for FastSource {
                 start: (String::new(), format!("n{}", (i * 7) % FAST_NODES)),
                 end: (String::new(), format!("n{}", (i * 13 + 1) % FAST_NODES)),
                 ty: "T".into(),
+                directed: is_directed(i),
                 props: Vec::new(),
             }))?;
         }
@@ -1515,14 +1581,14 @@ fn run_fast_load(e: &Engine, report_dir: &Path) -> Result<(), crate::Error> {
 
 /// The FastLoad oracle (rmp #58 FINDING 453): the default graph equals
 /// the shadow model of [`FastSource`] or is empty, in every structure: the
-/// nodes with their labels and properties, the edges with their endpoints
-/// and type, each node's adjacency entries in both directions, and every
+/// nodes with their labels and properties, the edges with their endpoints,
+/// type and direction, each node's adjacency entries of the three kinds, and every
 /// index's entries; never a mix. As Turso's simulator compares the
 /// recovered database with its shadow model (R-TURSO @ `be5bab8`
 /// `testing/simulator/model/property.rs:187-196`, studied only). Returns
 /// whether the graph is loaded.
 fn fast_matches_model(e: &Engine, what: &str) -> bool {
-    use crate::storage::graph::{IN, OUT};
+    use crate::storage::graph::{IN, OUT, UND};
     use crate::types::Value;
     type NodeModel = (u64, Vec<String>, Vec<(String, Value)>);
     let mut tx = e.begin(Isolation::Snapshot).unwrap();
@@ -1539,9 +1605,19 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
     })
     .unwrap();
     let uid_of: BTreeMap<u64, i64> = nodes.iter().map(|(u, (id, _, _))| (*id, *u)).collect();
-    let mut edges: Vec<(i64, i64, String)> = Vec::new();
+    // The ends of an undirected edge have no order.
+    let ends = |a: i64, b: i64, directed: bool| {
+        let (a, b) = if directed {
+            (a, b)
+        } else {
+            (a.min(b), a.max(b))
+        };
+        (a, b, "T".to_owned(), directed)
+    };
+    let mut edges: Vec<(i64, i64, String, bool)> = Vec::new();
     crate::ops::bulk::export::each_edge(e, &mut tx, &g, &mut |ed| {
-        edges.push((uid_of[&ed.src], uid_of[&ed.dst], ed.ty));
+        let (a, b, _, directed) = ends(uid_of[&ed.src], uid_of[&ed.dst], ed.directed);
+        edges.push((a, b, ed.ty, directed));
         Ok(())
     })
     .unwrap();
@@ -1600,25 +1676,32 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
             "{what}: node {u}"
         );
     }
-    let mut want_edges: Vec<(i64, i64, String)> = (0..FAST_EDGES)
+    let mut want_edges: Vec<(i64, i64, String, bool)> = (0..FAST_EDGES)
         .map(|i| {
-            (
-                ((i * 7) % FAST_NODES) as i64,
-                ((i * 13 + 1) % FAST_NODES) as i64,
-                "T".into(),
-            )
+            let (a, b) = ((i * 7) % FAST_NODES, (i * 13 + 1) % FAST_NODES);
+            ends(a as i64, b as i64, is_directed(i))
         })
         .collect();
     want_edges.sort();
     edges.sort();
     assert_eq!(edges, want_edges, "{what}: the edges");
-    assert_eq!(adj, 2 * FAST_EDGES, "{what}: the adjacency entries");
+    // An undirected self-loop has one entry, a directed one two.
+    let loops = want_edges.iter().filter(|x| !x.3 && x.0 == x.1).count();
+    assert_eq!(adj, 2 * FAST_EDGES - loops, "{what}: the adjacency entries");
     for (u, (id, _, _)) in &nodes {
         let out = tx.expand(&g, *id, OUT, None).unwrap().len();
         let inc = tx.expand(&g, *id, IN, None).unwrap().len();
-        let wo = want_edges.iter().filter(|x| x.0 == *u).count();
-        let wi = want_edges.iter().filter(|x| x.1 == *u).count();
-        assert_eq!((out, inc), (wo, wi), "{what}: adjacency of node {u}");
+        let und = tx.expand(&g, *id, UND, None).unwrap().len();
+        let wo = want_edges.iter().filter(|x| x.3 && x.0 == *u).count();
+        let wi = want_edges.iter().filter(|x| x.3 && x.1 == *u).count();
+        let wu = (want_edges.iter())
+            .filter(|x| !x.3 && (x.0 == *u || x.1 == *u))
+            .count();
+        assert_eq!(
+            (out, inc, und),
+            (wo, wi, wu),
+            "{what}: adjacency of node {u}"
+        );
     }
     let mut all: Vec<u64> = nodes.values().map(|(id, _, _)| *id).collect();
     all.sort_unstable();
@@ -1744,7 +1827,22 @@ lpg_test! {
 
 lpg_test! {
     fn restore_(ctx) {
-        sweep(ctx.run_seed, Workload::Restore, &NOSPACE, false);
+        let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
+        f.extend(NOSPACE);
+        sweep(ctx.run_seed, Workload::Restore, &f, false);
+    }
+}
+
+/// A run may make fewer calls than the dry run, so that the call that was to
+/// fail never comes. The oracle's own calls must then not fail in its place:
+/// here the failure is due 1 to 40 reads after the restore ends.
+#[test]
+fn a_failure_that_never_came_does_not_reach_the_oracle() {
+    let base = crate::test_support::graph_base();
+    let reads = dry_counts(Workload::Restore, base).counts[&Kind::ReadAt];
+    for late in [1, 20, 40] {
+        let arm = Arm::Fail(Kind::ReadAt, reads + late, Fault::Eio);
+        once(Workload::Restore, base, arm);
     }
 }
 

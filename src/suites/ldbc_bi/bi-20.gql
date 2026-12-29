@@ -1,0 +1,40 @@
+/*
+ * LDBC SNB Business Intelligence query 20 (BI20: Recruitment) in lpg GQL (rmp
+ * #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-20.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * The reference projects a weighted graph once per batch
+ *   (`bi-20-create-graph.cypher`). lpg has no projection of a graph from a
+ *   query, so the precomputation (`precompute.tasks`, category PRE20_EDGES)
+ *   stores each edge of that graph as an edge BI20_INTERACTION with the
+ *   property `weight`, and the call names that edge type instead of the graph.
+ *   This is the precomputed form of the query; the one-statement form
+ *   (`bi-20-without-precomputation.cypher`) is not used.
+ * * `results[0].totalWeight` after the sort is the smallest weight. GQL has no
+ *   list subscript, so it is `MIN(totalWeight)`.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (:Company {name: $company})<-[:WORK_AT]-(person1:Person),
+      (person2:Person {id: $person2Id})
+CALL gds.shortestPath.dijkstra.stream({
+  nodeLabels: ['Person'],
+  relationshipTypes: ['BI20_INTERACTION'],
+  sourceNode: person1,
+  targetNode: person2,
+  relationshipWeightProperty: 'weight'
+}) YIELD totalCost
+FILTER person1.id <> $person2Id
+RETURN COLLECT_LIST({person1Id: person1.id, totalWeight: totalCost}) AS results,
+       MIN(totalCost) AS leastWeight
+NEXT
+FOR item IN results
+FILTER item.totalWeight = leastWeight
+RETURN item.person1Id AS person1Id, item.totalWeight AS totalWeight
+ORDER BY person1Id ASC
+LIMIT 20

@@ -1,6 +1,6 @@
 //! Value types and graph type specifications (`GQL.g4` 18).
 
-use super::{Expected, Fail, PResult, Parser};
+use super::{Construct, Expected, Fail, PResult, Parser};
 use crate::query::ast::{
     EdgeDirection, EdgeTypeSpec, ElementTypeSpec, FieldType, IntegerWidth, LabelSetSpec,
     ListTypeName, NestedGraphType, NodeTypeRef, NodeTypeSpec, NumericKind, StringTypeKind,
@@ -18,13 +18,20 @@ impl Parser<'_> {
         self.value_type_bp(0)
     }
 
+    /// A `valueType` that is a whole text ([`super::parse_value_type`]).
+    pub(super) fn type_text(&mut self) -> PResult<(Spanned<ValueType>, super::Invalids)> {
+        let t = self.value_type()?;
+        self.expect(T::Eof)?;
+        Ok((t, std::mem::take(&mut self.invalid)))
+    }
+
     fn value_type_bp(&mut self, min: u8) -> PResult<Spanned<ValueType>> {
         let _guard = self.nest()?;
         let start = self.start();
         let mut left = self.value_type_primary()?;
         let mut chain = Vec::new();
         loop {
-            if (self.at_kw(K::List) || self.at_kw(K::Array)) && 7 >= min {
+            if (self.at_kw(K::List) || self.at_kw(K::Array) || self.at_group_list()) && 7 >= min {
                 chain.push(self.nest()?);
                 // valueType listValueTypeName ([maxLength])? notNull?
                 let name = self.list_value_type_name();
@@ -49,8 +56,19 @@ impl Parser<'_> {
         }
     }
 
-    /// `listValueTypeName: listValueTypeNameSynonym`: `LIST | ARRAY`.
+    /// Whether `GROUP LIST` or `GROUP ARRAY` comes next.
+    fn at_group_list(&self) -> bool {
+        self.peek() == T::Keyword(K::Group)
+            && matches!(self.peek_nth(1), T::Keyword(K::List | K::Array))
+    }
+
+    /// `listValueTypeName: listValueTypeNameSynonym`: `LIST | ARRAY`. The
+    /// ISO BNF (`<list value type name>`) also allows `GROUP` before it, the
+    /// type of a group variable, which has the same values.
     fn list_value_type_name(&mut self) -> ListTypeName {
+        if self.at_group_list() {
+            self.bump();
+        }
         if self.eat_kw(K::Array) {
             ListTypeName::Array
         } else {
@@ -100,7 +118,8 @@ impl Parser<'_> {
                     not_null: self.not_null()?,
                 })
             }
-            (T::Keyword(K::List | K::Array), _) => {
+            (T::Keyword(K::List | K::Array), _)
+            | (T::Keyword(K::Group), T::Keyword(K::List | K::Array)) => {
                 let name = self.list_value_type_name();
                 let element = if self.at_type_angle() {
                     self.bump();
@@ -706,7 +725,7 @@ impl Parser<'_> {
         let mut list = Vec::new();
         loop {
             let s = self.start();
-            let e = self.element_type_specification()?;
+            let e = self.settle(Construct::ElementType, Self::element_type_specification)?;
             list.push(self.spanned(s, e));
             if !self.eat(T::Comma) {
                 break;

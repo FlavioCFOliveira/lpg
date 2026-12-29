@@ -5,16 +5,18 @@
 //!    incomplete. Its format version is checked as open checks it (TS-28).
 //! 3. Check the length and CRC-32C of every artefact file against
 //!    `MANIFEST` before anything is written (FR-REC-003).
-//! 4. Create and lock `LOCK`; fail again if the target holds `CONTROL`,
-//!    which a create may have written since step 1; write `data-<g>`, reserved to its length at
-//!    `stop`, and one 16 MiB zero-filled segment per artefact segment with
-//!    the copied bytes at their offsets and the trailer that names the
-//!    database (TS-09), and [`BACKUP_END`] holding `stop`;
+//!    Page 0 of `data-<g>` must name the database of `MANIFEST`.
+//! 4. Draw the UUID of the new database (Identity, below). Create and lock
+//!    `LOCK`; fail again if the target holds `CONTROL`, which a create may
+//!    have written since step 1; write `data-<g>`, reserved to its length at
+//!    `stop`, with the new UUID in page 0, one 16 MiB zero-filled segment per
+//!    artefact segment with the copied bytes at their offsets and the trailer
+//!    that names the new database (TS-09), and [`BACKUP_END`] holding `stop`;
 //!    `sync_data` each, then `sync_dir`.
 //! 5. Write `CONTROL` last: one valid slot, the artefact's authoritative
-//!    slot with its redo point set to `start` and the clean-shutdown flag
-//!    cleared, and the other slot zeroed. It is written whole as
-//!    `CONTROL.tmp`, synced, renamed to `CONTROL` and the target synced
+//!    slot with the new UUID, its redo point set to `start` and the
+//!    clean-shutdown flag cleared, and the other slot zeroed. It is written
+//!    whole as `CONTROL.tmp`, synced, renamed to `CONTROL` and the target synced
 //!    (PostgreSQL's `durable_rename`, R-PG `src/common/file_utils.c:483`),
 //!    so a failure or a crash in this step leaves no `CONTROL` and the
 //!    target restorable again.
@@ -25,6 +27,30 @@
 //!    4 also writes `stop` to [`BACKUP_END`], so every later open of the
 //!    target refuses it too, until an open recovers past `stop`, which then
 //!    removes the file (PostgreSQL's `backup_label`).
+//!
+//! **Identity** (rmp #528; user decision of 2026-12-25). Each restore draws a
+//! new UUID, so that the copy refuses the Bolt bookmarks of its source, and
+//! so that open tells the files of the two apart. The artefact, `MANIFEST`
+//! included, keeps the UUID of the source.
+//!
+//! - All three places that hold the UUID ([`crate::storage::datafile`]) have
+//!   the new one, synced, before `CONTROL` exists, so a crash leaves no
+//!   database or one whose files agree.
+//! - The copied WAL may hold images of page 0 with the UUID of the source.
+//!   Recovery writes the UUID of `CONTROL` into each as it redoes it
+//!   ([`crate::storage::recovery`]), so the frames stay as they were copied.
+//! - Page 0 may have been copied torn, for the WAL to repair. Its checksum is
+//!   computed again only if it was right, so that a damaged page is still
+//!   found.
+//!
+//! PostgreSQL's `pg_createsubscriber` gives a copy of a cluster a new system
+//! identifier in `pg_control` "to avoid situations in which WAL files from
+//! one of the systems might be used in the other one", and discards the log,
+//! which names the old one (R-PG @ `0fd30e2`
+//! `src/bin/pg_basebackup/pg_createsubscriber.c:702-772`); a restore needs
+//! the log. ClickHouse (Apache-2.0) draws a new UUID for each database and
+//! table that it restores (@ `d7c40987a`
+//! `src/Backups/RestorerFromBackup.cpp:514-516, 801-803`).
 //!
 //! The artefact is read defensively: `MANIFEST` and the artefact's `CONTROL`
 //! are length-checked before they are read into memory, and every segment
@@ -47,12 +73,13 @@ use super::backup::{MANIFEST, Manifest};
 use super::{COPY_BUFFER, copy_range, create_or_truncate};
 use crate::obs::MetricsSink;
 use crate::storage::control::{self, ControlSlots, SLOT_SIZE};
+use crate::storage::datafile;
 use crate::storage::engine::{
     BACKUP_END, CONTROL, Engine, FORMAT_VERSION, LOCK, Tuning, data_name, encode_backup_end,
-    file_set_generation,
+    file_set_generation, new_uuid,
 };
 use crate::storage::error::{Error, Result};
-use crate::storage::page::PAGE_SIZE;
+use crate::storage::page::{self, PAGE_SIZE};
 use crate::storage::spill::temp::TempPlan;
 use crate::storage::wal::{
     SEGMENT_SIZE, SEGMENT_SPAN, TEMP_SEGMENT, encode_trailer, parse_segment_name, segment_name,
@@ -95,8 +122,9 @@ fn len_and_crc(f: &dyn StorageFile, buf: &mut [u8]) -> Result<(u64, u32)> {
 }
 
 /// Restores the artefact in `artefact` into `target`, an existing
-/// directory that holds no database, both on `storage`, and opens the
-/// result with `memory_cap` and `sink` (TS-26; module documentation).
+/// directory that holds no database, both on `storage`, as a database with a
+/// UUID of its own, and opens the result with `memory_cap` and `sink` (TS-26;
+/// module documentation).
 ///
 /// # Errors
 ///
@@ -257,7 +285,21 @@ pub(crate) fn restore_with(
             "backup CONTROL, data file or WAL differ from MANIFEST".into(),
         ));
     }
+    let mut page0 = vec![0u8; PAGE_SIZE];
+    s.open(&artefact.join(&data))?.read_at(&mut page0, 0)?;
+    // A short read leaves zeros, which are not the magic.
+    if datafile::database(&page0) != Some(m.uuid) {
+        return Err(Error::Corruption(
+            "the backup data file belongs to another database than MANIFEST".into(),
+        ));
+    }
     // Step 4.
+    let uuid = new_uuid();
+    let whole = page::verify(&page0, 0);
+    datafile::set_database(&mut page0, &uuid);
+    if whole {
+        page::seal(&mut page0, 0);
+    }
     let lock_path = target.join(LOCK);
     drop(create_or_truncate(s, &lock_path)?);
     let lock = s.try_lock(&lock_path).map_err(|e| match e.kind() {
@@ -283,6 +325,7 @@ pub(crate) fn restore_with(
     let f = create_or_truncate(s, &target.join(&data))?;
     crate::storage::reserve(&*f, 0, m.data_len)?;
     copy_range(&*src, 0, &*f, 0, src.len()?, &mut buf, 0, &|e| e)?;
+    f.write_at(&page0, 0)?;
     written.push(f);
     for &(lsn, len) in &segments {
         let name = segment_name(m.generation, lsn);
@@ -295,7 +338,7 @@ pub(crate) fn restore_with(
             at += n as u64;
         }
         // The artefact holds the frames alone.
-        f.write_at(&encode_trailer(&m.uuid), SEGMENT_SPAN)?;
+        f.write_at(&encode_trailer(&uuid), SEGMENT_SPAN)?;
         let offset = m.start.max(lsn) - lsn;
         let src = s.open(&artefact.join(&name))?;
         copy_range(&*src, 0, &*f, offset, len, &mut buf, 0, &|e| e)?;
@@ -313,6 +356,7 @@ pub(crate) fn restore_with(
     s.sync_dir(target)?;
     // Step 5.
     let restored = control::Control {
+        uuid,
         redo_point: m.start,
         clean_shutdown: false,
         ..control
@@ -324,4 +368,4 @@ pub(crate) fn restore_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

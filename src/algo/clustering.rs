@@ -475,10 +475,9 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
             .map(|c| match c {
                 Value::List(xs) => xs
                     .iter()
-                    .map(|v| match v {
-                        Value::Int(i) => Ok(*i as f64),
-                        Value::Float(f) => Ok(*f),
-                        _ => Err(invalid("seedCentroids must be lists of numbers")),
+                    .map(|v| {
+                        v.number()
+                            .ok_or_else(|| invalid("seedCentroids must be lists of numbers"))
                     })
                     .collect::<Result<Vec<f64>, _>>(),
                 _ => Err(invalid("seedCentroids must be lists of numbers")),
@@ -1054,14 +1053,12 @@ fn int_arg(v: &Value, name: &str) -> Result<i64, Error> {
 
 /// A float positional argument.
 fn float_arg(v: &Value, name: &str) -> Result<f64, Error> {
-    match v {
-        Value::Int(i) => Ok(*i as f64),
-        Value::Float(f) => Ok(*f),
-        _ => Err(Error::new(
+    v.number().ok_or_else(|| {
+        Error::new(
             codes::C22G03,
             format!("invalid value type: the argument {name} must be a number"),
-        )),
-    }
+        )
+    })
 }
 
 /// `x` rounded to 6 decimals, 0 below `5e-7` in magnitude: eigenvalues

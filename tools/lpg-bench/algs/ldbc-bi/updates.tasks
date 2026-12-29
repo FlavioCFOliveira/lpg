@@ -1,0 +1,50 @@
+# ldbc-bi/updates.tasks - the daily batches of LDBC SNB Business Intelligence in lpg GQL (rmp #515).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0): Category: <GQL>, one line each.
+# Translated from https://github.com/ldbc/ldbc_snb_bi @ 47dd38b, neo4j/dml/{ins,del}-<Entity>.cypher,
+# Copyright [2020-]2026 Linked Data Benchmark Council, Apache License 2.0. Changes:
+# - LOAD CSV is FOR over a list of records: $rows holds rows of one file of the batch, and a file may
+#   be split over several statements. A record has these fields (dates typed, ids INT64):
+#     INS_ node:  the columns of the file (Person: speaks and email are lists of strings)
+#     INS_ edge:  creationDate, startId, endId (and classYear or workFrom)
+#     DEL_ node:  id
+#     DEL_ edge:  startId, endId
+# - An empty text is null, as in the initial snapshot (cypher/updates/ins-Post.cypher).
+# - DEL_Person is three statements. The reference joins the messages of the person with the messages
+#   of its forums in one statement, which makes one row per pair; the deleted set is the same, because
+#   a deleted message takes its whole reply tree with it.
+# - `title STARTS WITH x` is LEFT(title, n) = x: GQL has no STARTS WITH predicate.
+# The lines are in the order of the reference (benchmark.py): inserted nodes, inserted edges, deleted
+# nodes, deleted edges. Run a batch in this order, each file before the next.
+INS_Comment: FOR r IN $rows INSERT (:Comment&Message {creationDate: r.creationDate, id: r.id, locationIP: r.locationIP, browserUsed: r.browserUsed, content: r.content, length: r.length})
+INS_Forum: FOR r IN $rows INSERT (:Forum {creationDate: r.creationDate, id: r.id, title: r.title})
+INS_Person: FOR r IN $rows INSERT (:Person {creationDate: r.creationDate, id: r.id, firstName: r.firstName, lastName: r.lastName, gender: r.gender, birthday: r.birthday, locationIP: r.locationIP, browserUsed: r.browserUsed, speaks: r.speaks, email: r.email})
+INS_Post: FOR r IN $rows INSERT (:Post&Message {creationDate: r.creationDate, id: r.id, imageFile: r.imageFile, locationIP: r.locationIP, browserUsed: r.browserUsed, language: r.language, content: r.content, length: r.length})
+INS_Comment_hasCreator_Person: FOR r IN $rows MATCH (a:Comment {id: r.startId}), (b:Person {id: r.endId}) INSERT (a)-[:HAS_CREATOR {creationDate: r.creationDate}]->(b)
+INS_Comment_hasTag_Tag: FOR r IN $rows MATCH (a:Comment {id: r.startId}), (b:Tag {id: r.endId}) INSERT (a)-[:HAS_TAG {creationDate: r.creationDate}]->(b)
+INS_Comment_isLocatedIn_Country: FOR r IN $rows MATCH (a:Comment {id: r.startId}), (b:Country {id: r.endId}) INSERT (a)-[:IS_LOCATED_IN {creationDate: r.creationDate}]->(b)
+INS_Comment_replyOf_Comment: FOR r IN $rows MATCH (a:Comment {id: r.startId}), (b:Comment {id: r.endId}) INSERT (a)-[:REPLY_OF {creationDate: r.creationDate}]->(b)
+INS_Comment_replyOf_Post: FOR r IN $rows MATCH (a:Comment {id: r.startId}), (b:Post {id: r.endId}) INSERT (a)-[:REPLY_OF {creationDate: r.creationDate}]->(b)
+INS_Forum_containerOf_Post: FOR r IN $rows MATCH (a:Forum {id: r.startId}), (b:Post {id: r.endId}) INSERT (a)-[:CONTAINER_OF {creationDate: r.creationDate}]->(b)
+INS_Forum_hasMember_Person: FOR r IN $rows MATCH (a:Forum {id: r.startId}), (b:Person {id: r.endId}) INSERT (a)-[:HAS_MEMBER {creationDate: r.creationDate}]->(b)
+INS_Forum_hasModerator_Person: FOR r IN $rows MATCH (a:Forum {id: r.startId}), (b:Person {id: r.endId}) INSERT (a)-[:HAS_MODERATOR {creationDate: r.creationDate}]->(b)
+INS_Forum_hasTag_Tag: FOR r IN $rows MATCH (a:Forum {id: r.startId}), (b:Tag {id: r.endId}) INSERT (a)-[:HAS_TAG {creationDate: r.creationDate}]->(b)
+INS_Person_hasInterest_Tag: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:Tag {id: r.endId}) INSERT (a)-[:HAS_INTEREST {creationDate: r.creationDate}]->(b)
+INS_Person_isLocatedIn_City: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:City {id: r.endId}) INSERT (a)-[:IS_LOCATED_IN {creationDate: r.creationDate}]->(b)
+INS_Person_knows_Person: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:Person {id: r.endId}) INSERT (a)-[:KNOWS {creationDate: r.creationDate}]->(b)
+INS_Person_likes_Comment: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:Comment {id: r.endId}) INSERT (a)-[:LIKES {creationDate: r.creationDate}]->(b)
+INS_Person_likes_Post: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:Post {id: r.endId}) INSERT (a)-[:LIKES {creationDate: r.creationDate}]->(b)
+INS_Person_studyAt_University: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:University {id: r.endId}) INSERT (a)-[:STUDY_AT {creationDate: r.creationDate, classYear: r.classYear}]->(b)
+INS_Person_workAt_Company: FOR r IN $rows MATCH (a:Person {id: r.startId}), (b:Company {id: r.endId}) INSERT (a)-[:WORK_AT {creationDate: r.creationDate, workFrom: r.workFrom}]->(b)
+INS_Post_hasCreator_Person: FOR r IN $rows MATCH (a:Post {id: r.startId}), (b:Person {id: r.endId}) INSERT (a)-[:HAS_CREATOR {creationDate: r.creationDate}]->(b)
+INS_Post_hasTag_Tag: FOR r IN $rows MATCH (a:Post {id: r.startId}), (b:Tag {id: r.endId}) INSERT (a)-[:HAS_TAG {creationDate: r.creationDate}]->(b)
+INS_Post_isLocatedIn_Country: FOR r IN $rows MATCH (a:Post {id: r.startId}), (b:Country {id: r.endId}) INSERT (a)-[:IS_LOCATED_IN {creationDate: r.creationDate}]->(b)
+DEL_Comment: FOR r IN $rows MATCH (:Comment {id: r.id})<-[:REPLY_OF]-{0,}(c:Comment) DETACH DELETE c
+DEL_Post: FOR r IN $rows MATCH (:Post {id: r.id})<-[:REPLY_OF]-{0,}(m:Message) DETACH DELETE m
+DEL_Forum: FOR r IN $rows MATCH (f:Forum {id: r.id}) OPTIONAL MATCH (f)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(m:Message) DETACH DELETE f, m
+DEL_Person_messages: FOR r IN $rows MATCH (:Person {id: r.id})<-[:HAS_CREATOR]-(:Message)<-[:REPLY_OF]-{0,}(m:Message) DETACH DELETE m
+DEL_Person_forums: FOR r IN $rows MATCH (:Person {id: r.id})<-[:HAS_MODERATOR]-(f:Forum) WHERE LEFT(f.title, 6) = 'Album ' OR LEFT(f.title, 5) = 'Wall ' OPTIONAL MATCH (f)-[:CONTAINER_OF]->(:Post)<-[:REPLY_OF]-{0,}(m:Message) DETACH DELETE f, m
+DEL_Person: FOR r IN $rows MATCH (p:Person {id: r.id}) DETACH DELETE p
+DEL_Forum_hasMember_Person: FOR r IN $rows MATCH (:Forum {id: r.startId})-[e:HAS_MEMBER]->(:Person {id: r.endId}) DELETE e
+DEL_Person_knows_Person: FOR r IN $rows MATCH (:Person {id: r.startId})-[e:KNOWS]-(:Person {id: r.endId}) DELETE e
+DEL_Person_likes_Comment: FOR r IN $rows MATCH (:Person {id: r.startId})-[e:LIKES]->(:Comment {id: r.endId}) DELETE e
+DEL_Person_likes_Post: FOR r IN $rows MATCH (:Person {id: r.startId})-[e:LIKES]->(:Post {id: r.endId}) DELETE e

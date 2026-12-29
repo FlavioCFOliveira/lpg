@@ -34,11 +34,13 @@ use crate::index::{SchemaDef, SchemaKind, State, element_of_key, prefix_of, sche
 use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::Engine;
 use crate::storage::fault::Crash;
-use crate::storage::graph::{IN, OUT, decode_edge, element_key, encode_edge};
+use crate::storage::graph::{
+    EdgeEnds, IN, OUT, UND, decode_edge, element_key, encode_edge, encode_edge_of,
+};
 use crate::sync::Arc;
 use crate::test_support::algo::AllowAll;
 use crate::test_support::env::NullSink;
-use crate::test_support::model::{DEFAULT_GRAPH_PATH, DbState};
+use crate::test_support::model::{DEFAULT_GRAPH_PATH, DbState, EdgeRow};
 use crate::test_support::{OWNER, TestContext, lpg_test, wait_until};
 use crate::tx::commit::Ids;
 use crate::types::{Value, record};
@@ -86,7 +88,7 @@ fn statement(rng: &mut ChaCha8Rng) -> (String, Vec<(&'static str, Value)>) {
     let t = TYPES[rng.random_range(0..TYPES.len())];
     let uid = |rng: &mut ChaCha8Rng| Value::Int(rng.random_range(0..UIDS));
     let p = vec![("u", uid(rng)), ("w", uid(rng)), ("v", value(rng))];
-    let gql = match rng.random_range(0..16) {
+    let gql = match rng.random_range(0..20) {
         0..=2 => format!("INSERT (:{l} {{uid: $u, p: $v}})"),
         3 if l != m => format!("INSERT (:{l}&{m} {{uid: $u, p: $v}})"),
         3 | 4 => "MATCH (n) WHERE n.uid = $u SET n.p = $v".to_owned(),
@@ -101,7 +103,19 @@ fn statement(rng: &mut ChaCha8Rng) -> (String, Vec<(&'static str, Value)>) {
         ),
         13 => format!("MATCH (a)-[e:{t}]->() WHERE a.uid = $u SET e.p = $v"),
         14 => format!("MATCH (a)-[e:{t}]->() WHERE a.uid = $u DELETE e"),
+        // Undirected edges, self-loops among them, beside directed ones of the
+        // same types.
+        15 | 16 => format!(
+            "MATCH (a:{l}), (b:{m}) WHERE a.uid = $u AND b.uid = $w INSERT (a)~[:{t} {{p: $v}}]~(b)"
+        ),
+        17 => format!("MATCH (a)~[e:{t}]~() WHERE a.uid = $u SET e.p = $v"),
+        18 => format!(
+            "MATCH (a)~[e:{t}]~(b) WHERE a.uid = $u AND (b.uid < $w OR b.uid = $u) DELETE e"
+        ),
         // A hub, which gets entries in the degree tree.
+        _ if rng.random() => {
+            format!("FOR i IN $many MATCH (a:{l}) WHERE a.uid = $u INSERT (a)~[:{t}]~(:{m})")
+        }
         _ => format!("FOR i IN $many MATCH (a:{l}) WHERE a.uid = $u INSERT (a)-[:{t}]->(a)"),
     };
     let mut p: Vec<_> = p
@@ -245,7 +259,13 @@ fn statistics(e: &Engine, st: &DbState) -> BTreeMap<StatKey, u64> {
     }
     for x in edges {
         let ty = id(TokenKind::EdgeType, &x.3);
-        for (end, dir) in [(x.1, OUT), (x.2, IN)] {
+        // An undirected self-loop has one entry (TS-06).
+        let ends = match x.5 {
+            true => vec![(x.1, OUT), (x.2, IN)],
+            false if x.1 == x.2 => vec![(x.1, UND)],
+            false => vec![(x.1, UND), (x.2, UND)],
+        };
+        for (end, dir) in ends {
             for l in of[&end] {
                 let label = id(TokenKind::Label, l);
                 *out.entry(StatKey::Edges {
@@ -271,7 +291,7 @@ fn statistics(e: &Engine, st: &DbState) -> BTreeMap<StatKey, u64> {
                 prop(props, &k).is_some()
             })
         };
-        let n: usize = match (d.kind, node) {
+        let n: usize = match (&d.kind, node) {
             (SchemaKind::Lookup, true) => nodes.iter().map(|n| n.1.len()).sum(),
             (SchemaKind::Lookup, false) => edges.len(),
             (_, true) => nodes
@@ -373,7 +393,7 @@ async fn agree(db: &Database, what: &str) -> usize {
     ask(
         "MATCH ()-[e]->() RETURN COUNT(*) AS c".into(),
         &[],
-        count(edges.len()),
+        count(edges.iter().filter(|x| x.5).count()),
     )
     .await;
     let uid: BTreeMap<u64, Option<f64>> = nodes
@@ -427,8 +447,8 @@ async fn agree(db: &Database, what: &str) -> usize {
         }
     }
     for t in TYPES {
-        let of: Vec<_> = edges.iter().filter(|x| x.3 == t).collect();
-        let ends = |x: &&crate::test_support::model::EdgeRow| vec![uid[&x.1], uid[&x.2]];
+        let (of, und): (Vec<_>, Vec<_>) = edges.iter().filter(|x| x.3 == t).partition(|x| x.5);
+        let ends = |x: &&EdgeRow| vec![uid[&x.1], uid[&x.2]];
         ask(
             format!("MATCH ()-[e:{t}]->() RETURN COUNT(*) AS c"),
             &[],
@@ -448,6 +468,28 @@ async fn agree(db: &Database, what: &str) -> usize {
             .collect();
         let gql = format!("MATCH (a)-[e:{t}]->(b) WHERE e.p = $v RETURN a.uid AS a, b.uid AS b");
         ask(gql, &[("v", Value::Int(1))], want).await;
+        // An undirected edge is found once from each end, a self-loop once.
+        let both = |xs: &[&EdgeRow]| -> Vec<Vec<Option<f64>>> {
+            let turned = xs.iter().filter(|x| x.1 != x.2);
+            let turned = turned.map(|x| vec![uid[&x.2], uid[&x.1]]);
+            xs.iter().map(ends).chain(turned).collect()
+        };
+        let gql = format!("MATCH ()~[e:{t}]~() RETURN COUNT(*) AS c");
+        ask(gql, &[], count(both(&und).len())).await;
+        let gql = format!("MATCH (a)~[e:{t}]~(b) RETURN a.uid AS a, b.uid AS b");
+        ask(gql, &[], both(&und)).await;
+        let some: Vec<_> = (und.iter().copied())
+            .filter(|x| number(prop(&x.4, "p")) == Some(1.0))
+            .collect();
+        let gql = format!("MATCH (a)~[e:{t}]~(b) WHERE e.p = $v RETURN a.uid AS a, b.uid AS b");
+        ask(gql, &[("v", Value::Int(1))], both(&some)).await;
+        for u in (0..UIDS).step_by(7) {
+            let mut want = both(&und);
+            want.retain(|r| r[0] == Some(u as f64));
+            let gql =
+                format!("MATCH (a)~[e:{t}]~(b) WHERE a.uid = $u RETURN a.uid AS a, b.uid AS b");
+            ask(gql, &[("u", Value::Int(u))], want).await;
+        }
     }
     used
 }
@@ -656,7 +698,14 @@ fn plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static s
         }
     }
     let nodes = entries(e, g.nodes);
-    let edges = entries(e, g.edges);
+    // The undirected edges between two nodes, and the directed ones.
+    let (edges, joined): (Entries, Entries) = {
+        let ends = |v: &[u8]| decode_edge(v).expect("an edge record");
+        let all = entries(e, g.edges);
+        let (d, u): (Entries, Entries) = all.into_iter().partition(|x| ends(&x.1).directed);
+        let joined = u.into_iter().filter(|x| ends(&x.1).src != ends(&x.1).dst);
+        (d, joined.collect())
+    };
     let id_of = |k: &[u8]| u64::from_be_bytes(k.try_into().expect("an element key"));
     // A node with no label and no property is in no other tree, so that
     // only its identifier is wrong.
@@ -708,10 +757,60 @@ fn plants(e: &Engine, rng: &mut ChaCha8Rng) -> Vec<(String, Vec<Put>, &'static s
             "adjacency",
         ));
     }
+    // The two entries of an undirected edge, one at each end.
+    let (u_key, u_value) = &joined[rng.random_range(0..joined.len())];
+    let u = decode_edge(u_value).expect("an edge record");
+    let adj = entries(e, g.adj);
+    for end in [u.src, u.dst] {
+        let (k, v) = (adj.iter())
+            .find(|a| a.0[..8] == end.to_be_bytes() && a.0[8] == UND && a.0.ends_with(&u_key[..]))
+            .expect("the adjacency entry of the undirected edge");
+        out.push((
+            format!("an undirected edge that node {end} does not know"),
+            vec![remove(g.adj, k)],
+            "adjacency",
+        ));
+        for dir in [OUT, IN] {
+            let mut other = k.clone();
+            other[8] = dir;
+            out.push((
+                format!("an undirected edge with an entry of direction {dir} too"),
+                vec![put(g.adj, &other, v)],
+                "",
+            ));
+            out.push((
+                format!("an undirected edge with an entry of direction {dir} instead"),
+                vec![remove(g.adj, k), put(g.adj, &other, v)],
+                "",
+            ));
+        }
+    }
+    let as_directed = encode_edge(u.src, u.dst, u.ty, &u.props).expect("an edge record");
+    out.push((
+        "the record of an undirected edge without its mark".into(),
+        vec![put(g.edges, u_key, &as_directed)],
+        "",
+    ));
+    let ends = EdgeEnds::undirected(x.src, x.dst, x.ty);
+    let as_undirected = encode_edge_of(&ends, &x.props).expect("an edge record");
+    out.push((
+        "the record of a directed edge with the mark of an undirected one".into(),
+        vec![put(g.edges, edge_key, &as_undirected)],
+        "",
+    ));
+    let mut turned = u_value.clone();
+    turned[..8].copy_from_slice(&u_value[8..16]);
+    turned[8..16].copy_from_slice(&u_value[..8]);
+    out.push((
+        "an undirected edge whose ends are not in order".into(),
+        vec![put(g.edges, u_key, &turned)],
+        "",
+    ));
     let to = nodes
         .iter()
         .map(|n| id_of(&n.0))
-        .find(|n| *n != x.dst)
+        // Neither end, or the record with another source could be the same.
+        .find(|n| *n != x.src && *n != x.dst)
         .expect("another node");
     for (what, src, dst, ty) in [
         ("target", x.src, to, x.ty),
@@ -981,15 +1080,19 @@ lpg_test! {
                     let (a, b) = (rng.random_range(0..40), rng.random_range(0..40));
                     let p = [("a", Value::Int(a)), ("b", Value::Int(b)), ("v", Value::Int(a % 4))];
                     let t = TYPES[rng.random_range(0..2)];
-                    let gql = format!("MATCH (a), (b) WHERE a.uid = $a AND b.uid = $b INSERT (a)-[:{t} {{p: $v}}]->(b)");
+                    let edge = if rng.random() { "-[:{t}]->" } else { "~[:{t}]~" };
+                    let edge = edge.replace("{t}", &format!("{t} {{p: $v}}"));
+                    let gql = format!("MATCH (a), (b) WHERE a.uid = $a AND b.uid = $b INSERT (a){edge}(b)");
                     rows(&s, &gql, &p).await.expect("insert an edge");
                 }
-                // Two hubs, for the degree tree, and one node gone.
+                // Hubs, for the degree tree, and one node gone.
                 let many = Value::List((0..300).map(Value::Int).collect::<Vec<_>>().into());
                 for u in [3, 4] {
                     let gql = format!("FOR i IN $m MATCH (a) WHERE a.uid = {u} INSERT (a)-[:T]->(a)");
                     rows(&s, &gql, &[("m", many.clone())]).await.expect("insert a hub");
                 }
+                let gql = "FOR i IN $m MATCH (a) WHERE a.uid = 5 INSERT (a)~[:T]~(a)";
+                rows(&s, gql, &[("m", many)]).await.expect("insert an undirected hub");
                 rows(&s, "MATCH (a) WHERE a.uid = 7 DETACH DELETE a", &[]).await.expect("delete");
             });
             let e = db.engine_handle();

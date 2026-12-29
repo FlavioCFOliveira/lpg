@@ -8,7 +8,9 @@
 //! `{"type": "relationship", "id", "label", "properties", "start",
 //! "end"}`; `id` is a JSON string; `start` and `end` are `{"id",
 //! "labels"}`; `labels` and `properties` are left out when empty, as
-//! APOC does. Import reads only the `id` of `start` and `end`; APOC also
+//! APOC does. The object of an undirected edge also has `"directed":
+//! false`, which APOC's layout has not; an edge without the key is
+//! directed. Import reads only the `id` of `start` and `end`; APOC also
 //! writes the `properties` of those nodes there. Any other key at one of
 //! these places makes the line invalid (22N05; rmp #457).
 //!
@@ -201,6 +203,9 @@ pub(crate) fn edge_object(e: &EdgeOut, start: &[String], end: &[String]) -> Json
     if !e.props.is_empty() {
         m.insert("properties".into(), properties(&e.props, &NoContents));
     }
+    if !e.directed {
+        m.insert("directed".into(), Json::Bool(false));
+    }
     m.insert("start".into(), end_point(e.src, start));
     m.insert("end".into(), end_point(e.dst, end));
     Json::Object(m)
@@ -280,6 +285,7 @@ pub(crate) struct Input<'s> {
     storage: &'s dyn Storage,
     location: PathBuf,
     name: Arc<str>,
+    edge_type: Option<&'s str>,
     pool: &'s Pool,
 }
 
@@ -287,14 +293,15 @@ impl<'s> Input<'s> {
     pub(crate) fn new(
         storage: &'s dyn Storage,
         location: &Path,
-        name: &str,
+        file: &'s super::InputFile,
         pool: &'s Pool,
     ) -> Input<'s> {
         Input {
             storage,
             pool,
             location: location.to_path_buf(),
-            name: Arc::from(name),
+            name: Arc::from(&*file.name),
+            edge_type: file.edge_type.as_deref(),
         }
     }
 
@@ -610,8 +617,14 @@ pub(crate) fn node_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
     })
 }
 
-/// The edge record of object `m` on line `n`.
-pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<EdgeIn, Invalid> {
+/// The edge record of object `m` on line `n`, of type `edge_type` if it has
+/// no `label`.
+pub(crate) fn edge_of(
+    name: &Arc<str>,
+    n: u64,
+    m: &Map<String, Json>,
+    edge_type: Option<&str>,
+) -> Result<EdgeIn, Invalid> {
     let id = id_of(m.get("id"));
     let bad = |e: Error| Invalid {
         file: name.clone(),
@@ -620,7 +633,15 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         space: String::new(),
         error: Box::new(e),
     };
-    let keys = ["type", "id", "label", "properties", "start", "end"];
+    let keys = [
+        "type",
+        "id",
+        "label",
+        "directed",
+        "properties",
+        "start",
+        "end",
+    ];
     check_keys(m, &keys).map_err(bad)?;
     for end in ["start", "end"] {
         if let Some(Json::Object(o)) = m.get(end) {
@@ -636,8 +657,23 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
             "an edge without start or end identifier",
         )));
     };
-    let Some(Json::String(ty)) = m.get("label") else {
-        return Err(bad(super::invalid_input("an edge without a type")));
+    let ty = match m.get("label") {
+        Some(Json::String(ty)) => ty,
+        Some(_) => {
+            return Err(bad(super::invalid_input(
+                "an edge whose label is not a string",
+            )));
+        }
+        None => edge_type.ok_or_else(|| bad(super::invalid_input(super::NO_TYPE)))?,
+    };
+    let directed = match m.get("directed") {
+        None => true,
+        Some(Json::Bool(d)) => *d,
+        Some(_) => {
+            return Err(bad(super::invalid_input(
+                "an edge whose directed key is no boolean",
+            )));
+        }
     };
     let props = props_of(m).map_err(bad)?;
     Ok(EdgeIn {
@@ -646,7 +682,8 @@ pub(crate) fn edge_of(name: &Arc<str>, n: u64, m: &Map<String, Json>) -> Result<
         id: id.clone(),
         start: (String::new(), start),
         end: (String::new(), stop),
-        ty: ty.clone(),
+        directed,
+        ty: ty.to_owned(),
         props,
     })
 }
@@ -681,9 +718,9 @@ impl Source for Input<'_> {
     }
 
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
-        let name = self.name.clone();
+        let (name, ty) = (self.name.clone(), self.edge_type);
         self.lines(&mut |n, item| match item {
-            Ok(m) if kind(&m) == Some(false) => give(f, edge_of(&name, n, &m)),
+            Ok(m) if kind(&m) == Some(false) => give(f, edge_of(&name, n, &m, ty)),
             // Reported by the node pass.
             _ => Ok(()),
         })
@@ -700,7 +737,7 @@ pub(crate) fn read_all(data: &[u8]) -> u64 {
         if let Ok(m) = item {
             let ok = match kind(&m) {
                 Some(true) => node_of(&name, line, &m).is_ok(),
-                Some(false) => edge_of(&name, line, &m).is_ok(),
+                Some(false) => edge_of(&name, line, &m, None).is_ok(),
                 None => false,
             };
             n += u64::from(ok);

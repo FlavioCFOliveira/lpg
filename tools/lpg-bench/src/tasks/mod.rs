@@ -14,13 +14,16 @@
 //!   migration, integrity check, recovery;
 //! * [`read`]: sessions, queries, PROFILE, EXPLAIN, graph primitives;
 //! * [`algo`]: algorithm calls and their phases;
-//! * [`values`]: property values of every type lpg stores.
+//! * [`values`]: property values of every type lpg stores;
+//! * `bolt`: the Bolt endpoints (rmp #518; feature `bolt`).
 //!
 //! Tasks use lpg's public API; only the engine's `Tuning` comes from the
 //! `bench` feature (`lpg::bench::tuning`, DECISION 1571 on rmp #113), and
 //! the algorithm phases from `lpg::bench::algo` (rmp #196).
 
 pub mod algo;
+#[cfg(feature = "bolt")]
+pub mod bolt;
 pub mod db;
 pub mod ingest;
 pub mod maint;
@@ -54,6 +57,8 @@ pub fn register(r: &mut Registry) {
     maint::register(r);
     read::register(r);
     algo::register(r);
+    #[cfg(feature = "bolt")]
+    bolt::register(r);
 }
 
 /// Allows every request: the benchmark measures the engine, not an

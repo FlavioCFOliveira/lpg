@@ -24,6 +24,8 @@ mod isolation;
 #[cfg(not(any(loom, shuttle)))]
 mod large;
 #[cfg(not(any(loom, shuttle)))]
+mod merging;
+#[cfg(not(any(loom, shuttle)))]
 mod mvcc;
 #[cfg(not(any(loom, shuttle)))]
 mod prelatch;
@@ -33,6 +35,8 @@ mod readonly;
 mod shuttle;
 #[cfg(not(any(loom, shuttle)))]
 mod summaries;
+#[cfg(not(any(loom, shuttle)))]
+mod unknown;
 
 /// Memory cap of these tests: 32 MiB.
 pub(crate) const CAP: u64 = 32 << 20;

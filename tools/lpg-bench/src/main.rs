@@ -5,7 +5,9 @@
 //! [--candidate-set k=v]… [--cold] [--profile cpu|heap]` (rmp #121,
 //! #317);
 //! `lpg-bench history <alg> [--task T] [--metric M]` and
-//! `lpg-bench history --check [<alg>]` (rmp #123).
+//! `lpg-bench history --check [<alg>]` (rmp #123);
+//! `lpg-bench external run|report …`, the comparison with other databases
+//! (rmp #516; `external`), which `.config/compare3.sh` prepares and starts.
 //!
 //! Every completed or failed `run` and `compare` appends its summary to
 //! `LPG_BENCH_RESULTS_DIR/history.jsonl`; a competitor process of a
@@ -36,7 +38,8 @@ const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--
      lpg-bench compare --baseline <rev|path> [--candidate <rev|path>] <file.alg> [--iterations N] \
      [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold] \
      [--profile cpu|heap]\n  \
-     lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]";
+     lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]\n  \
+     lpg-bench external run|report ... (with .config/compare3.sh)";
 
 /// Set in the child process a profiler runs, so that it does not profile
 /// itself again; its value is the profiler.
@@ -467,6 +470,10 @@ fn real_main() -> Result<(), (u8, String)> {
         }
         Some("compare") => return compare_main(&argv[1..]),
         Some("history") => return history_main(&argv[1..]),
+        Some("external") => {
+            let root = results_root().map_err(|e| (1, e))?;
+            return lpg_bench::external::main(&argv[1..], &root);
+        }
         _ => {}
     }
     let args = parse_args(&argv).map_err(|e| (2, e))?;

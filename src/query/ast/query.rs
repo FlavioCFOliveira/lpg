@@ -4,7 +4,7 @@
 use super::{
     CatalogObjectRef, Expr, GraphExpr, GraphPatternBindingTable, GraphTypeRef, Ident,
     InsertPathPattern, NestedGraphType, Procedure, ProcedureRef, PropertyKeyValuePair, SchemaPath,
-    ValueVariableDef,
+    StringLiteral, ValueVariableDef,
 };
 use crate::query::span::{BoxSpanned, OptSpanned, Spanned, VecSpanned};
 
@@ -107,6 +107,9 @@ pub(crate) struct CreateGraphTypeStatement {
 pub(crate) enum GraphTypeSource {
     /// `[AS] COPY OF graphTypeReference`.
     Copy(Spanned<GraphTypeRef>),
+    /// `[AS] COPY OF externalObjectReference` (GH01): a URI. `GQL.g4` has no
+    /// such production; the BNF of the standard has.
+    External(Spanned<StringLiteral>),
     /// `graphTypeLikeGraph`.
     Like(Spanned<GraphExpr>),
     /// `[AS] nestedGraphTypeSpecification`.
@@ -213,14 +216,15 @@ pub(crate) enum RemoveItem {
 /// `compositeQueryExpression`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompositeQueryExpr {
-    /// `compositeQueryExpression queryConjunction compositeQueryPrimary`.
+    /// `compositeQueryExpression queryConjunction compositeQueryPrimary`. The
+    /// rule recurses on its left; the operands are in a list, so that a chain
+    /// of any length is one level deep.
     Conjunction {
-        /// The conjunction.
-        conjunction: Spanned<QueryConjunction>,
-        /// The left operand.
-        left: BoxSpanned<CompositeQueryExpr>,
-        /// The right operand.
-        right: BoxSpanned<LinearQueryStatement>,
+        /// The first operand.
+        first: Box<LinearQueryStatement>,
+        /// The others in order, each with the conjunction before it. The
+        /// conjunctions have equal precedence and associate to the left.
+        rest: Vec<(Spanned<QueryConjunction>, Spanned<LinearQueryStatement>)>,
     },
     /// `compositeQueryPrimary`.
     Primary(Box<LinearQueryStatement>),
@@ -477,6 +481,8 @@ pub(crate) struct ReturnStatement {
 pub(crate) enum ReturnItems {
     /// `*`.
     All,
+    /// `NO BINDINGS` (ISO BNF `<return statement body>`; `GQL.g4` lacks it).
+    NoBindings,
     /// `returnItemList` or `selectItemList`.
     Items(VecSpanned<ReturnItem>),
 }

@@ -1,0 +1,22 @@
+/*
+ * LDBC SNB Business Intelligence query 7 (BI7: Related topics) in lpg GQL (rmp
+ * #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-7.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * The result column `count` is delimited, because COUNT is a reserved word.
+ *   A variable of a sort key cannot be delimited, so the sort key is the
+ *   aggregate itself (GF20).
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (tag:Tag {name: $tag})<-[:HAS_TAG]-(message:Message),
+      (message)<-[:REPLY_OF]-(comment:Comment)-[:HAS_TAG]->(relatedTag:Tag)
+WHERE NOT EXISTS { (comment)-[:HAS_TAG]->(tag) }
+RETURN relatedTag.name AS relatedTagName, COUNT(DISTINCT comment) AS `count`
+ORDER BY COUNT(DISTINCT comment) DESC, relatedTagName ASC
+LIMIT 100

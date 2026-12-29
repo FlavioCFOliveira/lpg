@@ -70,16 +70,17 @@ pub(crate) mod writeset;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
 
-use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, NewTree, Tree};
+use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, Nearby, NewTree, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::Detached;
 use crate::storage::memory::Reservation;
+use crate::storage::pool::GROUP;
 use crate::storage::spill::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -93,6 +94,17 @@ pub enum Isolation {
     Serializable,
     /// Snapshot isolation: no read-set validation.
     Snapshot,
+}
+
+/// The access mode of a transaction (GT02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessMode {
+    /// Reads and writes: the default (ID006).
+    #[default]
+    ReadWrite,
+    /// Reads only: a statement that modifies data or the catalog fails with
+    /// 25G03 and aborts the transaction.
+    ReadOnly,
 }
 
 /// Bytes a derived batch entry or a tree drop is charged with beyond its
@@ -138,6 +150,8 @@ pub(crate) fn ws_quota(cap: u64) -> u64 {
 /// at the transaction's memory limit, 51N73).
 struct WsBudget<'a> {
     pool: &'a crate::storage::pool::Pool,
+    /// Merged when the pool refuses what a spill cannot do without.
+    reads: &'a mut ReadSet,
     charge: &'a mut Option<Reservation>,
     granted: &'a mut u64,
     /// The charge of the key locks and write keys that the first spill
@@ -189,10 +203,41 @@ impl Budget for WsBudget<'_> {
                 limit: self.limit.unwrap_or(0),
             });
         }
-        let r = self.pool.reserve(bytes)?;
+        let r = reserve_merging(self.pool, self.reads, bytes)?;
         self.take(r, bytes);
         Ok(())
     }
+}
+
+/// Reserves `bytes` from `pool` for a holder that cannot do without them: a
+/// refusal first merges the intervals of `reads` tree by tree, which frees
+/// their memory and only widens them (TS-15 Merging).
+///
+/// # Errors
+///
+/// [`Error::MemoryLimit`] when the pool still refuses with every tree at one
+/// interval; other errors of the pool.
+fn reserve_merging(
+    pool: &crate::storage::pool::Pool,
+    reads: &mut ReadSet,
+    bytes: u64,
+) -> Result<Reservation> {
+    loop {
+        match pool.reserve(bytes) {
+            Err(Error::MemoryLimit { .. }) if reads.merge_largest() => {
+                #[cfg(test)]
+                MERGES.with(|m| m.set(m.get() + 1));
+            }
+            r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The merges of read intervals that this thread made for a reservation
+    /// other than a new interval's or a cursor's.
+    pub(crate) static MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a transaction knows of a tree it used.
@@ -285,7 +330,13 @@ pub(crate) struct Transaction {
     /// The memory of the write set, write keys and lock
     /// entries (TS-14).
     pub(crate) charge: Option<Reservation>,
-    trees: HashMap<u64, TreeUse>,
+    /// The trees it used, sorted by identifier.
+    ///
+    /// PERF: every read looks its tree up here. A hash map costs a short
+    /// transaction more even with a cheap hasher, since each one builds it
+    /// for a few trees; a search from the first tree on grows with their
+    /// number, which has no bound (rmp #683).
+    trees: Vec<(u64, TreeUse)>,
     state: State,
     /// B+tree entries this transaction's reads received (PROFILE's
     /// independent check, rmp #45).
@@ -306,6 +357,8 @@ pub(crate) struct Transaction {
     /// The ring of the last bulk cursor, which the next one continues
     /// (rmp #229): a whole-tree read is a cursor per chunk.
     pub(crate) bulk_ring: Option<crate::storage::pool::Ring>,
+    /// The leaves its point and one-leaf reads found last (rmp #501).
+    near: Nearby,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -378,7 +431,7 @@ impl Engine {
                     .try_reserve(0)
                     .expect("zero bytes always fit"),
             ),
-            trees: HashMap::new(),
+            trees: Vec::new(),
             state: State::Active,
             entries_read: 0,
             memory_limit: None,
@@ -386,6 +439,7 @@ impl Engine {
             read_log: None,
             cursor_bufs: Vec::new(),
             bulk_ring: None,
+            near: Nearby::default(),
         })
     }
 }
@@ -409,10 +463,47 @@ impl Transaction {
         &self.engine
     }
 
+    /// The status of the request that the transaction works for, if any.
+    pub(crate) fn status(&self) -> Option<&status::Status> {
+        self.engine.status().map(|s| &**s)
+    }
+
     /// Aborts the transaction because of `e` and returns `e`, for the
     /// layers built on this API (catalog, graph) when a rule of TS-15 fails.
     pub(crate) fn abort_with(&mut self, e: Error) -> Error {
         self.fail(e)
+    }
+
+    /// Runs `f`, which reserves memory and changes nothing when it is
+    /// refused. A refusal merges the intervals of the read set tree by tree,
+    /// and `f` runs again (TS-15 Merging). It does not end the transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] when `f` is still refused with every tree at
+    /// one interval; other errors of `f`.
+    pub(crate) fn merging<T>(&mut self, mut f: impl FnMut(&Self) -> Result<T>) -> Result<T> {
+        loop {
+            match f(self) {
+                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {
+                    #[cfg(test)]
+                    MERGES.with(|m| m.set(m.get() + 1));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Merges the read intervals of every tree into one per tree, and
+    /// returns whether that changed any (TS-15 Merging).
+    pub(crate) fn merge_reads(&mut self) -> bool {
+        let mut merged = false;
+        while self.reads.merge_largest() {
+            merged = true;
+            #[cfg(test)]
+            MERGES.with(|m| m.set(m.get() + 1));
+        }
+        merged
     }
 
     /// Aborts the transaction if it is active, leaving it in place: its
@@ -530,22 +621,18 @@ impl Transaction {
     /// [`Error::MemoryLimit`] when the pool still refuses with every tree
     /// at one interval; other errors of the pool.
     pub(crate) fn reserve_merging_reads(&mut self, bytes: u64) -> Result<Reservation> {
-        loop {
-            match self.engine.core().pool.reserve(bytes) {
-                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {}
-                r => return r,
-            }
-        }
+        reserve_merging(&self.engine.core().pool, &mut self.reads, bytes)
     }
 
     /// Reserves `bytes` for this transaction through the buffer pool,
-    /// which evicts before it refuses (TS-14, TS-08); a refusal, or a
-    /// reservation beyond the transaction's memory limit, aborts it.
+    /// which evicts before it refuses (TS-14, TS-08); a refusal, once the
+    /// read intervals are merged ([`Transaction::reserve_merging_reads`]), or
+    /// a reservation beyond the transaction's memory limit, aborts it.
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         if let Err(e) = self.check_memory(bytes) {
             return Err(self.fail(e));
         }
-        match self.engine.core().pool.reserve(bytes) {
+        match self.reserve_merging_reads(bytes) {
             Ok(r) => {
                 self.charge
                     .as_mut()
@@ -644,7 +731,9 @@ impl Transaction {
 
     /// Whether this transaction wrote an entry of tree `id`.
     pub(crate) fn writes_tree(&self, id: u64) -> bool {
-        self.trees.get(&id) == Some(&TreeUse::Write)
+        self.trees
+            .binary_search_by_key(&id, |t| t.0)
+            .is_ok_and(|i| self.trees[i].1 == TreeUse::Write)
     }
 
     /// Checks that `tree` exists at the snapshot. For a write, first locks
@@ -665,7 +754,8 @@ impl Transaction {
                 Err(Error::TreeDropped(tree.id()))
             };
         }
-        let known = self.trees.get(&tree.id()).copied();
+        let at = self.trees.binary_search_by_key(&tree.id(), |t| t.0);
+        let known = at.ok().map(|i| self.trees[i].1);
         if known == Some(TreeUse::Write) || (known == Some(TreeUse::Read) && !write) {
             return Ok(());
         }
@@ -695,10 +785,15 @@ impl Transaction {
             }
             _ => return Err(Error::TreeDropped(tree.id())),
         }
-        self.trees.insert(
+        let entry = (
             tree.id(),
             if write { TreeUse::Write } else { TreeUse::Read },
         );
+        // The place still holds: neither the lock nor the status used a tree.
+        match at {
+            Ok(i) => self.trees[i] = entry,
+            Err(i) => self.trees.insert(i, entry),
+        }
         Ok(())
     }
 
@@ -978,6 +1073,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
@@ -1013,6 +1109,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
@@ -1073,6 +1170,7 @@ impl Transaction {
         let core = self.engine.core();
         let mut b = WsBudget {
             pool: &core.pool,
+            reads: &mut self.reads,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
             outside: self.ws_locks + self.wk_bytes,
@@ -1132,7 +1230,7 @@ impl Transaction {
         }
         let store = self.engine.store();
         let mut v = Vec::new();
-        let stamps = match store.get_stamped(tree, key, &mut v) {
+        let stamps = match store.get_stamped_near(tree, key, &mut v, Some(&mut self.near)) {
             Ok(s) => s,
             Err(e) => return Err(self.fail(e)),
         };
@@ -1147,6 +1245,49 @@ impl Transaction {
         match store.get_visible(tree, key, self.snapshot, &mut v) {
             Ok(found) => Ok(found.map(|_| v)),
             Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// The reads so far that ended in another leaf than the read before them
+    /// ([`Nearby::far`]).
+    #[inline]
+    pub(crate) fn far_reads(&self) -> u64 {
+        self.near.far()
+    }
+
+    /// Tests only: the reads that used a leaf found ahead.
+    #[cfg(test)]
+    pub(crate) fn used_ahead(&self) -> u64 {
+        self.near.used_ahead
+    }
+
+    /// Finds, for a batch whose row `i` reads keys of `tree` that start with
+    /// the `i`th of `ids` and are at or above that identifier followed by
+    /// `suffix`, the leaf each read goes to; whether it found any
+    /// ([`crate::storage::btree::ahead`]). It reads no entry, so it records
+    /// nothing in the read set, and it does not fail.
+    pub(crate) fn find_ahead(
+        &mut self,
+        set: usize,
+        tree: Tree,
+        suffix: &[u8],
+        ids: impl Iterator<Item = Option<u64>>,
+    ) -> bool {
+        if tree.is_pending() || self.hidden(tree.id()) {
+            return false;
+        }
+        let places = &mut self.near.ahead_mut()[set];
+        places.start(suffix, ids);
+        self.engine.store().find_ahead(tree, places)
+    }
+
+    /// The reads that follow are those of row `i` of the batch of `set`.
+    #[inline]
+    pub(crate) fn at_row(&mut self, set: usize, i: usize) {
+        let places = &mut self.near.ahead_mut()[set];
+        places.go_to(i);
+        if i.is_multiple_of(GROUP) {
+            self.engine.store().touch_ahead(places);
         }
     }
 
@@ -1183,6 +1324,32 @@ impl Transaction {
             return Ok(w);
         }
         self.read_committed(tree, key)
+    }
+
+    /// Records the read of the entries of `tree` whose keys start with
+    /// `prefix`, for a caller that knows without reading them that none is
+    /// what it looks for: a name without a token is in no element that the
+    /// snapshot sees (rmp #625).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_nothing(&mut self, tree: Tree, prefix: &[u8]) -> Result<()> {
+        self.active()?;
+        self.use_tree(tree, false)?;
+        self.record_with(tree, || Interval::prefix(prefix))
+    }
+
+    /// Records the read of the keys `iv` of `tree`, for a caller that knows
+    /// their entries from another read in the same snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn read_known(&mut self, tree: Tree, iv: Interval) -> Result<()> {
+        self.active()?;
+        self.use_tree(tree, false)?;
+        self.record(tree, iv)
     }
 
     /// Calls `f(key, value)` for every entry of `tree` whose key starts with
@@ -1305,21 +1472,27 @@ impl Transaction {
         }
         self.use_tree(tree, false)?;
         let mut n = 0usize;
-        let r =
-            self.engine
-                .store()
-                .scan_leaf_visible(tree, prefix, prefix, hi, self.snapshot, |k| {
-                    // A cursor that returns `limit` entries reports a
-                    // resume key, which callers read as "the chunk is
-                    // full" ([`Transaction::scan_chunk`]): such a read
-                    // takes the cursor.
-                    n += 1;
-                    if n >= limit {
-                        return false;
-                    }
-                    f(k);
-                    true
-                });
+        let near = Some(&mut self.near);
+        let r = self.engine.store().scan_leaf_visible(
+            tree,
+            prefix,
+            prefix,
+            hi,
+            self.snapshot,
+            near,
+            |k| {
+                // A cursor that returns `limit` entries reports a
+                // resume key, which callers read as "the chunk is
+                // full" ([`Transaction::scan_chunk`]): such a read
+                // takes the cursor.
+                n += 1;
+                if n >= limit {
+                    return false;
+                }
+                f(k);
+                true
+            },
+        );
         let passed = match r {
             Ok(Some(p)) => p,
             Ok(None) => return Ok(false),
@@ -1468,6 +1641,10 @@ impl Transaction {
         self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
         let r = engine.commit_transaction(&mut self);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         // Step 10: the locks are released after publication.
         self.end();
         self.state = State::Aborted;
@@ -1497,6 +1674,10 @@ impl Transaction {
         let installs = request.install_step()?;
         self.engine.begin_commit()?;
         let r = engine.commit_transaction_installing(&mut self, &[(&built, None)]);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         drop(installs);
         drop(built);
         self.end();
@@ -1527,6 +1708,10 @@ impl Transaction {
         let pairs: Vec<(&crate::storage::btree::bulk::Built<'_>, Option<Tree>)> =
             built.iter().map(|(b, t)| (b, Some(*t))).collect();
         let r = engine.commit_transaction_installing(&mut self, &pairs);
+        #[cfg(test)]
+        if r.is_ok() {
+            crate::storage::wal::TestPoints::run(&engine.core().wal.points.after_commit);
+        }
         drop(installs);
         drop(pairs);
         drop(built);

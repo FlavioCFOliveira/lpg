@@ -935,23 +935,36 @@ pub(crate) fn extend_fence(fence: &mut Option<(u64, HashSet<u64>)>, batch: u64, 
     }
 }
 
-/// Whether [`Apply::change_leaf`] ignores [`PageWriter::leaf_clean`] and
-/// scans every leaf it changes: the reference its pages are tested
-/// against (test `a_batch_skips_the_frozen_scan_only_where_it_finds_nothing`).
+/// Whether [`Apply::change_leaf`] drops frozen stamps at every change of a
+/// leaf, not only when the leaf is full: the reference its entries are
+/// tested against (test `keeping_frozen_stamps_changes_no_entry_and_no_split`).
 #[cfg(test)]
-pub(crate) fn no_clean_leaves() -> bool {
-    NO_CLEAN_LEAVES.with(std::cell::Cell::get)
+fn eager_freeze() -> bool {
+    EAGER_FREEZE.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The switch of [`no_clean_leaves`], per thread.
-    pub(crate) static NO_CLEAN_LEAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The switch of [`eager_freeze`], per thread.
+    static EAGER_FREEZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The full leaves this thread's batches rewrote in place without their
+    /// frozen stamps, which spared them a split.
+    pub(crate) static SPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(not(test))]
-const fn no_clean_leaves() -> bool {
-    false
+/// Runs `f`, whose batches on this thread drop frozen stamps at every change
+/// of a leaf if `eager` ([`eager_freeze`]), as every batch did before rmp
+/// #500: the WAL then holds the leaf records of such a version.
+#[cfg(test)]
+pub(crate) fn with_eager_freeze<R>(eager: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EAGER_FREEZE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(EAGER_FREEZE.with(|c| c.replace(eager)));
+    f()
 }
 
 /// One write batch in progress.
@@ -1390,52 +1403,56 @@ impl<'a> Apply<'a> {
         self.put_stamped(tree, key, value, Stamps::NONE)
     }
 
-    /// Applies `change` for `key` to the leaf at the end of `self.s.path`,
-    /// in place. When the leaf holds a `created_ts` at or below the batch's
-    /// horizon, the whole leaf is rewritten without it (TS-14: stamps are
-    /// frozen when a page is next rewritten; [`node::leaf_change`]). A
-    /// change made is logged as its leaf record, with every input of
-    /// [`node::leaf_change`], so that redo repeats it (TS-09 Determinism).
-    /// Returns the outcome and whether the leaf is now empty.
+    /// Applies `change` for `key` to the leaf at the end of the path, in
+    /// place while the leaf has room; when it has none, the leaf is
+    /// rewritten without the `created_ts` at or below the batch's freeze
+    /// horizon (TS-14: stamps are frozen when a page is next rewritten;
+    /// [`node::leaf_change`]), and only a leaf that is then still full is
+    /// split. A change made is logged as its leaf record, with every input
+    /// of [`node::leaf_change`], the horizon it ran with included (0: in
+    /// place), so that redo repeats it (TS-09 Determinism). Returns the
+    /// outcome and whether the leaf is now empty.
     ///
-    /// PERF (rmp #170): a leaf this batch already changed here, and left
-    /// without a frozen stamp, skips [`node::leaf_change`]'s scan of every
-    /// entry for one ([`PageWriter::leaf_clean`]) and takes
-    /// [`node::leaf_apply`] directly, the branch the scan would choose: the
-    /// page bytes, and so redo, are unchanged. The scan took 7.5 % of the
-    /// cycles of a parallel edge load (rmp #170 FINDING).
+    /// PERF (rmp #500): a stamp at or below the horizon reads as none, so
+    /// it costs only its bytes until the leaf needs them. Dropping it at
+    /// the leaf's next change rewrote the whole leaf in nearly every small
+    /// commit, since the horizon passes a commit's stamps as soon as the
+    /// next one runs: 38 % of the CPU of the LDBC SNB updates. PostgreSQL
+    /// likewise leaves old tuples unfrozen, and freezes them with a prune
+    /// that writes the page anyway (R-PG @ `0fd30e2`
+    /// `src/backend/access/heap/pruneheap.c:754`, `heap_page_will_freeze`).
     fn change_leaf(&mut self, key: &[u8], change: Change<'_>) -> Result<(Applied, bool)> {
         let leaf = self.s.path.last().expect("path holds the leaf").page;
-        let rec = Encoded::leaf(leaf, self.freeze, key, change);
+        // The record's length does not depend on the horizon.
+        let mut rec = Encoded::leaf(leaf, 0, key, change);
         self.pw.make_room(rec.len())?;
-        let clean = self.pw.leaf_clean(leaf) && !no_clean_leaves();
         let pin = self.pw.change_logged(leaf)?;
         let mut g = pin.write()?;
-        let applied = if clean {
-            node::leaf_apply(&mut g, key, change, &mut self.s.enc)
-        } else {
-            node::leaf_change(
-                &mut g,
-                key,
-                change,
-                &mut self.s.es,
-                &mut self.s.enc,
-                self.freeze,
-            )
+        #[cfg(test)]
+        if eager_freeze() && self.freeze != 0 {
+            let (es, enc) = (&mut self.s.es, &mut self.s.enc);
+            let dropped = node::leaf_change(&mut g, key, change, es, enc, self.freeze)
+                .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
+            if matches!(dropped, Applied::Done(_)) {
+                rec = Encoded::leaf(leaf, self.freeze, key, change);
+                self.pw.log(leaf, &mut g, &rec);
+            }
+            measured::count(page::tree(&g), 1, 0);
+            return Ok((dropped, node::count(&g) == 0));
         }
-        .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
+        let mut applied = node::leaf_apply(&mut g, key, change, &mut self.s.enc);
+        if applied == Some(Applied::Full) && self.freeze != 0 {
+            let (es, enc) = (&mut self.s.es, &mut self.s.enc);
+            rec = Encoded::leaf(leaf, self.freeze, key, change);
+            applied = node::leaf_change(&mut g, key, change, es, enc, self.freeze);
+            #[cfg(test)]
+            if matches!(applied, Some(Applied::Done(_))) {
+                SPARED.with(|c| c.set(c.get() + 1));
+            }
+        }
+        let applied = applied.ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
         if matches!(applied, Applied::Done(_)) {
             self.pw.log(leaf, &mut g, &rec);
-            // Either branch leaves no stamp at or below the horizon
-            // (`leaf_rewrite` drops them, `leaf_apply` ran on a leaf
-            // without one) but the one this change writes.
-            let frozen = match change {
-                Change::Put(_, st) => st.created != 0 && st.created <= self.freeze,
-                Change::Delete | Change::Restamp(_) => false,
-            };
-            if !frozen {
-                self.pw.set_leaf_clean(leaf);
-            }
         }
         #[cfg(test)]
         if !matches!(applied, Applied::NotFound) {
@@ -1546,7 +1563,14 @@ impl<'a> Apply<'a> {
             return Err(self.corrupt(leaf, "a version entry under a base key"));
         }
         let vst = Stamps {
-            created: stamps.created,
+            // The current entry may keep a stamp that its leaf's next
+            // rewrite drops ([`Self::change_leaf`]); a new entry starts
+            // without it, so that it takes no room in a leaf that splits.
+            created: if stamps.created <= self.freeze {
+                0
+            } else {
+                stamps.created
+            },
             deleted: if stamps.deleted != 0 {
                 stamps.deleted
             } else {

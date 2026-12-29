@@ -1,0 +1,8 @@
+{
+  "name": "lpg-bolt-drivers",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "neo4j-driver": "6.3.2"
+  }
+}

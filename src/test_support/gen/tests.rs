@@ -37,7 +37,7 @@ fn graph_bytes(g: &graph::Graph) -> Vec<u8> {
         }
     }
     for e in &g.1 {
-        out.extend(format!("{}>{}:{}|", e.src, e.dst, e.ty).bytes());
+        out.extend(format!("{}>{}:{}:{}|", e.src, e.dst, e.ty, e.directed).bytes());
         for (k, v) in &e.props {
             out.extend(k.bytes());
             out.extend(bytes_of(std::slice::from_ref(v)));
@@ -91,13 +91,16 @@ fn value_variants(v: &Value, depth: u32, cov: &mut Coverage) {
     }
 }
 
-/// Every variant [`value_variants`] reports: the 19 runtime types and the
+/// Every variant [`value_variants`] reports: the 22 names of runtime types and the
 /// edge cases of `values.rs`'s module documentation.
-const VALUE_VARIANTS: [&str; 34] = [
+const VALUE_VARIANTS: [&str; 37] = [
     "type NULL",
     "type BOOLEAN",
     "type INTEGER",
     "type FLOAT",
+    "type DECIMAL",
+    "type FLOAT128",
+    "type FLOAT256",
     "type NODE",
     "type RELATIONSHIP",
     "type DATE",
@@ -528,5 +531,33 @@ lpg_test! {
         assert!(created > 0);
         drop(session);
         db.close().await.unwrap();
+    }
+}
+
+#[cfg(feature = "bolt")]
+mod bolt {
+    //! The generators of Bolt input (rmp #511).
+
+    use super::super::bolt;
+    use super::{COVERAGE_SEEDS, Coverage, rng};
+    use crate::bolt::Version;
+
+    #[test]
+    fn bolt_values_repeat_and_cover_every_variant() {
+        let mut cov = Coverage::default();
+        for seed in COVERAGE_SEEDS {
+            let run = || {
+                let (mut r, mut bytes) = (rng(seed), Vec::new());
+                let sent = bolt::sent(&mut r, &mut bytes, Version::new(6, 1), 3);
+                let (mut chunks, mut damaged) = (Vec::new(), bytes.clone());
+                bolt::chunks(&mut r, &bytes, &mut chunks);
+                bolt::damage(&mut r, &mut damaged);
+                (sent, bytes, chunks, damaged)
+            };
+            let first = run();
+            assert!(first.1 == run().1 && first.2 == run().2 && first.3 == run().3);
+            bolt::variants(&first.0, &mut cov);
+        }
+        cov.assert_covers("bolt values", bolt::VARIANTS);
     }
 }

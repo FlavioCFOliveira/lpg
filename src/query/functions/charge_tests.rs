@@ -6,7 +6,7 @@ use rand::RngExt;
 use super::{ArithOp, Builds, Func, IsoDuration, TABLE, call_in, temporal_arith};
 use crate::catalog::TokenKind;
 use crate::error::Error;
-use crate::query::expr::Env;
+use crate::query::expr::{Env, LabelTest};
 use crate::test_support::lpg_test;
 use crate::types::Value;
 use crate::types::duration::tests::dur;
@@ -26,6 +26,9 @@ impl Env for Meter {
         unreachable!("no expression is evaluated")
     }
     fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
+        unreachable!("no expression is evaluated")
+    }
+    fn has_labels(&mut self, _: &Value, _: &LabelTest) -> Result<bool, Error> {
         unreachable!("no expression is evaluated")
     }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
@@ -64,6 +67,15 @@ fn large(f: Func) -> Vec<Vec<Value>> {
     match f {
         Func::CharLength | Func::Upper | Func::Lower | Func::Trim | Func::Normalize(_) => {
             texts.into_iter().map(|t| vec![t]).collect()
+        }
+        // Also a set of as many characters as the text.
+        Func::TrimOf(_, set) => {
+            let mut calls: Vec<Vec<Value>> = texts.iter().map(|t| vec![t.clone()]).collect();
+            if set {
+                calls.extend(texts.iter().map(|t| vec![t.clone(), t.clone()]));
+                calls.extend(texts.iter().map(|t| vec![Value::string("b"), t.clone()]));
+            }
+            calls
         }
         Func::Left | Func::Right => texts
             .into_iter()
@@ -138,17 +150,17 @@ fn near(rng: &mut impl RngExt) -> i64 {
     }
 }
 
-/// The duration of these components, or 22015 when one of them, one of the
-/// terms of the average length, or that length is outside `i64`: the
-/// oracle's result, which nothing passes in `i128`.
+/// The duration of these components, whose whole seconds among the
+/// nanoseconds are first added to the seconds, or 22015 when one of the
+/// terms of the average length, or that length, is outside `i64` (TS-21
+/// Durations; rmp #525): the oracle's result, which nothing passes in `i128`.
 fn exact([m, d, s, n]: [i128; 4]) -> Result<Value, String> {
     let carried = s + n.div_euclid(1_000_000_000);
     let (months, days) = (m * 2_629_746, d * 86_400);
-    let sums = [months + days, months + days + s, months + days + carried];
+    let dated = months + days;
     let fits = |x: &i128| i64::try_from(*x).is_ok();
-    if ![m, d, s, n, carried, months, days]
+    if ![carried, months, days, dated, dated + carried]
         .iter()
-        .chain(&sums)
         .all(fits)
     {
         return Err("22015".to_string());

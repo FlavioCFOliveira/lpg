@@ -15,25 +15,36 @@ use crate::catalog::Kind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast;
-use crate::query::bound::{CatalogOp, GraphTypeOf, GraphTypeSource};
-use crate::query::features::{gate, unsupported};
-use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
+use crate::query::bound::{
+    CatalogOp, GraphTypeOf, GraphTypeSource, OnExisting, Path, late_id, late_index,
+};
+use crate::query::features::gate;
+use crate::query::graph_type::{EdgeType, Element, GraphType, MAX_KEY_LABELS, NodeType};
 use crate::query::span::Spanned;
+use crate::sync::Arc;
+use crate::types::value_type::ValueType;
 
 /// The 42002 "invalid reference" error.
-fn invalid_reference(what: &str) -> Error {
+pub(crate) fn invalid_reference(what: &str) -> Error {
     Error::new(codes::C42002, format!("invalid reference: {what}"))
 }
-
-type Path = Vec<Box<str>>;
 
 impl Binder<'_> {
     /// The path of catalog object `id`.
     fn path_of(&mut self, id: u64) -> Result<Path, Error> {
+        if let Some(i) = late_index(id) {
+            return Ok(self.late[i].clone());
+        }
         match self.tx.path(id)? {
             Some(p) => Ok(p.into_iter().map(Into::into).collect()),
             None => Err(invalid_reference("an object the transaction does not see")),
         }
+    }
+
+    /// The path of the current schema, such as `/public`.
+    pub(super) fn schema_text(&mut self) -> Result<Arc<str>, Error> {
+        let path = self.path_of(self.current_schema)?;
+        Ok(format!("/{}", path.join("/")).into())
     }
 
     /// The absolute path of a schema reference.
@@ -55,12 +66,31 @@ impl Binder<'_> {
             }
             ast::SchemaRef::Home => self.path_of(self.session.home_schema)?,
             ast::SchemaRef::Current => self.path_of(self.current_schema)?,
-            ast::SchemaRef::Parameter(_) => return Err(unsupported("GE08")),
+            ast::SchemaRef::Parameter(p) => {
+                let r = self.named_schema(p)?;
+                return self.schema_path(&r);
+            }
         })
     }
 
-    /// The object at `path`, which must be of `kind`.
+    /// The object at `path`, which must be of `kind`. A path that an earlier
+    /// statement of the program changes gives a late identifier (GP18): the
+    /// catalog is asked when the program runs, and may then have no such
+    /// object. No text of the inserts of ISO/IEC 39075 says what a later
+    /// statement sees; tamnd/zu @ a821319 `docs/07-query-engine.md` §9 and
+    /// averdeny/graphglot @ dbdc680 `docs/gql_query_composition.md` let it see
+    /// the change.
     fn resolve_path(&mut self, path: &Path, kind: Kind) -> Result<u64, Error> {
+        match self.touched.get(path) {
+            Some(false) if kind == Kind::Schema => {
+                return Err(invalid_reference(&format!(
+                    "the program drops the schema /{}",
+                    path.join("/")
+                )));
+            }
+            Some(_) => return Ok(self.late_graph(path)),
+            None => {}
+        }
         let names: Vec<&str> = path.iter().map(|s| &**s).collect();
         match self.tx.resolve(&names)? {
             Some(o) if o.kind == kind => Ok(o.id),
@@ -75,6 +105,18 @@ impl Binder<'_> {
                 names.join("/")
             ))),
         }
+    }
+
+    /// The identifier that stands for the object at `path` when the program
+    /// runs.
+    pub(super) fn late_graph(&mut self, path: &[Box<str>]) -> u64 {
+        late_id(match self.late.iter().position(|p| **p == *path) {
+            Some(i) => i,
+            None => {
+                self.late.push(path.to_vec());
+                self.late.len() - 1
+            }
+        })
     }
 
     /// The schema a schema reference names.
@@ -106,11 +148,38 @@ impl Binder<'_> {
 
     /// The graph a graph expression names.
     pub(super) fn resolve_graph_expr(&mut self, g: &ast::GraphExpr) -> Result<u64, Error> {
-        let path = match g {
-            ast::GraphExpr::Current => return Ok(self.current_graph),
+        match g {
+            ast::GraphExpr::Current => Ok(self.current_graph),
+            ast::GraphExpr::Reference(ast::GraphRef::Home) => Ok(self.session.home_graph),
+            ast::GraphExpr::Object(_) => {
+                let x = self.graph_value(g)?;
+                self.static_graph(&x)
+            }
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let x = self.variable(n)?;
+                self.static_graph(&x)
+            }
+            _ => {
+                let path = self.graph_path(g)?;
+                self.resolve_path(&path, Kind::Graph)
+            }
+        }
+    }
+
+    /// The path of the graph a graph expression names, which need not exist
+    /// yet: an earlier catalog statement of the same list may create it.
+    fn graph_path(&mut self, g: &ast::GraphExpr) -> Result<Path, Error> {
+        Ok(match g {
+            ast::GraphExpr::Current => self.path_of(self.current_graph)?,
             ast::GraphExpr::Reference(r) => match r {
-                ast::GraphRef::Home => return Ok(self.session.home_graph),
-                ast::GraphRef::Parameter(_) => return Err(unsupported("GE08")),
+                ast::GraphRef::Home => self.path_of(self.session.home_graph)?,
+                ast::GraphRef::Parameter(p) => {
+                    if let Some(id) = self.given_graph(p)? {
+                        return self.path_of(id);
+                    }
+                    let r = self.named_graph(p)?;
+                    return self.graph_path(&ast::GraphExpr::Reference(r));
+                }
                 ast::GraphRef::Object(o) => self.object_path(o)?,
                 ast::GraphRef::Delimited(n) => {
                     let mut p = self.path_of(self.current_schema)?;
@@ -118,14 +187,21 @@ impl Binder<'_> {
                     p
                 }
             },
+            // A definition hides the graph of its name in the catalog.
+            ast::GraphExpr::Name(n) if self.names_value(n) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
             ast::GraphExpr::Name(n) => {
                 let mut p = self.path_of(self.current_schema)?;
                 p.push(n.clone());
                 p
             }
-            ast::GraphExpr::Object(_) => return Err(unsupported("GE01")),
-        };
-        self.resolve_path(&path, Kind::Graph)
+            ast::GraphExpr::Object(_) => {
+                let id = self.resolve_graph_expr(g)?;
+                self.path_of(id)?
+            }
+        })
     }
 
     pub(super) fn bind_catalog(
@@ -141,37 +217,54 @@ impl Binder<'_> {
             }
             C::CreateSchema(s) => {
                 gate("GC01")?;
-                if s.if_not_exists {
-                    return Err(unsupported("GC02"));
-                }
-                Ok(CatalogOp::CreateSchema(absolute(&s.path.0)))
+                let existing = if s.if_not_exists {
+                    gate("GC02")?;
+                    OnExisting::Keep
+                } else {
+                    OnExisting::Fail
+                };
+                Ok(CatalogOp::CreateSchema {
+                    path: absolute(&s.path.0),
+                    existing,
+                })
             }
             C::DropSchema(s) => {
                 gate("GC01")?;
                 if s.if_exists {
-                    return Err(unsupported("GC02"));
+                    gate("GC02")?;
                 }
-                Ok(CatalogOp::DropSchema(absolute(&s.path.0)))
+                Ok(CatalogOp::DropSchema {
+                    path: absolute(&s.path.0),
+                    if_exists: s.if_exists,
+                })
             }
             C::CreateGraph(g) => {
                 gate("GC04")?;
-                if g.kind.0 == ast::CreateKind::CreateIfNotExists {
-                    return Err(self.locate(unsupported("GC05"), g.kind.1));
-                }
-                if let Some(Spanned(_, span)) = &g.source {
-                    return Err(self.locate(unsupported("GG05"), *span));
-                }
+                let existing = self.at(g.kind.1, |_| on_existing(g.kind.0, "GC05"))?;
+                let copy = match &g.source {
+                    None => None,
+                    Some(Spanned(h, span)) => {
+                        gate("GG05")?;
+                        Some(self.at(*span, |b| b.graph_path(h))?)
+                    }
+                };
                 let path = self.at(g.path.1, |b| b.object_path(&g.path.0))?;
                 let graph_type = match &g.graph_type.0 {
                     ast::OfGraphType::Any => {
                         gate("GG01")?;
                         GraphTypeOf::Open
                     }
-                    ast::OfGraphType::Like(_) => return Err(unsupported("GG04")),
+                    ast::OfGraphType::Like(Spanned(h, span)) => {
+                        gate("GG04")?;
+                        GraphTypeOf::Like(self.at(*span, |b| b.graph_path(h))?)
+                    }
                     ast::OfGraphType::Ref(Spanned(r, span)) => {
                         gate("GG02")?;
                         match r {
-                            ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                            ast::GraphTypeRef::Parameter(p) => {
+                                let o = self.named_object(p, "graph type")?;
+                                GraphTypeOf::Named(self.object_path(&o)?)
+                            }
                             ast::GraphTypeRef::Object(o) => {
                                 GraphTypeOf::Named(self.at(*span, |b| b.object_path(o))?)
                             }
@@ -185,33 +278,43 @@ impl Binder<'_> {
                 };
                 Ok(CatalogOp::CreateGraph {
                     path,
-                    replace: g.kind.0 == ast::CreateKind::CreateOrReplace,
+                    existing,
                     graph_type,
+                    copy,
                 })
             }
             C::DropGraph(d) => {
                 gate("GC04")?;
                 if d.if_exists {
-                    return Err(unsupported("GC05"));
+                    gate("GC05")?;
                 }
-                Ok(CatalogOp::DropGraph(
-                    self.at(d.path.1, |b| b.object_path(&d.path.0))?,
-                ))
+                Ok(CatalogOp::DropGraph {
+                    path: self.at(d.path.1, |b| b.object_path(&d.path.0))?,
+                    if_exists: d.if_exists,
+                })
             }
             C::CreateGraphType(t) => {
                 gate("GC01")?;
-                if t.kind.0 == ast::CreateKind::CreateIfNotExists {
-                    return Err(self.locate(unsupported("GC03"), t.kind.1));
-                }
+                let existing = self.at(t.kind.1, |_| on_existing(t.kind.0, "GC03"))?;
                 let path = self.at(t.path.1, |b| b.object_path(&t.path.0))?;
                 let source = match &t.source.0 {
                     ast::GraphTypeSource::Copy(Spanned(r, span)) => match r {
-                        ast::GraphTypeRef::Parameter(_) => return Err(unsupported("GE08")),
+                        ast::GraphTypeRef::Parameter(p) => {
+                            let o = self.named_object(p, "graph type")?;
+                            GraphTypeSource::Copy(self.object_path(&o)?)
+                        }
                         ast::GraphTypeRef::Object(o) => {
                             GraphTypeSource::Copy(self.at(*span, |b| b.object_path(o))?)
                         }
                     },
-                    ast::GraphTypeSource::Like(_) => return Err(unsupported("GG04")),
+                    ast::GraphTypeSource::External(Spanned(uri, _)) => {
+                        gate("GH01")?;
+                        GraphTypeSource::External(uri.value.clone())
+                    }
+                    ast::GraphTypeSource::Like(Spanned(h, span)) => {
+                        gate("GG04")?;
+                        GraphTypeSource::Like(self.at(*span, |b| b.graph_path(h))?)
+                    }
                     ast::GraphTypeSource::Nested(Spanned(spec, span)) => {
                         gate("GG03")?;
                         GraphTypeSource::Inline(self.at(*span, |b| b.graph_type(spec))?)
@@ -219,50 +322,88 @@ impl Binder<'_> {
                 };
                 Ok(CatalogOp::CreateGraphType {
                     path,
-                    replace: t.kind.0 == ast::CreateKind::CreateOrReplace,
+                    existing,
                     source,
                 })
             }
             C::DropGraphType(d) => {
                 gate("GC01")?;
                 if d.if_exists {
-                    return Err(unsupported("GC03"));
+                    gate("GC03")?;
                 }
-                Ok(CatalogOp::DropGraphType(
-                    self.at(d.path.1, |b| b.object_path(&d.path.0))?,
-                ))
+                Ok(CatalogOp::DropGraphType {
+                    path: self.at(d.path.1, |b| b.object_path(&d.path.0))?,
+                    if_exists: d.if_exists,
+                })
             }
         }
     }
 
     /// A graph type specification (GG03), with its rules
     /// ([`crate::query::graph_type`]).
-    fn graph_type(&mut self, spec: &ast::NestedGraphType) -> Result<GraphType, Error> {
+    pub(super) fn graph_type(&mut self, spec: &ast::NestedGraphType) -> Result<GraphType, Error> {
         let mut g = GraphType::default();
-        let mut aliases: Vec<(Box<str>, usize)> = Vec::new();
+        let mut names = Names::default();
         for Spanned(el, span) in spec {
             if let ast::ElementTypeSpec::Node(n) = el {
-                let t = self.at(*span, |_| node_type(n))?;
-                if g.nodes.iter().any(|o| o.labels == t.labels) {
-                    return Err(self.locate(rule("two node types with the same label set"), *span));
-                }
-                if let Some(Spanned(a, _)) = &n.alias {
-                    aliases.push((a.clone(), g.nodes.len()));
-                }
-                g.nodes.push(t);
+                self.at(*span, |b| {
+                    let t = node_type(b, n.name.as_ref(), n.filler.as_ref())?;
+                    if g.nodes.iter().any(|o| o.key == t.key) {
+                        gate("GG24")?;
+                    }
+                    for Spanned(a, _) in n.name.iter().chain(&n.alias) {
+                        names.add(a, Named::Node(g.nodes.len()))?;
+                    }
+                    g.nodes.push(t);
+                    Ok(())
+                })?;
             }
         }
         for Spanned(el, span) in spec {
             if let ast::ElementTypeSpec::Edge(e) = el {
-                let t = self.at(*span, |_| edge_type(e, &mut g, &aliases))?;
-                if g.edges.iter().any(|o| o.label == t.label) {
-                    return Err(self.locate(rule("two edge types with the same label"), *span));
-                }
-                g.edges.push(t);
+                self.at(*span, |b| {
+                    let t = edge_type(b, e, &mut g, &names)?;
+                    if g.edges.iter().any(|o| o.label == t.label) {
+                        gate("GG25")?;
+                    }
+                    if let Some(Spanned(n, _)) = &e.name {
+                        names.add(n, Named::Edge)?;
+                    }
+                    g.edges.push(t);
+                    Ok(())
+                })?;
             }
         }
-        Ok(g)
+        let Some((broken, why)) = g.broken_rule() else {
+            return Ok(g);
+        };
+        // The specification of the element type. A node type that an end
+        // declares comes after the written ones and repeats none.
+        let is_node =
+            |s: &&Spanned<ast::ElementTypeSpec>| matches!(s.0, ast::ElementTypeSpec::Node(_));
+        let at = match broken {
+            Element::Node(i) => spec.iter().filter(is_node).nth(i),
+            Element::Edge(i) => spec.iter().filter(|s| !is_node(s)).nth(i),
+        };
+        let e = rule(&why);
+        Err(match at {
+            Some(Spanned(_, span)) => self.locate(e, *span),
+            None => e,
+        })
     }
+}
+
+/// What a statement of `kind` does with an existing object; `code` is the
+/// feature of its `IF NOT EXISTS`.
+fn on_existing(kind: ast::CreateKind, code: &str) -> Result<OnExisting, Error> {
+    Ok(match kind {
+        ast::CreateKind::Create => OnExisting::Fail,
+        ast::CreateKind::CreateOrReplace => OnExisting::Replace,
+        ast::CreateKind::CreateIfNotExists => {
+            gate(code)?;
+            OnExisting::Keep
+        }
+    })
 }
 
 /// The names of an absolute schema path.
@@ -275,249 +416,305 @@ fn absolute(p: &ast::SchemaPath) -> Path {
 }
 
 /// The labels and properties of an element type.
-type Filler = (BTreeSet<String>, Vec<(String, PropType)>);
+pub(super) type Filler = (BTreeSet<String>, Vec<(String, ValueType)>);
 
-/// The labels and properties of an element type filler.
-fn filler(f: Option<&Spanned<ast::TypeFiller>>) -> Result<Filler, Error> {
+/// The labels and properties that an element reference type requires: with
+/// `=>`, the key labels only, since an element may be without the implied
+/// ones.
+pub(super) fn filler(
+    b: &mut Binder<'_>,
+    f: Option<&Spanned<ast::TypeFiller>>,
+) -> Result<Filler, Error> {
+    let k = keyed_filler(b, f)?;
+    Ok((k.key.unwrap_or(k.labels), k.props))
+}
+
+/// The content of an element type filler.
+struct Keyed {
+    /// The labels before `=>` (GG21), if it is written.
+    key: Option<BTreeSet<String>>,
+    /// The other labels.
+    labels: BTreeSet<String>,
+    /// The properties, sorted by name.
+    props: Vec<(String, ValueType)>,
+}
+
+fn keyed_filler(b: &mut Binder<'_>, f: Option<&Spanned<ast::TypeFiller>>) -> Result<Keyed, Error> {
     let Some(Spanned(f, _)) = f else {
-        return Ok((BTreeSet::new(), Vec::new()));
+        return Ok(Keyed {
+            key: None,
+            labels: BTreeSet::new(),
+            props: Vec::new(),
+        });
     };
-    if f.key_labels.is_some() {
-        return Err(unsupported("GG21"));
-    }
-    let labels = f
-        .labels
-        .iter()
-        .flat_map(|Spanned(ls, _)| ls.iter())
-        .map(|Spanned(l, _)| l.to_string())
-        .collect();
-    let mut props: Vec<(String, PropType)> = Vec::new();
+    let set = |ls: Option<&Spanned<ast::LabelSetSpec>>| -> BTreeSet<String> {
+        ls.iter()
+            .flat_map(|Spanned(ls, _)| ls.iter())
+            .map(|Spanned(l, _)| l.to_string())
+            .collect()
+    };
+    let key = match &f.key_labels {
+        None => None,
+        Some(k) => {
+            gate("GG21")?;
+            Some(set(k.as_ref()))
+        }
+    };
+    let mut props: Vec<(String, ValueType)> = Vec::new();
     for Spanned(ft, _) in f.properties.iter().flatten() {
         let name = ft.name.0.to_string();
         if props.iter().any(|(n, _)| *n == name) {
             return Err(rule(&format!("the property '{name}' is declared twice")));
         }
-        props.push((name, prop_type(&ft.value_type.0)?));
+        props.push((name, prop_type(b, &ft.value_type)?));
     }
-    props.sort();
-    Ok((labels, props))
+    props.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Keyed {
+        key,
+        labels: set(f.labels.as_ref()),
+        props,
+    })
 }
 
-fn node_type(n: &ast::NodeTypeSpec) -> Result<NodeType, Error> {
-    if n.name.is_some() {
-        return Err(unsupported("GG20"));
+/// The node type of a filler, and of a node type name if it is given.
+fn node_type(
+    b: &mut Binder<'_>,
+    name: Option<&Spanned<ast::Ident>>,
+    f: Option<&Spanned<ast::TypeFiller>>,
+) -> Result<NodeType, Error> {
+    if name.is_some() {
+        gate("GG20")?;
     }
-    let (labels, props) = filler(n.filler.as_ref())?;
-    if labels.is_empty() {
+    let Keyed {
+        key,
+        mut labels,
+        props,
+    } = keyed_filler(b, f)?;
+    let key = match key {
+        Some(k) if k.is_empty() => {
+            return Err(Error::new(
+                codes::C42012,
+                "number of node type key labels below supported minimum: a key label set has at \
+                 least one label",
+            ));
+        }
+        Some(k) => {
+            labels.extend(k.iter().cloned());
+            k
+        }
+        None => {
+            // The key label set is inferred (GG22): the label set, or the
+            // name of the type, as in graphglot @ dbdc680
+            // `tests/graphglot/analysis/test_scope_rules.py` (`TestGG23`).
+            // A type with neither has none (GG23).
+            gate("GG22")?;
+            match name {
+                Some(Spanned(n, _)) if labels.is_empty() => {
+                    labels.insert(n.to_string());
+                }
+                None if labels.is_empty() => gate("GG23")?,
+                _ => {}
+            }
+            labels.clone()
+        }
+    };
+    if key.len() > MAX_KEY_LABELS {
         return Err(Error::new(
-            codes::C42012,
-            "number of node type key labels below supported minimum: a node type has at least one label",
+            codes::C42013,
+            format!(
+                "number of node type key labels exceeds supported maximum: a key label set has at \
+                 most {MAX_KEY_LABELS} labels"
+            ),
         ));
     }
-    Ok(NodeType { labels, props })
+    Ok(NodeType {
+        name: name.map(|n| n.0.to_string()),
+        key,
+        labels,
+        props,
+    })
 }
 
-/// An edge type; endpoint fillers that no node type has yet declare one
+/// The names of the element types of a graph type (GG20) and the aliases of
+/// its node types. All are different: an end of an edge type may use any of
+/// a node type.
+#[derive(Default)]
+struct Names(Vec<(Box<str>, Named)>);
+
+/// What a name of [`Names`] means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// The node type of this index.
+    Node(usize),
+    /// An edge type.
+    Edge,
+}
+
+impl Names {
+    fn add(&mut self, name: &str, what: Named) -> Result<(), Error> {
+        match self.0.iter().find(|(n, _)| **n == *name) {
+            // A type may have its own name as its alias.
+            Some((_, Named::Node(i))) if what == Named::Node(*i) => Ok(()),
+            Some(_) => Err(rule(&format!("two element types are named '{name}'"))),
+            None => {
+                self.0.push((name.into(), what));
+                Ok(())
+            }
+        }
+    }
+
+    fn node(&self, name: &str) -> Result<usize, Error> {
+        self.0
+            .iter()
+            .find_map(|(n, w)| match w {
+                Named::Node(i) if **n == *name => Some(*i),
+                _ => None,
+            })
+            .ok_or_else(|| invalid_reference(&format!("no node type is named '{name}'")))
+    }
+}
+
+/// The node type of `g` that the end `r` of an edge type means, by its name
+/// or by its labels. An end that describes no node type yet declares one, and
+/// so does one with properties that no type with its labels has (GG24), as
+/// in tamnd/zu @ a821319 `crates/zu/src/catalog_stmt.rs` `resolve`
 /// (provisional, OQ-005).
+fn end_type(
+    b: &mut Binder<'_>,
+    r: &ast::NodeTypeRef,
+    g: &mut GraphType,
+    names: &Names,
+) -> Result<usize, Error> {
+    let f = match r {
+        ast::NodeTypeRef::Alias(a) => return names.node(a),
+        ast::NodeTypeRef::Filler(f) => f.as_ref(),
+    };
+    let keyed = f.is_some_and(|f| f.0.key_labels.is_some());
+    let t = node_type(b, None, f)?;
+    let same = |n: &NodeType| n.key == t.key && n.labels == t.labels;
+    // Without `=>`, the labels may also be the key of a type.
+    let by_key = |n: &NodeType| !keyed && n.key == t.labels;
+    let found = |fits: &dyn Fn(&NodeType) -> bool| -> Vec<usize> {
+        (0..g.nodes.len()).filter(|i| fits(&g.nodes[*i])).collect()
+    };
+    let mut all = found(&same);
+    if all.is_empty() {
+        all = found(&by_key);
+    }
+    if !t.props.is_empty() {
+        all.retain(|i| g.nodes[*i].props == t.props);
+    }
+    match all.as_slice() {
+        [] if t.labels.is_empty() => Err(invalid_reference("an endpoint with no label")),
+        [] => {
+            g.nodes.push(t);
+            Ok(g.nodes.len() - 1)
+        }
+        [first, rest @ ..] => {
+            // Types with the same labels are one end: the properties of an
+            // endpoint are not compared.
+            let labels = |i: usize| (&g.nodes[i].key, &g.nodes[i].labels);
+            if rest.iter().all(|i| labels(*i) == labels(*first)) {
+                Ok(*first)
+            } else {
+                Err(rule(
+                    "an endpoint whose labels are the key of several node types",
+                ))
+            }
+        }
+    }
+}
+
+/// Whether the edges of the type `e` are directed, by its keyword and its arc:
+/// the rule of edge types of a graph type and of edge reference types.
+///
+/// # Errors
+///
+/// 42000 when the keyword and the arc contradict each other; the gate of
+/// undirected edges (GH02).
+pub(super) fn edge_direction(e: &ast::EdgeTypeSpec) -> Result<bool, Error> {
+    let directed = match (e.direction, e.directed) {
+        (ast::EdgeDirection::Undirected, Some(true)) => {
+            return Err(rule("a DIRECTED edge type whose ends have no direction"));
+        }
+        (ast::EdgeDirection::Undirected, _) => false,
+        // `UNDIRECTED EDGE … CONNECTING (a TO b)`: `TO` is a connector of
+        // both kinds (`GQL.g4` `connectorUndirected`).
+        (_, Some(false)) if e.phrase => false,
+        (_, Some(false)) => {
+            return Err(rule("an UNDIRECTED edge type whose ends have a direction"));
+        }
+        (ast::EdgeDirection::Right | ast::EdgeDirection::Left, _) => true,
+        // The grammar has no other arc in an edge type (`GQL.g4`
+        // `edgeTypePattern`).
+        _ => return Err(rule("an edge type whose ends have several directions")),
+    };
+    if !directed {
+        gate("GH02")?;
+    }
+    Ok(directed)
+}
+
 fn edge_type(
+    b: &mut Binder<'_>,
     e: &ast::EdgeTypeSpec,
     g: &mut GraphType,
-    aliases: &[(Box<str>, usize)],
+    names: &Names,
 ) -> Result<EdgeType, Error> {
-    if e.directed == Some(false) {
-        return Err(unsupported("GH02"));
-    }
     if e.name.is_some() {
-        return Err(unsupported("GG20"));
+        gate("GG20")?;
     }
-    let (labels, props) = filler(e.filler.as_ref())?;
-    let label = match labels.len() {
-        1 => labels.into_iter().next().expect("one label"),
-        0 => {
+    let directed = edge_direction(e)?;
+    let Keyed {
+        key,
+        mut labels,
+        props,
+    } = keyed_filler(b, e.filler.as_ref())?;
+    let mut key = match key {
+        Some(k) => k,
+        // As for a node type.
+        None => match &e.name {
+            Some(Spanned(n, _)) if labels.is_empty() => BTreeSet::from([n.to_string()]),
+            _ => std::mem::take(&mut labels),
+        },
+    };
+    let label = match (key.pop_first(), key.is_empty()) {
+        (Some(l), true) => l,
+        (None, _) => {
             return Err(Error::new(
                 codes::C42014,
                 "number of edge type key labels below supported minimum: an edge type has one label",
             ));
         }
-        _ => {
+        (Some(_), false) => {
             return Err(Error::new(
                 codes::C42015,
                 "number of edge type key labels exceeds supported maximum: an edge type has one label",
             ));
         }
     };
-    let mut implied: Vec<NodeType> = Vec::new();
-    let mut endpoint = |r: &Spanned<ast::NodeTypeRef>| -> Result<usize, Error> {
-        match &r.0 {
-            ast::NodeTypeRef::Alias(a) => aliases
-                .iter()
-                .find(|(n, _)| n == a)
-                .map(|(_, i)| *i)
-                .ok_or_else(|| invalid_reference(&format!("no node type is named '{a}'"))),
-            ast::NodeTypeRef::Filler(f) => {
-                let (labels, props) = filler(f.as_ref())?;
-                if labels.is_empty() {
-                    return Err(invalid_reference("an endpoint with no label"));
-                }
-                let all = g.nodes.iter().chain(implied.iter());
-                match all.clone().position(|n| n.labels == labels) {
-                    Some(i) => {
-                        let n = all.clone().nth(i).expect("found");
-                        if !props.is_empty() && n.props != props {
-                            return Err(rule(
-                                "an endpoint redeclares a node type with other properties",
-                            ));
-                        }
-                        Ok(i)
-                    }
-                    None => {
-                        implied.push(NodeType { labels, props });
-                        Ok(g.nodes.len() + implied.len() - 1)
-                    }
-                }
-            }
-        }
-    };
-    let (a, b) = (endpoint(&e.source)?, endpoint(&e.destination)?);
-    drop(endpoint);
-    let (src, dst) = match e.direction {
-        ast::EdgeDirection::Right => (a, b),
-        ast::EdgeDirection::Left => (b, a),
-        ast::EdgeDirection::Undirected => return Err(unsupported("GH02")),
-        _ => return Err(unsupported("G043")),
-    };
-    g.nodes.extend(implied);
+    labels.remove(&label);
+    // The source comes first, whatever the arrow is (`EdgeTypeSpec`).
+    let src = b.at(e.source.1, |b| end_type(b, &e.source.0, g, names))?;
+    let dst = b.at(e.destination.1, |b| end_type(b, &e.destination.0, g, names))?;
     Ok(EdgeType {
+        name: e.name.as_ref().map(|n| n.0.to_string()),
         label,
+        implied: labels,
+        directed,
         src,
         dst,
         props,
     })
 }
 
-/// The property type of a value type, with its gates.
-fn prop_type(t: &ast::ValueType) -> Result<PropType, Error> {
-    use ast::ValueType as V;
-    let nn = |not_null: bool| -> Result<(), Error> {
-        if not_null {
-            Err(unsupported("GV90"))
-        } else {
-            Ok(())
-        }
-    };
-    Ok(match t {
-        V::Bool { not_null } => {
-            nn(*not_null)?;
-            PropType::Bool
-        }
-        V::CharacterString {
-            kind,
-            min_length,
-            max_length,
-            not_null,
-        } => {
-            match kind {
-                ast::StringTypeKind::Fixed => return Err(unsupported("GV32")),
-                ast::StringTypeKind::VariableMax if max_length.is_some() => {
-                    return Err(unsupported("GV31"));
-                }
-                _ => {}
-            }
-            if min_length.is_some() {
-                return Err(unsupported("GV30"));
-            }
-            if max_length.is_some() {
-                return Err(unsupported("GV31"));
-            }
-            nn(*not_null)?;
-            PropType::String
-        }
-        V::ByteString { .. } => return Err(unsupported("GV35")),
-        V::Numeric {
-            kind,
-            precision,
-            scale,
-            not_null,
-        } => {
-            use ast::IntegerWidth as W;
-            use ast::NumericKind as N;
-            if scale.is_some() {
-                return Err(unsupported("GV17"));
-            }
-            let t = match kind {
-                N::Integer { signed, width } => {
-                    let code = match (signed, width) {
-                        (true, W::Regular) => None,
-                        (true, W::Bits(8)) => Some("GV02"),
-                        (true, W::Bits(16)) => Some("GV04"),
-                        (true, W::Bits(32)) => Some("GV07"),
-                        (true, W::Bits(64)) => Some("GV12"),
-                        (true, W::Bits(128)) => Some("GV14"),
-                        (true, W::Bits(_)) => Some("GV16"),
-                        (true, W::Small) => Some("GV18"),
-                        (true, W::Big) => Some("GV19"),
-                        (false, W::Bits(8)) => Some("GV01"),
-                        (false, W::Bits(16)) => Some("GV03"),
-                        (false, W::Bits(32)) => Some("GV06"),
-                        (false, W::Bits(64)) => Some("GV11"),
-                        (false, W::Bits(128)) => Some("GV13"),
-                        (false, W::Bits(_)) => Some("GV15"),
-                        (false, W::Small) => Some("GV05"),
-                        (false, W::Regular) => Some("GV08"),
-                        (false, W::Big) => Some("GV10"),
-                    };
-                    if let Some(c) = code {
-                        return Err(unsupported(c));
-                    }
-                    if precision.is_some() {
-                        return Err(unsupported("GV09"));
-                    }
-                    PropType::Int
-                }
-                N::Decimal => return Err(unsupported("GV17")),
-                N::FloatBits(16) => return Err(unsupported("GV20")),
-                N::FloatBits(32) => return Err(unsupported("GV21")),
-                N::FloatBits(64) => return Err(unsupported("GV24")),
-                N::FloatBits(128) => return Err(unsupported("GV25")),
-                N::FloatBits(_) => return Err(unsupported("GV26")),
-                N::Float => {
-                    if precision.is_some() {
-                        return Err(unsupported("GV22"));
-                    }
-                    PropType::Float
-                }
-                N::Real | N::Double => return Err(unsupported("GV23")),
-            };
-            nn(*not_null)?;
-            t
-        }
-        V::Temporal { kind, not_null } => {
-            nn(*not_null)?;
-            match kind {
-                ast::TemporalKind::ZonedDatetime => PropType::ZonedDateTime,
-                ast::TemporalKind::LocalDatetime => PropType::LocalDateTime,
-                ast::TemporalKind::Date => PropType::Date,
-                ast::TemporalKind::ZonedTime => PropType::ZonedTime,
-                ast::TemporalKind::LocalTime => PropType::LocalTime,
-                ast::TemporalKind::DurationYearToMonth => PropType::YearToMonth,
-                ast::TemporalKind::DurationDayToSecond => PropType::DayToSecond,
-                ast::TemporalKind::Duration => PropType::Duration,
-            }
-        }
-        V::AnyGraph { .. } | V::Graph { .. } => return Err(unsupported("GV60")),
-        V::BindingTable { .. } => return Err(unsupported("GV61")),
-        V::AnyNode { .. } | V::Node { .. } | V::AnyEdge { .. } | V::Edge { .. } => {
-            return Err(rule(
-                "a node or edge reference type is not a property value type",
-            ));
-        }
-        V::Null => return Err(unsupported("GV71")),
-        V::Empty => return Err(unsupported("GV72")),
-        V::Path { .. } => return Err(unsupported("GV55")),
-        V::List { .. } => return Err(unsupported("GV50")),
-        V::Record { .. } => return Err(unsupported("GV45")),
-        V::AnyValue { .. } => return Err(unsupported("GV66")),
-        V::PropertyValue { .. } => return Err(unsupported("GV68")),
-        V::Union(_) => return Err(unsupported("GV65")),
-    })
+/// The type of a declared property: a type whose values a property can hold
+/// (IV011).
+fn prop_type(b: &mut Binder<'_>, t: &Spanned<ast::ValueType>) -> Result<ValueType, Error> {
+    let v = b.at(t.1, |b| b.value_type(&t.0))?;
+    if v.is_property_type() {
+        Ok(v)
+    } else {
+        Err(b.locate(rule(&format!("{v} is not a property value type")), t.1))
+    }
 }

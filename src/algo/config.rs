@@ -434,10 +434,8 @@ fn check(key: &Key, v: &Value) -> Result<Value, Error> {
             _ => Err(wrong_type(name, "an integer")),
         },
         Ty::Float { min, max, max_open } => {
-            let f = match v {
-                Value::Int(i) => *i as f64,
-                Value::Float(f) => *f,
-                _ => return Err(wrong_type(name, "a number")),
+            let Some(f) = v.number() else {
+                return Err(wrong_type(name, "a number"));
             };
             let below_max = if max_open { f < max } else { f <= max };
             if f >= min && below_max {
@@ -532,7 +530,10 @@ fn check(key: &Key, v: &Value) -> Result<Value, Error> {
                     .map(|(k, m)| match m {
                         Value::String(s) => Ok((k.clone(), Value::string(&s.to_uppercase()))),
                         Value::Null => Ok((k.clone(), Value::Null)),
-                        _ => Err(wrong_type(name, "a record of property names to metric names")),
+                        _ => Err(wrong_type(
+                            name,
+                            "a record of property names to metric names",
+                        )),
                     })
                     .collect::<Result<_, _>>()?,
                 _ => {
@@ -551,9 +552,9 @@ fn check(key: &Key, v: &Value) -> Result<Value, Error> {
         }
         Ty::Lists => match v {
             Value::List(l)
-                if l.iter().all(|x| {
-                    matches!(x, Value::List(xs) if xs.iter().all(|y| matches!(y, Value::Int(_) | Value::Float(_))))
-                }) =>
+                if l.iter().all(
+                    |x| matches!(x, Value::List(xs) if xs.iter().all(|y| y.number().is_some())),
+                ) =>
             {
                 Ok(v.clone())
             }

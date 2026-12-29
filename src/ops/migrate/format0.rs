@@ -33,6 +33,7 @@ pub(crate) const TEST_FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
     steps: &[Step {
         from: 0,
+        stamp_only: false,
         verify: verify0,
         convert: convert0,
     }],

@@ -1,20 +1,24 @@
 //! Binding of value expressions, literals and functions (rmp #43, with
 //! the expression form of #42).
 
+use std::collections::BTreeSet;
+
 use super::Binder;
-use super::statements::{rule, undefined};
+use super::statements::rule;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::AggKind;
 use crate::query::ast;
 use crate::query::bound::{Name, Part, VarKind};
+use crate::query::expr::typed::Conversion;
 use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, When, invalid_type};
-use crate::query::features::{gate, unsupported};
-use crate::query::functions::Func;
+use crate::query::features::gate;
+use crate::query::functions::{Func, Math};
 use crate::query::span::Spanned;
 use crate::sync::Arc;
-use crate::types::{IsoDuration, Value, temporal};
+use crate::types::duration::interval;
+use crate::types::{Decimal, IsoDuration, Value, numeric, temporal};
 
 /// Where an expression is bound: whether aggregates may appear, and the
 /// aggregates found so far.
@@ -23,6 +27,8 @@ pub(super) struct ExprCtx<'x> {
     in_aggregate: bool,
     /// Whether the expression holds an aggregate.
     pub(super) saw_aggregate: bool,
+    /// The scope of the aggregates' arguments, when it is another one.
+    over: Option<&'x [(Box<str>, Slot)]>,
 }
 
 impl<'x> ExprCtx<'x> {
@@ -32,6 +38,15 @@ impl<'x> ExprCtx<'x> {
             aggs: Some(aggs),
             in_aggregate: false,
             saw_aggregate: false,
+            over: None,
+        }
+    }
+
+    /// The same, with the arguments of the aggregates bound over `scope`.
+    pub(super) fn over(self, scope: &'x [(Box<str>, Slot)]) -> ExprCtx<'x> {
+        ExprCtx {
+            over: Some(scope),
+            ..self
         }
     }
 
@@ -41,17 +56,61 @@ impl<'x> ExprCtx<'x> {
             aggs: None,
             in_aggregate: false,
             saw_aggregate: false,
+            over: None,
         }
     }
 }
 
-/// The value of a decimal integer literal, underscores removed (IL010:
-/// one above `INT64` maximum raises 22003).
-fn integer(text: &str) -> Result<i64, Error> {
-    let digits: String = text.chars().filter(|c| *c != '_').collect();
-    digits
-        .parse::<i64>()
-        .map_err(|_| Error::new(codes::C22003, format!("numeric value out of range: {text}")))
+/// The digits of a numeric literal, without its underscores.
+fn digits(text: &str) -> String {
+    text.chars().filter(|c| *c != '_').collect()
+}
+
+fn literal_out_of_range(text: &str) -> Error {
+    Error::new(codes::C22003, format!("numeric value out of range: {text}"))
+}
+
+/// The value of the unsigned integer that `text` writes in `radix`, with the
+/// gate of the radix (GL01 to GL03): the one reader of every place that
+/// takes one.
+///
+/// The radixes are those of zu @ `a821319` `crates/zu-query/src/lexer.rs`
+/// (`radix_of`, `lex_radix_integer`), whose values stop at INT64.
+///
+/// # Errors
+///
+/// 22003 above the largest value of UINT256 (IL010).
+pub(super) fn unsigned(text: &str, radix: u32) -> Result<Value, Error> {
+    match radix {
+        16 => gate("GL01")?,
+        8 => gate("GL02")?,
+        2 => gate("GL03")?,
+        _ => {}
+    }
+    let all = digits(text);
+    let significant = all.trim_start_matches('0');
+    if significant.is_empty() {
+        return Ok(Value::Int(0));
+    }
+    // UINT256 has 256 digits in radix 2.
+    if significant.len() > 256 {
+        return Err(literal_out_of_range(text));
+    }
+    num_bigint::BigInt::parse_bytes(significant.as_bytes(), radix)
+        .and_then(numeric::int)
+        .ok_or_else(|| literal_out_of_range(text))
+}
+
+/// [`unsigned`] where only an INT64 has a meaning: a count, a quantifier.
+///
+/// # Errors
+///
+/// 22003 above the INT64 maximum.
+pub(super) fn unsigned_count(i: &ast::UnsignedInteger) -> Result<i64, Error> {
+    match unsigned(&i.digits, i.radix)? {
+        Value::Int(n) => Ok(n),
+        _ => Err(literal_out_of_range(&i.digits)),
+    }
 }
 
 /// The literal `9 223 372 036 854 775 808`, whose negation is `INT64`
@@ -101,6 +160,8 @@ impl Binder<'_> {
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
             // A list constructor is folded only after binding (rmp #202).
             Expr::Call(Func::List, _) => "LIST".to_string(),
+            Expr::Each(_, None, _) => "LIST".to_string(),
+            Expr::Record(_) => "RECORD".to_string(),
             Expr::Slot(s) => match self.slots[*s].ty {
                 crate::query::bound::Ty::Node => "a node reference".to_string(),
                 crate::query::bound::Ty::Edge => "an edge reference".to_string(),
@@ -119,11 +180,17 @@ impl Binder<'_> {
         use ast::Expr as A;
         Ok(match e {
             A::Unary { op, child } => match op.0 {
-                ast::UnaryOp::Plus => Expr::Pos(self.sub(child, ctx)?),
+                ast::UnaryOp::Plus => {
+                    let x = self.sub(child, ctx)?;
+                    self.over_each([x], |[x]| Expr::Pos(x))?
+                }
                 ast::UnaryOp::Minus if is_min_magnitude(&child.0) => {
                     Expr::Lit(Value::Int(i64::MIN))
                 }
-                ast::UnaryOp::Minus => Expr::Neg(self.sub(child, ctx)?),
+                ast::UnaryOp::Minus => {
+                    let x = self.sub(child, ctx)?;
+                    self.over_each([x], |[x]| Expr::Neg(x))?
+                }
                 ast::UnaryOp::Not => {
                     let x = self.sub(child, ctx)?;
                     self.boolean(&x, "NOT")?;
@@ -131,22 +198,27 @@ impl Binder<'_> {
                 }
             },
             A::Binary { op, left, right } => {
-                if op.0 == ast::BinaryOp::Xor {
-                    return Err(self.locate(unsupported("GE07"), op.1));
-                }
                 let (l, r) = (self.sub(left, ctx)?, self.sub(right, ctx)?);
+                use ast::BinaryOp as B;
+                if matches!(op.0, B::Eq | B::Ne | B::Lt | B::Gt | B::Le | B::Ge) {
+                    self.comparable(&l, &r)?;
+                }
+                let arith =
+                    |b: &Self, op, l, r| b.over_each([l, r], |[l, r]| Expr::Arith(op, l, r));
                 match op.0 {
-                    ast::BinaryOp::Mul => Expr::Arith(ArithOp::Mul, l, r),
-                    ast::BinaryOp::Div => Expr::Arith(ArithOp::Div, l, r),
-                    ast::BinaryOp::Add => Expr::Arith(ArithOp::Add, l, r),
-                    ast::BinaryOp::Sub => Expr::Arith(ArithOp::Sub, l, r),
-                    ast::BinaryOp::Concat => Expr::Concat(l, r),
-                    ast::BinaryOp::Eq => Expr::Cmp(CmpOp::Eq, l, r),
-                    ast::BinaryOp::Ne => Expr::Cmp(CmpOp::Ne, l, r),
-                    ast::BinaryOp::Lt => Expr::Cmp(CmpOp::Lt, l, r),
-                    ast::BinaryOp::Gt => Expr::Cmp(CmpOp::Gt, l, r),
-                    ast::BinaryOp::Le => Expr::Cmp(CmpOp::Le, l, r),
-                    ast::BinaryOp::Ge => Expr::Cmp(CmpOp::Ge, l, r),
+                    ast::BinaryOp::Mul => arith(self, ArithOp::Mul, l, r)?,
+                    ast::BinaryOp::Div => arith(self, ArithOp::Div, l, r)?,
+                    ast::BinaryOp::Add => arith(self, ArithOp::Add, l, r)?,
+                    ast::BinaryOp::Sub => arith(self, ArithOp::Sub, l, r)?,
+                    // A list beside a list of elements' values is joined to it.
+                    ast::BinaryOp::Concat if is_list(&l) || is_list(&r) => Expr::Concat(l, r),
+                    ast::BinaryOp::Concat => self.over_each([l, r], |[l, r]| Expr::Concat(l, r))?,
+                    ast::BinaryOp::Eq => compare(CmpOp::Eq, l, r)?,
+                    ast::BinaryOp::Ne => compare(CmpOp::Ne, l, r)?,
+                    ast::BinaryOp::Lt => compare(CmpOp::Lt, l, r)?,
+                    ast::BinaryOp::Gt => compare(CmpOp::Gt, l, r)?,
+                    ast::BinaryOp::Le => compare(CmpOp::Le, l, r)?,
+                    ast::BinaryOp::Ge => compare(CmpOp::Ge, l, r)?,
                     ast::BinaryOp::And => {
                         self.boolean(&l, "AND")?;
                         self.boolean(&r, "AND")?;
@@ -157,7 +229,12 @@ impl Binder<'_> {
                         self.boolean(&r, "OR")?;
                         Expr::Or(l, r)
                     }
-                    ast::BinaryOp::Xor => unreachable!("gated above"),
+                    ast::BinaryOp::Xor => {
+                        gate("GE07")?;
+                        self.boolean(&l, "XOR")?;
+                        self.boolean(&r, "XOR")?;
+                        Expr::Xor(l, r)
+                    }
                 }
             }
             A::IsTruth { expr, not, value } => {
@@ -178,18 +255,21 @@ impl Binder<'_> {
             A::Predicate(p) => match p {
                 ast::Predicate::Exists(x) => self.bind_exists(x)?,
                 ast::Predicate::Null { expr, not } => Expr::IsNull(self.sub(expr, ctx)?, *not),
-                ast::Predicate::ValueType { .. } => return Err(unsupported("GA06")),
-                ast::Predicate::Directed { .. } => return Err(unsupported("G110")),
-                ast::Predicate::Labeled { .. } => return Err(unsupported("G111")),
-                ast::Predicate::Source { .. } | ast::Predicate::Destination { .. } => {
-                    return Err(unsupported("G112"));
+                ast::Predicate::ValueType {
+                    expr,
+                    not,
+                    value_type,
+                    ..
+                } => {
+                    gate("GA06")?;
+                    let x = self.sub(expr, ctx)?;
+                    let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                    Expr::IsTyped(x, *not, Arc::new(t))
                 }
-                ast::Predicate::AllDifferent(_) => return Err(unsupported("G113")),
-                ast::Predicate::Same(_) => return Err(unsupported("G114")),
-                ast::Predicate::PropertyExists { .. } => return Err(unsupported("G115")),
+                p => self.bind_element_predicate(p)?,
             },
-            A::Graph(_) => return Err(unsupported("GE01")),
-            A::BindingTable(_) => return Err(unsupported("GE02")),
+            A::Graph(g) => self.at(g.1, |b| b.graph_value(&g.0))?,
+            A::BindingTable(t) => self.at(t.1, |b| b.table_value(&t.0))?,
             A::Function(f) => self.bind_function(f, ctx)?,
             A::Aggregate(a) => self.bind_aggregate(a, ctx)?,
             A::Literal(ast::Literal::List { elements, .. }) => {
@@ -203,30 +283,21 @@ impl Binder<'_> {
                 }
                 Expr::Call(Func::List, out)
             }
+            A::Literal(ast::Literal::Record(fields)) => {
+                gate("GV45")?;
+                self.record(fields, ctx)?
+            }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
-            A::Parameter(p) => Expr::Param(self.param(p)),
+            A::Parameter(p) => self.parameter(p),
             A::SessionUser => Expr::SessionUser,
-            A::Variable(v) => match self.lookup(v) {
-                Some(s) => Expr::Slot(s),
-                None => return Err(undefined(v)),
-            },
+            A::Variable(v) => self.variable(v)?,
             A::Property { source, name } => {
                 let src = self.sub(source, ctx)?;
-                // A group variable (G035) holds a list of elements, not
-                // one element: 22G13 "invalid group variable value"
-                // (gql-compat @ `9de1991`
-                // `condition/22g13/group-variable-used-as-one-value`;
-                // GQ17, element-wise group operations, is not supported).
-                if let Expr::Slot(s) = *src
-                    && self.slots[s].degree == crate::query::bound::Degree::Group
-                {
-                    return Err(Error::new(
-                        codes::C22G13,
-                        format!(
-                            "invalid group variable value: a property of the group variable '{}'",
-                            self.slots[s].name
-                        ),
-                    ));
+                // Of a group variable, the list of its elements' (GQ17).
+                let src = self.of_each(src)?;
+                if matches!(*src, Expr::Each(_, None, _)) {
+                    let key = self.tok(TokenKind::PropertyKey, &name.0);
+                    return self.over_each([src], |[x]| Expr::Prop(x, key));
                 }
                 if let Expr::Slot(s) = *src
                     && self.slots[s].kind == VarKind::Value
@@ -250,19 +321,31 @@ impl Binder<'_> {
             }
             A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
-            A::Cast { .. } => return Err(unsupported("GA05")),
-            A::ElementId(_) => return Err(unsupported("G100")),
-            A::Let { .. } => return Err(unsupported("GE03")),
+            A::Cast { operand, target } => {
+                gate("GA05")?;
+                let x = self.sub(operand, ctx)?;
+                let t = self.at(target.1, |b| b.value_type(&target.0))?;
+                Expr::Convert(x, Conversion::Cast, Arc::new(t))
+            }
+            A::ElementId(v) => self.bind_element_id(v)?,
+            A::Let { definitions, value } => self.bind_let_expr(definitions, value, ctx)?,
         })
     }
 
     fn bind_aggregate(&mut self, a: &ast::Aggregate, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
-        if ctx.aggs.is_none() {
-            return Err(rule("an aggregate function is not allowed here"));
+        let allowed = |ctx: &ExprCtx<'_>| {
+            if ctx.aggs.is_none() {
+                return Err(rule("an aggregate function is not allowed here"));
+            }
+            if ctx.in_aggregate {
+                return Err(rule("an aggregate function inside an aggregate function"));
+            }
+            Ok(())
+        };
+        if matches!(a, ast::Aggregate::CountAll) {
+            allowed(ctx)?;
         }
-        if ctx.in_aggregate {
-            return Err(rule("an aggregate function inside an aggregate function"));
-        }
+        let outer = self.each.replace(Vec::new());
         let (kind, distinct, arg) = match a {
             ast::Aggregate::CountAll => (AggKind::CountStar, false, Expr::Lit(Value::Null)),
             ast::Aggregate::General {
@@ -283,17 +366,44 @@ impl Binder<'_> {
                         AggKind::CollectList
                     }
                 };
-                ctx.in_aggregate = true;
-                let x = self.at(expr.1, |b| b.bind_expr(&expr.0, ctx));
-                ctx.in_aggregate = false;
                 (
                     k,
                     *quantifier == Some(ast::SetQuantifier::Distinct),
-                    x?.fold(),
+                    self.aggregate_argument(expr, ctx)?.fold(),
                 )
             }
-            ast::Aggregate::Binary { .. } => return Err(unsupported("GF11")),
+            ast::Aggregate::Binary {
+                continuous,
+                quantifier,
+                dependent,
+                independent,
+            } => {
+                gate("GF11")?;
+                // One argument, the pair of both.
+                let pair = vec![
+                    self.aggregate_argument(dependent, ctx)?,
+                    self.aggregate_argument(independent, ctx)?,
+                ];
+                (
+                    if *continuous {
+                        AggKind::PercentileCont
+                    } else {
+                        AggKind::PercentileDisc
+                    },
+                    *quantifier == Some(ast::SetQuantifier::Distinct),
+                    Expr::Call(Func::List, pair),
+                )
+            }
         };
+        // One that reads group variables folds their elements in each row
+        // (GE09).
+        let read = std::mem::replace(&mut self.each, outer).unwrap_or_default();
+        if !read.is_empty() {
+            gate("GE09")?;
+            self.in_step(&read)?;
+            return Ok(Expr::Each(read, Some((kind, distinct)), Box::new(arg)));
+        }
+        allowed(ctx)?;
         let slot = self.hidden(VarKind::Value, None);
         ctx.saw_aggregate = true;
         ctx.aggs
@@ -303,62 +413,100 @@ impl Binder<'_> {
         Ok(Expr::Slot(slot))
     }
 
+    /// An argument of an aggregate. It is evaluated on each row of the group,
+    /// before any expression around the aggregate, so it may not read a
+    /// variable of a `LET` that holds the aggregate.
+    fn aggregate_argument(
+        &mut self,
+        e: &Spanned<ast::Expr>,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        let inside = std::mem::replace(&mut ctx.in_aggregate, true);
+        let scope = ctx
+            .over
+            .map(|s| std::mem::replace(&mut self.scope, s.to_vec()));
+        let x = self.watching(|b| b.at(e.1, |b| b.bind_expr(&e.0, ctx)));
+        if let Some(scope) = scope {
+            self.scope = scope;
+        }
+        ctx.in_aggregate = inside;
+        let (x, read) = x?;
+        match read.iter().find(|s| self.lets.contains(s)) {
+            None => Ok(x),
+            Some(s) => Err(self.locate(
+                rule(&format!(
+                    "an aggregate reads '{}', a variable of the LET expression around it",
+                    self.slots[*s].name
+                )),
+                e.1,
+            )),
+        }
+    }
+
+    /// `LET v = e, … IN x END` (GE03): the variables are visible in `x` only.
+    /// They may not hide another one, as in the `LET` statement.
+    //
+    // Ported from zu @ a821319 crates/zu-query/src/binder.rs `bind_let_expr`
+    // (Apache-2.0). Adapted: a definition does not see those before it.
+    fn bind_let_expr(
+        &mut self,
+        definitions: &[Spanned<ast::LetVariableDef>],
+        value: &Spanned<ast::Expr>,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        gate("GE03")?;
+        let mut new: Vec<(Box<str>, Slot)> = Vec::with_capacity(definitions.len());
+        let mut defs = Vec::with_capacity(definitions.len());
+        for Spanned(d, span) in definitions {
+            let (name, slot, e) = self.at(*span, |b| b.let_definition(d, &new, ctx))?;
+            new.push((name, slot));
+            defs.push((slot, e));
+        }
+        let (visible, active) = (self.scope.len(), self.lets.len());
+        self.lets.extend(new.iter().map(|(_, s)| *s));
+        self.scope.append(&mut new);
+        let x = self.at(value.1, |b| b.bind_expr(&value.0, ctx));
+        self.scope.truncate(visible);
+        self.lets.truncate(active);
+        Ok(Expr::Let(defs, Box::new(x?)))
+    }
+
     fn bind_exists(&mut self, x: &ast::Exists) -> Result<Expr, Error> {
-        let scope = self.scope.clone();
-        let parts = std::mem::take(&mut self.parts);
-        let columns = std::mem::take(&mut self.columns);
-        let r = (|| -> Result<(), Error> {
-            match x {
-                ast::Exists::Pattern(p) => {
-                    let graph = self.graph_index(self.current_graph);
-                    let pattern = self.at(p.1, |b| b.bind_graph_pattern(&p.0, graph))?;
-                    self.parts.push(Part::Match {
-                        optional: false,
-                        graph,
-                        pattern,
-                    });
-                    Ok(())
-                }
-                ast::Exists::Match(stmts) => {
-                    if stmts.len() > 1 {
-                        return Err(unsupported("GQ22"));
-                    }
-                    let graph = self.graph_index(self.current_graph);
-                    for Spanned(m, span) in stmts {
-                        let t = match m {
-                            ast::MatchStatement::Simple(t) => &t.0,
-                            ast::MatchStatement::Optional(_) => {
-                                return Err(self.locate(
-                                    rule("OPTIONAL MATCH as the only statement of EXISTS"),
-                                    *span,
-                                ));
-                            }
-                        };
-                        if !t.yield_clause.is_empty() {
-                            return Err(unsupported("GQ19"));
-                        }
-                        let pattern =
-                            self.at(*span, |b| b.bind_graph_pattern(&t.pattern.0, graph))?;
-                        self.parts.push(Part::Match {
-                            optional: false,
-                            graph,
-                            pattern,
-                        });
-                    }
-                    Ok(())
-                }
-                ast::Exists::Nested(p) => {
-                    self.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate"))
-                }
+        let (i, _) = self.subquery(|b| match x {
+            ast::Exists::Pattern(p) => {
+                let graph = b.graph_index(b.current_graph);
+                b.tested = true;
+                let pattern = b.at(p.1, |b| b.bind_graph_pattern(&p.0, graph))?;
+                b.parts.push(Part::Match {
+                    optional: false,
+                    graph,
+                    pattern,
+                });
+                Ok(())
             }
-        })();
-        let sub = std::mem::replace(&mut self.parts, parts);
-        self.columns = columns;
-        self.scope = scope;
-        r?;
-        self.reads = true;
-        self.subqueries.push(sub);
-        Ok(Expr::Exists(self.subqueries.len() - 1))
+            // The statements are composed as in a linear query (GQ22).
+            ast::Exists::Match(stmts) => {
+                if stmts.len() > 1 {
+                    gate("GQ22")?;
+                }
+                for Spanned(m, span) in stmts {
+                    if stmts.len() == 1 && matches!(m, ast::MatchStatement::Optional(_)) {
+                        return Err(b.locate(
+                            rule("OPTIONAL MATCH as the only statement of EXISTS"),
+                            *span,
+                        ));
+                    }
+                    b.tested = true;
+                    b.at(*span, |b| b.bind_match(m, false))?;
+                }
+                Ok(())
+            }
+            ast::Exists::Nested(p) => {
+                b.tested = first_match_is_tested(&p.0);
+                b.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate"))
+            }
+        })?;
+        Ok(Expr::Exists(i))
     }
 
     /// `VALUE { … }` (GQ18, rmp #198): a nested query bound as a subquery
@@ -370,26 +518,14 @@ impl Binder<'_> {
     /// `crates/zu-query/src/binder.rs` `bind_value_query`.
     fn bind_value_query(&mut self, p: &ast::Procedure) -> Result<Expr, Error> {
         gate("GQ18")?;
-        let scope = self.scope.clone();
-        let parts = std::mem::take(&mut self.parts);
-        let columns = std::mem::take(&mut self.columns);
-        let r = self.bind_query_body(p, "a value query expression");
-        let result = std::mem::replace(&mut self.columns, columns);
-        let sub = std::mem::replace(&mut self.parts, parts);
-        self.scope = scope;
-        r?;
-        let column = match result.as_slice() {
-            [(_, s)] => *s,
-            _ => {
-                return Err(rule(&format!(
-                    "a value query expression returns one column, not {}",
-                    result.len()
-                )));
-            }
-        };
-        self.reads = true;
-        self.subqueries.push(sub);
-        Ok(Expr::ValueQuery(self.subqueries.len() - 1, column))
+        let (i, result) = self.subquery(|b| b.bind_query_body(p, "a value query expression"))?;
+        match result.as_slice() {
+            [(_, s)] => Ok(Expr::ValueQuery(i, *s)),
+            _ => Err(rule(&format!(
+                "a value query expression returns one column, not {}",
+                result.len()
+            ))),
+        }
     }
 
     fn bind_case(&mut self, c: &ast::Case, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
@@ -416,7 +552,7 @@ impl Binder<'_> {
                 for Spanned(w, span) in whens {
                     let mut tests = Vec::with_capacity(w.operands.len());
                     for Spanned(o, ospan) in &w.operands {
-                        tests.push(self.at(*ospan, |b| b.when_operand(o, ctx))?);
+                        tests.push(self.at(*ospan, |b| b.when_operand(&op, o, ctx))?);
                     }
                     let r = self.at(*span, |b| b.bind_expr(&w.result.0, ctx))?;
                     arms.push((tests, r));
@@ -443,7 +579,12 @@ impl Binder<'_> {
         })
     }
 
-    fn when_operand(&mut self, o: &ast::WhenOperand, ctx: &mut ExprCtx<'_>) -> Result<When, Error> {
+    fn when_operand(
+        &mut self,
+        operand: &Expr,
+        o: &ast::WhenOperand,
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<When, Error> {
         Ok(match o {
             ast::WhenOperand::Value(v) => When::Cmp(CmpOp::Eq, *self.sub(v, ctx)?),
             ast::WhenOperand::Comparison { op: c, value } => {
@@ -466,13 +607,50 @@ impl Binder<'_> {
             ast::WhenOperand::Normalized { not, form } => {
                 When::IsNormalized(*not, form.unwrap_or(ast::NormalForm::Nfc))
             }
-            ast::WhenOperand::ValueType { .. } => return Err(unsupported("GA06")),
-            ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),
-            ast::WhenOperand::Labeled { .. } => return Err(unsupported("G111")),
-            ast::WhenOperand::Source { .. } | ast::WhenOperand::Destination { .. } => {
-                return Err(unsupported("G112"));
+            ast::WhenOperand::ValueType {
+                not, value_type, ..
+            } => {
+                gate("GA06")?;
+                let t = self.at(value_type.1, |b| b.value_type(&value_type.0))?;
+                When::IsTyped(*not, Arc::new(t))
+            }
+            ast::WhenOperand::Directed { not } => {
+                gate("G110")?;
+                When::Directed(*not)
+            }
+            ast::WhenOperand::Labeled { not, label } => {
+                gate("G111")?;
+                let test = self.label_test_of(operand, label)?;
+                When::Labels(*not, test)
+            }
+            ast::WhenOperand::Source { not, edge } => {
+                When::Endpoint(*not, true, self.endpoint_edge(edge)?)
+            }
+            ast::WhenOperand::Destination { not, edge } => {
+                When::Endpoint(*not, false, self.endpoint_edge(edge)?)
             }
         })
+    }
+
+    /// A record constructor. A field given twice fails with 42000.
+    fn record(
+        &mut self,
+        fields: &[Spanned<ast::Field>],
+        ctx: &mut ExprCtx<'_>,
+    ) -> Result<Expr, Error> {
+        let mut names = BTreeSet::new();
+        let mut out = Vec::with_capacity(fields.len());
+        for Spanned(f, span) in fields {
+            if !names.insert(&*f.name.0) {
+                return Err(self.locate(
+                    rule(&format!("the field '{}' is given twice", f.name.0)),
+                    f.name.1,
+                ));
+            }
+            let v = self.at(*span, |b| b.bind_expr(&f.value.0, ctx))?;
+            out.push((Arc::from(&*f.name.0), v));
+        }
+        Ok(Expr::Record(out))
     }
 
     /// The argument of a temporal function: a record constructor is
@@ -483,34 +661,29 @@ impl Binder<'_> {
         ctx: &mut ExprCtx<'_>,
     ) -> Result<Expr, Error> {
         match &e.0 {
-            ast::Expr::Literal(ast::Literal::Record(fields)) => {
-                let mut out = Vec::new();
-                for Spanned(f, span) in fields {
-                    let v = self.at(*span, |b| b.bind_expr(&f.value.0, ctx))?;
-                    out.push((Arc::from(&*f.name.0), v));
-                }
-                Ok(Expr::Record(out))
-            }
+            ast::Expr::Literal(ast::Literal::Record(fields)) => self.record(fields, ctx),
             _ => Ok(*self.sub(e, ctx)?),
         }
     }
 
     fn bind_function(&mut self, f: &ast::Function, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
         use ast::Function as F;
+        let math = |code, m| gate(code).map(|()| Func::Math(m));
         Ok(match f {
             F::Unary { kind, arg } => {
                 let func = match kind {
                     ast::UnaryFunction::CharLength => Func::CharLength,
                     ast::UnaryFunction::Upper => Func::Upper,
                     ast::UnaryFunction::Lower => Func::Lower,
+                    // Of a number (GF01) or of a duration (GV41).
                     ast::UnaryFunction::Abs => {
-                        if let ast::Expr::Literal(ast::Literal::Numeric(_)) = arg.0 {
-                            return Err(unsupported("GF01"));
-                        }
-                        gate("GV41")?;
+                        gate("GF01")?;
                         Func::Abs
                     }
-                    ast::UnaryFunction::ByteLength => return Err(unsupported("GV35")),
+                    ast::UnaryFunction::ByteLength => {
+                        gate("GV35")?;
+                        Func::ByteLength
+                    }
                     ast::UnaryFunction::PathLength => {
                         gate("GF04")?;
                         Func::PathLength
@@ -527,25 +700,24 @@ impl Binder<'_> {
                         gate("GF13")?;
                         Func::Size
                     }
-                    ast::UnaryFunction::Sin
-                    | ast::UnaryFunction::Cos
-                    | ast::UnaryFunction::Tan
-                    | ast::UnaryFunction::Cot
-                    | ast::UnaryFunction::Sinh
-                    | ast::UnaryFunction::Cosh
-                    | ast::UnaryFunction::Tanh
-                    | ast::UnaryFunction::Asin
-                    | ast::UnaryFunction::Acos
-                    | ast::UnaryFunction::Atan
-                    | ast::UnaryFunction::Degrees
-                    | ast::UnaryFunction::Radians => return Err(unsupported("GF02")),
-                    ast::UnaryFunction::Log10 | ast::UnaryFunction::Ln => {
-                        return Err(unsupported("GF03"));
-                    }
-                    ast::UnaryFunction::Exp => return Err(unsupported("GF03")),
-                    ast::UnaryFunction::Sqrt
-                    | ast::UnaryFunction::Floor
-                    | ast::UnaryFunction::Ceiling => return Err(unsupported("GF01")),
+                    ast::UnaryFunction::Sin => math("GF02", Math::Sin)?,
+                    ast::UnaryFunction::Cos => math("GF02", Math::Cos)?,
+                    ast::UnaryFunction::Tan => math("GF02", Math::Tan)?,
+                    ast::UnaryFunction::Cot => math("GF02", Math::Cot)?,
+                    ast::UnaryFunction::Sinh => math("GF02", Math::Sinh)?,
+                    ast::UnaryFunction::Cosh => math("GF02", Math::Cosh)?,
+                    ast::UnaryFunction::Tanh => math("GF02", Math::Tanh)?,
+                    ast::UnaryFunction::Asin => math("GF02", Math::Asin)?,
+                    ast::UnaryFunction::Acos => math("GF02", Math::Acos)?,
+                    ast::UnaryFunction::Atan => math("GF02", Math::Atan)?,
+                    ast::UnaryFunction::Degrees => math("GF02", Math::Degrees)?,
+                    ast::UnaryFunction::Radians => math("GF02", Math::Radians)?,
+                    ast::UnaryFunction::Log10 => math("GF03", Math::Log10)?,
+                    ast::UnaryFunction::Ln => math("GF03", Math::Ln)?,
+                    ast::UnaryFunction::Exp => math("GF03", Math::Exp)?,
+                    ast::UnaryFunction::Sqrt => math("GF01", Math::Sqrt)?,
+                    ast::UnaryFunction::Floor => math("GF01", Math::Floor)?,
+                    ast::UnaryFunction::Ceiling => math("GF01", Math::Ceil)?,
                 };
                 Expr::Call(func, vec![*self.sub(arg, ctx)?])
             }
@@ -553,10 +725,9 @@ impl Binder<'_> {
                 let func = match kind {
                     ast::BinaryFunction::Left => Func::Left,
                     ast::BinaryFunction::Right => Func::Right,
-                    ast::BinaryFunction::Mod | ast::BinaryFunction::Power => {
-                        return Err(unsupported("GF01"));
-                    }
-                    ast::BinaryFunction::Log => return Err(unsupported("GF03")),
+                    ast::BinaryFunction::Mod => math("GF01", Math::Mod)?,
+                    ast::BinaryFunction::Power => math("GF01", Math::Power)?,
+                    ast::BinaryFunction::Log => math("GF03", Math::Log)?,
                     ast::BinaryFunction::TrimList => {
                         gate("GV50")?;
                         Func::TrimList
@@ -569,12 +740,29 @@ impl Binder<'_> {
                 characters,
                 source,
             } => {
-                if specification.is_some() || characters.is_some() {
-                    return Err(unsupported("GF06"));
+                let mut args = vec![*self.sub(source, ctx)?];
+                if specification.is_none() && characters.is_none() {
+                    return Ok(Expr::Call(Func::Trim, args));
                 }
-                Expr::Call(Func::Trim, vec![*self.sub(source, ctx)?])
+                gate("GF06")?;
+                if let Some(c) = characters {
+                    args.push(*self.sub(c, ctx)?);
+                }
+                let side = specification.unwrap_or(ast::TrimSpecification::Both);
+                Expr::Call(Func::TrimOf(side, false), args)
             }
-            F::MultiTrim { .. } => return Err(unsupported("GF05")),
+            F::MultiTrim {
+                kind,
+                source,
+                characters,
+            } => {
+                gate("GF05")?;
+                let mut args = vec![*self.sub(source, ctx)?];
+                if let Some(c) = characters {
+                    args.push(*self.sub(c, ctx)?);
+                }
+                Expr::Call(Func::TrimOf(*kind, true), args)
+            }
             F::Normalize { source, form } => Expr::Call(
                 Func::Normalize(form.unwrap_or(ast::NormalForm::Nfc)),
                 vec![*self.sub(source, ctx)?],
@@ -622,7 +810,7 @@ impl Binder<'_> {
     pub(super) fn literal(&mut self, l: &ast::Literal) -> Result<Value, Error> {
         use ast::Literal as L;
         Ok(match l {
-            L::Numeric(n) => numeric(n)?,
+            L::Numeric(n) => literal_number(n)?,
             L::Boolean(t) => match t {
                 ast::TruthValue::True => Value::Bool(true),
                 ast::TruthValue::False => Value::Bool(false),
@@ -634,7 +822,10 @@ impl Binder<'_> {
                 }
                 Value::string(&s.value)
             }
-            L::Bytes(_) => return Err(unsupported("GV35")),
+            L::Bytes(digits) => {
+                gate("GV35")?;
+                Value::Bytes(byte_string(digits)?)
+            }
             L::Temporal { kind, value } => {
                 if value.0.no_escape {
                     gate("GL11")?;
@@ -648,9 +839,28 @@ impl Binder<'_> {
                     Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
                 })?
             }
+            L::Interval {
+                negative,
+                value,
+                qualifier,
+            } => {
+                gate("GL12")?;
+                gate("GV41")?;
+                let s = &value.0.value;
+                interval::parse(s, qualifier, *negative)
+                    .map(Value::from)
+                    .map_err(|e| match e {
+                        interval::Refused::Format => {
+                            Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
+                        }
+                        interval::Refused::Overflow => crate::query::functions::interval_overflow(),
+                    })?
+            }
             L::Null => Value::Null,
-            L::List { .. } => return Err(unsupported("GV50")),
-            L::Record(_) => return Err(unsupported("GV45")),
+            // They hold expressions: `bind_expr` binds them.
+            L::List { .. } | L::Record(_) => {
+                return Err(crate::query::expr::internal("a constructor as a literal"));
+            }
         })
     }
 
@@ -705,44 +915,112 @@ impl Binder<'_> {
             ),
             ast::LabelExpr::Negation(a) => LabelTest::Not(Box::new(self.label_test(&a.0, edge)?)),
             ast::LabelExpr::Parenthesized(a) => self.label_test(&a.0, edge)?,
-            ast::LabelExpr::Wildcard => return Err(unsupported("G074")),
+            ast::LabelExpr::Wildcard => {
+                gate("G074")?;
+                LabelTest::Any
+            }
         })
     }
 }
 
-/// The value of a numeric literal, with the gates of its form (GL01–GL10).
-fn numeric(n: &ast::NumericLiteral) -> Result<Value, Error> {
+/// The octets that the digits of a byte string literal state, without the
+/// spaces between them; 42001 for digits that are not pairs of hexadecimal
+/// digits.
+fn byte_string(digits: &str) -> Result<Arc<[u8]>, Error> {
+    let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    digits
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| match pair {
+            [a, b] => Some(nibble(*a)? << 4 | nibble(*b)?),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            Error::new(
+                codes::C42001,
+                "invalid syntax: a byte string literal holds pairs of hexadecimal digits",
+            )
+        })
+}
+
+/// The comparison `l op r`.
+///
+/// # Errors
+///
+/// 22G0U for two record constructors with different field names, which are
+/// of closed record types that do not compare (gql-compat @ `9de1991`
+/// `condition/22g0u/records-with-different-fields`). Two values whose types
+/// are not known here compare by their fields when the statement runs.
+fn compare(op: CmpOp, l: Box<Expr>, r: Box<Expr>) -> Result<Expr, Error> {
+    fn names(e: &Expr) -> Option<BTreeSet<&str>> {
+        match e {
+            Expr::Record(fields) => Some(fields.iter().map(|(n, _)| &**n).collect()),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (names(&l), names(&r))
+        && a != b
+    {
+        return Err(Error::new(
+            codes::C22G0U,
+            "record fields do not match: two records with different fields are compared",
+        ));
+    }
+    Ok(Expr::Cmp(op, l, r))
+}
+
+/// Whether `e` is a list by its form, that of a group variable's elements'
+/// values aside.
+fn is_list(e: &Expr) -> bool {
+    match e {
+        Expr::Call(Func::List | Func::TrimList | Func::Elements, _) | Expr::Lit(Value::List(_)) => {
+            true
+        }
+        Expr::Concat(a, b) => is_list(a) || is_list(b),
+        _ => false,
+    }
+}
+
+/// The value of a numeric literal, with the gates of its form (GL01 to
+/// GL10). An exact literal with a point, an exponent or `M` is a DECIMAL; the
+/// suffix `F` gives a FLOAT32 and `D` a FLOAT64.
+///
+/// # Errors
+///
+/// 22003 for a number that its type does not hold.
+fn literal_number(n: &ast::NumericLiteral) -> Result<Value, Error> {
     let t = &*n.text;
     let last = t.chars().last().unwrap_or(' ').to_ascii_lowercase();
-    let sci = t.contains(['e', 'E']) && !t.starts_with("0x") && !t.starts_with("0X");
+    let sci = t.contains(['e', 'E']);
+    let beyond = || literal_out_of_range(t);
     match n.kind {
-        ast::NumericLiteralKind::Integer(10) => Ok(Value::Int(integer(t)?)),
-        ast::NumericLiteralKind::Integer(16) => Err(unsupported("GL01")),
-        ast::NumericLiteralKind::Integer(8) => Err(unsupported("GL02")),
-        ast::NumericLiteralKind::Integer(_) => Err(unsupported("GL03")),
-        ast::NumericLiteralKind::Exact => Err(unsupported(if sci {
-            "GL06"
-        } else if last == 'm' {
-            "GL05"
-        } else {
-            "GL04"
-        })),
+        ast::NumericLiteralKind::Integer(radix) => unsigned(t, radix),
+        ast::NumericLiteralKind::Exact => {
+            gate(match (sci, last) {
+                (true, _) => "GL06",
+                (false, 'm') => "GL05",
+                (false, _) => "GL04",
+            })?;
+            Decimal::parse(digits(t).trim_end_matches(['m', 'M']))
+                .map(Value::from)
+                .ok_or_else(beyond)
+        }
         ast::NumericLiteralKind::Approximate => {
             if matches!(last, 'f' | 'd') {
-                return Err(unsupported(if sci { "GL08" } else { "GL07" }));
+                gate(if sci { "GL08" } else { "GL07" })?;
+                gate(if last == 'f' { "GL09" } else { "GL10" })?;
             }
-            let digits: String = t.chars().filter(|c| *c != '_').collect();
-            let f: f64 = digits.parse().map_err(|_| {
-                Error::new(codes::C22003, format!("numeric value out of range: {t}"))
-            })?;
-            if f.is_finite() {
-                Ok(Value::Float(f))
+            let text = digits(t);
+            let text = text.trim_end_matches(['f', 'F', 'd', 'D']);
+            let f = if last == 'f' {
+                text.parse::<f32>().ok().map(f64::from)
             } else {
-                Err(Error::new(
-                    codes::C22003,
-                    format!("numeric value out of range: {t}"),
-                ))
-            }
+                text.parse::<f64>().ok()
+            };
+            f.filter(|f| f.is_finite())
+                .map(Value::Float)
+                .ok_or_else(beyond)
         }
     }
 }
@@ -769,4 +1047,40 @@ fn temporal_literal(kind: ast::TemporalLiteralKind, s: &str) -> Result<Value, Er
             format!("invalid date, time, or datetime format: '{s}'"),
         )
     })
+}
+
+/// Whether how many matches the first pattern of the body `p` of an `EXISTS`
+/// predicate has changes nothing: it is a `MATCH`, followed only by others and
+/// by `FILTER`, and the result counts no rows, so no aggregate, `NEXT`,
+/// `OFFSET` or `LIMIT`. False for a body that this does not know.
+fn first_match_is_tested(p: &ast::Procedure) -> bool {
+    use ast::SimpleQueryStatement::{Filter, Match};
+    let ast::Statement::Query(ast::CompositeQueryExpr::Primary(q)) = &p.statement.0 else {
+        return false;
+    };
+    let ast::LinearQueryStatement::Ambient(ast::AmbientLinearQueryStatement::Parts {
+        statements,
+        result:
+            Spanned(
+                ast::ResultStatement::Return {
+                    statement,
+                    order_by: None,
+                },
+                _,
+            ),
+    }) = &**q
+    else {
+        return false;
+    };
+    let plain = match &statement.0.items.0 {
+        ast::ReturnItems::All | ast::ReturnItems::NoBindings => true,
+        ast::ReturnItems::Items(xs) => (xs.iter())
+            .all(|x| matches!(x.0.value.0, ast::Expr::Literal(_) | ast::Expr::Variable(_))),
+    };
+    plain
+        && statement.0.group_by.is_none()
+        && p.next_statements.is_empty()
+        && p.binding_variable_defs.is_empty()
+        && matches!(statements.first(), Some(Spanned(Match(_), _)))
+        && (statements.iter()).all(|s| matches!(s.0, Match(_) | Filter(_)))
 }

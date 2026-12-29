@@ -136,6 +136,7 @@ mod tests {
         for written in [
             "snb:quick",
             "snb:monster",
+            "snb-bi:monster",
             "portal-base:quick",
             "portal-base:full",
             "graphalytics:example-directed",

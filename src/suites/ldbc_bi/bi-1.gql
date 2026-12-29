@@ -1,0 +1,36 @@
+/*
+ * LDBC SNB Business Intelligence query 1 (BI1: Posting summary) in lpg GQL
+ * (rmp #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-1.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * `toFloat(x)` is `CAST(x AS FLOAT64)`.
+ * * The reference's variable `year` is `messageYear`: YEAR is a reserved word.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (message:Message)
+WHERE message.creationDate < $datetime
+RETURN CAST(COUNT(message) AS FLOAT64) AS totalMessageCount
+NEXT
+MATCH (message:Message)
+WHERE message.creationDate < $datetime
+  AND message.content IS NOT NULL
+RETURN totalMessageCount, message, message.creationDate.`year` AS messageYear
+NEXT
+RETURN totalMessageCount, messageYear, message IS LABELED Comment AS isComment,
+       CASE WHEN message.length < 40 THEN 0
+            WHEN message.length < 80 THEN 1
+            WHEN message.length < 160 THEN 2
+            ELSE 3 END AS lengthCategory,
+       COUNT(message) AS messageCount,
+       SUM(message.length) / CAST(COUNT(message) AS FLOAT64) AS averageMessageLength,
+       SUM(message.length) AS sumMessageLength
+NEXT
+RETURN messageYear, isComment, lengthCategory, messageCount, averageMessageLength,
+       sumMessageLength, messageCount / totalMessageCount AS percentageOfMessages
+ORDER BY messageYear DESC, isComment ASC, lengthCategory ASC

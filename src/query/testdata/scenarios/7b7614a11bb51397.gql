@@ -1,0 +1,4 @@
+CREATE PROPERTY GRAPH TYPE gqlcompat_gg24 {
+  (:Person {name :: STRING}),
+  (:Person {age :: INT})
+}

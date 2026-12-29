@@ -1,0 +1,2 @@
+MATCH (a:Step {step: 0})-[e1:LINK]->(b:Step)-[e2:LINK]->(c:Step)
+RETURN PATH [a, e1, b, e2, c] AS p

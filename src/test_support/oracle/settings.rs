@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 use super::ast::{Clause, Expr};
 use super::eval::{Fault, Graph};
 use super::r#gen::{LABELS, PROPS, Statement, TYPES};
-use super::run::{Lpg, Verdict, expected, graph_difference, judge, writes};
+use super::run::{Lpg, Verdict, expected, judge, refused, writes, written};
 use crate::api::{ConstraintKind, Database, Entity, IndexKind, TransactionOptions};
 use crate::storage::sort::MIN_MEMORY;
 use crate::tx::Isolation;
@@ -64,15 +64,17 @@ pub(crate) fn check_with(
     s: &Statement,
     setting: Setting,
 ) -> Verdict {
-    let (want, after) = match expected(g, s) {
-        Ok((answer, after)) => (Ok(answer), after),
-        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
-        Err(e) => (Err(e), Graph::default()),
-    };
+    // First: a list literal joins the values of a group variable with `||`,
+    // and a parameter does not (TS-20).
     let s = match setting {
         Setting::Parameters => &rewritten(s, true),
         Setting::Literals => &rewritten(s, false),
         _ => s,
+    };
+    let (want, after) = match expected(g, s) {
+        Ok(want) => want,
+        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
+        Err(e) => unreachable!("an error of a row outside its row: {e:?}"),
     };
     let options = TransactionOptions {
         isolation: if setting == Setting::Snapshot {
@@ -97,12 +99,12 @@ pub(crate) fn check_with(
         got = lpg.run(rt, &s.query);
     }
     quota(None);
-    let verdict = match (&want, &got) {
-        (Ok(_), Ok(_)) if writes(s) => match graph_difference(&lpg.graph(rt), &after) {
-            None => judge(s, &want, &got, 1.0),
-            Some(why) => Verdict::Wrong("graph".to_owned(), why),
-        },
-        _ => judge(s, &want, &got, 1.0),
+    let verdict = if let Some(v) = refused(s, || got.clone()) {
+        v
+    } else if writes(s) {
+        written(rt, lpg, s, (&want, &after), &got)
+    } else {
+        judge(s, &want, &got)
     };
     rt.block_on(tx.rollback()).unwrap();
     if inside {

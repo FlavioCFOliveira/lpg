@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use rand::RngExt;
@@ -11,14 +12,20 @@ use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
 use crate::test_support::random::TestContext;
 
-use super::ast::{Dialect, Fun, print};
+use super::ast::{
+    Clause, Cmp, Dialect, Expr, Fun, NewEnd, Op, Page, Query, Return, SetOp, Sort, print,
+};
 use super::eval::Graph;
 use super::r#gen::{Gen, Statement, graph};
 use super::laws::{broken, values};
+use super::path_eval::{Refusal, refusals};
 use super::relations::{RELATIONS, holds, pick, subject};
-use super::run::{Lpg, Verdict, check, describe};
+use super::run::{
+    Failure, Lpg, Outcome, SLOW, Verdict, check, describe, expected, judge, rows_after_matches,
+};
 use super::settings::{SETTINGS, Setting, check_with, index_everything, keeps_constraints};
 use super::shrink::shrink;
+use super::tally::{self, Tally};
 use super::value::{call, component};
 use crate::types::{IsoDuration, Value};
 
@@ -48,7 +55,7 @@ pub(super) fn report(
 
 /// The rounds of an oracle: about `n`, or 50 times as many in the nightly
 /// profile.
-fn rounds(ctx: &mut TestContext, n: usize) -> usize {
+pub(super) fn rounds(ctx: &mut TestContext, n: usize) -> usize {
     let n = if ctx.config.nightly { 50 * n } else { n };
     ctx.at_least(n)
 }
@@ -68,6 +75,8 @@ const STATEMENTS_OF_ONE_DATABASE: usize = 50;
 
 /// Closes the database of `lpg`, runs the check on close and removes it.
 pub(super) fn finish(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) {
+    let mut lpg = lpg;
+    lpg.hang_up(rt);
     let Lpg { db, session, .. } = lpg;
     drop(session);
     let location = db.inner.location.clone();
@@ -83,28 +92,66 @@ pub(super) fn renewed(ctx: &mut TestContext, rt: &Runtime, lpg: Lpg) -> Lpg {
     Lpg::new(rt, db, &Graph::default())
 }
 
-/// Compares lpg with the reference evaluator on `graphs` graphs.
-fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
+/// Compares lpg with the reference evaluator on `graphs` graphs, with the
+/// statements of `draw`, or four reads for each write, and returns how often
+/// each verdict came.
+fn against_reference(
+    ctx: &mut TestContext,
+    graphs: usize,
+    statements: usize,
+    draw: Option<Draw>,
+) -> BTreeMap<String, usize> {
+    let draw = |rng: &mut _, i| match draw {
+        Some(draw) => draw(rng),
+        None if i % 5 == 4 => Gen::write(rng),
+        None => Gen::read(rng),
+    };
+    against(
+        ctx,
+        graphs,
+        statements,
+        &graph,
+        &draw,
+        &|_, lpg, _| lpg,
+        &check,
+    )
+}
+
+/// How a generator draws a statement.
+type Draw = fn(&mut rand::rngs::ChaCha8Rng) -> Statement;
+
+/// What a new database is reached through.
+pub(super) type Through<'a> = &'a dyn Fn(&Runtime, Lpg, &mut rand::rngs::ChaCha8Rng) -> Lpg;
+
+/// Compares lpg with what `check` says of `statements` statements of `draw`
+/// on each of `graphs` graphs of `model`.
+#[allow(clippy::type_complexity)]
+pub(super) fn against(
+    ctx: &mut TestContext,
+    graphs: usize,
+    statements: usize,
+    model: &dyn Fn(&mut rand::rngs::ChaCha8Rng) -> Graph,
+    draw: &dyn Fn(&mut rand::rngs::ChaCha8Rng, usize) -> Statement,
+    through: Through<'_>,
+    check: &dyn Fn(&Runtime, &Lpg, &Graph, &Statement) -> Verdict,
+) -> BTreeMap<String, usize> {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
-    let mut lpg = Lpg::new(&rt, db, &Graph::default());
+    let mut lpg = through(&rt, Lpg::new(&rt, db, &Graph::default()), ctx.rng());
     'graphs: for n in 0..graphs {
         if n > 0 && n % GRAPHS_OF_ONE_DATABASE == 0 {
-            lpg = renewed(ctx, &rt, lpg);
+            lpg = through(&rt, renewed(ctx, &rt, lpg), ctx.rng());
         }
-        let g = graph(ctx.rng());
+        let g = model(ctx.rng());
         lpg.load(&rt, &g);
         for i in 0..statements {
-            let s = if i % 5 == 4 {
-                Gen::write(ctx.rng())
-            } else {
-                Gen::read(ctx.rng())
-            };
+            let s = draw(ctx.rng(), i);
             print(&s.query, Dialect::Gql).unwrap();
             let v = check(&rt, &lpg, &g, &s);
             let key = match &v {
@@ -113,7 +160,25 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
                 v => format!("{v:?}"),
             };
             *counts.entry(key).or_default() += 1;
-            if let Verdict::Wrong(class, _) = v {
+            if let Verdict::Wrong(class, text) = &v
+                && class == SLOW
+            {
+                // Each smaller statement would take the 20 s again.
+                tally.add(&s, [&Verdict::Skipped(SLOW)]);
+                let rows = rows_after_matches(&g, &s);
+                let text = format!("{text}\n  {rows}\n{}", describe(&g, &s));
+                println!("--- {}: {text}", wrong.len() + 1);
+                wrong.push(text);
+                continue;
+            }
+            tally.add(&s, [&v]);
+            if let Verdict::Wrong(class, why) = v {
+                // What the shrinking may lose: a difference that only the
+                // state of this database gives.
+                println!(
+                    "drawn: graph {n}, statement {i}: {class}: {why}\n{}",
+                    describe(&g, &s)
+                );
                 wrong.push(report(
                     &rt,
                     &mut lpg,
@@ -131,6 +196,7 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -138,6 +204,7 @@ fn against_reference(ctx: &mut TestContext, graphs: usize, statements: usize) {
         wrong.len(),
         wrong[0]
     );
+    counts
 }
 
 lpg_test! {
@@ -145,7 +212,280 @@ lpg_test! {
     /// graph it leaves (rmp #467).
     fn the_answers_are_those_of_the_reference(ctx) {
         let graphs = rounds(ctx, 6);
-        against_reference(ctx, graphs, 40);
+        against_reference(ctx, graphs, 40, None);
+    }
+}
+
+lpg_test! {
+    /// A statement fails only on a row that its result needs, and gives the
+    /// rows before that one first (rmp #523, #524).
+    fn a_failing_row_fails_only_what_needs_it(ctx) {
+        let graphs = rounds(ctx, 4);
+        let counts = against_reference(ctx, graphs, 60, Some(Gen::failing));
+        for verdict in ["Rows", "Failed"] {
+            assert!(counts.contains_key(verdict), "no statement is judged {verdict}: {counts:?}");
+        }
+    }
+}
+
+// Through Bolt the answers, the rows before an error and the stored graphs
+// are the same: every kind of operation has a random check there too (rmp
+// #524).
+#[cfg(feature = "bolt")]
+lpg_test! {
+    fn the_answers_through_bolt_are_those_of_the_reference(ctx) {
+        // A statement that takes too long would lose the connection.
+        fn draw(rng: &mut rand::rngs::ChaCha8Rng) -> Statement {
+            loop {
+                let s = any(rng);
+                if s.query.longest_path() <= 3 && !s.query.numeric() {
+                    return s;
+                }
+            }
+        }
+        let graphs = rounds(ctx, 6);
+        // Bolt has no decimals (`bolt::value`).
+        let model = |rng: &mut _| graph(rng).without("n");
+        let through = |rt: &Runtime, lpg: Lpg, rng: &mut _| lpg.over_bolt(rt, rng);
+        let counts = against(ctx, graphs, 40, &model, &|rng, _| draw(rng), &through, &check);
+        for verdict in ["Rows", "Failed"] {
+            assert!(counts.contains_key(verdict), "no statement is judged {verdict}: {counts:?}");
+        }
+    }
+}
+
+/// The statement of `FOR x IN [1, 1, 0, 1] …`, whose third row divides by 0.
+fn third_row_fails(filter: bool, page: Page) -> Statement {
+    let int = |i| Expr::Lit(Value::Int(i), false);
+    let x = || Expr::Var("x".to_owned());
+    let quotient = || Expr::Arith(Op::Div, Box::new(int(1)), Box::new(x()));
+    let mut clauses = vec![Clause::For(
+        "x".to_owned(),
+        Expr::List([1, 1, 0, 1].map(int).to_vec()),
+        None,
+    )];
+    if filter {
+        clauses.push(Clause::Filter(Expr::Cmp(
+            Cmp::Eq,
+            Box::new(quotient()),
+            Box::new(int(1)),
+        )));
+    }
+    clauses.push(Clause::Return(Return {
+        distinct: false,
+        items: vec![(if filter { x() } else { quotient() }, "y".to_owned())],
+        group: None,
+        having: None,
+        select: false,
+        page,
+    }));
+    Statement {
+        query: Query { clauses },
+        risky: true,
+    }
+}
+
+/// The oracle reports each form of the defect of rmp #523, which its earlier
+/// rules excused, and accepts the right answers.
+#[test]
+fn the_oracle_reports_an_error_on_a_row_that_is_not_needed() {
+    let rows = |n: usize| vec![vec![Value::Int(1)]; n];
+    let fails = |n: usize, code: &str| {
+        Err(Failure {
+            code: code.to_owned(),
+            text: "division by zero".to_owned(),
+            before: rows(n),
+        })
+    };
+    let page = |offset, limit| Page {
+        keys: vec![],
+        offset,
+        limit,
+    };
+    let verdict = |filter: bool, p: Page, got: Outcome| {
+        let s = third_row_fails(filter, p);
+        let (want, _) = expected(&Graph::default(), &s).unwrap();
+        judge(&s, &want, &got)
+    };
+    for filter in [false, true] {
+        // Right: the rows before the failing one, and an error only where
+        // the page holds it.
+        assert_eq!(
+            verdict(filter, page(None, Some(2)), Ok(rows(2))),
+            Verdict::Rows
+        );
+        for p in [page(None, None), page(None, Some(3))] {
+            assert_eq!(verdict(filter, p, fails(2, "22012")), Verdict::Failed);
+        }
+        // Wrong: each is a defect that the oracle accepted before.
+        for (p, got, class) in [
+            (page(None, Some(2)), fails(0, "22012"), "a needless error"),
+            (page(None, Some(2)), fails(2, "22012"), "a needless error"),
+            (page(None, Some(0)), fails(0, "22012"), "a needless error"),
+            (page(None, None), fails(0, "22012"), "rows before the error"),
+            (page(None, None), fails(1, "22012"), "rows before the error"),
+            (page(None, None), fails(2, "22003"), "another error"),
+            (page(None, None), Ok(rows(3)), "no error"),
+            (page(None, Some(3)), Ok(rows(3)), "no error"),
+            (page(None, Some(2)), Ok(rows(1)), "rows"),
+        ] {
+            let v = verdict(filter, p.clone(), got);
+            let is = matches!(&v, Verdict::Wrong(c, _) if c.starts_with(class));
+            assert!(is, "{class} with {p:?}: {v:?}");
+        }
+    }
+    // A projected value that fails outside the page is not needed, a filter
+    // that fails on a row that the page counts is, and a sort needs all.
+    let after = || page(Some(3), None);
+    let v = verdict(false, after(), fails(0, "22012"));
+    assert!(matches!(&v, Verdict::Wrong(c, _) if c.starts_with("a needless error")));
+    assert_eq!(verdict(false, after(), Ok(rows(1))), Verdict::Rows);
+    assert_eq!(verdict(true, after(), fails(0, "22012")), Verdict::Failed);
+    let sorted = || Page {
+        keys: vec![Sort::var("y", false)],
+        ..page(None, Some(1))
+    };
+    assert_eq!(verdict(false, sorted(), fails(0, "22012")), Verdict::Failed);
+    for (got, class) in [
+        (Ok(rows(1)), "no error"),
+        (fails(1, "22012"), "rows before the error"),
+    ] {
+        let v = verdict(false, sorted(), got);
+        assert!(
+            matches!(&v, Verdict::Wrong(c, _) if c.starts_with(class)),
+            "{v:?}"
+        );
+    }
+}
+
+/// Each rule that accepts an error or fewer rows still reports a lost row, a
+/// lost error and another error (rmp #524): a row before an `OFFSET`, a write
+/// below a `LIMIT`, a sort that does not read the failing value, and
+/// `DISTINCT` after a write.
+#[test]
+fn no_rule_of_the_oracle_hides_a_lost_row() {
+    let int = |i| Expr::Lit(Value::Int(i), false);
+    let x = || Expr::Var("x".to_owned());
+    let quotient = || Expr::Arith(Op::Div, Box::new(int(1)), Box::new(x()));
+    // `FOR x IN [1, 1, 0, 1] <between> RETURN <items> <page>`.
+    let statement = |between: Option<Clause>, distinct, items: Vec<Expr>, page| {
+        let list = Expr::List([1, 1, 0, 1].map(int).to_vec());
+        let mut clauses = vec![Clause::For("x".to_owned(), list, None)];
+        clauses.extend(between);
+        let names = ["y", "z"].map(str::to_owned);
+        clauses.push(Clause::Return(Return {
+            distinct,
+            items: items.into_iter().zip(names).collect(),
+            group: None,
+            having: None,
+            select: false,
+            page,
+        }));
+        Statement {
+            query: Query { clauses },
+            risky: true,
+        }
+    };
+    let page = |offset, limit| Page {
+        keys: vec![],
+        offset,
+        limit,
+    };
+    let by_y = |limit| Page {
+        keys: vec![Sort::var("y", true)],
+        ..page(None, limit)
+    };
+    let insert = |fields| {
+        Some(Clause::Insert(
+            NewEnd::New(vec!["A".to_owned()], fields),
+            None,
+        ))
+    };
+    let failing = || vec![("i".to_owned(), quotient())];
+    let define = || Some(Clause::Let(vec![("w".to_owned(), quotient())]));
+    let one = || vec![quotient()];
+    let two = || vec![x(), quotient()];
+    // A statement, its number of columns, the rows that it gives, and
+    // whether an error follows them.
+    let cases = [
+        (
+            statement(define(), false, vec![x()], page(Some(3), None)),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(None, false, one(), page(Some(3), None)),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(failing()), false, vec![x()], page(None, Some(0))),
+            1,
+            0,
+            true,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(0))),
+            1,
+            0,
+            false,
+        ),
+        (
+            statement(insert(vec![]), false, one(), page(None, Some(2))),
+            1,
+            2,
+            false,
+        ),
+        (statement(None, false, two(), by_y(None)), 2, 3, true),
+        (statement(None, false, two(), by_y(Some(3))), 2, 3, false),
+        (
+            statement(None, true, one(), page(None, Some(1))),
+            1,
+            1,
+            false,
+        ),
+        (
+            statement(insert(vec![]), true, one(), page(None, Some(1))),
+            1,
+            1,
+            true,
+        ),
+    ];
+    for (s, columns, n, fails) in cases {
+        let (want, _) = expected(&Graph::default(), &s).unwrap();
+        let outcome = |n: usize, code: Option<&str>| {
+            let rows = vec![vec![Value::Int(1); columns]; n];
+            match code {
+                None => Ok(rows),
+                Some(code) => Err(Failure {
+                    code: code.to_owned(),
+                    text: String::new(),
+                    before: rows,
+                }),
+            }
+        };
+        let text = &s.query;
+        let code = fails.then_some("22012");
+        let right = if fails {
+            Verdict::Failed
+        } else {
+            Verdict::Rows
+        };
+        assert_eq!(judge(&s, &want, &outcome(n, code)), right, "{text:?}");
+        let mut wrong = vec![
+            // A row too many, an error lost or too much, another error.
+            outcome(n + 1, code),
+            outcome(n, (!fails).then_some("22012")),
+            outcome(n, Some("22003")),
+        ];
+        // Each row lost.
+        wrong.extend((0..n).map(|n| outcome(n, code)));
+        for got in wrong {
+            let v = judge(&s, &want, &got);
+            assert!(matches!(v, Verdict::Wrong(..)), "{text:?}: {got:?}: {v:?}");
+        }
     }
 }
 
@@ -169,6 +509,7 @@ fn over_graphs(
         .suppress(Suppress::ExtremeCap);
     let rt = ctx.runtime();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tally = Tally::default();
     let mut wrong = Vec::new();
     let db = rt.block_on(ctx.new_database());
     let mut lpg = Lpg::new(&rt, db, &Graph::default());
@@ -183,6 +524,7 @@ fn over_graphs(
         for _ in 0..statements {
             let s = draw(ctx.rng(), &g);
             let pick = pick(ctx.rng());
+            let mut verdicts = Vec::new();
             for kind in 0..kinds {
                 let v = judge(&rt, &mut lpg, &g, &s, kind, pick);
                 let key = match &v {
@@ -191,7 +533,9 @@ fn over_graphs(
                     v => format!("{kind} {v:?}"),
                 };
                 *counts.entry(key).or_default() += 1;
+                verdicts.push(v.clone());
                 if let Verdict::Wrong(class, _) = v {
+                    println!("drawn: {}", print(&s.query, Dialect::Gql).unwrap().0);
                     let judge =
                         &mut |rt: &_, lpg: &mut _, g: &_, s: &_| judge(rt, lpg, g, s, kind, pick);
                     wrong.push(report(&rt, &mut lpg, g.clone(), s.clone(), &class, judge));
@@ -202,9 +546,11 @@ fn over_graphs(
                     lpg.load(&rt, &g);
                 }
             }
+            tally.add(&s, &verdicts);
         }
     }
     println!("{counts:#?}");
+    tally.finish();
     finish(ctx, &rt, lpg);
     assert!(
         wrong.is_empty(),
@@ -224,12 +570,13 @@ lpg_test! {
     }
 }
 
-/// A read, or one time in five a write.
+/// A read, or two times in ten a write and one time a statement with failing
+/// rows.
 fn any(rng: &mut rand::rngs::ChaCha8Rng) -> Statement {
-    if rng.random_range(0..5) == 0 {
-        Gen::write(rng)
-    } else {
-        Gen::read(rng)
+    match rng.random_range(0..10) {
+        0 | 1 => Gen::write(rng),
+        2 => Gen::failing(rng),
+        _ => Gen::read(rng),
     }
 }
 
@@ -403,13 +750,63 @@ const CONSTRUCTS: &[&str] = &[
     "ANY SHORTEST",
     "ANY k",
     "COALESCE",
-    "DELETE",
     "DELETE VALUE",
+    "DELETE",
     "DETACH DELETE",
     "DISTINCT",
     "EXISTS",
     "FILTER",
     "FOR",
+    "GA03",
+    "GA05",
+    "GA06",
+    "GE03",
+    "GP02",
+    "GP03",
+    "GP05",
+    "GQ02",
+    "operand in braces",
+    "GQ03 ALL",
+    "GQ03 DISTINCT",
+    "GQ04",
+    "GQ05",
+    "GQ06",
+    "GQ07",
+    "GQ11",
+    "GQ14",
+    "GQ15",
+    "GQ16",
+    "GQ17",
+    "GQ17 ||",
+    "GQ19",
+    "GQ21",
+    "GQ22",
+    "GQ24",
+    "GV01",
+    "GV02",
+    "GV03",
+    "GV04",
+    "GV06",
+    "GV07",
+    "GV09",
+    "GV11",
+    "GV12",
+    "GV13",
+    "GV14",
+    "GV15",
+    "GV16",
+    "GV17",
+    "GV20",
+    "GV21",
+    "GV24",
+    "GV30",
+    "GV45",
+    "GV50 maximum",
+    "GV50",
+    "GV55",
+    "GV65",
+    "GV66",
+    "GV90",
     "HAVING",
     "INSERT",
     "IS False",
@@ -420,42 +817,43 @@ const CONSTRUCTS: &[&str] = &[
     "LET",
     "LIMIT",
     "MATCH",
-    "NEXT",
     "NEXT YIELD",
+    "NEXT",
     "NOT",
     "NULLIF",
     "OFFSET",
+    "OPTIONAL CALL",
     "OPTIONAL MATCH",
     "OR",
-    "ORDER BY",
     "ORDER BY DESC",
     "ORDER BY statement",
+    "ORDER BY",
     "PATH",
     "REMOVE",
     "RETURN",
     "SELECT",
     "SET",
-    "SHORTEST k",
     "SHORTEST k GROUPS",
+    "SHORTEST k",
     "VALUE",
     "WHERE",
-    "aggregate Avg",
     "aggregate Avg DISTINCT",
-    "aggregate Collect",
+    "aggregate Avg",
     "aggregate Collect DISTINCT",
-    "aggregate Count",
+    "aggregate Collect",
     "aggregate Count DISTINCT",
+    "aggregate Count",
     "aggregate CountStar",
-    "aggregate Max",
     "aggregate Max DISTINCT",
-    "aggregate Min",
+    "aggregate Max",
     "aggregate Min DISTINCT",
-    "aggregate StddevPop",
+    "aggregate Min",
     "aggregate StddevPop DISTINCT",
-    "aggregate StddevSamp",
+    "aggregate StddevPop",
     "aggregate StddevSamp DISTINCT",
-    "aggregate Sum",
+    "aggregate StddevSamp",
     "aggregate Sum DISTINCT",
+    "aggregate Sum",
     "arithmetic Add",
     "arithmetic Div",
     "arithmetic Mul",
@@ -470,8 +868,8 @@ const CONSTRUCTS: &[&str] = &[
     "component",
     "concatenation",
     "edge any direction",
-    "edge left",
     "edge left or right",
+    "edge left",
     "edge right",
     "element WHERE",
     "element properties",
@@ -480,6 +878,9 @@ const CONSTRUCTS: &[&str] = &[
     "function BetweenMonths",
     "function BetweenSeconds",
     "function Cardinality",
+    "function PathCardinality",
+    "function Fields",
+    "function Rows",
     "function CharLength",
     "function Elements",
     "function Left",
@@ -492,16 +893,17 @@ const CONSTRUCTS: &[&str] = &[
     "function TrimList",
     "function Upper",
     "grouping",
-    "label",
     "label AND",
     "label NOT",
     "label OR",
+    "label",
     "list",
     "literal",
     "parameter",
     "path variable",
     "property",
     "quantified path",
+    "record",
     "searched CASE",
     "several path patterns",
     "simple CASE",
@@ -581,7 +983,15 @@ lpg_test! {
                 *constructs.entry(f).or_default() += 1;
             }
             let (text, params) = print(&s.query, Dialect::Gql).unwrap();
-            let mut plans = vec![rt.block_on(lpg.session.explain(&text, params)).unwrap()];
+            let plan = rt.block_on(lpg.session.explain(&text, params));
+            let mut plans = match plan {
+                Ok(plan) => vec![plan],
+                Err(e) => {
+                    let why = refusals(&s.query);
+                    assert!(why.iter().any(|r| r.is_in(&e.to_string())), "{e}\n{text}");
+                    continue;
+                }
+            };
             while let Some(p) = plans.pop() {
                 *operators.entry(p.name.clone()).or_default() += 1;
                 plans.extend(p.children.iter().cloned());
@@ -591,6 +1001,132 @@ lpg_test! {
         assert_eq!(missing(CONSTRUCTS, &constructs), Vec::<String>::new());
         assert_eq!(missing(OPERATORS, &operators), Vec::<String>::new());
         finish(ctx, &rt, lpg);
+    }
+}
+
+/// Ten constructs that have an operator of their own, each by one of its
+/// names in [`Query::features`].
+pub(super) const COMBINED: [&[&str]; 10] = [
+    &[
+        "GQ02",
+        "GQ03 ALL",
+        "GQ03 DISTINCT",
+        "GQ04",
+        "GQ05",
+        "GQ06",
+        "GQ07",
+    ],
+    &["GP02", "GP03"],
+    &["GQ21", "OPTIONAL MATCH", "OPTIONAL CALL"],
+    &["G030", "G032"],
+    &["G037"],
+    &["G035", "quantified path"],
+    &[
+        "ALL SHORTEST",
+        "ANY SHORTEST",
+        "ANY k",
+        "SHORTEST k",
+        "SHORTEST k GROUPS",
+    ],
+    &["EXISTS", "VALUE"],
+    &["GQ15", "grouping"],
+    &["ORDER BY"],
+];
+
+/// The optional features that no generated statement has, and why (rmp
+/// #594).
+const LEFT_OUT: &[(&[&str], &str)] = &[
+    (
+        &[
+            "GA08", "GC01", "GC02", "GC03", "GC04", "GC05", "GG01", "GG02", "GG03", "GG04", "GG05",
+            "GG20", "GG21", "GG22", "GG23", "GG24", "GG25", "GG26", "GP16", "GP18", "GS01", "GS02",
+            "GS03", "GS04", "GS05", "GS06", "GS07", "GS08", "GS10", "GS11", "GS12", "GS13", "GS14",
+            "GS15", "GS16", "GT01", "GT02", "GT03",
+        ],
+        "not a query: the catalog, a session, a transaction or a status object",
+    ),
+    (
+        &[
+            "GB01", "GB02", "GB03", "GL01", "GL02", "GL03", "GL04", "GL05", "GL06", "GL07", "GL08",
+            "GL09", "GL10", "GL11", "GL12",
+        ],
+        "a lexical form, which changes no plan",
+    ),
+    (
+        &[
+            "GV05", "GV08", "GV10", "GV18", "GV19", "GV22", "GV23", "GV25", "GV26", "GV31", "GV32",
+            "GV35", "GV36", "GV37", "GV38", "GV39", "GV40", "GV41", "GV46", "GV47", "GV48", "GV60",
+            "GV61", "GV67", "GV68", "GV70", "GV71", "GV72",
+        ],
+        "a type of values, which the property tests of the types cover",
+    ),
+    (
+        &["GP04", "GP14", "GP15"],
+        "a named procedure: the algorithms have oracles of their own",
+    ),
+    (
+        &["GE01", "GE02", "GE04", "GE05", "GE08", "GH01", "GP13"],
+        "a reference to one of several objects: a generated database has one graph",
+    ),
+];
+
+lpg_test! {
+    /// Every construct and every pair of [`COMBINED`] is drawn often: in a
+    /// million statements, those of a nightly run, at least 100 and 1 000
+    /// times (rmp #594).
+    fn every_construct_and_pair_is_drawn_often(ctx) {
+        let share = if ctx.config.nightly { 1 } else { 50 };
+        let mut alone: BTreeMap<String, usize> = BTreeMap::new();
+        let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut shared = 0;
+        for _ in 0..1_000_000 / share {
+            let s = any(ctx.rng());
+            shared += usize::from(refusals(&s.query).contains(&Refusal::Shares));
+            let seen = s.query.features();
+            for pair in tally::pairs(|n| seen.contains(n)) {
+                *pairs.entry(pair).or_default() += 1;
+            }
+            for f in seen {
+                *alone.entry(f).or_default() += 1;
+            }
+        }
+        println!("{alone:#?}{pairs:?}");
+        assert_eq!(shared, 0, "selections that share an inner variable (rmp #614)");
+        let mut rare: Vec<String> = Vec::new();
+        for c in CONSTRUCTS {
+            let n = alone.get(*c).copied().unwrap_or(0);
+            if n < 100 / share {
+                rare.push(format!("{c}: {n}"));
+            }
+        }
+        // Every feature of the coverage table is drawn, or left out by name.
+        let table = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/features/coverage.tsv");
+        for line in std::fs::read_to_string(table).unwrap().lines().skip(1) {
+            let code = line.split('\t').next().unwrap();
+            let out = LEFT_OUT.iter().any(|(codes, _)| codes.contains(&code));
+            let n = alone.get(code).copied().unwrap_or(0);
+            if out == (n >= 100 / share) {
+                rare.push(format!("{code}: {n}, left out: {out}"));
+            }
+        }
+        for inner in SetOp::ALL {
+            for op in SetOp::ALL {
+                let name = SetOp::in_braces(inner, op);
+                let n = alone.get(&name).copied().unwrap_or(0);
+                if n < 100 / share {
+                    rare.push(format!("{name}: {n}"));
+                }
+            }
+        }
+        for (i, a) in COMBINED.iter().enumerate() {
+            for (j, b) in COMBINED.iter().enumerate().skip(i + 1) {
+                let n = pairs.get(&(i, j)).copied().unwrap_or(0);
+                if n < 1_000 / share {
+                    rare.push(format!("{} with {}: {n}", a[0], b[0]));
+                }
+            }
+        }
+        assert_eq!(rare, Vec::<String>::new());
     }
 }
 
@@ -639,4 +1175,54 @@ lpg_test! {
         println!("{judged} judged, {spilled} spilled");
         assert!(spilled > 0, "no statement spilled");
     }
+}
+
+/// rmp #651: an instant plus or minus a duration whose components are at the
+/// ends of `i64` gives in lpg and in the reference the same value or the same
+/// error; the reference overflowed.
+#[test]
+fn durations_at_the_ends_of_their_range_are_added_as_the_reference_adds_them() {
+    use crate::query::expr::{ArithOp, arith};
+    let dt = jiff::civil::date(1970, 1, 1).at(0, 0, 0, 0);
+    let time = |offset| {
+        Value::ZonedTime(crate::types::ZonedTime {
+            time: dt.time(),
+            offset,
+        })
+    };
+    let instants = [
+        Value::Date(dt.date()),
+        Value::LocalDateTime(dt),
+        Value::LocalTime(dt.time()),
+        time(3_600),
+        Value::ZonedDateTime(Box::new(crate::types::ZonedDateTime::new(
+            dt.to_zoned(jiff::tz::TimeZone::UTC).unwrap(),
+        ))),
+    ];
+    let ends = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX];
+    let mut failed = 0;
+    for months in ends {
+        for days in ends {
+            for seconds in ends {
+                for nanos in [0, 1, 999_999_999] {
+                    let Some(d) = IsoDuration::new(months, days, seconds, nanos) else {
+                        continue;
+                    };
+                    for x in &instants {
+                        for (op, ours) in [(Op::Add, ArithOp::Add), (Op::Sub, ArithOp::Sub)] {
+                            let d = Value::from(d);
+                            let got = arith(ours, x, &d).map_err(|e| e.code().to_owned());
+                            let want = super::value::arithmetic(op, x, &d).map_err(|f| match f {
+                                super::value::Fault::Code(c) => c.to_owned(),
+                                f => panic!("{f:?}"),
+                            });
+                            failed += usize::from(want.is_err());
+                            assert_eq!(got, want, "{x:?} {op:?} {d:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed > 0);
 }

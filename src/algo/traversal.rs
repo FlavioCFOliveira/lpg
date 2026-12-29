@@ -207,6 +207,10 @@ pub(crate) const RANDOM_WALK: Entry = Entry {
 };
 
 /// ALG-007: `gds.dag.topologicalSort.stream`.
+///
+/// An undirected edge joins its ends both ways ([`super::projection`],
+/// Undirected edges), so it is a cycle of two nodes: neither end, nor a node after
+/// them, is in the result.
 pub(crate) const TOPOLOGICAL_SORT: Entry = Entry {
     algs: &[7],
     stream: "gds.dag.topologicalSort.stream",

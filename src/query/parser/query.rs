@@ -155,16 +155,10 @@ impl Parser<'_> {
         let start = self.start();
         let mut items = Vec::new();
         let mut starts = Vec::new();
-        // Each query conjunction nests the composite query one level
-        // deeper (`build_query`): it counts against `MAX_DEPTH`.
-        let mut chain = Vec::new();
         loop {
             let at = self.pos;
             match self.statement_item()? {
                 Some(item) => {
-                    if matches!(item, Item::Conjunction(_)) {
-                        chain.push(self.nest()?);
-                    }
                     starts.push(at);
                     items.push(item);
                 }
@@ -286,7 +280,7 @@ impl Parser<'_> {
                 SimpleQueryStatement::Call(self.call_procedure_statement()?)
             }
             (T::Keyword(K::Match | K::Optional), _) => {
-                SimpleQueryStatement::Match(self.match_statement()?)
+                SimpleQueryStatement::Match(self.match_statement(false)?)
             }
             (T::Keyword(K::Let), _) => SimpleQueryStatement::Let(self.let_statement()?),
             (T::Keyword(K::For), _) => SimpleQueryStatement::For(self.for_statement()?),
@@ -296,31 +290,33 @@ impl Parser<'_> {
     }
 
     /// `matchStatement: simpleMatchStatement | optionalMatchStatement`.
-    pub(super) fn match_statement(&mut self) -> PResult<MatchStatement> {
+    /// `listed`: it is one of the comma-separated matches of a `SELECT`.
+    pub(super) fn match_statement(&mut self, listed: bool) -> PResult<MatchStatement> {
         if self.at_kw(K::Optional) {
             let start = self.start();
-            let o = self.optional_match_statement()?;
+            let o = self.optional_match_statement(listed)?;
             return Ok(MatchStatement::Optional(self.spanned(start, o)));
         }
         Ok(MatchStatement::Simple(Box::new(
-            self.simple_match_statement()?,
+            self.simple_match_statement(listed)?,
         )))
     }
 
     /// `simpleMatchStatement: MATCH graphPatternBindingTable`.
     fn simple_match_statement(
         &mut self,
+        listed: bool,
     ) -> PResult<Spanned<crate::query::ast::GraphPatternBindingTable>> {
         self.expect_kw(K::Match)?;
         let start = self.start();
-        let t = self.graph_pattern_binding_table()?;
+        let t = self.graph_pattern_binding_table(listed)?;
         Ok(self.spanned(start, t))
     }
 
     /// `optionalMatchStatement: OPTIONAL optionalOperand`;
     /// `optionalOperand: simpleMatchStatement | { matchStatementBlock } |
     /// ( matchStatementBlock )`.
-    fn optional_match_statement(&mut self) -> PResult<OptionalOperand> {
+    fn optional_match_statement(&mut self, listed: bool) -> PResult<OptionalOperand> {
         self.expect_kw(K::Optional)?;
         let close = if self.eat(T::LeftBrace) {
             T::RightBrace
@@ -328,7 +324,7 @@ impl Parser<'_> {
             T::RightParen
         } else {
             return Ok(OptionalOperand::Match(Box::new(
-                self.simple_match_statement()?,
+                self.simple_match_statement(listed)?,
             )));
         };
         let block = self.match_statement_block()?;
@@ -341,7 +337,7 @@ impl Parser<'_> {
         let mut block = Vec::new();
         loop {
             let start = self.start();
-            let m = self.match_statement()?;
+            let m = self.match_statement(false)?;
             block.push(self.spanned(start, m));
             let more = self.at_kw(K::Match)
                 || (self.at_kw(K::Optional)
@@ -608,6 +604,15 @@ impl Parser<'_> {
     fn return_statement(&mut self) -> PResult<ReturnStatement> {
         self.expect_kw(K::Return)?;
         let start = self.start();
+        // ISO BNF `<return statement body>`: NO BINDINGS, which `GQL.g4`
+        // lacks.
+        if self.eat_no_bindings() {
+            return Ok(ReturnStatement {
+                quantifier: None,
+                items: self.spanned(start, ReturnItems::NoBindings),
+                group_by: None,
+            });
+        }
         let quantifier = self.set_quantifier().map(|q| self.spanned(start, q));
         let items = self.return_items()?;
         let group_by = if self.at_kw(K::Group) {
@@ -763,7 +768,7 @@ impl Parser<'_> {
                 ));
             }
             let s_start = self.start();
-            let m = self.match_statement()?;
+            let m = self.match_statement(true)?;
             let statement = self.spanned(s_start, m);
             matches.push(self.spanned(m_start, SelectGraphMatch { graph, statement }));
             if !self.eat(T::Comma) {
@@ -1093,18 +1098,15 @@ fn build_query(items: Vec<Item>) -> CompositeQueryExpr {
             Default::default(),
         )
     });
-    let mut expr = CompositeQueryExpr::Primary(Box::new(first.0));
-    let mut span = first.1;
-    for (conjunction, right) in conjunctions.into_iter().zip(parts) {
-        let left_span = span;
-        span = left_span.union(&right.1).union(&conjunction.1);
-        expr = CompositeQueryExpr::Conjunction {
-            conjunction,
-            left: Box::new(Spanned(expr, left_span)),
-            right: Box::new(right),
-        };
+    let first = Box::new(first.0);
+    if conjunctions.is_empty() {
+        CompositeQueryExpr::Primary(first)
+    } else {
+        CompositeQueryExpr::Conjunction {
+            first,
+            rest: conjunctions.into_iter().zip(parts).collect(),
+        }
     }
-    expr
 }
 
 fn build_linear_query(part: Vec<Item>) -> Spanned<LinearQueryStatement> {

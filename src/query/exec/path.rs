@@ -184,6 +184,20 @@ struct Frame {
     bytes: u64,
 }
 
+/// The iterations from a node, with their charge.
+struct Hops {
+    list: Vec<Hop>,
+    charge: Option<Charge>,
+    /// The error of the iteration after the last, met when the last was
+    /// tried ([`super::deferred`]).
+    error: Option<Error>,
+}
+
+/// The error of an iteration of a shortest-path search, with the length of
+/// the shortest path that could lead through it: the search fails only if
+/// that path could change its answer.
+type Hidden = (usize, Error);
+
 /// The enumeration of one input row.
 struct Walks {
     base: Vec<Value>,
@@ -199,11 +213,19 @@ struct Walks {
     /// Bytes granted to `frames`.
     granted: u64,
     applied: Vec<Hop>,
+    /// The errors that follow the last iteration of a frame, by its depth,
+    /// ascending ([`Hops::error`]).
+    errors: Vec<(u64, Error)>,
     /// Bytes charged for the current trail ([`trail_bytes`]).
     trail: u64,
 }
 
 impl Walks {
+    /// The depth of the top frame, which is in memory.
+    fn depth(&self) -> u64 {
+        self.spilled + self.stack.len() as u64 - 1
+    }
+
     /// Whether frames remain, in memory or spilled.
     fn live(&self) -> bool {
         !self.stack.is_empty() || self.spilled > 0
@@ -212,7 +234,7 @@ impl Walks {
 
 /// A workspace lent to a spill primitive that adds what it grants to a
 /// counter, so that the grant is given back when the primitive is dropped.
-struct Counted<'g, B> {
+pub(super) struct Counted<'g, B> {
     inner: B,
     granted: &'g mut u64,
 }
@@ -244,7 +266,7 @@ impl<B: Budget> Budget for Counted<'_, B> {
 }
 
 /// `ws` lent to a spill primitive whose grant `granted` counts.
-fn counted<'g, 'w, 'c, 'a>(
+pub(super) fn counted<'g, 'w, 'c, 'a>(
     ws: &'w mut Workspace,
     cx: &'c mut Cx<'a>,
     granted: &'g mut u64,
@@ -256,13 +278,13 @@ fn counted<'g, 'w, 'c, 'a>(
 }
 
 /// A [`RowSpool`] with the bytes the workspace granted it.
-struct Sink {
+pub(super) struct Sink {
     spool: RowSpool,
     granted: u64,
 }
 
 impl Sink {
-    fn new(cx: &Cx<'_>) -> Sink {
+    pub(super) fn new(cx: &Cx<'_>) -> Sink {
         Sink {
             spool: RowSpool::new(cx.tx.engine().spill_dir(OP_KIND)),
             granted: 0,
@@ -270,7 +292,7 @@ impl Sink {
     }
 
     /// Records pushed.
-    fn len(&self) -> u64 {
+    pub(super) fn len(&self) -> u64 {
         self.spool.len()
     }
 
@@ -280,9 +302,29 @@ impl Sink {
     }
 
     /// The next record; the first call ends the pushes.
-    fn next(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Option<&[u8]>, Error> {
+    pub(super) fn next(
+        &mut self,
+        ws: &mut Workspace,
+        cx: &mut Cx<'_>,
+    ) -> Result<Option<&[u8]>, Error> {
         let Sink { spool, granted } = self;
         spool.next(&mut counted(ws, cx, granted))
+    }
+
+    /// Ends the pushes ([`RowSpool::start`]).
+    pub(super) fn start(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let Sink { spool, granted } = self;
+        spool.start(&mut counted(ws, cx, granted))
+    }
+
+    /// Writes the records in memory to the file and gives their grant back;
+    /// how many bytes ([`RowSpool::write_out`]).
+    pub(super) fn write_out(&mut self, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<u64, Error> {
+        let Sink { spool, granted } = self;
+        let freed = spool.write_out(&mut counted(ws, cx, granted))?;
+        *granted -= freed;
+        ws.give_back(freed);
+        Ok(freed)
     }
 
     fn push_node(&mut self, v: u64, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<(), Error> {
@@ -300,7 +342,7 @@ impl Sink {
     }
 
     /// Pushes `row` in the row codec, its record charged while it is held.
-    fn push_row(
+    pub(super) fn push_row(
         &mut self,
         row: &[Value],
         ws: &mut Workspace,
@@ -331,7 +373,7 @@ impl Sink {
     }
 
     /// Drops the spool, its file included, and gives its grant back.
-    fn close(self, ws: &mut Workspace) {
+    pub(super) fn close(self, ws: &mut Workspace) {
         ws.give_back(self.granted);
     }
 }
@@ -561,6 +603,8 @@ pub(super) struct Repeat {
     walks: Option<Walks>,
     /// The rows a search found, returned a batch at a time.
     found: Option<Sink>,
+    /// The error that follows the rows of `found`.
+    failed: Option<Error>,
     out: Queue,
     ws: Workspace,
     done: bool,
@@ -582,6 +626,7 @@ impl Repeat {
             row: 0,
             walks: None,
             found: None,
+            failed: None,
             out: Queue::default(),
             ws: Workspace::default(),
             done: false,
@@ -595,22 +640,26 @@ impl Repeat {
     }
 
     /// The iterations from `node`: one run of the body's plan, `rev`
-    /// from its exit node, with their charge.
+    /// from its exit node.
+    ///
+    /// # Errors
+    ///
+    /// The plan's, unless it is that of a row ([`Hops::error`]).
     fn hops(
         &mut self,
         cx: &mut Cx<'_>,
         base: &[Value],
         node: u64,
         rev: bool,
-    ) -> Result<(Vec<Hop>, Option<Charge>), Error> {
+    ) -> Result<Hops, Error> {
         let mark = cx.mark();
         let spec = &self.spec;
         let mut arg = base.to_vec();
         arg[if rev { spec.exit } else { spec.entry }] = Value::Node(node);
         let body = if rev { &mut self.bwd } else { &mut self.fwd };
         let at = cx.push_row(arg);
-        body.reset();
         let mut out = Vec::new();
+        let mut error = None;
         let r = loop {
             match cx.pull(&mut **body) {
                 Ok(Some(b)) => {
@@ -642,12 +691,22 @@ impl Repeat {
                     }
                 }
                 Ok(None) => break Ok(()),
+                Err(e) if cx.is_of_row(&e) => {
+                    error = Some(e);
+                    break Ok(());
+                }
                 Err(e) => break Err(e),
             }
         };
         cx.pop_row(at);
+        // What it holds does not wait for the next node (rmp #656).
+        body.reset();
         r?;
-        Ok((out, cx.claim(mark)))
+        Ok(Hops {
+            list: out,
+            charge: cx.claim(mark),
+            error,
+        })
     }
 
     /// Queues the row of path `f` from input row `base`.
@@ -699,26 +758,46 @@ impl Repeat {
             let z = self.zero(source);
             self.emit(cx, &base, &z)?;
         }
+        // The edges that other parts of the path pattern took (rmp #572).
+        let taken = |s: &Slot| match &base[*s] {
+            Value::Edge(e) => vec![*e],
+            Value::Path(ids) => ids.iter().skip(1).step_by(2).copied().collect(),
+            _ => Vec::new(),
+        };
+        let used: HashSet<u64> = self.spec.apart.iter().flat_map(taken).collect();
+        // As the edges of the trail are charged.
+        let trail = 16 * used.len() as u64;
+        self.ws.must_grow(cx, trail)?;
         let mut w = Walks {
             target,
             found: self.zero(source),
-            used: HashSet::new(),
+            used,
             stack: Vec::new(),
             spilled: 0,
             frames: None,
             granted: 0,
             applied: Vec::new(),
-            trail: 0,
+            errors: Vec::new(),
+            trail,
             base,
         };
         if self.spec.max != Some(0) {
             let hops = self.hops(cx, &w.base, source, self.reverse())?;
-            if let Err(e) = self.push_frame(cx, &mut w, hops) {
+            if let Err(e) = self.enter(cx, &mut w, hops) {
                 self.end_walks(w);
                 return Err(e);
             }
         }
         self.walks = Some(w);
+        Ok(())
+    }
+
+    /// Pushes the frame of the iterations `h`, with the error after them.
+    fn enter(&mut self, cx: &mut Cx<'_>, w: &mut Walks, h: Hops) -> Result<(), Error> {
+        self.push_frame(cx, w, (h.list, h.charge))?;
+        if let Some(e) = h.error {
+            w.errors.push((w.depth(), e));
+        }
         Ok(())
     }
 
@@ -892,6 +971,10 @@ impl Repeat {
                 continue;
             };
             if top.next >= top.hops.len() {
+                let depth = w.depth();
+                if let Some((_, e)) = w.errors.pop_if(|(d, _)| *d == depth) {
+                    return Err(e);
+                }
                 let f = w.stack.pop().expect("a frame");
                 self.ws.give_back(f.bytes);
                 self.undo_last(w);
@@ -920,7 +1003,7 @@ impl Repeat {
             }
             if self.spec.max.is_none_or(|m| depth < m) {
                 let hops = self.hops(cx, &w.base, end, rev)?;
-                self.push_frame(cx, w, hops)?;
+                self.enter(cx, w, hops)?;
             } else {
                 self.undo_last(w);
             }
@@ -958,6 +1041,10 @@ impl Repeat {
     /// reaches first that the other side has visited go to its spool; with
     /// `emit`, the paths to each frontier node of level 1 or more go to
     /// that spool as the node is expanded (its iterations are complete).
+    ///
+    /// Returns the first error of an iteration. A search for one node goes on
+    /// over the level, which may still reach it; one for every node expands no
+    /// further, and the paths to the nodes it has reached go to the spool.
     #[allow(clippy::too_many_arguments)]
     fn expand(
         &mut self,
@@ -969,8 +1056,9 @@ impl Repeat {
         all: bool,
         mut meet: Option<(&Side, &mut Sink)>,
         mut emit: Option<&mut Sink>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Error>, Error> {
         let l = side.depth;
+        let mut failed = None;
         let mut cur = std::mem::replace(&mut side.frontier, Sink::new(cx));
         let mut next = Sink::new(cx);
         while let Some(u) = cur.next_node(&mut self.ws, cx)? {
@@ -979,8 +1067,12 @@ impl Repeat {
             {
                 self.emit_back(cx, base, side, u, all, out)?;
             }
-            let (hops, _charge) = self.hops(cx, base, u, rev)?;
-            for h in hops {
+            let Hops {
+                list,
+                charge: _charge,
+                error,
+            } = self.hops(cx, base, u, rev)?;
+            for h in list {
                 cx.st.tick()?;
                 if h.edges().any(|e| exclude.contains(&e)) {
                     continue;
@@ -1001,18 +1093,28 @@ impl Repeat {
                 }
                 side.arrive(u, h, &mut self.ws, cx)?;
             }
+            failed = failed.or(error);
+            if failed.is_some()
+                && let Some(out) = emit.as_deref_mut()
+            {
+                while let Some(u) = cur.next_node(&mut self.ws, cx)? {
+                    self.emit_back(cx, base, side, u, all, out)?;
+                }
+                break;
+            }
         }
         cur.close(&mut self.ws);
         side.frontier = next;
         side.depth = l + 1;
-        Ok(())
+        Ok(failed)
     }
 
     /// Pushes to `dst` the shortest paths from `source` to `target`
     /// (distinct), of at most `max` iterations, avoiding the edges
     /// `exclude`, each after `prefix` when given: a bidirectional search
     /// (module documentation). Returns their length without `prefix`, or
-    /// `None` when there is none.
+    /// `None` when there is none, and the error of an iteration that could
+    /// lead to a path as short, unless one path is enough and was found.
     #[allow(clippy::too_many_arguments)]
     fn pair(
         &mut self,
@@ -1024,7 +1126,7 @@ impl Repeat {
         all: bool,
         prefix: Option<&Found>,
         dst: &mut Sink,
-    ) -> Result<Option<usize>, Error> {
+    ) -> Result<(Option<usize>, Option<Hidden>), Error> {
         let rev = self.reverse();
         let mut fwd = Side::new(source, &mut self.ws, cx)?;
         let mut bwd = Side::new(target, &mut self.ws, cx)?;
@@ -1049,18 +1151,18 @@ impl Repeat {
         all: bool,
         prefix: Option<&Found>,
         dst: &mut Sink,
-    ) -> Result<Option<usize>, Error> {
+    ) -> Result<(Option<usize>, Option<Hidden>), Error> {
         let groups = self.spec.groups.len();
         loop {
             if fwd.frontier.len() == 0 || bwd.frontier.len() == 0 {
-                return Ok(None);
+                return Ok((None, None));
             }
             if max.is_some_and(|m| u64::from(fwd.depth + bwd.depth) >= m) {
-                return Ok(None);
+                return Ok((None, None));
             }
             let forward = fwd.frontier.len() <= bwd.frontier.len();
             let mut meet = Sink::new(cx);
-            if forward {
+            let failed = if forward {
                 self.expand(
                     cx,
                     base,
@@ -1070,7 +1172,7 @@ impl Repeat {
                     all,
                     Some((&*bwd, &mut meet)),
                     None,
-                )?;
+                )?
             } else {
                 self.expand(
                     cx,
@@ -1081,10 +1183,14 @@ impl Repeat {
                     all,
                     Some((&*fwd, &mut meet)),
                     None,
-                )?;
-            }
+                )?
+            };
+            let failed = failed.map(|e| ((fwd.depth + bwd.depth) as usize, e));
             if meet.len() == 0 {
                 meet.close(&mut self.ws);
+                if failed.is_some() {
+                    return Ok((None, failed));
+                }
                 continue;
             }
             let mut len = None;
@@ -1130,13 +1236,18 @@ impl Repeat {
             }
             cx.forget(mark);
             meet.close(&mut self.ws);
-            return Ok(len);
+            return Ok((len, failed.filter(|_| all)));
         }
     }
 
     /// Pushes to `dst` the shortest closed trails at `source` of at least
     /// one iteration (module documentation), in the order of their first
     /// iteration.
+    ///
+    /// # Errors
+    ///
+    /// That of an iteration that could lead to a trail that belongs to the
+    /// answer.
     fn closed(
         &mut self,
         cx: &mut Cx<'_>,
@@ -1145,8 +1256,14 @@ impl Repeat {
         all: bool,
         dst: &mut Sink,
     ) -> Result<(), Error> {
-        let (first, _charge) = self.hops(cx, base, source, self.reverse())?;
+        let Hops {
+            list: first,
+            charge: _charge,
+            error,
+        } = self.hops(cx, base, source, self.reverse())?;
         let mut best: Option<usize> = None;
+        // The error that could hide the shortest trail.
+        let mut failed: Option<Hidden> = error.map(|e| (1, e));
         // The rows of the shortest length met so far.
         let mut keep = Sink::new(cx);
         for h in first {
@@ -1164,12 +1281,19 @@ impl Repeat {
                 Some(1)
             } else {
                 let max = self.spec.max.map(|m| m.saturating_sub(1));
+                // Only a trail as short as the best is of use, or a shorter
+                // one when one trail is enough.
+                let useful = best.map(|b| (b as u64).saturating_sub(if all { 1 } else { 2 }));
+                let max = match (max, useful) {
+                    (Some(m), Some(u)) => Some(m.min(u)),
+                    (m, u) => m.or(u),
+                };
                 if max == Some(0) {
                     cand.close(&mut self.ws);
                     continue;
                 }
                 let exclude: HashSet<u64> = h.edges().collect();
-                self.pair(
+                let (len, hidden) = self.pair(
                     cx,
                     base,
                     (h.to, source),
@@ -1178,8 +1302,13 @@ impl Repeat {
                     all,
                     Some(&prefix),
                     &mut cand,
-                )?
-                .map(|l| l + 1)
+                )?;
+                if let Some((l, e)) = hidden
+                    && failed.as_ref().is_none_or(|(f, _)| l + 1 < *f)
+                {
+                    failed = Some((l + 1, e));
+                }
+                len.map(|l| l + 1)
             };
             let Some(len) = len else {
                 cand.close(&mut self.ws);
@@ -1199,6 +1328,12 @@ impl Repeat {
                     std::mem::replace(&mut keep, cand).close(&mut self.ws);
                 }
             }
+        }
+        if let Some((l, e)) = failed
+            && best.is_none_or(|b| l < b || (all && l == b))
+        {
+            keep.close(&mut self.ws);
+            return Err(e);
         }
         keep.drain_into(dst, &mut self.ws, cx)
     }
@@ -1223,7 +1358,8 @@ impl Repeat {
 
     /// Finds the shortest paths of input row `base` (module
     /// documentation), to `target` or to every node, into a spool that
-    /// [`Repeat::drain_found`] returns a batch at a time.
+    /// [`Repeat::drain_found`] returns a batch at a time, and after them the
+    /// error of a path that the answer still needs, if there is one.
     #[inline(never)]
     fn shortest(
         &mut self,
@@ -1239,16 +1375,22 @@ impl Repeat {
             Some(t) => {
                 let empty = HashSet::new();
                 let max = self.spec.max;
-                self.pair(cx, base, (source, t), &empty, max, all, None, &mut out)?;
+                let (_, hidden) =
+                    self.pair(cx, base, (source, t), &empty, max, all, None, &mut out)?;
+                self.failed = hidden.map(|(_, e)| e);
             }
             None => {
-                self.at_source(cx, base, source, all, &mut out)?;
+                let at_source = match self.at_source(cx, base, source, all, &mut out) {
+                    Err(e) if cx.is_of_row(&e) => Some(e),
+                    r => r.map(|()| None)?,
+                };
                 let rev = self.reverse();
                 let empty = HashSet::new();
                 let mut side = Side::new(source, &mut self.ws, cx)?;
                 let r = self.search_all(cx, base, &mut side, rev, &empty, all, &mut out);
                 side.close(&mut self.ws);
-                r?;
+                let search = r?;
+                self.failed = at_source.or(search);
             }
         }
         self.found = Some(out);
@@ -1256,7 +1398,9 @@ impl Repeat {
     }
 
     /// The search from `side`'s root to every node, the paths to each node
-    /// pushed to `out` in breadth-first order.
+    /// pushed to `out` in breadth-first order. An error ends it, with every
+    /// path found so far pushed: each is a shortest one, since a longer one is
+    /// never found first.
     #[allow(clippy::too_many_arguments)]
     fn search_all(
         &mut self,
@@ -1267,9 +1411,13 @@ impl Repeat {
         exclude: &HashSet<u64>,
         all: bool,
         out: &mut Sink,
-    ) -> Result<(), Error> {
-        while side.frontier.len() > 0 && self.spec.max.is_none_or(|m| u64::from(side.depth) < m) {
-            self.expand(cx, base, side, rev, exclude, all, None, Some(&mut *out))?;
+    ) -> Result<Option<Error>, Error> {
+        let mut failed = None;
+        while failed.is_none()
+            && side.frontier.len() > 0
+            && self.spec.max.is_none_or(|m| u64::from(side.depth) < m)
+        {
+            failed = self.expand(cx, base, side, rev, exclude, all, None, Some(&mut *out))?;
         }
         // The last level is not expanded: its paths go out here.
         if side.depth >= 1 {
@@ -1279,10 +1427,14 @@ impl Repeat {
             }
             cur.close(&mut self.ws);
         }
-        Ok(())
+        Ok(failed)
     }
 
     /// Queues the rows a search found until the queue is full or they end.
+    ///
+    /// # Errors
+    ///
+    /// After the last row, the error the search met.
     #[inline(never)]
     fn drain_found(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let Some(mut s) = self.found.take() else {
@@ -1295,7 +1447,7 @@ impl Repeat {
                 }
                 None => {
                     s.close(&mut self.ws);
-                    return Ok(());
+                    return self.failed.take().map_or(Ok(()), Err);
                 }
             }
         }
@@ -1342,8 +1494,9 @@ fn hop_of(spec: &RepeatOp, row: &[Value], rev: bool) -> Result<Hop, Error> {
     })
 }
 
-impl Operator for Repeat {
-    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+impl Repeat {
+    /// Queues rows until the queue is full or the input ends.
+    fn fill(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         while !self.out.full(cx) {
             if self.walks.is_some() {
                 self.step_walks(cx)?;
@@ -1369,6 +1522,9 @@ impl Operator for Repeat {
                         self.row = 0;
                     }
                     None => {
+                        // The operators above may run long after this one
+                        // (rmp #656).
+                        self.ws.release();
                         self.done = true;
                         break;
                     }
@@ -1397,7 +1553,18 @@ impl Operator for Repeat {
                 None => self.start_walks(cx, base, source, target)?,
             }
         }
-        Ok(self.out.take(cx, self.input.as_ref()))
+        Ok(())
+    }
+}
+
+impl Operator for Repeat {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let r = if self.out.waits() {
+            Ok(())
+        } else {
+            self.fill(cx)
+        };
+        self.out.finish(cx, self.input.as_ref(), r)
     }
 
     fn reset(&mut self) {
@@ -1406,6 +1573,7 @@ impl Operator for Repeat {
         self.row = 0;
         self.walks = None;
         self.found = None;
+        self.failed = None;
         self.out.clear();
         self.ws.release();
         self.done = false;
@@ -1430,7 +1598,7 @@ impl Operator for Repeat {
 ///
 /// 22G0F, "invalid number of paths or groups", below 1; 22G03 for a value
 /// that is not an integer.
-fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
+pub(super) fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
     let row = cx.st.argument();
     match eval(e, &row, cx)? {
         Value::Int(n) if n >= 1 => Ok(n.unsigned_abs()),
@@ -1493,7 +1661,7 @@ impl Operator for Select {
                     Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => {
                         path_count(e, cx)?
                     }
-                    Selector::AllShortest | Selector::AnyShortest => 1,
+                    Selector::All | Selector::AllShortest | Selector::AnyShortest => 1,
                 };
                 self.k = Some(k);
                 k
@@ -1520,6 +1688,7 @@ impl Operator for Select {
                 }
                 let keep = match self.selector {
                     Selector::Any(_) | Selector::Shortest(_) => self.taken < k,
+                    Selector::All => true,
                     Selector::AnyShortest => self.taken < 1,
                     Selector::AllShortest => len == self.shortest,
                     Selector::ShortestGroups(_) => {

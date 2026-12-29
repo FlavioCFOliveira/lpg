@@ -21,6 +21,10 @@
 //!   by the argument row and the transaction's state: a subtree without a
 //!   write or a procedure call, with no write counted in between.
 //!
+//! - After an error an operator is not called again before a `reset`
+//!   ([`Operator::next_batch`]): a consumer that went on would lose the
+//!   error (rmp #523).
+//!
 //! The executor does not document what `next_batch` does after it returned
 //! `None` without a `reset`, so that is not checked.
 
@@ -61,6 +65,8 @@ pub(crate) struct AssertingOperator {
     pure: bool,
     /// Whether the current run has had its first call.
     started: bool,
+    /// Whether the current run has failed.
+    failed: bool,
     /// The current run, while it can be compared.
     run: Option<Run>,
     previous: Option<Run>,
@@ -77,6 +83,7 @@ fn name(op: &Op) -> &'static str {
         Op::Expand { .. } => "Expand",
         Op::Repeat(_) => "Repeat",
         Op::Select { .. } => "Select",
+        Op::Product(_) => "Product",
         Op::Filter(_) => "Filter",
         Op::Apply { .. } => "Apply",
         Op::Project(_) => "Project",
@@ -85,6 +92,10 @@ fn name(op: &Op) -> &'static str {
         Op::Sort(_) => "Sort",
         Op::Top { .. } => "Top",
         Op::Unwind { .. } => "Unwind",
+        Op::Eager => "Eager",
+        Op::Define(_) => "Define",
+        Op::Table(_) => "Table",
+        Op::Combine { .. } => "Combine",
         Op::Limit { .. } => "Limit",
         Op::Insert { .. } => "Insert",
         Op::Set { .. } => "Set",
@@ -142,6 +153,7 @@ impl AssertingOperator {
             name: name(&n.op),
             pure: pure(n),
             started: false,
+            failed: false,
             run: None,
             previous: None,
             buf: Vec::new(),
@@ -223,6 +235,9 @@ impl AssertingOperator {
 
 impl Operator for AssertingOperator {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        if self.failed {
+            self.violated("was called again after an error; only a reset may follow one");
+        }
         if !self.started {
             self.started = true;
             let argument = if self.pure {
@@ -254,6 +269,7 @@ impl Operator for AssertingOperator {
                 Ok(None)
             }
             Err(e) => {
+                self.failed = true;
                 self.run = None;
                 Err(e)
             }
@@ -261,8 +277,12 @@ impl Operator for AssertingOperator {
     }
 
     fn reset(&mut self) {
-        self.previous = self.run.take().filter(|r| r.complete);
+        // An operator may be reset twice between two runs (rmp #656).
+        if let Some(run) = self.run.take() {
+            self.previous = Some(run).filter(|r| r.complete);
+        }
         self.started = false;
+        self.failed = false;
         self.inner.reset();
     }
 

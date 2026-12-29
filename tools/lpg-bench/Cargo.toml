@@ -10,6 +10,14 @@ description = "The lpg benchmark framework: .alg task benchmarks with resource p
 # Measurement crates are dependencies of lpg-bench only, never of lpg
 # (TS-30 Benchmark framework, Place). Each is chosen by reference study and
 # recorded as a DECISION on its rmp task (#115, #116).
+[features]
+default = ["bolt"]
+# The Bolt endpoint tasks and micro-benchmarks (rmp #518). `lpg-bench
+# compare` builds a competitor whose lpg has no `src/bench/bolt.rs` without
+# it. tokio's `net` and `io-util`: the loopback socket and the in-memory
+# pipe between the client and the server.
+bolt = ["lpg/bolt", "tokio/io-util", "tokio/net", "tokio/sync"]
+
 [dependencies]
 lpg = { path = "../..", features = ["bench"] }
 # The same versions and features as lpg's own dependency set.

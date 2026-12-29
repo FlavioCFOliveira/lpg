@@ -239,24 +239,82 @@ fn next_hands_on_the_result_table() {
         ),
         vec![vec![int(7)]]
     );
-    // A catalog-modifying statement in a block: 42000 without a cause
-    // (opengql/tck `Create1.feature` [9]; DECISION 1707 on rmp #203),
-    // before or after `NEXT`, and nothing is created.
+    // Two catalog-modifying statements joined by `NEXT`: 42000 without a
+    // cause (opengql/tck `Create1.feature` [9]; DECISION 1707 on rmp #203).
+    // So is one in a nested query or data-modifying procedure.
     for text in [
         "CREATE SCHEMA /foo NEXT CREATE SCHEMA /fee",
-        "CREATE PROPERTY GRAPH g2 ANY NEXT MATCH (n) RETURN n",
-        "MATCH (n:L) RETURN n NEXT CREATE SCHEMA /fee",
+        "RETURN 1 AS x NEXT CREATE SCHEMA /foo NEXT CREATE SCHEMA /fee",
+        "RETURN VALUE { CALL { CREATE SCHEMA /foo } RETURN 1 AS x } AS x",
+        "MATCH (n:L) WHERE EXISTS { CALL { CREATE SCHEMA /foo } RETURN 1 AS x } RETURN n",
     ] {
         let err = error(&e, text);
         assert_eq!(err.code(), "42000", "{text}: {err}");
         assert!(err.cause().is_none(), "{text}: {err}");
     }
     let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
-    for name in ["foo", "fee", "g2"] {
-        assert!(
-            tx.lookup(crate::catalog::ROOT, name).unwrap().is_none(),
-            "{name}"
-        );
+    let mut there = |name: &str| tx.lookup(crate::catalog::ROOT, name).unwrap().is_some();
+    assert!(!there("foo") && !there("fee"));
+}
+
+/// A catalog-modifying statement before and after `NEXT` and in the body of
+/// a `CALL` runs once per row and keeps the rows (GP18; rmp #543).
+#[test]
+fn catalog_statements_among_data_statements() {
+    let (_d, e) = db();
+    let there = |name: &str| {
+        let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+        tx.lookup(crate::catalog::ROOT, name).unwrap().is_some()
+    };
+    rows(&e, "INSERT (:L {k: 1}), (:L {k: 2}), (:L {k: 3})");
+    let q = "CREATE SCHEMA /a NEXT MATCH (n:L) RETURN COUNT(*) AS c";
+    assert_eq!(rows(&e, q), vec![vec![int(3)]]);
+    assert!(there("a"));
+    let q = "MATCH (n:L) CALL { CREATE SCHEMA IF NOT EXISTS /b NEXT RETURN 1 AS one } \
+             RETURN SUM(n.k) AS k, SUM(one) AS c";
+    assert_eq!(rows(&e, q), vec![vec![int(6), int(3)]]);
+    assert!(there("b"));
+    // Once per row: the second run finds the schema.
+    let q = "MATCH (n:L) CALL { CREATE SCHEMA /c } RETURN n.k AS k";
+    let err = error(&e, q);
+    assert_eq!(err.code(), "42000", "{err}");
+    assert!(!there("c"));
+    // No row, no run.
+    let q = "MATCH (n:None) CALL { CREATE SCHEMA /c } RETURN n";
+    assert!(rows(&e, q).is_empty());
+    assert!(!there("c"));
+    // A call among catalog-modifying statements.
+    rows(
+        &e,
+        "CREATE SCHEMA /d CALL { DROP SCHEMA /a } DROP SCHEMA /b",
+    );
+    assert!(there("d") && !there("a") && !there("b"));
+}
+
+/// `DROP … IF EXISTS` of an object whose parent does not exist drops
+/// nothing (opengql/tck `drop1.feature` [7]; rmp #522).
+#[test]
+fn drop_if_exists_without_the_parent() {
+    let (_d, e) = db();
+    for text in [
+        "DROP SCHEMA IF EXISTS /no/s",
+        "DROP GRAPH IF EXISTS /no/g",
+        "DROP GRAPH TYPE IF EXISTS /no/t",
+    ] {
+        rows(&e, text);
+        let err = error(&e, &text.replace("IF EXISTS ", ""));
+        assert_eq!(err.code(), "42000", "{text}: {err}");
+    }
+}
+
+/// A predicate is no delete item, before any row (openCypher TCK
+/// `Delete1.feature` [8]; rmp #522).
+#[test]
+fn deleting_a_predicate_is_refused() {
+    let (_d, e) = db();
+    for item in ["n:L", "n IS NULL", "n.k = 1", "NOT n.b", "EXISTS { (n) }"] {
+        let err = error(&e, &format!("MATCH (n:None) DELETE {item}"));
+        assert_eq!(err.code(), "22G03", "{item}: {err}");
     }
 }
 
@@ -302,8 +360,12 @@ fn let_and_filter() {
         "42000"
     );
     assert_eq!(
-        error(&e, "LET VALUE a :: INT64 = 1 RETURN a").code(),
-        "42001"
+        rows(&e, "LET VALUE a :: INT64 = 1 RETURN a"),
+        vec![vec![int(1)]]
+    );
+    assert_eq!(
+        error(&e, "LET VALUE a :: INT64 = 'x' RETURN a").code(),
+        "22G03"
     );
     // A non-boolean condition fails when evaluated, as in WHERE.
     assert_eq!(error(&e, "MATCH (n:L) FILTER n.k RETURN n").code(), "22G03");

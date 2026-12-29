@@ -1,0 +1,5 @@
+CREATE GRAPH /public/g ANY
+NEXT
+USE /public/g INSERT (:A {k: 1}), (:A {k: 2})
+NEXT
+USE /public/g MATCH (a:A) RETURN SUM(a.k) AS k

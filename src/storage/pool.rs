@@ -74,7 +74,9 @@
 //!   from the accountant, else it fails with [`Error::MemoryLimit`]. Pins
 //!   are counted in striped counters ([`Pins`]), raised before a frame is
 //!   pinned and lowered after it is unpinned, so the count bounds the
-//!   frames other threads hold. A reservation for another user that would
+//!   frames other threads hold. A walk from page to page
+//!   ([`PinnedPage::release_and_fetch`]) is admitted and counted once. A
+//!   reservation for another user that would
 //!   free a buffer passes the same admission. Pattern: SQLite's page cache
 //!   refuses a new page once the pinned pages would eat into the minimum
 //!   other caches keep (`mxPinned`, R-SQLITE @ `1e167bc`
@@ -724,6 +726,8 @@ pub(crate) struct Pool {
     reserve: Reserve,
     ring_frames: usize,
     floor_frames: u64,
+    /// The calls of [`Pool::look_at`] at work.
+    groups: AtomicU32,
     /// Bytes charged at creation: frame table, page-table estimate, floor.
     fixed_bytes: u64,
     accountant: Arc<MemoryAccountant>,
@@ -751,6 +755,23 @@ pub(crate) struct Pool {
     pub(crate) fail_copy: AtomicU64,
     #[cfg(test)]
     pub(crate) counts: Counts,
+}
+
+/// The most pages [`Pool::look_at`] holds at once.
+///
+/// PERF (rmp #681): in a prototype that touched the exact lines of each
+/// search, groups of 8, 16 and 32 leaves made LDBC SNB SF1 IC9 9.6, 10.2 and
+/// 11.1 % faster, and IC3 11.9, 12.1 and 12.6 %.
+pub(crate) const GROUP: usize = 16;
+
+/// Ends the count of one group in [`Pool::groups`].
+struct Group<'a>(&'a AtomicU32);
+
+impl Drop for Group<'_> {
+    fn drop(&mut self) {
+        // Relaxed: a bare count, which guards no memory.
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// A pinned page. While it exists the frame is not evicted. Dropping it
@@ -875,6 +896,7 @@ impl Pool {
             reserve: Reserve::new(RESERVE_FRAMES.min(eighth)),
             ring_frames: RING_FRAMES.min(eighth).max(1),
             floor_frames,
+            groups: AtomicU32::new(0),
             fixed_bytes,
             accountant,
             data,
@@ -947,7 +969,17 @@ impl Pool {
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
-        let ticket = self.ticket()?;
+        self.fetch_admitted(page_no, ring, self.ticket()?)
+    }
+
+    /// [`Pool::fetch_in`] of a page in the file, for a pin that `ticket`
+    /// admits.
+    fn fetch_admitted<'a>(
+        &'a self,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+        ticket: Ticket<'a>,
+    ) -> Result<PinnedPage<'a>> {
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
             self.mark_hit(shard, frame);
@@ -1219,6 +1251,66 @@ impl Pool {
             page::set_lsn(&mut g, lsn);
         }
         Ok(pinned)
+    }
+
+    /// [`Pool::fetch`] of a page the pool holds: `None`, having read and
+    /// counted nothing, when it does not, when the pin is not admitted or
+    /// when the database is unusable.
+    pub(crate) fn fetch_cached(&self, page_no: u64) -> Option<PinnedPage<'_>> {
+        self.health.check().ok()?;
+        let ticket = self.admitted_ticket(Pins::stripe())?;
+        let shard = self.shard(page_no);
+        let frame = self.pin_mapped(&read_map(shard), page_no)?;
+        self.mark_hit(shard, frame);
+        shard.hits.fetch_add(1, Ordering::Relaxed);
+        super::counters::hit();
+        Some(PinnedPage {
+            pool: self,
+            frame,
+            stripe: ticket.keep(),
+        })
+    }
+
+    /// Calls `look` with those of `pages`, at most [`GROUP`], that the pool
+    /// holds and whose shared latch is free, all at once. It counts no use
+    /// and no request: the reader comes back for each page.
+    ///
+    /// **Latches.** The pages are pinned first and their latches only tried,
+    /// so the caller waits for nothing while it holds one; it must hold none
+    /// when it calls, and `look` must take none.
+    ///
+    /// **Pins.** Everywhere else a thread pins one page at a time, so that a
+    /// pool at its floor serves as many threads as it has frames. The pins of
+    /// all groups together take at most an eighth of the floor; with that many
+    /// groups at work, `look` is not called. PostgreSQL limits the pins a
+    /// backend takes ahead of its reads in the same way
+    /// (`MaxProportionalPins`, module documentation, Admission).
+    pub(crate) fn look_at(
+        &self,
+        pages: &[u64],
+        look: impl FnOnce(&[Option<RwLockReadGuard<'_, Box<[u8]>>>]),
+    ) {
+        let most = self.floor_frames / (8 * GROUP as u64);
+        let _group = Group(&self.groups);
+        if u64::from(self.groups.fetch_add(1, Ordering::Relaxed)) >= most {
+            return;
+        }
+        let mut pins: [Option<PinnedPage<'_>>; GROUP] = std::array::from_fn(|_| None);
+        for (pin, &page_no) in pins.iter_mut().zip(pages) {
+            let Some(ticket) = self.admitted_ticket(Pins::stripe()) else {
+                return;
+            };
+            *pin = self
+                .pin_mapped_as(&read_map(self.shard(page_no)), page_no, false)
+                .map(|frame| PinnedPage {
+                    pool: self,
+                    frame,
+                    stripe: ticket.keep(),
+                });
+        }
+        let latched: [_; GROUP] =
+            std::array::from_fn(|i| pins[i].as_ref()?.frame().latch.try_read().ok());
+        look(&latched[..pages.len().min(GROUP)]);
     }
 
     /// Pins page `page_no` only if the pool holds it, and says whether it
@@ -1934,7 +2026,7 @@ impl Pool {
     /// buffer above its floor: an upper bound of what [`Pool::shrink_one`]
     /// can free, since pinned frames and a frame credit keep some. Bytes
     /// other users release meanwhile are seen by the next call.
-    fn could_fit(&self, bytes: u64) -> bool {
+    pub(crate) fn could_fit(&self, bytes: u64) -> bool {
         let above_floor = self.lock_growth().buffers.saturating_sub(self.floor_frames);
         let free = self.accountant.cap().saturating_sub(self.accountant.used());
         free.saturating_add(above_floor.saturating_mul(PAGE_BYTES)) >= bytes
@@ -2137,6 +2229,41 @@ impl PinnedPage<'_> {
         self.pool.health.check()?;
         self.frame().dirty.store(true, Ordering::Release);
         Ok(guard)
+    }
+}
+
+impl<'a> PinnedPage<'a> {
+    /// Unpins this page, then pins page `page_no` as [`Pool::fetch_in`]
+    /// does, under the admission of the pin just ended: a walk from page to
+    /// page is admitted once and counts as one pin all along (module
+    /// documentation, Admission). The count still bounds the frames pinned,
+    /// since the first unpin comes before the second pin.
+    ///
+    /// PERF (rmp #670): a descent uncounted and counted its pin again on
+    /// every level, two atomic updates each. PostgreSQL's
+    /// `ReleaseAndReadBuffer` joins the two steps for its B-tree descent
+    /// (R-PG @ `9d8a5ab` `src/backend/storage/buffer/bufmgr.c:3225-3271`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::fetch`], but for the admission.
+    pub(crate) fn release_and_fetch(
+        mut self,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+    ) -> Result<PinnedPage<'a>> {
+        let pool = self.pool;
+        // Dropping `self` unpins the frame and leaves the count to `ticket`.
+        let ticket = Ticket {
+            pins: &pool.pins,
+            stripe: std::mem::replace(&mut self.stripe, NO_STRIPE),
+        };
+        drop(self);
+        pool.health.check()?;
+        if page_no >= pool.data.reserved_pages() {
+            return Err(Error::InvalidArgument("page outside the data file"));
+        }
+        pool.fetch_admitted(page_no, ring, ticket)
     }
 }
 

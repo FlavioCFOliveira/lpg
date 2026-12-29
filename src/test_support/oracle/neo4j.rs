@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
 use super::ast::{Dialect, Query, print};
 use super::eval::{Edge, Graph, Node};
-use super::run::{Outcome, insert};
+use super::run::{Failure, Outcome, insert};
 use crate::api::Parameters;
 use crate::types::{IsoDuration, Srid, Value, temporal};
 
@@ -68,6 +69,13 @@ fn encode(v: &Value) -> Option<Json> {
             typed("List", Json::Array(l?))
         }
         Value::Bytes(b) => typed("Base64", json!(base64(b))),
+        Value::Record(fields) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in fields.iter() {
+                map.insert(k.to_string(), encode(v)?);
+            }
+            typed("Map", Json::Object(map))
+        }
         _ => return None,
     })
 }
@@ -201,6 +209,11 @@ impl Neo4j {
                     .collect::<Vec<_>>()
                     .into(),
             ),
+            "Map" => {
+                let fields = value.as_object().unwrap().iter();
+                let fields = fields.map(|(k, v)| (Arc::from(k.as_str()), self.decode(v)));
+                Value::Record(fields.collect::<Vec<_>>().into())
+            }
             "Date" => match temporal::parse_datetime(&format!("{}T00:00", dated())) {
                 Some(Value::LocalDateTime(d)) => Value::Date(d.date()),
                 _ => Value::string(text()),
@@ -230,11 +243,11 @@ impl Neo4j {
     pub(crate) fn run_text(&self, text: &str, params: &Parameters) -> Outcome {
         let answer = self
             .post(text, params)
-            .map_err(|e| ("client".to_owned(), e))?;
+            .map_err(|e| Failure::new("client", e))?;
         if let Some(e) = answer["errors"].get(0) {
-            return Err((
-                e["code"].as_str().unwrap_or_default().to_owned(),
-                e["message"].as_str().unwrap_or_default().to_owned(),
+            return Err(Failure::new(
+                e["code"].as_str().unwrap_or_default(),
+                e["message"].as_str().unwrap_or_default(),
             ));
         }
         Ok(answer["data"]["values"]
@@ -300,6 +313,7 @@ impl Neo4j {
                     label: e["_type"].as_str().unwrap().to_owned(),
                     from: end("_start_node_element_id"),
                     to: end("_end_node_element_id"),
+                    directed: true,
                     props: props(e),
                 },
             );

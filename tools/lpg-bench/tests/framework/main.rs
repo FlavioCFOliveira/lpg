@@ -27,6 +27,11 @@ mod b217_digest;
 mod b246_framework;
 mod b259_fidelity;
 mod b347_edges;
+#[cfg(feature = "bolt")]
+mod b518_bolt;
+mod b524_runners;
+mod b595_coverage;
+mod b598_gql;
 mod c1_pipeline;
 mod c2_results;
 mod c3_probes;

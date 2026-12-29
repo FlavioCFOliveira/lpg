@@ -387,7 +387,7 @@ impl ReadProcedure for Reserving {
 /// rmp #415: what a routine reserves stays charged until the rows of its
 /// call end, over all their batches. It was released when the second batch
 /// was asked for, while the routine still held the rows. The end of the
-/// rows, an error, and dropping the cursor, also after a `LIMIT`, release
+/// rows, an error, the last row of a `LIMIT` and dropping the cursor release
 /// it, and the calls of several input rows do not add up.
 #[test]
 fn what_a_routine_reserves_is_charged_until_its_rows_end() {
@@ -422,13 +422,14 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     assert!(batches >= 3, "{batches} batches");
     drop(c);
 
-    // A LIMIT leaves the routine's rows unread: they go with the cursor.
+    // A LIMIT leaves the routine's rows unread: they go with its last row.
     let text = "CALL test.held() YIELD i RETURN i LIMIT 1500";
     let mut c = run(text, &mut tx, &session, &params).unwrap();
     let mut n = 0;
     while let Some(b) = c.next_batch(&mut tx).unwrap() {
         n += b.len();
-        assert!(tx.memory_held() >= RESERVED, "after {n} rows");
+        let held = tx.memory_held();
+        assert_eq!(held >= RESERVED, n < 1_500, "{held} B after {n} rows");
     }
     assert_eq!(n, 1_500);
     drop(c);
@@ -454,15 +455,22 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     assert!(c.peak_memory() < 2 * RESERVED, "{} B", c.peak_memory());
     drop(c);
 
-    // An error releases it before the cursor is dropped.
+    // An error releases it before the cursor is dropped: the call has ended
+    // when its last rows are returned, before the error (rmp #523).
     let mut c = run("CALL test.fails()", &mut tx, &session, &params).unwrap();
+    let mut n = 0;
     let err = loop {
         match c.next_batch(&mut tx) {
-            Ok(Some(_)) => assert!(tx.memory_held() >= RESERVED),
+            Ok(Some(b)) => {
+                n += b.len();
+                let held = tx.memory_held();
+                assert_eq!(held >= RESERVED, n < 2_500, "{held} B after {n} rows");
+            }
             Ok(None) => panic!("the error was lost"),
             Err(err) => break err,
         }
     };
+    assert_eq!(n, 2_500, "the rows before the error");
     assert_eq!(err.code(), "22N11", "{err}");
     assert!(tx.memory_held() < RESERVED, "after the error");
 }
@@ -617,9 +625,20 @@ fn an_item_on_another_kind_of_variable_is_refused() {
         "MATCH ()-[t:K]->() SET t:Missing",
         "MATCH (n:Z) LET v = n.i REMOVE v.missing",
         "MATCH (n:Z) LET v = n.i SET v.missing = 1",
+        "MATCH (n:Z) LET v = n.i INSERT (v)-[:K]->(:Z)",
+        "MATCH (n:Z) LET v = n.i LET w = v REMOVE w.missing",
+        "MATCH (n:Z) LET v = n.i + 1 SET v.missing = 1",
+        "MATCH (n:Z) LET v = n.i > 0 SET v.missing = 1",
     ] {
         assert_eq!(error(&e, text).code(), "42000", "{text}");
     }
+    // A field of a record may hold one, so the row decides.
+    let field = "MATCH (n:Z) LET r = {n: n, i: 1} LET v = r.i SET v.missing = 1";
+    assert_eq!(error(&e, field).code(), "22G03");
+    rows(
+        &e,
+        "MATCH (n:Z) LET r = {n: n, i: 1} LET v = r.n REMOVE v.missing",
+    );
     // On an element, an unknown name changes nothing.
     rows(
         &e,

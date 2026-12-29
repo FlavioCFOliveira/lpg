@@ -3,7 +3,10 @@
 //!
 //! - **Zones** come from the operating system's IANA database through
 //!   `jiff` (`/usr/share/zoneinfo`, or `TZDIR`; feature `tzdb-zoneinfo`,
-//!   no bundled data): [`zone`]. New sessions use UTC (TS-21; ID048).
+//!   no bundled data): [`zone`]. New sessions use UTC (TS-21; ID048), as an offset, until
+//!   `SESSION SET TIME ZONE` or `Session::set_time_zone` says otherwise.
+//!   The names `localtime` and `posixrules`, which a host may set to any
+//!   zone, are unknown zones (rmp #519).
 //! - **Precision** is nanoseconds and there are no leap seconds, as in
 //!   `jiff` (IL024, IA026; user decision 2026-10-07).
 //! - **The current time** is read from the system clock: [`now`]
@@ -23,7 +26,8 @@
 //!   only canonicalises case (`jiff` 0.2.38 `src/tz/timezone.rs:652-666`).
 //! - **Stored zones.** A stored named zone keeps its name and its offset
 //!   ([`ZonedDateTime::stored`]): the value reads back the same on a host
-//!   that lacks the zone or whose rules give another offset.
+//!   that lacks the zone or whose rules give another offset, and a value
+//!   that an earlier version stored in a zone that [`zone`] refuses now.
 //! - **Lexical forms** (TS-21): ISO 8601 text; a named zone in brackets
 //!   after the offset (RFC 9557, `jiff`'s format); durations as
 //!   [`super::duration`] says. The readers are written here: jiff's skip
@@ -36,10 +40,76 @@ use jiff::{Timestamp, Unit};
 
 use super::{IsoDuration, Value, ZonedDateTime, ZonedTime};
 
+/// Files of a zone directory that name no zone of the IANA database: `zic`
+/// makes them links to the zone that the host chooses, its local time
+/// (`zic -l`) and the rules of POSIX `TZ` texts (`zic -p`), so another host
+/// reads a value of such a zone under other rules (rmp #519).
+const HOST_ZONES: [&str; 2] = ["localtime", "posixrules"];
+
 /// The zone named `name` from the operating system's IANA database
-/// (FR-TYPE-007), or `None` if it has no such zone.
+/// (FR-TYPE-007), or `None` if it has no such zone or `name` is one of
+/// [`HOST_ZONES`], in any case, as jiff finds a zone.
 pub(crate) fn zone(name: &str) -> Option<TimeZone> {
+    if HOST_ZONES.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        return None;
+    }
     TimeZone::get(name).ok()
+}
+
+/// The time zone of a session or of a `timezone` field: a named one, or an
+/// offset. `jiff` gives the offset 0 its zone `UTC`, which has a name, so the
+/// zone alone does not tell `Z` from `UTC` ([`ZonedDateTime::named`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Zone {
+    tz: TimeZone,
+    named: bool,
+}
+
+impl Zone {
+    /// The offset 0, the zone of a new session (ID048).
+    pub(crate) const UTC: Zone = Zone {
+        tz: TimeZone::UTC,
+        named: false,
+    };
+
+    /// The zone that `text` states: an IANA name ([`zone`]) or an offset
+    /// ([`parse_offset`]).
+    pub(crate) fn parse(text: &str) -> Option<Zone> {
+        if let Some(tz) = zone(text) {
+            return Some(Zone { tz, named: true });
+        }
+        let tz = TimeZone::fixed(parse_offset(text)?);
+        Some(Zone { tz, named: false })
+    }
+
+    /// The name of a named zone.
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.tz.iana_name().filter(|_| self.named)
+    }
+
+    /// The offset of the zone at `ts`.
+    pub(crate) fn offset(&self, ts: Timestamp) -> Offset {
+        self.tz.to_offset(ts)
+    }
+
+    /// `ts` in this zone.
+    pub(crate) fn at(&self, ts: Timestamp) -> ZonedDateTime {
+        if self.named {
+            ZonedDateTime::new(ts.to_zoned(self.tz.clone()))
+        } else {
+            ZonedDateTime::with_offset(ts, self.offset(ts))
+        }
+    }
+
+    /// The local date-time `dt` in this zone; one that the zone skips or
+    /// repeats is read as [`parse_datetime`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// Those of `jiff`, for an instant outside its range.
+    pub(crate) fn local(&self, dt: DateTime) -> Result<ZonedDateTime, jiff::Error> {
+        Ok(self.at(dt.to_zoned(self.tz.clone())?.timestamp()))
+    }
 }
 
 /// The current instant from the system clock (FR-TYPE-006).
@@ -64,26 +134,20 @@ pub(crate) fn format(v: &Value) -> Option<String> {
         Value::LocalTime(t) => t.to_string(),
         Value::LocalDateTime(dt) => dt.to_string(),
         Value::ZonedTime(z) => format!("{}{}", z.time, offset_text(z.offset)),
-        Value::ZonedDateTime(z) => match z.zone_name() {
-            Some(name) if z.kept.is_some() => format!(
-                "{}{}[{name}]",
-                z.zoned.datetime(),
-                offset_text(z.zoned.offset().seconds())
-            ),
-            Some(_) => z.zoned.to_string(),
-            None => format!(
-                "{}{}",
-                z.zoned.datetime(),
-                offset_text(z.zoned.offset().seconds())
-            ),
-        },
+        Value::ZonedDateTime(z) => {
+            // With its seconds, which jiff rounds to the minute: the two
+            // offsets of a repeated local time may round to one (rmp #623).
+            let offset = offset_text(z.zoned.offset().seconds());
+            let zone = z.zone_name().map(|n| format!("[{n}]"));
+            format!("{}{offset}{}", z.zoned.datetime(), zone.unwrap_or_default())
+        }
         Value::Duration(d) => d.text(),
         _ => return None,
     })
 }
 
 /// `+hh:mm` or `+hh:mm:ss` for an offset of `seconds`.
-fn offset_text(seconds: i32) -> String {
+pub(crate) fn offset_text(seconds: i32) -> String {
     let sign = if seconds < 0 { '-' } else { '+' };
     let s = seconds.unsigned_abs();
     let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);
@@ -311,8 +375,9 @@ pub(crate) fn parse_datetime(text: &str) -> Option<Value> {
 }
 
 /// The offset of `tz` at local time `dt` that `given` names: the same, or,
-/// for one with seconds, the same rounded to the minute, as jiff writes it
-/// (0.2.38 `src/fmt/temporal/printer.rs:774-788`; [`format`]).
+/// for one with seconds, the same rounded to the minute, as RFC 9557 writers
+/// such as jiff write it (0.2.38 `src/fmt/temporal/printer.rs:774-788`) and
+/// as lpg 0.1.0 did.
 fn zone_offset(tz: &TimeZone, dt: DateTime, given: Offset) -> Option<Offset> {
     let offsets = match tz.to_ambiguous_timestamp(dt).offset() {
         AmbiguousOffset::Unambiguous { offset } => [offset, offset],

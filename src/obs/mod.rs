@@ -39,8 +39,7 @@ pub trait MetricsSink: Send + Sync {
     fn histogram(&self, name: &'static str, value: u64);
 }
 
-/// Metric names, one module per FR-OBS-001 category. The Bolt category is
-/// absent: the Bolt endpoints are not implemented yet.
+/// Metric names, one module per FR-OBS-001 category.
 pub mod names {
     /// Transactions.
     pub mod transactions {
@@ -50,10 +49,12 @@ pub mod names {
         /// Internal commits (tokens, index builds, bulk installs) are not
         /// counted.
         pub const COMMITTED: &str = "transaction.committed";
-        /// Counter: transactions rolled back.
+        /// Counter: transactions rolled back. A commit whose outcome is unknown
+        /// (GQLSTATUS 08007) counts neither here nor in `transaction.committed`.
         pub const ROLLBACKS: &str = "transaction.rollbacks";
-        /// Counter: commits that failed and were undone or lost their
-        /// group (TS-16). lpg name.
+        /// Counter: storage commits that returned an error, internal ones
+        /// included (TS-16). Most were undone; one whose outcome is unknown
+        /// (GQLSTATUS 08007) may be stored. lpg name.
         pub const FAILED_COMMITS: &str = "transaction.failed_commits";
         /// Counter: garbage-collection passes of the background thread that
         /// failed (TS-14); each also emits a `tracing` event of target
@@ -209,6 +210,33 @@ pub mod names {
         pub const LATENCY_MILLIS: &str = "db.query.execution.latency.millis";
     }
 
+    /// The Bolt server endpoint (TS-22; rmp #512). Emitted to the sink of
+    /// the endpoint's database, only with the Cargo feature `bolt`.
+    pub mod bolt {
+        /// Counter: connections given to the endpoint.
+        pub const CONNECTIONS_OPENED: &str = "bolt.connections_opened";
+        /// Counter: connections that ended, for any reason.
+        pub const CONNECTIONS_CLOSED: &str = "bolt.connections_closed";
+        /// Gauge: connections with a request at work.
+        pub const CONNECTIONS_RUNNING: &str = "bolt.connections_running";
+        /// Gauge: connections without a request at work, those before
+        /// authentication included.
+        pub const CONNECTIONS_IDLE: &str = "bolt.connections_idle";
+        /// Counter: messages received.
+        pub const MESSAGES_RECEIVED: &str = "bolt.messages_received";
+        /// Counter: messages whose processing began.
+        pub const MESSAGES_STARTED: &str = "bolt.messages_started";
+        /// Counter: messages answered with `SUCCESS` or `IGNORED`.
+        pub const MESSAGES_DONE: &str = "bolt.messages_done";
+        /// Counter: messages answered with `FAILURE`.
+        pub const MESSAGES_FAILED: &str = "bolt.messages_failed";
+        /// Counter: milliseconds that messages waited for the ones before
+        /// them.
+        pub const ACCUMULATED_QUEUE_TIME: &str = "bolt.accumulated_queue_time";
+        /// Counter: milliseconds spent on messages.
+        pub const ACCUMULATED_PROCESSING_TIME: &str = "bolt.accumulated_processing_time";
+    }
+
     /// Data counts (TS-24 Metrics; rmp #51). Gauges set by
     /// `Database::check_integrity`, which counts every element: the
     /// statistics hold no total count (TS-17).
@@ -334,6 +362,16 @@ mod tests {
             query_execution::SUCCESS,
             query_execution::FAILURE,
             query_execution::LATENCY_MILLIS,
+            bolt::CONNECTIONS_OPENED,
+            bolt::CONNECTIONS_CLOSED,
+            bolt::CONNECTIONS_RUNNING,
+            bolt::CONNECTIONS_IDLE,
+            bolt::MESSAGES_RECEIVED,
+            bolt::MESSAGES_STARTED,
+            bolt::MESSAGES_DONE,
+            bolt::MESSAGES_FAILED,
+            bolt::ACCUMULATED_QUEUE_TIME,
+            bolt::ACCUMULATED_PROCESSING_TIME,
             data_counts::NODE,
             data_counts::RELATIONSHIP,
             data_counts::RELATIONSHIP_TYPES,

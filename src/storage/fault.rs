@@ -27,6 +27,9 @@
 //!   them. PostgreSQL documents this: the data may be "entirely forgotten"
 //!   and a retry "may be reported as successful" (R-PG
 //!   `doc/src/sgml/config.sgml:12258-12264`).
+//! - A held sync ([`FaultStorage::hold_sync_data`]) makes the file's writes
+//!   durable, waits for the test and then fails: its caller cannot know that
+//!   the data is stored.
 //! - After the `k`-th crash-point call (`write_at`, `reserve`,
 //!   `sync_data`, `sync_dir`, `rename`, `create`, `remove`), every call fails with `EIO`
 //!   until [`FaultStorage::crash`]: the process "stops" right after that
@@ -74,6 +77,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
@@ -189,15 +194,56 @@ pub(crate) enum Call {
     },
 }
 
+/// The bytes of all [`Kept`] and of all call logs of the process.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes that the storages of this process keep of writes that are not
+/// durable, and in their call logs: memory of the test, not of the crate
+/// (rmp #654).
+pub(crate) fn kept() -> u64 {
+    KEPT.load(Ordering::Relaxed)
+}
+
+/// The bytes of a write, counted while they are kept.
+#[derive(Debug)]
+struct Kept(Vec<u8>);
+
+impl Kept {
+    fn new(bytes: &[u8]) -> Kept {
+        KEPT.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Kept(bytes.to_vec())
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(self.0.len() as u64, Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for Kept {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Kept {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
 /// An unsynced file operation.
 #[derive(Debug)]
 enum Op {
-    Write(u64, Vec<u8>),
+    Write(u64, Kept),
     SetLen(u64),
     Reserve(u64, u64),
     /// The device side of a misdirected write: applied by `sync_data`, but
     /// never seen by reads of this process.
-    Hidden(u64, Vec<u8>),
+    Hidden(u64, Kept),
 }
 
 /// An unsynced namespace change, with what undoes it.
@@ -381,6 +427,10 @@ struct State {
     backups: HashSet<PathBuf>,
     next_backup: u64,
     log: Vec<Call>,
+    /// The heap bytes of the paths in `log`.
+    log_paths: u64,
+    /// What `log` has in [`KEPT`].
+    log_counted: u64,
     /// Set by [`FaultStorage::set_tight_log`].
     tight_log: bool,
     /// Calls of each kind so far.
@@ -404,6 +454,8 @@ struct State {
     /// Bytes each successful `read_at` and `write_at` moved, by kind and
     /// file name ([`FaultStorage::bytes`]; rmp #54).
     bytes: HashMap<(Kind, OsString), u64>,
+    /// The next `sync_data` ([`FaultStorage::hold_sync_data`]).
+    hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     /// The generator of the random errors.
     rng: Option<ChaCha8Rng>,
     /// The probability that a `read_at`, `write_at` or `sync_data` fails
@@ -414,13 +466,55 @@ struct State {
     open_error_rate: f64,
 }
 
+/// The bytes that the allocator gives for the text of `path`.
+fn heap(path: &Path) -> u64 {
+    (path.as_os_str().len() as u64 + 8).next_multiple_of(16)
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(self.log_counted, Ordering::Relaxed);
+    }
+}
+
 impl State {
+    /// Brings [`KEPT`] up to the size of the call log: a statement that spills
+    /// may make hundreds of thousands of reads in a second.
+    fn count_log(&mut self) {
+        let entries = self.log.len() * size_of::<Call>();
+        let now = entries as u64 + self.log_paths;
+        KEPT.fetch_add(now, Ordering::Relaxed);
+        KEPT.fetch_sub(
+            std::mem::replace(&mut self.log_counted, now),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Appends `call` to the call log.
     fn record(&mut self, call: Call) {
+        // The allocator adds 8 bytes to a block and rounds it up to 16.
+        let paths = match &call {
+            Call::Rename(from, to) => heap(from) + heap(to),
+            Call::Open(p)
+            | Call::Create(p)
+            | Call::Remove(p)
+            | Call::List(p)
+            | Call::SyncDir(p)
+            | Call::TryLock(p)
+            | Call::AvailableSpace(p)
+            | Call::SyncData(p)
+            | Call::SetLen(p, _)
+            | Call::Len(p) => heap(p),
+            Call::ReadAt { path, .. } | Call::WriteAt { path, .. } | Call::Reserve { path, .. } => {
+                heap(path)
+            }
+        };
         self.log.push(call);
         if self.tight_log {
             self.log.shrink_to_fit();
         }
+        self.log_paths += paths;
+        self.count_log();
     }
 
     /// Counts a call of `kind` and returns its injected failure, if any:
@@ -579,6 +673,29 @@ impl State {
 pub(crate) struct FaultStorage {
     inner: Box<dyn Storage>,
     state: Arc<Mutex<State>>,
+}
+
+/// A `sync_data` that waits, once it is reached, until this is dropped
+/// ([`FaultStorage::hold_sync_data`]).
+pub(crate) struct HeldSync {
+    reached: mpsc::Receiver<()>,
+    _release: mpsc::Sender<()>,
+}
+
+impl HeldSync {
+    /// Returns once the call waits.
+    ///
+    /// # Panics
+    ///
+    /// When it does not come in time.
+    pub(crate) async fn reached(&self) {
+        let deadline = std::time::Instant::now() + crate::test_support::WAIT_BOUND;
+        while self.reached.try_recv().is_err() {
+            let late = std::time::Instant::now() >= deadline;
+            assert!(!late, "the held sync is not reached");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -777,6 +894,18 @@ impl FaultStorage {
     /// fail with `EIO`.
     pub(crate) fn fail_sync_data(&self, n: u64) {
         self.fail_nth(Kind::SyncData, n, Fault::Eio);
+    }
+
+    /// Makes the next `sync_data` store what it should, wait until the
+    /// [`HeldSync`] is dropped, and then fail with `EIO`.
+    pub(crate) fn hold_sync_data(&self) -> HeldSync {
+        let (reached, wait) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        lock(&self.state).hold = Some((reached, released));
+        HeldSync {
+            reached: wait,
+            _release: release,
+        }
     }
 
     /// Makes the `n`-th `write_at` call (1-based, counted since creation)
@@ -1156,13 +1285,13 @@ impl FaultFile {
         if lost || misdirected.is_some() {
             // Readable here, never durable (R9).
             file.patch_ghosts(offset, buf);
-            file.ghost.push(Op::Write(offset, buf.to_vec()));
+            file.ghost.push(Op::Write(offset, Kept::new(buf)));
             file.len = file.len.max(offset + buf.len() as u64);
             if let Some(delta) = misdirected {
-                file.push(Op::Hidden(offset + delta, buf.to_vec()));
+                file.push(Op::Hidden(offset + delta, Kept::new(buf)));
             }
         } else {
-            file.push(Op::Write(offset, buf.to_vec()));
+            file.push(Op::Write(offset, Kept::new(buf)));
         }
         let name = file.path.file_name().unwrap_or_default().to_os_string();
         *st.bytes.entry((Kind::WriteAt, name)).or_insert(0) += buf.len() as u64;
@@ -1222,6 +1351,14 @@ impl StorageFile for FaultFile {
                 file.wrapped().sync_data()?;
             }
             st.passed(Kind::SyncData);
+            let hold = st.hold.take();
+            drop(st);
+            if let Some((reached, released)) = hold {
+                // Both fail only once the test has dropped its end.
+                let _ = reached.send(());
+                let _ = released.recv();
+                return Err(Errno::IO.into());
+            }
             Ok(())
         })
     }
@@ -1270,6 +1407,31 @@ mod tests {
 
     fn fault() -> FaultStorage {
         FaultStorage::new(Box::new(FsStorage))
+    }
+
+    /// rmp #654: the bytes of a write count until they are durable or their
+    /// storage is gone, also after the file is removed. Other tests of the
+    /// process may write too, so the write is larger than all of theirs.
+    #[test]
+    fn the_bytes_kept_of_unsynced_writes_are_counted() {
+        const BIG: u64 = 256 << 20;
+        let half = BIG / 2;
+        for dir in test_dirs() {
+            let s = fault();
+            let path = dir.path().join("f");
+            let file = s.create(&path).unwrap();
+            let before = kept();
+            file.write_at(&vec![1; BIG as usize], 0).unwrap();
+            assert!(kept() > before + half);
+            file.sync_data().unwrap();
+            assert!(kept() < before + half);
+            file.write_at(&vec![2; BIG as usize], 0).unwrap();
+            drop(file);
+            s.remove(&path).unwrap();
+            assert!(kept() > before + half);
+            drop(s);
+            assert!(kept() < before + half);
+        }
     }
 
     /// Reads a whole file through the wrapped storage, as after a restart.

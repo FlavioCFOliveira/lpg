@@ -10,6 +10,8 @@
 
 // The micro-benchmark layer's components (rmp #122), each in its own
 // file under `src/bench/`.
+#[cfg(feature = "bolt")]
+pub mod bolt;
 pub mod btree;
 pub mod engine;
 pub mod gql;
@@ -155,7 +157,7 @@ pub mod algo {
                 }
             }
         }
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let mut mem = Mem::new(cx.tx, cx.st);
         let run = mem.or_on_disk(|mem| crate::algo::project(e, mode, mem, &g, &args))?;
         let level = mem.used();
@@ -215,7 +217,7 @@ pub mod algo {
 
     /// The compute step and the rows (module documentation).
     fn run(cx: &mut ReadContext<'_>, projection: &mut Projection) -> Result<(Rows, Phase), Error> {
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let held = std::mem::take(&mut projection.held);
         let mut mem = Mem::resume(cx.tx, cx.st, held, projection.share.clone());
         // Back in `projection` only once the step succeeds: an error drops

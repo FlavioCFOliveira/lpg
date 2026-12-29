@@ -12,8 +12,9 @@
 //! open error rate from [`OPEN_RATES`], runs a [`Workload`], and checks:
 //!
 //! * every error is one of the documented GQLSTATUS codes of an I/O
-//!   failure ([`ALLOWED`]): 50N00 for the failed call, 08N09 for the calls
-//!   after it once the unusable latch is set (`src/storage/error.rs`,
+//!   failure ([`ALLOWED`]): 50N00 for the failed call, 08007 for a commit
+//!   that may be stored although it failed, 08N09 for the calls after it
+//!   once the unusable latch is set (`src/storage/error.rs`,
 //!   `Error::gqlstatus`; `docs/technical-spec/interfaces.md` GQLSTATUS
 //!   codes; TS-26 GQLSTATUS table for imports);
 //! * after a seeded crash and a reopen without errors, the integrity check
@@ -55,9 +56,10 @@ pub(crate) const RATES: [f64; 4] = [0.001, 0.005, 0.02, 0.05];
 /// Error rates of `open` and `create`: none, or Lucene's 0.02.
 pub(crate) const OPEN_RATES: [f64; 2] = [0.0, 0.02];
 
-/// The GQLSTATUS codes of an I/O failure: 50N00 for the failing call,
-/// 08N09 once the database is unusable.
-pub(crate) const ALLOWED: [&str; 2] = ["50N00", "08N09"];
+/// The GQLSTATUS codes of an I/O failure: 50N00 for the failing call, 08007
+/// for a commit whose outcome it leaves unknown, 08N09 once the database is
+/// unusable.
+pub(crate) const ALLOWED: [&str; 3] = ["50N00", "08007", "08N09"];
 
 /// Commits of each workload.
 const COMMITS: u32 = 12;

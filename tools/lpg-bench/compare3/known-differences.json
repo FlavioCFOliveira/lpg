@@ -1,0 +1,8 @@
+[
+  {
+    "workload": "interactive",
+    "query": "IS7",
+    "database": "neo4j",
+    "cause": "LDBC's reference text returns `CASE r WHEN null THEN false ELSE true END`. In Cypher null never equals null, so Neo4j returns true also when the two persons do not know each other. The dataset has no such friendship: lpg's false is right."
+  }
+]

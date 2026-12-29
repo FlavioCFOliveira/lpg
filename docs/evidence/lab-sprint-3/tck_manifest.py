@@ -1,4 +1,4 @@
-"""Write the selection manifest of the vendored conformance scenarios (rmp #52).
+"""Write the selection manifest of the vendored conformance scenarios (rmp #52, #543).
 
 Applies the TS-30 selection rule of round S (`../planning/round-s/tck_select.py`, same
 verdict logic, same probe) and writes one line per scenario instance:
@@ -7,13 +7,23 @@ verdict logic, same probe) and writes one line per scenario instance:
 
 * artefact: `opengql-tck` or `opencypher`;
 * feature file: path under the artefact's `features/` directory;
-* scenario line: the trimmed `Scenario:` or `Scenario Outline:` line;
-* example row: the cells of the `Examples` row joined by ` | ` (empty for a plain scenario);
-* state: `selected`, `unsupported` (needs an unapproved code), `not-gql` (rejected by GQL.g4),
-  `tag` (excluded by a non-feature tag);
-* codes: the unapproved codes, comma-separated, for `unsupported`; the tags for `tag`.
+* scenario line: the trimmed `Scenario:` or `Scenario Outline:` line; the case id for gql-compat;
+* example row: the cells of the `Examples` row joined by ` | ` (empty for a plain scenario); the
+  kind of case for gql-compat;
+* state: `selected`, `unsupported` (needs an unsupported code), `not-gql` (rejected by GQL.g4),
+  `tag` (excluded by a non-feature tag), `limit` (its condition cannot arise under lpg's value of
+  an implementation-defined item);
+* codes: for `selected` and `unsupported`, every optional feature the instance needs, joined by
+  `,`; an item `A+B|C` is met by A with B, or by C, and `!A` by an engine without A. The tags for
+  `tag`, the item for `limit`, the rule of GQL.g4 for `not-gql` where one is recorded
+  (`gqlcompat_translate.py`, `NOT_GQL_RULE`).
 
-Only the instances of the feature files to vendor are written, and every gql-compat case.
+The runner (`src/tck/mod.rs`) reads the codes of `selected` and `unsupported` against its own
+supported set, so switching a feature on selects its instances without a new manifest.
+
+Only the instances of the feature files to vendor are written, and every gql-compat case except
+the `performance`, `scale` and `fault` ones: a fault needs a transport, and lpg's API is
+in-process.
 It also prints, per artefact, the counts over the whole artefact, the feature files that hold
 at least one selected instance and the named graphs those instances use: the files to vendor.
 
@@ -29,7 +39,9 @@ from collections import Counter
 
 ROUND_S = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "planning", "round-s")
 sys.path.insert(0, ROUND_S)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import feature_map as fm  # noqa: E402
+import gqlcompat_translate as gt  # noqa: E402
 import tck_select as ts  # noqa: E402
 
 FEATURES_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
@@ -40,12 +52,14 @@ def supported():
     """The engine's supported optional features: the codes of `SUPPORTED` in
     `src/query/features/mod.rs` (TS-30 selection rule 2 reads the supported set)."""
     text = open(FEATURES_RS, encoding="utf-8").read()
-    body = re.search(r"pub\(crate\) const SUPPORTED: \[&str; \d+\] = \[(.*?)\];", text, re.S)
+    body = re.search(r"pub\(crate\) const SUPPORTED: &\[&str\] = &\[(.*?)\];", text, re.S)
     return set(re.findall(r'"(\w+)"', body.group(1)))
 
 
 # The selection follows the engine's current supported set, not the round-S set of 2026-10-08.
 fm.APPROVED = supported()
+# IL003: a node type has one to 63 key labels (DECISION on rmp #575).
+ts.CAPABILITY["MaxNodeTypeKeyLabelsGTOne"] = True
 
 
 def instances(path, graph_text):
@@ -145,14 +159,21 @@ def main():
                     used.append(c)
         return used
 
+    def items_of(parsed, codes):
+        """The items of the codes column: the feature codes and those of the constructs."""
+        out = set(codes)
+        for items in parsed:
+            for c in needs(items or ()):
+                out.add("|".join(sorted("+".join(sorted(clause)) for clause in c)))
+        return sorted(out)
+
+    def met(item):
+        if item.startswith("!"):
+            return item[1:] not in fm.APPROVED
+        return any(set(clause.split("+")) <= fm.APPROVED for clause in item.split("|"))
+
     def verdict(items):
-        if items is None:
-            return "not-gql", set()
-        missing = set()
-        for c in needs(items):
-            if not any(clause <= fm.APPROVED for clause in c):
-                missing |= {x for clause in c for x in clause} - fm.APPROVED
-        return ("selected", set()) if not missing else ("unsupported", missing)
+        return "selected" if all(met(i) for i in items) else "unsupported"
 
     cls = ts.build(jar, work, gpath)
     rows = []
@@ -170,22 +191,21 @@ def main():
         parsed = iter(ts.probe(jar, cls, work, flat))
         counts, files, graphs = Counter(), set(), set()
         for rel, scen, row, tags, texts, gs in insts:
-            results = [verdict(next(parsed)) for _ in texts]
+            results = [next(parsed) for _ in texts]
             code_tags = {t for t in tags if t in feats}
             other = tags - set(feats) - ts.NON_FEATURE_TAGS
             codes = ""
             if not texts:
                 state = "no-text"
-            elif any(r[0] == "not-gql" for r in results):
+            elif any(r is None for r in results):
                 state = "not-gql"
             elif other & ts.EXCLUDE_TAGS or any(not ts.CAPABILITY.get(t, True) for t in other):
                 state = "tag"
                 codes = ",".join(sorted(other))
-            elif not code_tags <= fm.APPROVED or any(r[0] != "selected" for r in results):
-                state = "unsupported"
-                codes = ",".join(sorted((code_tags - fm.APPROVED).union(*[r[1] for r in results])))
             else:
-                state = "selected"
+                items = items_of(results, code_tags)
+                state, codes = verdict(items), ",".join(items)
+            if state == "selected":
                 files.add(rel)
                 graphs |= set(gs)
             counts[state] += 1
@@ -204,35 +224,34 @@ def main():
     run("opengql-tck", gqltck, gql_graph)
     run("opencypher", os.path.join(ocdir, "tck"), oc_graph)
 
-    # gql-compat: mandatory and condition cases, as tck_select (the `features` list and the
-    # setup and query texts). The file column holds the suite file, the scenario column the
-    # case id.
-    import yaml  # PyYAML, needed only for the gql-compat case files
+    # gql-compat: the codes a case names (`features`, `requires`) and those of its fixture,
+    # setup and query texts. The file column holds the suite file, the scenario column the
+    # case id. A case that expects the parser to refuse its query keeps its state when
+    # GQL.g4 does.
+    fixtures, cases = gt.load(gcdir)
     gc = []
-    for fn in sorted(os.listdir(os.path.join(gcdir, "corpus", "suite"))):
-        d = yaml.safe_load(open(os.path.join(gcdir, "corpus", "suite", fn), encoding="utf-8"))
-        default = (d.get("defaults") or {}).get("kind")
-        for c in d.get("cases") or []:
-            kind = c.get("kind", default)
-            if kind in ("mandatory", "condition"):
-                texts = list(c.get("setup") or []) + ([c["query"]] if c.get("query") else [])
-                gc.append((fn, c["id"], kind, set(c.get("features") or []), texts))
-    parsed = iter(ts.probe(jar, cls, work, [t for *_, ts_ in gc for t in ts_]))
+    for fn, c in cases:
+        fx = gt.fixture_insert(fixtures[c["fixture"]]) if c.get("fixture") else None
+        gc.append((fn, c, [fx] if fx else [], list(c.get("setup") or []) + [c["query"]]))
+    parsed = iter(ts.probe(jar, cls, work, [t for *_, fx, texts in gc for t in fx + texts]))
     counts = Counter()
-    for fn, cid, kind, fs, texts in gc:
-        results = [verdict(next(parsed)) for _ in texts]
-        codes = ""
-        if not fs <= fm.APPROVED:
-            state, codes = "unsupported", ",".join(sorted(fs - fm.APPROVED))
-        elif any(r[0] == "not-gql" for r in results):
-            state = "not-gql"
-        elif any(r[0] != "selected" for r in results):
-            state = "unsupported"
-            codes = ",".join(sorted(set().union(*[r[1] for r in results])))
+    for fn, c, fx, texts in gc:
+        results = [next(parsed) for _ in fx + texts]
+        e = c["expect"]
+        refused = e["kind"] == "reject" or e.get("gqlstatus") == "42001"
+        codes = set(c.get("features") or []) | set(c.get("requires") or [])
+        if c.get("unless"):
+            codes.add("!" + c["unless"])
+        if (c.get("limit"), c["id"]) in gt.UNREACHABLE_LIMIT:
+            state, codes = "limit", c["limit"]
+        elif c["id"] not in gt.ISO_BNF and any(
+                r is None for r in (results[:-1] if refused else results)):
+            state, codes = "not-gql", gt.NOT_GQL_RULE.get(c["id"], "")
         else:
-            state = "selected"
-        counts[(kind, state)] += 1
-        rows.append(("gql-compat", fn, cid, kind, state, codes))
+            items = items_of(results, codes)
+            state, codes = verdict(items), ",".join(items)
+        counts[(c["kind"], state)] += 1
+        rows.append(("gql-compat", fn, c["id"], c["kind"], state, codes))
     print("gql-compat: " + "; ".join(f"{k[0]} {k[1]} {v}" for k, v in sorted(counts.items())))
     # Only the vendored TCK files (those with a selected instance) and every gql-compat case.
     vendored = {(r[0], r[1]) for r in rows if r[4] == "selected"}

@@ -1,0 +1,23 @@
+/*
+ * LDBC SNB Business Intelligence query 6 (BI6: Most authoritative users on a
+ * given topic) in lpg GQL (rmp #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-6.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * * The variable `like` of the reference is `popularity`: LIKE is a reserved
+ *   word.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (:Tag {name: $tag})<-[:HAS_TAG]-(message1:Message)-[:HAS_CREATOR]->(person1:Person)
+OPTIONAL MATCH (message1)<-[:LIKES]-(person2:Person)
+OPTIONAL MATCH (person2)<-[:HAS_CREATOR]-(:Message)<-[popularity:LIKES]-(:Person)
+RETURN person1, COUNT(DISTINCT popularity) AS authorityScore
+NEXT
+RETURN person1.id AS person1Id, authorityScore
+ORDER BY authorityScore DESC, person1.id ASC
+LIMIT 100

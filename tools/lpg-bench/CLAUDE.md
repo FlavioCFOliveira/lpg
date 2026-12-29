@@ -9,3 +9,5 @@
 - Noise warnings and probe overhead are shown next to the figures they affect.
 - A checksum mismatch voids the figures of that run.
 - Regressions are shown as prominently as gains.
+- The cost of Bolt is a `compare` of one build with two values of `bolt.transport`, never two separate runs. State the transport with every Bolt figure.
+- A Bolt result with nodes or edges includes reading their contents, which the in-process result does not: report the `contents` phase apart.

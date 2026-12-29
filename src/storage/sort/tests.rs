@@ -405,6 +405,41 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #662: a sort that ends within fewer bytes than it was granted, in
+    /// memory or after several runs, keeps no more than them, returns the same
+    /// records, and leaves no file; one that was granted no more stays in
+    /// memory.
+    fn a_sort_ends_within_the_bytes_it_may_keep(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let most = 128 << 10;
+        for (n, runs, large) in [(4_000, 0, false), (60_000, 2, false), (4_000, 1, true)] {
+            let mut input = records(n, ctx.rng().random());
+            if large {
+                input.push((b"a-large".to_vec(), vec![4; 1 << 20]));
+            }
+            let mut b = Quota::new(e.pool(), 1 << 20);
+            let mut sorter = e.op_sorter();
+            for (k, v) in &input {
+                sorter.push_in(k, v, &mut b).unwrap();
+            }
+            assert!(sorter.granted() > most && sorter.runs() >= runs, "precondition");
+            let sorted = sorter.finish_within(most, &mut b).unwrap();
+            assert!(sorted.files() > 0);
+            assert!(sorted.granted() <= if large { 3 << 20 } else { most });
+            input.sort();
+            assert!(drain_all(sorted) == input, "{n} records");
+        }
+        let mut b = Quota::new(e.pool(), 1 << 20);
+        let mut sorter = e.op_sorter();
+        sorter.push_in(b"k", b"v", &mut b).unwrap();
+        assert_eq!(sorter.finish_within(most, &mut b).unwrap().files(), 0);
+        let tmp = dir.as_path().join(crate::storage::spill::TMP);
+        assert!(FsStorage.list(&tmp).unwrap().is_empty(), "files left");
+    }
+}
+
 /// A budget that grants up to `quota` bytes and only counts them: what a
 /// sort asked for, without a reservation behind it.
 struct Counted {

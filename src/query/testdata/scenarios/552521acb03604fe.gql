@@ -1,0 +1,1 @@
+CALL { CREATE GRAPH gqlcompat_call_catalog ANY }

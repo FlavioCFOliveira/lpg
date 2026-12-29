@@ -25,7 +25,9 @@
 //!   anything reads it (TS-10); any other page record applies only if the
 //!   page's LSN is below the record's end LSN, PostgreSQL's page rule (R-PG
 //!   @ `71e406c` `src/backend/access/transam/xlogutils.c:450-453`). Every
-//!   record up to E is durable, so the pool evicts as it needs. Memory: the
+//!   record up to E is durable, so the pool evicts as it needs. The image
+//!   of page 0 takes the database UUID of `CONTROL`, since a log that a
+//!   restore copied holds the UUID of the source (rmp #528). Memory: the
 //!   pool, one frame and one record buffer, charged to the accountant.
 //!   The counters are the maximum of `CONTROL` and the valid groups'
 //!   `COMMIT` records. The `STATS_DELTA` records change no page: they are
@@ -43,7 +45,7 @@ use super::Storage;
 use super::StorageFile;
 use super::btree::redo::{self, Scratch};
 use super::control::Control;
-use super::datafile::{Datafile, MAX_PAGES};
+use super::datafile::{self, Datafile, MAX_PAGES};
 use super::error::{Error, Result};
 use super::page;
 use super::pool::Pool;
@@ -418,7 +420,8 @@ fn walk(
 
 /// Runs pass 2 (TS-13 step 6): redoes every page record from R to E,
 /// which [`scan`] found, through `pool`, extending `data` where an `FPI`
-/// names a page beyond its end, and adds every `STATS_DELTA` record to
+/// names a page beyond its end and writing the database UUID `uuid` into
+/// each image of page 0, and adds every `STATS_DELTA` record to
 /// `stats`, in WAL order. A large commit whose `L_DONE` the WAL does not
 /// hold is put in `large` (TS-16 Large path). Returns the page records
 /// applied.
@@ -434,6 +437,7 @@ pub(crate) fn redo(
     scanned: &Scanned,
     pool: &Pool,
     data: &Datafile,
+    uuid: &[u8; 16],
     stats: &mut crate::catalog::stats::Replay,
     large: &mut Option<LargeCommit>,
 ) -> Result<u64> {
@@ -474,7 +478,7 @@ pub(crate) fn redo(
             Ok(())
         }
         Event::Record(r, end) => {
-            if apply(r, end, pool, data, &mut scratch)? {
+            if apply(r, end, pool, data, uuid, &mut scratch)? {
                 applied += 1;
             }
             Ok(())
@@ -633,7 +637,14 @@ fn corrupt(lsn: u64, what: &str) -> Error {
 
 /// Redoes the record `r`, which ends at LSN `end`, through `pool`, by the
 /// page rule; returns whether it changed a page.
-fn apply(r: &Record<'_>, end: u64, pool: &Pool, data: &Datafile, s: &mut Scratch) -> Result<bool> {
+fn apply(
+    r: &Record<'_>,
+    end: u64,
+    pool: &Pool,
+    data: &Datafile,
+    uuid: &[u8; 16],
+    s: &mut Scratch,
+) -> Result<bool> {
     let Some(p) = r.page() else {
         return match r {
             Record::Logical { .. } | Record::LTree { .. } | Record::LDone { .. } => Ok(false),
@@ -675,6 +686,11 @@ fn apply(r: &Record<'_>, end: u64, pool: &Pool, data: &Datafile, s: &mut Scratch
             "WAL record ending at {end:#x} does not redo on page {p}: {what}"
         ))
     })?;
+    if p == 0 && matches!(r, Record::Fpi { .. }) {
+        // Under the same latch, so that no image with another UUID reaches
+        // the data file.
+        datafile::set_database(&mut g, uuid);
+    }
     Ok(true)
 }
 

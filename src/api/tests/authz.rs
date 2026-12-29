@@ -11,7 +11,7 @@ use crate::algo::config::Ty;
 use crate::algo::{AlgoMode, ArgDefault};
 use crate::auth::{Request, holds_element};
 use crate::proc::{
-    Body, Function, Procs, ReadContext, ReadProcedure, Rows, Signature, WriteContext,
+    Body, Function, Parameter, Procs, ReadContext, ReadProcedure, Rows, Signature, WriteContext,
     WriteProcedure,
 };
 use crate::query::exec::Params;
@@ -781,6 +781,107 @@ fn an_element_in_a_parameter_is_authorised() {
     });
 }
 
+/// The operands of a long chain of set operators share columns, and a variable
+/// of one is not that of another: the statement asks what a short one asks,
+/// and not `READ` on a graph that only an operand without a read has an
+/// element of. Version 0.1.0 has no set operator, so it refuses each of these
+/// statements with 42001.
+#[test]
+fn a_long_chain_asks_what_a_short_one_does() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        let [a, ..] = nodes(&owner).await;
+        const H: &str = "/public/h";
+        let create = on(Action::Create, G);
+        let read_h = [on(Action::Traverse, H), on(Action::Read, H)];
+        // What comes before the chain, its two last operands, what it asks.
+        let cases = [
+            // An element of the default graph, and the read of one of `h`.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "LET v = [n] RETURN 1 AS x",
+                    "USE /public/h MATCH (m) LET v = [m] FOR e IN v RETURN e.secret AS x",
+                ],
+                [&[create.clone()][..], &read_h].concat(),
+            ),
+            // The element of a parameter, and the field of a record.
+            (
+                "INSERT (n:X) RETURN 1 AS n NEXT",
+                [
+                    "LET v = $n RETURN 1 AS x",
+                    "LET v = {secret: 7} RETURN v.secret AS x",
+                ],
+                vec![create.clone()],
+            ),
+            // The same in the body of a value query and in a nested chain.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "RETURN VALUE { LET v = [n] RETURN CARDINALITY(v) AS k } AS x",
+                    "RETURN VALUE { LET v = [{secret: 7}] FOR e IN v RETURN e.secret AS k } AS x",
+                ],
+                vec![create.clone()],
+            ),
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "{ LET v = [n] RETURN 1 AS x UNION ALL LET v = [n] RETURN 2 AS x }",
+                    "{ LET v = {secret: 7} RETURN v.secret AS x UNION ALL RETURN 2 AS x }",
+                ],
+                vec![create.clone()],
+            ),
+            // A pattern that joins with the element of a parameter looks for
+            // it in its graph (rmp #605).
+            (
+                "INSERT (n:X) RETURN 1 AS n NEXT",
+                [
+                    "LET v = $n RETURN 1 AS x",
+                    "USE /public/h LET v = $n MATCH (v) RETURN 2 AS x",
+                ],
+                [&[create.clone()][..], &read_h].concat(),
+            ),
+            // An operand that reads the element asks for it in either chain.
+            (
+                "INSERT (n:X) RETURN n NEXT",
+                [
+                    "LET v = [n] FOR e IN v RETURN e.secret AS x",
+                    "LET v = {secret: 7} RETURN v.secret AS x",
+                ],
+                vec![create.clone(), on(Action::Read, G)],
+            ),
+        ];
+        for (before, last, needs) in cases {
+            for padding in [0, 1, 40] {
+                let mut operands = vec!["RETURN 0 AS x"; padding];
+                operands.extend(last);
+                for turned in [false, true] {
+                    if turned {
+                        operands[padding..].reverse();
+                    }
+                    let gql = format!("{before} {}", operands.join(" UNION ALL "));
+                    let params = if gql.contains("$n") {
+                        param("n", a.clone())
+                    } else {
+                        Parameters::new()
+                    };
+                    auth.allow_only(&needs);
+                    auth.clear();
+                    let tx = p.begin(TransactionOptions::default()).await.unwrap();
+                    let ran = drain(&tx, &gql, params).await;
+                    let asked = auth.take_pairs(P);
+                    assert!(ran.is_ok(), "{gql}: {:?}, asked {asked:?}", ran.err());
+                    assert_eq!(asked, needs.iter().cloned().collect(), "{gql}");
+                    tx.rollback().await.unwrap();
+                }
+            }
+        }
+        db.close().await.unwrap();
+    });
+}
+
 /// rmp #381: parameters without an element ask no `READ`, so a principal
 /// allowed only `CREATE` loads records.
 #[test]
@@ -1503,7 +1604,15 @@ fn no_function_error_holds_a_parameter_value() {
             (Func::Date, field(), "22G05"),
             (Func::Duration, field(), "22G07"),
         ] {
-            let e = functions::call(f, &[v], jiff::Timestamp::UNIX_EPOCH).unwrap_err();
+            let e = functions::call(
+                f,
+                &[v],
+                &functions::Clock {
+                    now: jiff::Timestamp::UNIX_EPOCH,
+                    zone: None,
+                },
+            )
+            .unwrap_err();
             assert_eq!(e.code(), code, "{f:?}: {e}");
             assert!(!format!("{e} {e:?}").contains(MARK), "{f:?}: {e:?}");
         }
@@ -1561,6 +1670,116 @@ fn a_statement_without_graph_access_asks_nothing() {
             .map(|r| (r.1, r.2, r.3))
             .collect();
         assert_eq!(asked, []);
+        db.close().await.unwrap();
+    });
+}
+
+/// Runs the statement it is given, as the caller.
+struct RunText;
+
+impl WriteProcedure for RunText {
+    fn call(&self, cx: &mut WriteContext<'_>, args: &[Value]) -> Result<Rows, Error> {
+        let Value::String(text) = &args[0] else {
+            panic!("the statement is {args:?}");
+        };
+        cx.execute(text, &Params::new())?;
+        Ok(Box::new(std::iter::once(Ok(vec![Value::Int(1)]))))
+    }
+}
+
+/// GP18, rmp #543: a procedure of the statement can create or drop a graph
+/// that the statement names. What the statement does to the new graph is
+/// asked, with its owner, and the elements of the other graphs live on.
+#[test]
+fn a_graph_that_a_procedure_creates_is_asked_about() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        db.register_write_procedure(
+            Signature::new("app.run", vec![Parameter::new("text")], &["x"]),
+            Arc::new(RunText),
+        )
+        .unwrap();
+        let g = "/public/h";
+        let program = "DROP GRAPH /public/h \
+             NEXT CALL app.run('CREATE GRAPH /public/h ANY') \
+             NEXT USE /public/h INSERT (:New {k: 4}) \
+             NEXT USE /public/h MATCH (n) RETURN n.k AS k";
+        let run = execute(Action::ExecuteProcedure, "app.run");
+        let path = [run, on(Action::DropGraph, g), on(Action::CreateGraph, g)];
+        let data = [
+            on(Action::Create, g),
+            on(Action::Traverse, g),
+            on(Action::Read, g),
+        ];
+        let before = state(&owner).await;
+        for left_out in 0..data.len() {
+            let mut allowed = path.to_vec();
+            allowed.extend(data.iter().filter(|a| **a != data[left_out]).cloned());
+            auth.allow_only(&allowed);
+            let got = code(&p, program, Parameters::new()).await;
+            assert_eq!(got, refused(), "{:?}", data[left_out]);
+            assert_eq!(state(&owner).await, before);
+        }
+        auth.allow_only(&[&path[..], &data[..]].concat());
+        auth.take_pairs(P);
+        assert_eq!(rows(&p, program).await, [[Value::Int(4)]]);
+        // The new graph is the principal's; now there is none of another
+        // owner, and none at all when the program starts.
+        rows(&owner, "DROP GRAPH /public/h").await;
+        let program = program.replace("DROP GRAPH", "DROP GRAPH IF EXISTS");
+        auth.log.lock().unwrap().clear();
+        assert_eq!(rows(&p, &program).await, [[Value::Int(4)]]);
+        for (action, object) in &data {
+            let asked = (P.to_string(), *action, object.clone(), P.to_string());
+            assert!(auth.log.lock().unwrap().contains(&asked), "{asked:?}");
+        }
+        // The caller holds an element of its graph while the procedure
+        // drops another graph that the caller has open.
+        auth.allow_all();
+        let held = "USE /public/h MATCH (o) RETURN COUNT(*) AS c \
+             NEXT MATCH (n:Lone) CALL app.run('DROP GRAPH /public/h') YIELD x \
+             SET n.w = n.v + 1, n.one = SAME(n, n)";
+        rows(&owner, held).await;
+        assert_eq!(
+            rows(&owner, "MATCH (n:Lone) RETURN n.w AS w, n.one AS one").await,
+            [[Value::Int(4), Value::Bool(true)]]
+        );
+        assert_eq!(
+            code(&owner, "DROP GRAPH /public/h", Parameters::new()).await,
+            Some("42000".into())
+        );
+        db.close().await.unwrap();
+    });
+}
+
+/// A late graph given to a procedure is asked about as one that is known
+/// before: `EXPLAIN` asks `READ` too.
+#[test]
+fn explain_asks_about_a_late_graph_argument() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, _owner, p) = fixture(d.path(), &auth).await;
+        db.register_write_procedure(
+            Signature::new("app.take", vec![Parameter::graph("g")], &["x"]),
+            Arc::new(Eraser),
+        )
+        .unwrap();
+        let gql = "CREATE GRAPH /public/w ANY NEXT CALL app.take(GRAPH /public/w)";
+        let mut allowed = reads(&[
+            execute(Action::ExecuteProcedure, "app.take"),
+            on(Action::CreateGraph, "/public/w"),
+            on(Action::Delete, G),
+        ]);
+        auth.allow_only(&allowed);
+        assert_eq!(explain_code(&p, gql, Parameters::new()).await, refused());
+        assert_eq!(code(&p, gql, Parameters::new()).await, refused());
+        allowed.push(on(Action::Read, "/public/w"));
+        auth.allow_only(&allowed);
+        assert_eq!(explain_code(&p, gql, Parameters::new()).await, None);
+        assert_eq!(code(&p, gql, Parameters::new()).await, None);
         db.close().await.unwrap();
     });
 }

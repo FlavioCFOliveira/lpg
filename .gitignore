@@ -34,3 +34,6 @@ anuncios[0-9][0-9][0-9][0-9].json
 modcontrats[0-9][0-9][0-9][0-9].json
 entidades.json
 *.tar.zst
+
+# Python byte code of the scripts in tools/ and docs/evidence/
+__pycache__/

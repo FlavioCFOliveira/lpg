@@ -10,7 +10,15 @@
 //! parameter values stay in the dataset cache. A comment of the form
 //! `# expected: rows=<n>` or `# expected: <checksum>` gives the entry's
 //! expected result, checked for every parameter row of the entry (TS-30
-//! Correctness; rmp #120).
+//! Correctness; rmp #120). Two forms take the expected result from the
+//! loaded data, so that one entry serves every size of a generated graph
+//! (rmp #598; [`Expectations`]):
+//!
+//! * `# same as: <GQL>`: the rows of a second statement of the same
+//!   meaning, run once, unmeasured, with the entry's parameters; a
+//!   statement that returns no row checks nothing and is refused;
+//! * `# expected: computed`: the rows that [`crate::workloads::gql`]
+//!   computes from the generated graph, without lpg.
 //!
 //! Selection and order follow luceneutil's `LocalTaskSource` (`:53,
 //! 97-115`): the entries, each template expanded with every parameter row
@@ -29,6 +37,8 @@
 //! * `tasks.sample.<Category>`: a GQL query run on the open database in
 //!   `setup`; each result row is a parameter row, its columns the parameter
 //!   names (parameters sampled from the loaded graph).
+//! * `tasks.sample`: the same for every category with placeholders that
+//!   has neither property above.
 //! * `tasks.static.seed`: the static seed, hexadecimal; default the stream
 //!   `tasks/static` of the root seed. The run seed is the stream
 //!   `tasks/run`.
@@ -45,6 +55,7 @@ use rand::rngs::ChaCha8Rng;
 use rand::seq::SliceRandom;
 
 use super::{prop, required};
+use crate::digest::{RowDigest, orders_rows};
 use crate::run::PerfRunData;
 use crate::task::TaskError;
 
@@ -59,6 +70,9 @@ pub struct Entry {
     pub line: usize,
     /// The expected result (`# expected: …`), if any.
     pub expected: Option<String>,
+    /// The statement whose rows are the expected result (`# same as: …`),
+    /// if any.
+    pub same_as: Option<String>,
 }
 
 /// A query to run.
@@ -105,12 +119,15 @@ pub fn parse_tasks(text: &str) -> Result<Vec<Entry>, String> {
             continue;
         }
         let body = strip_comment(line).trim();
-        let expected = line[body.len()..]
-            .trim()
-            .strip_prefix('#')
-            .and_then(|c| c.trim().strip_prefix("expected:"))
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty());
+        let comment = |key: &str| {
+            line[body.len()..]
+                .trim()
+                .strip_prefix('#')
+                .and_then(|c| c.trim().strip_prefix(key))
+                .map(|e| e.trim().to_owned())
+                .filter(|e| !e.is_empty())
+        };
+        let (expected, same_as) = (comment("expected:"), comment("same as:"));
         let (cat, gql) = body
             .split_once(':')
             .ok_or_else(|| format!("line {}: expected `Category: <GQL>`", i + 1))?;
@@ -129,6 +146,7 @@ pub fn parse_tasks(text: &str) -> Result<Vec<Entry>, String> {
             gql: gql.to_owned(),
             line: i + 1,
             expected,
+            same_as,
         });
     }
     Ok(out)
@@ -219,7 +237,21 @@ fn read_params(path: &Path) -> Result<Vec<Parameters>, String> {
 
 /// Runs `gql` on a session of the open database and returns each row as
 /// parameters named by its columns.
-fn sample(run: &PerfRunData, gql: &str) -> Result<Vec<Parameters>, String> {
+pub(crate) fn sample(run: &PerfRunData, gql: &str) -> Result<Vec<Parameters>, String> {
+    let (cols, rows) = rows(run, gql, Parameters::new())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| cols.iter().cloned().zip(row).collect())
+        .collect())
+}
+
+/// The columns and rows of `gql`, run with `params` on a session of its
+/// own.
+fn rows(
+    run: &PerfRunData,
+    gql: &str,
+    params: Parameters,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
     let db = run
         .database()
         .clone()
@@ -230,17 +262,75 @@ fn sample(run: &PerfRunData, gql: &str) -> Result<Vec<Parameters>, String> {
             .await
             .map_err(|e| format!("open a session: {e}"))?;
         let mut rs = s
-            .execute(gql, Parameters::new())
+            .execute(gql, params)
             .await
             .map_err(|e| format!("{gql}: {e}"))?;
         let cols: Vec<String> = rs.columns().to_vec();
         let mut out = Vec::new();
         while let Some(row) = rs.next().await.map_err(|e| format!("{gql}: {e}"))? {
-            out.push(cols.iter().cloned().zip(row).collect());
+            out.push(row);
         }
-        Ok(out)
+        Ok((cols, out))
     })
 }
+
+/// Resolves the expected results of task-file entries (module
+/// documentation), generating the graph of `computed` ones at most once.
+pub(crate) struct Expectations<'a> {
+    run: &'a PerfRunData,
+    graph: Option<crate::workloads::gql::Graph>,
+}
+
+impl<'a> Expectations<'a> {
+    pub(crate) fn new(run: &'a PerfRunData) -> Expectations<'a> {
+        Expectations { run, graph: None }
+    }
+
+    /// The expected result of `entry` run with `params`: a row count, a
+    /// checksum, or none.
+    ///
+    /// # Errors
+    ///
+    /// Fatal: a reference statement that fails or returns no row, or a
+    /// category that [`crate::workloads::gql`] does not compute.
+    pub(crate) fn of(
+        &mut self,
+        entry: &Entry,
+        params: &Parameters,
+    ) -> Result<Option<String>, TaskError> {
+        let fatal = |e: String| {
+            TaskError::Fatal(format!(
+                "the expected result of {} (line {}): {e}",
+                entry.category, entry.line
+            ))
+        };
+        let mut digest = RowDigest::new(orders_rows(&entry.gql));
+        if let Some(gql) = &entry.same_as {
+            for row in rows(self.run, gql, params.clone()).map_err(fatal)?.1 {
+                digest.add(&row);
+            }
+            if digest.rows() == 0 {
+                return Err(fatal(format!(
+                    "{gql} returned no row, so it checks nothing"
+                )));
+            }
+        } else if entry.expected.as_deref() == Some(COMPUTED) {
+            if self.graph.is_none() {
+                self.graph = Some(crate::workloads::gql::Graph::generate(self.run)?);
+            }
+            let graph = self.graph.as_ref().expect("just made");
+            for row in graph.rows(&entry.category, params).map_err(fatal)? {
+                digest.add(&row);
+            }
+        } else {
+            return Ok(entry.expected.clone());
+        }
+        Ok(Some(digest.finish()))
+    }
+}
+
+/// The `expected:` text of a result computed from the generated graph.
+pub const COMPUTED: &str = "computed";
 
 /// The query maker of a run.
 pub struct QueryMaker {
@@ -312,7 +402,10 @@ impl QueryMaker {
                 let params_key = format!("tasks.params.{}", e.category);
                 let sample_key = format!("tasks.sample.{}", e.category);
                 let p = run.config().get_str(&params_key).map(str::to_owned);
-                let s = run.config().get_str(&sample_key).map(str::to_owned);
+                let mut s = run.config().get_str(&sample_key).map(str::to_owned);
+                if p.is_none() && s.is_none() && !placeholders(&e.gql).is_empty() {
+                    s = run.config().get_str("tasks.sample").map(str::to_owned);
+                }
                 let r = match (p, s) {
                     (Some(_), Some(_)) => {
                         return Err(fatal(format!(
@@ -340,11 +433,18 @@ impl QueryMaker {
                     gql: e.gql.clone(),
                     params: p.clone(),
                     line: e.line,
-                    expected: e.expected.clone(),
+                    expected: None,
                 });
             }
         }
-        let selected = select(expanded, per_category, static_seed);
+        let mut selected = select(expanded, per_category, static_seed);
+        // Of the selected tasks only: a reference statement costs a run.
+        let mut expectations = Expectations::new(run);
+        for q in &mut selected {
+            if let Some(e) = entries.iter().find(|e| e.line == q.line) {
+                q.expected = expectations.of(e, &q.params)?;
+            }
+        }
         if selected.is_empty() {
             return Err(fatal(format!("{}: no task selected", path.display())));
         }

@@ -316,6 +316,8 @@ fn write_samples_for_the_external_checks() {
         ));
     }
     for ed in &mut es {
+        // Neo4j has no undirected edge.
+        ed.directed = true;
         keep(&mut ed.props);
         ed.props.retain(|(k, _)| k != "p13");
     }

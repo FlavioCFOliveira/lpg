@@ -40,6 +40,7 @@ use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State, decode_element};
 use crate::query::exec::row_bytes;
 use crate::query::exec::write::inline_type_name;
+use crate::query::graph_type::GraphType;
 use crate::storage::graph::{Graph, element_of};
 use crate::tx::Transaction;
 use crate::tx::cursor::ScanMode;
@@ -118,7 +119,7 @@ pub(crate) fn all() -> Vec<Routine> {
             Builtin::ShowCatalog,
             "show_catalog",
             vec![],
-            &["name", "type", "default", "home"],
+            &["name", "type", "default", "home", "definition"],
         ),
         r(
             Builtin::Point,
@@ -352,7 +353,7 @@ fn constraint_row(tx: &Transaction, d: &SchemaDef, graph: &str) -> Vec<Value> {
         s(entity_name(d.entity)),
         list(vec![token_name(tx, d.token)]),
         list(d.props.iter().map(|p| token_name(tx, *p)).collect()),
-        match d.kind {
+        match &d.kind {
             SchemaKind::Type(t) => s(&t.describe()),
             _ => Value::Null,
         },
@@ -409,7 +410,9 @@ fn object_bytes(o: &crate::catalog::Object, path: &str) -> u64 {
 /// 2026-12-22). Each object is asked about on its own: one in a schema
 /// that is refused is listed if it is allowed, as a statement on it runs.
 /// The type of a graph with an inline type is named after its graph, so it
-/// is left out with it.
+/// is left out with it. The definition of a graph type is its normal form
+/// ([`GraphType::normal`]), the text that re-creates it, as Neo4j's `SHOW
+/// CURRENT GRAPH TYPE` returns it.
 fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
     let (home_schema, home_graph) = (cx.st.session.home_schema, cx.st.session.home_graph);
     let mut out = Vec::new();
@@ -444,6 +447,15 @@ fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
                 }),
                 Value::Bool(o.id == DEFAULT_SCHEMA_ID || o.id == DEFAULT_GRAPH_ID),
                 Value::Bool(o.id == home_schema || o.id == home_graph),
+                match &o.definition {
+                    Definition::GraphType(b) => {
+                        let g = GraphType::decode(b).ok_or_else(|| {
+                            crate::api::internal("a graph type that does not decode")
+                        })?;
+                        s(&g.normal().to_string())
+                    }
+                    Definition::None | Definition::Graph(_) => Value::Null,
+                },
             ];
             keep(cx, &mut out, row)?;
         }
@@ -460,12 +472,12 @@ fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
 fn float(v: &Value) -> Result<Option<f64>, Error> {
     match v {
         Value::Null => Ok(None),
-        Value::Int(i) => Ok(Some(*i as f64)),
-        Value::Float(f) => Ok(Some(*f)),
-        _ => Err(Error::new(
-            codes::C22G03,
-            "invalid value type: a point coordinate or distance must be a number",
-        )),
+        v => v.number().map(Some).ok_or_else(|| {
+            Error::new(
+                codes::C22G03,
+                "invalid value type: a point coordinate or distance must be a number",
+            )
+        }),
     }
 }
 
@@ -600,14 +612,17 @@ fn within(cx: &mut ReadContext<'_>, entity: Entity, args: &[Value]) -> Result<Ro
         Entity::Edge => TokenKind::EdgeType,
     };
     let engine = cx.tx.engine();
-    let (Some(token), Some(prop)) = (
+    let (token, prop) = (
         token.and_then(|t| engine.token_id(kind, t)),
         prop.and_then(|p| engine.token_id(TokenKind::PropertyKey, p)),
-    ) else {
+    );
+    let g = cx.st.graph(cx.graph)?;
+    let (Some(token), Some(prop)) = (token, prop) else {
+        cx.tx.read_nothing(tree_of(&g, entity), &[])?;
         return none();
     };
     let search = Search {
-        g: cx.st.graphs[cx.graph],
+        g,
         entity,
         token,
         prop,

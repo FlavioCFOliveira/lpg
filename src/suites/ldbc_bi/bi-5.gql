@@ -1,0 +1,27 @@
+/*
+ * LDBC SNB Business Intelligence query 5 (BI5: Most active posters in a given
+ * topic) in lpg GQL (rmp #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-5.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+MATCH (:Tag {name: $tag})<-[:HAS_TAG]-(message:Message)-[:HAS_CREATOR]->(person:Person)
+OPTIONAL MATCH (message)<-[likes:LIKES]-(:Person)
+RETURN person, message, COUNT(likes) AS likeCount
+NEXT
+OPTIONAL MATCH (message)<-[:REPLY_OF]-(reply:Comment)
+RETURN person, message, likeCount, COUNT(reply) AS replyCount
+NEXT
+RETURN person, COUNT(message) AS messageCount, SUM(likeCount) AS likeCount,
+       SUM(replyCount) AS replyCount
+NEXT
+RETURN person.id AS personId, replyCount, likeCount, messageCount,
+       1 * messageCount + 2 * replyCount + 10 * likeCount AS score
+ORDER BY score DESC, person.id ASC
+LIMIT 100

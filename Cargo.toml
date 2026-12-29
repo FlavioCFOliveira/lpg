@@ -1,6 +1,6 @@
 [package]
 name = "lpg"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "An embeddable, persistent labeled property graph database, queried with GQL (ISO/IEC 39075:2024)"
@@ -25,6 +25,7 @@ exclude = [
     "/CLAUDE.md",
     "/deny.toml",
     "/docs/evidence/",
+    "/examples/",
     "/docs/standards/iso-iec-39075/",
     "/docs/standards/unicode-15.0.0/Derived*.txt",
     "/src/algo/testdata/",
@@ -48,6 +49,11 @@ nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
 # (`tzdb-zoneinfo`, /usr/share/zoneinfo or TZDIR); jiff bundles no zone
 # rules. Zone links are fixed in `src/types/zone_links.rs`.
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
+# The integers of 128 and 256 bits, the coefficients of DECIMAL and the
+# significands of FLOAT128 and FLOAT256 (TS-21): one type of unlimited
+# precision for all three, so that each result is exact before its one
+# rounding.
+num-bigint = "0.4.8"
 # The public API is async (TS-02): the synchronous work runs on threads of
 # the crate, which answer through a `oneshot` channel (`sync`) and enter the
 # caller's runtime for the application's futures (`rt`). No other feature is
@@ -72,8 +78,18 @@ rayon-core = "1.13.0"
 # (Turso @ `1ce6968`, `core/Cargo.toml:59`). It adds no dependency and
 # changes no behaviour. It holds `lpg::bench::algo`, the projection and
 # compute steps of an algorithm run as separate calls (rmp #196).
+#
+# `bolt` (TS-22): the Bolt protocol. Of `tokio` it adds `io-util`, which
+# brings the crate `bytes`, and `time`.
 [features]
 bench = []
+bolt = ["tokio/io-util", "tokio/time"]
+
+# The host of `.config/bolt-drivers.sh` and of the benchmarks (rmp #512): it
+# is not published.
+[[example]]
+name = "bolt_host"
+required-features = ["bolt"]
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -83,7 +99,7 @@ tempfile = "3.27.0"
 allocation-counter = "0.8.1"
 # The API tests run on both runtime flavours (rmp #47 acceptance): the
 # `multi_thread` runtime needs `rt-multi-thread`, a test-only feature.
-tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time", "io-util", "net"] }
 # The Portal BASE dataset suite (rmp #109) streams each yearly JSON array
 # one record at a time (a `serde::de::Visitor` over the top-level array)
 # and keeps the exact decimal text of money values (`RawValue`, feature

@@ -12,19 +12,19 @@ use crate::tx::tests::db;
 fn bind_text(e: &crate::storage::engine::Engine, text: &str) -> Result<Program, Error> {
     let p = parse_program(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let mut tx = e.begin(Isolation::Serializable).unwrap();
-    bind(text, &p, &mut tx, &SessionCtx::new(OWNER))
+    bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &Params::new())
 }
 
-/// One statement per unsupported construct class: each fails with
-/// 42001 and the cause 51N26 naming its feature code.
+/// One statement per construct class of an optional feature that sprint 14
+/// added: each binds.
 #[test]
-fn each_unsupported_construct_class_fails_with_feature_not_supported() {
+fn each_construct_of_an_added_feature_binds() {
     let (_d, e) = db();
     let cases: &[(&str, &str)] = &[
-        ("MATCH (a) RETURN a UNION MATCH (b) RETURN b", "GQ03"),
-        ("MATCH (a) RETURN a OTHERWISE MATCH (b) RETURN b", "GQ02"),
-        ("MATCH (a) RETURN a EXCEPT ALL MATCH (b) RETURN b", "GQ05"),
-        ("MATCH (a) RETURN a INTERSECT MATCH (b) RETURN b", "GQ06"),
+        ("MATCH (a) RETURN a UNION MATCH (a:L) RETURN a", "GQ03"),
+        ("MATCH (a) RETURN a OTHERWISE MATCH (a:L) RETURN a", "GQ02"),
+        ("MATCH (a) RETURN a EXCEPT ALL MATCH (a:L) RETURN a", "GQ05"),
+        ("MATCH (a) RETURN a INTERSECT MATCH (a:L) RETURN a", "GQ06"),
         ("FOR x IN $l WITH ORDINALITY i RETURN x", "GQ11"),
         ("MATCH (a) RETURN a LIMIT 0x10", "GL01"),
         ("MATCH (a) RETURN a OFFSET 0o7", "GL02"),
@@ -100,42 +100,19 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("CREATE GRAPH TYPE t { (:A {p DECIMAL}) }", "GV17"),
         ("USE $$g MATCH (a) RETURN a", "GE08"),
     ];
-    let mut seen = std::collections::BTreeSet::new();
+    let params = Params::from([("g".to_string(), crate::types::Value::string("/public/lpg"))]);
     let mut bad = Vec::new();
     for (text, code) in cases {
-        assert!(!crate::query::features::is_supported(code));
-        let got = parse_program(text)
-            .map_err(|e| e.to_string())
-            .and_then(|p| {
-                let mut tx = e.begin(Isolation::Serializable).unwrap();
-                match bind(text, &p, &mut tx, &SessionCtx::new(OWNER)) {
-                    Ok(_) => Err("bound".to_string()),
-                    Err(err) => match err.cause() {
-                        Some(c)
-                            if err.code() == "42001"
-                                && c.code() == "51N26"
-                                && c.message().contains(code) =>
-                        {
-                            Ok(())
-                        }
-                        _ => Err(format!(
-                            "{err} / {:?}",
-                            err.cause().map(|c| c.message().to_string())
-                        )),
-                    },
-                }
-            });
-        match got {
-            Ok(()) => {
-                seen.insert(*code);
-            }
-            Err(why) => bad.push(format!("{text} (want {code}): {why}")),
+        assert!(crate::query::features::is_supported(code), "{code}");
+        let got = parse_program(text).and_then(|p| {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &params)
+        });
+        if let Err(err) = got {
+            bad.push(format!("{text} ({code}): {err}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    // 71 codes since sprint 10 made 27 more optional features supported
-    // and removed their rows (rmp #194 to #205).
-    assert!(seen.len() >= 71, "{}", seen.len());
 }
 
 /// One statement per approved construct binds.
@@ -199,7 +176,7 @@ fn each_approved_construct_binds() {
                 Err(err) => return Some(format!("{text}: {err}")),
             };
             let mut tx = e.begin(Isolation::Serializable).unwrap();
-            bind(text, &p, &mut tx, &SessionCtx::new(OWNER))
+            bind(text, &p, &mut tx, &SessionCtx::new(OWNER), &Params::new())
                 .err()
                 .map(|err| format!("{text}: {err}"))
         })
@@ -252,7 +229,11 @@ fn undefined_variables_duplicate_bindings_and_conditional_joins_fail() {
     );
     assert_eq!(code("INSERT (a)-[:T&U]->(b)"), "42007");
     assert_eq!(code("INSERT (a)-[]->(b)"), "42006");
-    assert_eq!(code("RETURN 9223372036854775808 AS x"), "22003");
+    // The largest UINT256, and the number after it (GV14, rmp #560).
+    let largest = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    assert_eq!(code(&format!("RETURN {largest} AS x")), "bound");
+    let after = largest.replace("935", "936");
+    assert_eq!(code(&format!("RETURN {after} AS x")), "22003");
     // A static type error is a syntax rule violation (opengql/tck
     // `Boolean4.feature` [4]: 42000), found when the statement is
     // compiled: a non-boolean literal or an element reference as a boolean
@@ -390,12 +371,12 @@ fn no_statement_creates_a_directory() {
             assert!(
                 matches!(
                     op,
-                    CatalogOp::CreateSchema(_)
-                        | CatalogOp::DropSchema(_)
+                    CatalogOp::CreateSchema { .. }
+                        | CatalogOp::DropSchema { .. }
                         | CatalogOp::CreateGraph { .. }
-                        | CatalogOp::DropGraph(_)
+                        | CatalogOp::DropGraph { .. }
                         | CatalogOp::CreateGraphType { .. }
-                        | CatalogOp::DropGraphType(_)
+                        | CatalogOp::DropGraphType { .. }
                 ),
                 "{t}"
             );

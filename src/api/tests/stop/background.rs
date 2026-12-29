@@ -93,7 +93,8 @@ async fn reported(thread: &str, unusable: bool) {
 // A panic in each thread (rmp #420).
 
 /// A panic in the reserved thread of the commits and rollbacks is the
-/// caller's error and an event; the transaction has ended, the database goes
+/// caller's error and an event. That of a commit that is stored tells that the
+/// outcome is unknown, never that the commit failed (rmp #520). The transaction has ended, the database goes
 /// on, and so does the thread.
 #[test]
 fn a_panic_in_the_reserved_end_thread_is_reported() {
@@ -105,7 +106,9 @@ fn a_panic_in_the_reserved_end_thread_is_reported() {
         let waiters = occupy(&f, &mut idle).await;
         sink.panic_at(transactions::COMMITTED, Some("lpg-request-end"));
         let r = within(WAIT_BOUND, "the commit", holder.commit()).await;
-        assert_eq!(r.unwrap_err().code(), "50N00");
+        let e = r.unwrap_err();
+        assert_eq!(e.code(), "08007");
+        assert_eq!(e.cause().map(Error::code), Some("50N00"));
         reported("lpg-request-end", false).await;
         sink.clear();
         released(waiters).await;

@@ -100,12 +100,13 @@ use crate::storage::btree::node::{ADJ_KEY_LEN, put_varint};
 use crate::storage::btree::{Keys, MAX_KEY, Store, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error as StorageError, Result as StorageResult, Violation};
-use crate::storage::graph::{Adj, IN, OUT, adj_key};
+use crate::storage::graph::{EDGE_ENDS, EdgeEnds, UNDIRECTED, adj_key};
 use crate::storage::sort::{MIN_MEMORY, Records, Sorted, Sorter};
 use crate::sync::Arc;
 use crate::tx::Isolation;
 use crate::tx::lock::{Mode, Resource};
-use crate::types::record;
+use crate::types::cast::is_data_exception;
+use crate::types::{Value, record};
 
 /// The memory of each sort of a load: a sixteenth of the cap, as an index
 /// build's sort and Q_op (TS-08 Quotas), between 64 KiB and 16 MiB. A load
@@ -549,6 +550,26 @@ impl UniqueSorts {
     }
 }
 
+/// The record of `props` that were adjusted to declared types, with the
+/// memory `held` of the new values; `None` if none could change.
+///
+/// # Errors
+///
+/// 22N11 for a record too large to store.
+fn encoded(
+    held: Option<Charge>,
+    labels: &[u64],
+    props: &[(u64, Value)],
+) -> Result<Option<(Charge, Vec<u8>)>, Error> {
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let mut b = Vec::new();
+    record::encode(labels, props, &mut b)
+        .map_err(|_| super::invalid_argument("a record too large to store"))?;
+    Ok(Some((held, b)))
+}
+
 /// Loads `source` into the empty graph `graph` (module documentation) on
 /// `workers` threads, reporting invalid records to `report`. Returns the
 /// nodes and edges loaded.
@@ -611,7 +632,7 @@ pub(crate) fn load(
         files: Vec::new(),
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
-        types: TypeCheck::of(&mut tx, engine, graph)?,
+        types: TypeCheck::of(&mut tx, engine, graph, source.stored())?,
         charge: Charge::new(engine),
         rejected: HashSet::new(),
         memory: sort_memory(engine),
@@ -739,12 +760,20 @@ pub(crate) fn load(
                 continue;
             }
             let (labels, props) = record::decode(rec).expect("encoded above");
-            let el = Element {
+            let mut el = Element {
                 tokens: labels,
                 props,
             };
-            let checked = l.constraints.check(Entity::Node, &el);
-            let node_type = match checked.and_then(|()| l.types.node(&el)) {
+            let fitted = match l.types.fit_node(&mut el) {
+                Err(e) if !is_data_exception(&e) => return Err(e),
+                r => r,
+            };
+            let checked = fitted.and_then(|held| {
+                let new = encoded(held, &el.tokens, &el.props)?;
+                l.constraints.check(Entity::Node, &el)?;
+                Ok((l.types.node(&el)?, new))
+            });
+            let (node_type, new) = match checked {
                 Ok(t) => t,
                 Err(e) => {
                     if has_id {
@@ -762,6 +791,7 @@ pub(crate) fn load(
                     u.add(id, &m, &keys)?;
                 }
             }
+            let rec = new.as_ref().map_or(rec, |(_, b)| b);
             nodes_by_id.push(&id.to_be_bytes(), rec)?;
             if has_id {
                 end.clear();
@@ -815,7 +845,10 @@ pub(crate) fn load(
         v.clear();
         put_meta(&mut v, &m);
         put_bytes(&mut v, &end);
-        v.extend_from_slice(&r.tokens[0].to_be_bytes());
+        // The type as an edge record has it, with the mark of an undirected
+        // edge. Its ends are put in order once their identifiers are known.
+        let ty = r.tokens[0] | if e.directed { 0 } else { UNDIRECTED };
+        v.extend_from_slice(&ty.to_be_bytes());
         if record::encode(&[], &r.props, &mut v).is_err() {
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
@@ -876,18 +909,32 @@ pub(crate) fn load(
                 Some(end) => end,
                 None => continue,
             };
-            let ty = f.u64();
+            let word = f.u64();
+            let (ty, directed) = (word & !UNDIRECTED, word & UNDIRECTED == 0);
             let rec = f.rest();
             let (_, props) = record::decode(rec).expect("encoded above");
-            let el = Element {
+            let mut el = Element {
                 tokens: vec![ty],
                 props,
             };
-            let checked = l.constraints.check(Entity::Edge, &el);
-            if let Err(e) = checked.and_then(|()| l.types.edge(&el, start, end)) {
-                l.invalid(&m, e)?;
-                continue;
-            }
+            let fitted = match l.types.fit_edge(&mut el, directed, start, end) {
+                Err(e) if !is_data_exception(&e) => return Err(e),
+                r => r,
+            };
+            let checked = fitted.and_then(|held| {
+                let new = encoded(held, &[], &el.props)?;
+                l.constraints.check(Entity::Edge, &el)?;
+                l.types.edge(&el, directed, start, end)?;
+                Ok(new)
+            });
+            let new = match checked {
+                Ok(new) => new,
+                Err(e) => {
+                    l.invalid(&m, e)?;
+                    continue;
+                }
+            };
+            let rec = new.as_ref().map_or(rec, |(_, b)| b);
             let id = core.ids.element()?;
             if let Some(u) = unique.as_mut() {
                 let keys = l.constraints.unique_keys(Entity::Edge, id, &el);
@@ -895,10 +942,8 @@ pub(crate) fn load(
                     u.add(id, &m, &keys)?;
                 }
             }
-            let mut tv = Vec::with_capacity(24 + rec.len());
-            for x in [start.id, end.id, ty] {
-                tv.extend_from_slice(&x.to_be_bytes());
-            }
+            let mut tv = Vec::with_capacity(EDGE_ENDS + rec.len());
+            tv.extend_from_slice(&EdgeEnds::new(start.id, end.id, ty, directed).encode());
             tv.extend_from_slice(rec);
             edges_by_id.push(&id.to_be_bytes(), &tv)?;
         }
@@ -1307,25 +1352,15 @@ impl SortedEntries for Elements<'_> {
                     Element { tokens, props }
                 }
                 Entity::Edge => {
-                    let be = |i: usize| u64::from_be_bytes(v[i..i + 8].try_into().expect("8"));
-                    let (src, dst, ty) = (be(0), be(8), be(16));
+                    let ends = EdgeEnds::decode(v).expect("encoded by the load");
                     if let Some(a) = self.adj.as_deref_mut() {
-                        for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
-                            a.push(
-                                &adj_key(Adj {
-                                    node,
-                                    dir,
-                                    ty,
-                                    nbr,
-                                    edge: id,
-                                }),
-                                &[],
-                            )?;
+                        for e in ends.entries(id) {
+                            a.push(&adj_key(e), &[])?;
                         }
                     }
-                    let (_, props) = record::decode(&v[24..]).expect("encoded by the load");
+                    let (_, props) = record::decode(&v[EDGE_ENDS..]).expect("encoded by the load");
                     Element {
-                        tokens: vec![ty],
+                        tokens: vec![ends.ty],
                         props,
                     }
                 }

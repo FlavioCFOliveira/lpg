@@ -1,0 +1,1 @@
+RETURN CAST({a: 1} AS RECORD { a :: INT, b :: INT }) AS v

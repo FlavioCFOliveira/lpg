@@ -27,18 +27,15 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
-use std::collections::BTreeSet;
-
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, filter, leaf, over, prop_cmp};
+use super::{
+    Bound, Node, OTHER_SELECTIVITY, Op, Planner, Preds, ProductOp, filter, leaf, over, prop_cmp,
+};
 use crate::error::Error;
-use crate::query::bound::{Pattern, Repeat, SearchPattern, Selector};
+use crate::query::bound::{Dirs, Pattern, Repeat, SearchPattern, Selector};
 use crate::query::expr::{CmpOp, Expr, Slot};
 use crate::query::functions::Func;
-use crate::storage::graph::OUT;
+use crate::storage::graph::{OUT, UND};
 use crate::types::Value;
-
-/// The direction of an expansion over edges of either direction (G043).
-pub(crate) const BOTH: u8 = 2;
 
 /// A quantified step's operator (rmp #199): from the node in slot `from`
 /// to the node in slot `to` (checked when `into`), forward when `from` is
@@ -62,6 +59,10 @@ pub(crate) struct RepeatOp {
     pub(crate) groups: Vec<(Slot, Slot)>,
     /// `Some(all)`: a shortest-path search ([`Repeat::shortest`]).
     pub(crate) shortest: Option<bool>,
+    /// The edges and walks bound before, whose edges the walk may not take
+    /// (ID086): an iteration over one is not followed, so that the walks that
+    /// repeat it later are not enumerated.
+    pub(crate) apart: Vec<Slot>,
 }
 
 impl Planner<'_> {
@@ -78,13 +79,9 @@ impl Planner<'_> {
             .body
             .edges
             .iter()
-            .map(|e| {
-                let count = match e.ty {
-                    Some(None) => 0.0,
-                    Some(Some(t)) => self.est.edges(g, None, Some(t), OUT),
-                    None => self.est.edges(g, None, None, OUT),
-                };
-                count / n * if e.both { 2.0 } else { 1.0 }
+            .map(|e| match e.ty {
+                Some(None) => 0.0,
+                ty => self.degree(g, ty.flatten(), e.dirs),
             })
             .product();
         let hi = rep.max.unwrap_or(rep.min + 2).min(rep.min + 2);
@@ -95,6 +92,19 @@ impl Planner<'_> {
             return (rows.min(n) / n).clamp(0.0, 1.0);
         }
         (rows / n).clamp(0.0, 1.0)
+    }
+
+    /// The average number of edges of type `ty` a node has in the
+    /// directions `dirs`.
+    pub(super) fn degree(&self, g: usize, ty: Option<u64>, dirs: Dirs) -> f64 {
+        let mut count = 0.0;
+        if dirs.directed() > 0 {
+            count += self.est.edges(g, None, ty, OUT) * f64::from(dirs.directed());
+        }
+        if dirs.has(UND) {
+            count += self.est.edges(g, None, ty, UND);
+        }
+        count / self.est.all_nodes(g)
     }
 
     /// The operator of quantified step `rep` (edge slot `walk`) over
@@ -110,8 +120,9 @@ impl Planner<'_> {
         (from_slot, to_slot): (Slot, Slot),
         into: bool,
         forward: bool,
-        outer: &BTreeSet<Slot>,
+        outer: &Bound,
         est: f64,
+        apart: Vec<Slot>,
     ) -> Result<Node, Error> {
         let mut fb = outer.clone();
         fb.insert(rep.entry);
@@ -133,6 +144,7 @@ impl Planner<'_> {
             body_walk: rep.walk.clone(),
             groups: rep.groups.clone(),
             shortest: rep.shortest,
+            apart,
         }));
         Node::new(op, vec![cur, fwd, bwd], est).bounded()
     }
@@ -142,7 +154,7 @@ impl Planner<'_> {
     pub(super) fn path_values(
         cur: Node,
         paths: &[(Slot, Vec<Slot>)],
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
         mut preds: Option<&mut Preds>,
     ) -> Node {
         if paths.is_empty() {
@@ -175,6 +187,9 @@ impl Planner<'_> {
     /// search (module documentation), and whether it keeps every shortest
     /// path.
     fn bfs_shape(sp: &SearchPattern) -> Option<bool> {
+        if !sp.plain {
+            return None;
+        }
         let p = &sp.pattern;
         let [e] = p.edges.as_slice() else {
             return None;
@@ -195,12 +210,12 @@ impl Planner<'_> {
 
     /// Whether the unbound end node `slot` of a selective path pattern is
     /// worth binding before a search (module documentation): an equality
-    /// on one of its properties with a value that reads no slot, or an
-    /// estimate of at most one row.
-    fn pinned(&self, g: usize, slot: Slot, preds: &[Expr]) -> bool {
-        preds.iter().any(|p| {
-            matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if e.slots().is_empty() && !e.has_subquery())
-        }) || self.node_estimate(g, slot, preds) <= 1.0
+    /// on one of its properties with a value that reads only `bound` slots,
+    /// or an estimate of at most one row.
+    pub(super) fn pinned(&self, g: usize, slot: Slot, preds: &[Expr], bound: &Bound) -> bool {
+        preds.iter().any(
+            |p| matches!(prop_cmp(p, slot), Some((_, CmpOp::Eq, e)) if Self::independent(e, bound)),
+        ) || self.node_estimate(g, slot, preds, bound) <= 1.0
     }
 
     /// Plans the selective path patterns of a pattern over `cur`, in
@@ -210,13 +225,30 @@ impl Planner<'_> {
         mut cur: Node,
         g: usize,
         p: &Pattern,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
-        for sp in &p.searches {
-            cur = match Self::bfs_shape(sp) {
-                Some(all) => self.search_bfs(cur, g, sp, all, bound)?,
-                None => self.search_select(cur, g, sp, bound)?,
+        // The checks that wait for a path pattern after theirs.
+        let mut waiting: Vec<(&[Slot], ProductOp)> = Vec::new();
+        for (i, sp) in p.searches.iter().enumerate() {
+            cur = match (&sp.product, Self::bfs_shape(sp)) {
+                (Some(p), _) => {
+                    let (cur, check) = self.product(cur, g, sp, p, bound)?;
+                    let reads = p.later.as_ref().map_or(&[][..], |l| l.reads.as_slice());
+                    waiting.extend(check.map(|c| (reads, c)));
+                    cur
+                }
+                (None, Some(all)) => self.search_bfs(cur, g, sp, all, bound)?,
+                (None, None) => self.search_select(cur, g, sp, bound)?,
             };
+            let last = i + 1 == p.searches.len();
+            let (now, rest): (Vec<_>, Vec<_>) = waiting
+                .into_iter()
+                .partition(|(reads, _)| last || reads.iter().all(|s| bound.contains(s)));
+            waiting = rest;
+            for (_, check) in now {
+                let est = cur.est * OTHER_SELECTIVITY;
+                cur = Node::new(Op::Product(Box::new(check)), vec![cur], est).bounded()?;
+            }
         }
         Ok(cur)
     }
@@ -228,7 +260,7 @@ impl Planner<'_> {
         g: usize,
         sp: &SearchPattern,
         all: bool,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         let mut pat = sp.pattern.clone();
         if let Some(rep) = pat.edges[0].rep.as_mut() {
@@ -237,7 +269,7 @@ impl Planner<'_> {
         let (a, z) = sp.ends;
         let pair = [a, z]
             .iter()
-            .all(|s| bound.contains(s) || self.pinned(g, *s, &pat.predicates));
+            .all(|s| bound.contains(s) || self.pinned(g, *s, &pat.predicates, bound));
         if !pair || a == z {
             // One end, then a search to every node (or the step's
             // `Expand(Into)` form when the other end is bound).
@@ -264,7 +296,19 @@ impl Planner<'_> {
         let rep = e.rep.as_ref().expect("a quantified step");
         let (src, dst) = (pat.nodes[e.src].slot, pat.nodes[e.dst].slot);
         let est = cur.est * self.rep_probability(g, rep).max(f64::MIN_POSITIVE);
-        cur = self.repeat_node(cur, g, rep, e.slot, (src, dst), true, true, &outer, est)?;
+        let apart = Vec::new();
+        cur = self.repeat_node(
+            cur,
+            g,
+            rep,
+            e.slot,
+            (src, dst),
+            true,
+            true,
+            &outer,
+            est,
+            apart,
+        )?;
         bound.insert(e.slot);
         bound.extend(rep.groups.iter().map(|(_, s)| *s));
         cur = Self::path_values(cur, &pat.paths, bound, None);
@@ -281,7 +325,7 @@ impl Planner<'_> {
         cur: Node,
         g: usize,
         sp: &SearchPattern,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         let mut inner = bound.clone();
         let right = self.pattern(leaf(Op::Argument, 1.0), g, &sp.pattern, &mut inner)?;

@@ -250,15 +250,20 @@ lpg_test! {
 fn a_graph_type_integer_of_more_than_64_bits_is_corruption() {
     use crate::catalog::DEFAULT_SCHEMA_ID;
     use crate::query::exec::graph_type_of;
-    use crate::query::graph_type::{EdgeType, GraphType, NodeType, PropType};
+    use crate::query::graph_type::{EdgeType, GraphType, NodeType};
     let node = |l: &str| NodeType {
+        name: None,
+        key: BTreeSet::from([l.into()]),
         labels: BTreeSet::from([l.into()]),
-        props: vec![("p".into(), PropType::from_byte(1).unwrap())],
+        props: vec![("p".into(), crate::types::value_type::TypeKind::Bool.into())],
     };
     let ty = GraphType {
         nodes: vec![node("A"), node("B")],
         edges: vec![EdgeType {
+            name: None,
             label: "E".into(),
+            implied: BTreeSet::new(),
+            directed: true,
             src: 0,
             dst: 1,
             props: vec![],
@@ -302,4 +307,80 @@ fn a_graph_type_integer_of_more_than_64_bits_is_corruption() {
         }
     }
     tx.abort();
+}
+
+/// rmp #575: names, key labels, implied labels and undirected edge types keep
+/// their form through the encoding (version 2), each alone and all together,
+/// while a type without them has the bytes of version 1, which 0.1.0 wrote.
+/// An unknown version or flag, a flag of an edge type on a node type, and each
+/// proper prefix are refused.
+#[test]
+fn the_encoding_keeps_names_keys_and_directions() {
+    use crate::query::graph_type::{EdgeType, GraphType, NodeType};
+    let set = |ls: &[&str]| -> BTreeSet<String> { ls.iter().map(|l| (*l).to_owned()).collect() };
+    let mut seen = BTreeSet::new();
+    for form in 0..32u8 {
+        let has = |bit: u8| form & (1 << bit) != 0;
+        let ty = GraphType {
+            nodes: vec![
+                NodeType {
+                    name: has(0).then(|| "n".to_owned()),
+                    key: if has(1) {
+                        set(&["A"])
+                    } else {
+                        set(&["A", "B"])
+                    },
+                    labels: set(&["A", "B"]),
+                    props: vec![("p".into(), crate::types::value_type::TypeKind::Bool.into())],
+                },
+                NodeType {
+                    name: None,
+                    key: BTreeSet::new(),
+                    labels: BTreeSet::new(),
+                    props: vec![],
+                },
+            ],
+            edges: vec![EdgeType {
+                name: has(2).then(|| "e".to_owned()),
+                label: "E".into(),
+                implied: if has(3) { set(&["X", "Y"]) } else { set(&[]) },
+                directed: !has(4),
+                src: 1,
+                dst: 0,
+                props: vec![],
+            }],
+        };
+        let b = ty.encode();
+        assert_eq!(b[0], if form == 0 { 1 } else { 2 }, "form {form}");
+        assert_eq!(GraphType::decode(&b).as_ref(), Some(&ty), "form {form}");
+        assert!(seen.insert(b.clone()), "form {form}");
+        for n in 0..b.len() {
+            assert!(
+                GraphType::decode(&b[..n]).is_none(),
+                "form {form}, prefix {n}"
+            );
+        }
+        for version in [0, 3, 0xFF] {
+            let mut other = b.clone();
+            other[0] = version;
+            assert!(GraphType::decode(&other).is_none(), "version {version}");
+        }
+        if form != 0 {
+            // The version, the number of node types, the first one's flags.
+            for flag in 2..8 {
+                let mut other = b.clone();
+                other[2] |= 1 << flag;
+                assert!(
+                    GraphType::decode(&other).is_none(),
+                    "form {form}, flag {flag}"
+                );
+            }
+        }
+    }
+    // Version 1, byte by byte: nodes, each its labels and properties, edges.
+    let first = GraphType::decode(&[1, 1, 1, 1, b'A', 1, 1, b'p', 1, 1, 1, b'E', 0, 0, 0]);
+    let first = first.expect("a type of version 1");
+    assert_eq!(first.nodes[0].labels, set(&["A"]));
+    assert_eq!(first.nodes[0].key, set(&["A"]));
+    assert!(first.edges[0].directed && first.edges[0].label == "E");
 }

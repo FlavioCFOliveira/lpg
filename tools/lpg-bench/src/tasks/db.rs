@@ -136,6 +136,8 @@ pub fn close_open(run: &PerfRunData) -> Result<bool, TaskError> {
     let Some(db) = run.database().take() else {
         return Ok(false);
     };
+    #[cfg(feature = "bolt")]
+    super::bolt::close_host(run)?;
     run.sessions().clear();
     run.ext().set_procs_registered(false);
     run.block_on(db.close())

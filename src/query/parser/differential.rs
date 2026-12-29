@@ -130,9 +130,40 @@ fn with_duration_qualifiers(text: &str) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
+/// `text` without the `GROUP` of each `GROUP LIST` and `GROUP ARRAY`; `None`
+/// if there is none. The ISO BNF insert has it (`<list value type name>`),
+/// and `GQL.g4` does not.
+fn without_group_lists(text: &str) -> Option<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    let upper = text.to_ascii_uppercase();
+    for (i, group) in upper.match_indices("GROUP") {
+        let end = i + group.len();
+        let rest = upper[end..].trim_start();
+        let list = ["LIST", "ARRAY"]
+            .iter()
+            .any(|l| rest.strip_prefix(l).is_some_and(|r| !r.starts_with(word)));
+        if list && rest.len() < upper.len() - end && !text[..i].ends_with(word) {
+            out.push_str(&text[from..i]);
+            from = end;
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
+}
+
+/// `text` with the forms that lpg accepts beyond `GQL.g4` written in the
+/// grammar's own way; `None` if it has none.
+fn within_the_grammar(text: &str) -> Option<String> {
+    match without_group_lists(text) {
+        Some(t) => Some(with_duration_qualifiers(&t).unwrap_or(t)),
+        None => with_duration_qualifiers(text),
+    }
+}
+
 /// The texts on which lpg and `expected` differ, with the oracle's
-/// verdict, but for those that the oracle accepts with the qualifiers of
-/// [`with_duration_qualifiers`].
+/// verdict, but for those that the oracle accepts as
+/// [`within_the_grammar`] writes them.
 fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool)> {
     let got = lpg_labels(texts);
     texts
@@ -142,9 +173,27 @@ fn differences<'a>(texts: &'a [String], expected: &[bool]) -> Vec<(&'a str, bool
         .filter(|((_, e), g)| **e != *g)
         .map(|((t, e), _)| (t.as_str(), *e))
         .filter(|(t, oracle)| {
-            *oracle || !with_duration_qualifiers(t).is_some_and(|q| oracle_labels(&[q])[0])
+            *oracle || !within_the_grammar(t).is_some_and(|q| oracle_labels(&[q])[0])
         })
         .collect()
+}
+
+#[test]
+fn a_group_list_loses_its_group() {
+    for (text, want) in [
+        (
+            "{a group ARRAY not Null, b GROUP  LIST}",
+            Some("{a  ARRAY not Null, b   LIST}"),
+        ),
+        (
+            "GROUP LIST<DURATION>",
+            Some(" LIST<DURATION (DAY TO SECOND)>"),
+        ),
+        ("GROUP BY list", None),
+        ("GROUPLIST, a_group list, GROUP listed", None),
+    ] {
+        assert_eq!(within_the_grammar(text).as_deref(), want, "{text}");
+    }
 }
 
 #[test]
@@ -219,6 +268,47 @@ fn corpora() -> Vec<PathBuf> {
 /// The corpus of the GQL texts of the conformance scenarios
 /// (`tests/tck/`, `crate::tck::scenario_texts`).
 const SCENARIO_TEXTS: &str = "src/query/testdata/scenarios";
+
+/// The scenario texts that lpg accepts and `GQL.g4` does not, with the
+/// production of the ISO BNF insert that it lacks. gql-compat @ `9de1991`
+/// expects them to run (GL12, GQ19; `ISO_BNF` in
+/// `docs/evidence/lab-sprint-3/gqlcompat_translate.py`).
+const ISO_BNF: [(&str, &str); 3] = [
+    ("0f071b5d3e6e3c88.gql", "<SQL-interval literal>"),
+    ("cd64e9116bd4938e.gql", "<SQL-interval literal>"),
+    ("a1d7d5d363856b07.gql", "<graph pattern yield item list>"),
+];
+
+/// The forms of the ISO BNF insert that `GQL.g4` lacks and lpg accepts (rmp
+/// #544), each with its production, and the form next to it that the grammar
+/// has.
+const BEYOND: [(&str, &str, &str); 5] = [
+    (
+        "MATCH (TEMP a)-[e]->(b) RETURN *",
+        "<element variable declaration>",
+        "MATCH (a)-[e]->(b) RETURN *",
+    ),
+    (
+        "MATCH (n) RETURN NO BINDINGS",
+        "<return statement body>",
+        "MATCH (n) RETURN *",
+    ),
+    (
+        "MATCH (n) YIELD NO BINDINGS RETURN 1 AS x",
+        "<graph pattern yield item list>",
+        "MATCH (n) YIELD n RETURN 1 AS x",
+    ),
+    (
+        "RETURN 1 IS TYPED GROUP LIST<INT>",
+        "<list value type name>",
+        "RETURN 1 IS TYPED LIST<INT>",
+    ),
+    (
+        "RETURN 1 IS TYPED INT GROUP ARRAY",
+        "<list value type name>",
+        "RETURN 1 IS TYPED INT ARRAY",
+    ),
+];
 
 /// The corpus of the GQL texts of lpg's tests.
 const TEST_TEXTS: &str = "src/query/testdata/tests";
@@ -401,16 +491,52 @@ fn stored_corpora_match_the_oracle_labels() {
     for dir in corpora() {
         let rows = labelled_dir(&dir);
         assert!(!rows.is_empty(), "{}", dir.display());
+        let mut beyond = 0;
         let mismatches: Vec<_> = rows
             .iter()
-            .filter(|(_, text, accepted)| lpg_accepts(text) != *accepted)
+            .filter(|(name, text, accepted)| {
+                let differs = lpg_accepts(text) != *accepted;
+                if ISO_BNF.iter().any(|(file, _)| file == name) {
+                    beyond += 1;
+                    // Listed: lpg must accept it, and the grammar must not.
+                    return !differs || *accepted;
+                }
+                differs
+            })
             .map(|(name, _, accepted)| (name.clone(), *accepted))
             .collect();
         assert!(
             mismatches.is_empty(),
-            "{}: lpg differs from the oracle on {mismatches:?}",
+            "{}: lpg differs from the oracle on {mismatches:?}, or no longer on a text of ISO_BNF",
             dir.display()
         );
+        if dir.ends_with(SCENARIO_TEXTS) {
+            assert_eq!(beyond, ISO_BNF.len(), "a text of ISO_BNF is gone");
+        }
+    }
+}
+
+/// lpg accepts each form of [`BEYOND`].
+#[test]
+fn the_forms_beyond_the_grammar_are_accepted() {
+    for (text, production, plain) in BEYOND {
+        assert!(lpg_accepts(text), "{production}: {text}");
+        assert!(lpg_accepts(plain), "{plain}");
+    }
+}
+
+/// The oracle refuses each form of [`BEYOND`], and accepts the one next to
+/// it: each is a form that the grammar lacks.
+#[test]
+#[ignore = "needs the oracle binary (tools/gql-oracle)"]
+fn differential_forms_beyond_the_grammar_are_refused_by_it() {
+    let texts: Vec<String> = (BEYOND.iter())
+        .flat_map(|(text, _, plain)| [(*text).to_owned(), (*plain).to_owned()])
+        .collect();
+    let labels = oracle_labels(&texts);
+    for (text, accepted) in texts.iter().zip(labels) {
+        let beyond = BEYOND.iter().any(|(t, _, _)| t == text);
+        assert_eq!(accepted, !beyond, "{text}");
     }
 }
 

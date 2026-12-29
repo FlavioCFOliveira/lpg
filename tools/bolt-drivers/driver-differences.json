@@ -1,0 +1,19 @@
+{
+  "about": "Where another driver shows a different behaviour of the same server than the Python driver. `suites` names the other driver; its value is the one compared.",
+  "rules": [
+    {"id": "G1", "scenarios": ["*"], "paths": ["*/error/class"], "reason": "Each driver has its own classes for its own errors."},
+    {"id": "G2", "scenarios": ["auth.none_refused"], "paths": ["/error/message", "/error/description"], "reason": "Python sends LOGON without a scheme for no authentication; the others send the scheme `none`."},
+    {"id": "G3", "suites": ["go*", "dotnet*"], "scenarios": ["bookmark.malformed"], "paths": ["/empty/*"], "reason": "Go and .NET drop an empty bookmark; Python sends it."},
+    {"id": "G4", "suites": ["go*", "dotnet*"], "scenarios": ["error.empty_text"], "paths": ["/empty/*"], "reason": "Python refuses an empty statement itself; Go and .NET send it."},
+    {"id": "G5", "suites": ["go*"], "scenarios": ["error.in_transaction"], "paths": ["/next_run/*"], "reason": "After a failure in a transaction Python gives an error of its own; Go gives the server's error again. Neither sends the RUN."},
+    {"id": "G6", "suites": ["go*"], "scenarios": ["value.node_as_parameter"], "paths": ["*"], "reason": "Python refuses a node as a parameter; Go sends the fields of its struct as a map."},
+    {"id": "G7", "scenarios": ["value.param.duration_negative"], "paths": ["/duration/*"], "reason": "Python gives the seconds and the nanoseconds of a duration one sign before it sends them."},
+    {"id": "G8", "suites": ["go@5.*"], "scenarios": ["value.param.vector_*"], "paths": ["/error/*"], "reason": "Before 6.0 Python refuses a vector itself; Go sends it, and the server refuses it."},
+    {"id": "G9", "suites": ["go@5.0", "java@5.0", "javascript@5.0", "dotnet@5.0"], "scenarios": ["auth.verify"], "paths": ["/wrong*"], "reason": "Without LOGON (5.1) no driver can verify other credentials on an open connection: Python says false, Go, Java, JavaScript and .NET give an error."},
+    {"id": "J1", "suites": ["java", "java@*"], "scenarios": ["bookmark.malformed"], "paths": ["/empty/*"], "reason": "Java refuses an empty bookmark itself."},
+    {"id": "J2", "suites": ["java", "java@*"], "scenarios": ["stream.partial_consume"], "paths": ["/summary/times"], "got": false, "reason": "Java loses the time until the first row when a result with several PULL is consumed before its end."},
+    {"id": "S1", "suites": ["javascript*"], "scenarios": ["auth.session_wrong"], "paths": ["/0/error/*"], "reason": "JavaScript sends RUN together with LOGON, and shows the server's refusal of the LOGON as a ProtocolError of its own."},
+    {"id": "S2", "suites": ["javascript*"], "scenarios": ["error.empty_text"], "paths": ["/space/error/*"], "reason": "JavaScript refuses a statement of blanks itself, too."},
+    {"id": "N1", "suites": ["dotnet@5.*"], "scenarios": ["value.param.vector_*"], "paths": ["*"], "reason": "Before 6.0 .NET sends a vector as a list of its elements, without an error; Python refuses it."}
+  ]
+}

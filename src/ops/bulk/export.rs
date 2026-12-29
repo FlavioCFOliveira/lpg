@@ -13,7 +13,7 @@
 //! the result's nodes and edges the same way, which also removes
 //! duplicates.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::dump::{DumpCatalog, DumpObject, DumpWriter, Scope as DumpScope};
@@ -22,9 +22,11 @@ use super::{ExportSummary, Format};
 use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
-use crate::index::SchemaDef;
+use crate::index::{SchemaDef, SchemaKind};
+use crate::query::exec::{Held, value_bytes};
 use crate::storage::engine::Engine;
-use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::storage::graph::{Graph, UNDIRECTED, decode_edge, element_of};
+use crate::sync::Arc;
 use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
@@ -49,6 +51,7 @@ pub(crate) struct EdgeOut {
     pub(crate) id: u64,
     pub(crate) src: u64,
     pub(crate) dst: u64,
+    pub(crate) directed: bool,
     pub(crate) ty: String,
     pub(crate) props: Vec<(String, Value)>,
 }
@@ -156,6 +159,7 @@ pub(crate) fn each_edge_tx(
                 id,
                 src: e.src,
                 dst: e.dst,
+                directed: e.directed,
                 ty: token_name(engine, e.ty)?,
                 props: named(engine, e.props)?,
             },
@@ -175,6 +179,8 @@ pub(crate) struct Seen {
     pub(crate) delimiter: bool,
     /// A float value is NaN or infinite.
     pub(crate) non_finite: bool,
+    /// An integer value, or an integer element of a list, is outside INT64.
+    pub(crate) wide_integer: bool,
     /// A point value, or a point element of a list, has a NaN or infinite
     /// coordinate.
     pub(crate) non_finite_point: bool,
@@ -187,6 +193,7 @@ impl Seen {
         match v {
             Value::String(s) => self.empty_string |= s.is_empty(),
             Value::Float(x) => self.non_finite |= !x.is_finite(),
+            Value::Numeric(n) => self.wide_integer |= n.is_integer(),
             Value::Point(p) => self.non_finite_point |= !finite(p),
             Value::List(items) => {
                 for i in items.iter() {
@@ -196,6 +203,7 @@ impl Seen {
                             self.delimiter |= s.contains(';');
                         }
                         Value::Float(x) => self.non_finite |= !x.is_finite(),
+                        Value::Numeric(n) => self.wide_integer |= n.is_integer(),
                         Value::Point(p) => self.non_finite_point |= !finite(p),
                         _ => {}
                     }
@@ -224,6 +232,9 @@ pub(crate) struct Analysis {
     /// A node label is empty or holds `;`: a CSV `:LABEL` field cannot
     /// hold it.
     pub(crate) typed_labels: bool,
+    /// Whether an edge is directed, and whether one is undirected.
+    pub(crate) directed: bool,
+    pub(crate) undirected: bool,
 }
 
 impl Analysis {
@@ -235,6 +246,8 @@ impl Analysis {
     }
 
     pub(crate) fn edge(&mut self, e: &EdgeOut) {
+        self.directed |= e.directed;
+        self.undirected |= !e.directed;
         for (k, v) in &e.props {
             self.edge.entry(k.clone()).or_default().add(v);
         }
@@ -282,23 +295,43 @@ pub(crate) fn parse_labels(text: &str) -> Result<Vec<String>, Error> {
 /// transaction ([`Contents`]).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ContentsMap {
-    pub(crate) nodes: HashMap<u64, super::model::Labelled>,
+    pub(crate) nodes: HashMap<u64, NodeContents>,
     pub(crate) edges: HashMap<u64, EdgeContents>,
 }
 
-/// An edge's type, start, end and properties.
-pub(crate) type EdgeContents = (String, u64, u64, Vec<(String, Value)>);
+/// Properties by name.
+type Named = Vec<(Arc<str>, Value)>;
+
+/// A node's labels and properties.
+pub(crate) type NodeContents = (Vec<Arc<str>>, Named);
+
+/// An edge's type, start, end, whether it is directed, and its properties.
+/// The start and end of an undirected edge are its ends in the order stored.
+pub(crate) type EdgeContents = (Arc<str>, u64, u64, bool, Named);
+
+/// Copies of the names of `props`.
+pub(super) fn with_names(props: &[(Arc<str>, Value)]) -> Vec<(String, Value)> {
+    let own = |(k, v): &(Arc<str>, Value)| (k.to_string(), v.clone());
+    props.iter().map(own).collect()
+}
 
 impl Contents for ContentsMap {
     fn node(&self, id: u64) -> (Vec<String>, Vec<(String, Value)>) {
-        self.nodes.get(&id).cloned().unwrap_or_default()
+        self.nodes.get(&id).map_or_else(Default::default, |(l, p)| {
+            (l.iter().map(|l| l.to_string()).collect(), with_names(p))
+        })
     }
 
     fn edge(&self, id: u64) -> (String, u64, u64, Vec<(String, Value)>) {
         self.edges
             .get(&id)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), 0, 0, Vec::new()))
+            .map_or_else(Default::default, |(ty, src, dst, _, p)| {
+                (ty.to_string(), *src, *dst, with_names(p))
+            })
+    }
+
+    fn directed(&self, id: u64) -> bool {
+        self.edges.get(&id).is_none_or(|e| e.3)
     }
 }
 
@@ -331,77 +364,186 @@ pub(crate) fn elements(v: &Value, nodes: &mut Vec<u64>, edges: &mut Vec<u64>) {
     }
 }
 
-/// Reads the contents of the nodes and edges `values` hold into `into`,
-/// from transaction `tx`: each is looked up in every graph the snapshot
-/// sees, since element identifiers are unique in the database (TS-07).
-///
-/// A result can hold an element its statement never read, such as one given
-/// as a parameter (rmp #381). So `auth` is asked `TRAVERSE` and `READ` on
-/// the graph of each element before its contents are kept, once per graph
-/// while `asked` lives.
-///
-/// # Errors
-///
-/// 42NFF for a refusal; storage errors; 50N00 for a malformed record.
-pub(crate) fn read_contents(
-    engine: &Engine,
-    tx: &mut Transaction,
-    values: &[Value],
-    into: &mut ContentsMap,
-    asked: &mut BTreeSet<u64>,
-    auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mut allow = |tx: &mut Transaction, graph: u64| -> Result<(), Error> {
-        if asked.contains(&graph) {
+/// How [`read_contents`] reads: the graphs it looks in, whom it asks and
+/// what it charges.
+pub(crate) struct Reading<'a> {
+    engine: &'a Engine,
+    /// The graphs looked in before the others: those of the statement, which
+    /// hold nearly every element of its result.
+    first: &'a [Graph],
+    /// The other graphs the snapshot sees, once an element was in none of
+    /// `first`.
+    others: Option<Vec<Graph>>,
+    /// The graphs allowed so far.
+    asked: &'a mut BTreeSet<u64>,
+    auth: &'a dyn Fn(&[Request]) -> Result<(), Error>,
+    /// What the contents kept are charged to, if anything.
+    pub(crate) held: Option<&'a mut Held>,
+}
+
+impl<'a> Reading<'a> {
+    /// Looks in every graph and charges nothing. `asked` holds the graphs
+    /// that `auth` has allowed.
+    pub(crate) fn new(
+        engine: &'a Engine,
+        asked: &'a mut BTreeSet<u64>,
+        auth: &'a dyn Fn(&[Request]) -> Result<(), Error>,
+    ) -> Reading<'a> {
+        Reading {
+            engine,
+            first: &[],
+            others: None,
+            asked,
+            auth,
+            held: None,
+        }
+    }
+
+    /// Looks in `first` before the other graphs, and charges the contents to
+    /// `held` before they are kept.
+    pub(crate) fn charged(self, first: &'a [Graph], held: &'a mut Held) -> Reading<'a> {
+        Reading {
+            first,
+            held: Some(held),
+            ..self
+        }
+    }
+
+    /// What `read` finds in the graph that holds it, once the graph is
+    /// allowed; `None` if no graph has it.
+    fn find<T>(
+        &mut self,
+        tx: &mut Transaction,
+        read: impl Fn(&mut Transaction, &Graph) -> crate::storage::error::Result<Option<T>>,
+    ) -> Result<Option<T>, Error> {
+        for g in self.first {
+            if let Some(found) = read(tx, g)? {
+                self.allow(tx, g.id)?;
+                return Ok(Some(found));
+            }
+        }
+        if self.others.is_none() {
+            let mut others = Vec::new();
+            for id in tx.graph_ids()? {
+                if !self.first.iter().any(|g| g.id == id) {
+                    others.push(tx.graph(id)?);
+                }
+            }
+            self.others = Some(others);
+        }
+        for g in self.others.iter().flatten() {
+            if let Some(found) = read(tx, g)? {
+                let id = g.id;
+                self.allow(tx, id)?;
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn allow(&mut self, tx: &mut Transaction, graph: u64) -> Result<(), Error> {
+        if self.asked.contains(&graph) {
             return Ok(());
         }
-        auth(&[
+        (self.auth)(&[
             on_graph(tx, Action::Traverse, graph)?,
             on_graph(tx, Action::Read, graph)?,
         ])?;
-        asked.insert(graph);
+        self.asked.insert(graph);
         Ok(())
-    };
+    }
+
+    /// Charges an entry of a map of `T` with the heap bytes `heap` counts.
+    fn charge<T>(
+        &mut self,
+        tx: &mut Transaction,
+        heap: impl FnOnce() -> usize,
+    ) -> Result<(), Error> {
+        if let Some(held) = &mut self.held {
+            // A hash map has at most 16/7 slots per entry, with a byte of
+            // control each, and half as many more while it grows.
+            let slots = 4 * (size_of::<(u64, T)>() + 1);
+            held.grow_in(tx, (slots + heap()) as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// The heap bytes of properties by name, without the names, which are shared.
+fn props_heap(props: &Named) -> usize {
+    let slots = props.capacity() * size_of::<(Arc<str>, Value)>();
+    let held = props
+        .iter()
+        .map(|(_, v)| value_bytes(v) - size_of::<Value>());
+    slots + held.sum::<usize>()
+}
+
+/// The name of token `id`, shared with the catalog, which is charged for it.
+fn shared_name(engine: &Engine, id: u64) -> Result<Arc<str>, Error> {
+    engine
+        .shared_name(id)
+        .ok_or_else(|| crate::api::internal("a record names an unknown token"))
+}
+
+/// `props` by shared names.
+fn shared_names(engine: &Engine, props: Vec<(u64, Value)>) -> Result<Named, Error> {
+    // Collected into a `Result`, the vector would not know its length and grow.
+    let mut out = Vec::with_capacity(props.len());
+    for (k, v) in props {
+        out.push((shared_name(engine, k)?, v));
+    }
+    Ok(out)
+}
+
+/// Reads the contents of the nodes and edges `values` hold into `into`,
+/// from transaction `tx`: each is looked up in every graph the snapshot
+/// sees, since element identifiers are unique in the database (TS-07). One
+/// that no graph holds, because it was deleted, gets no entry in `into`.
+///
+/// A result can hold an element its statement never read, such as one given
+/// as a parameter (rmp #381). So the authoriser of `how` is asked `TRAVERSE`
+/// and `READ` on the graph of each element before its contents are kept,
+/// once per graph while the set of `how` lives.
+///
+/// # Errors
+///
+/// 42NFF for a refusal; 51N72 and 51N73 for contents that do not fit the
+/// memory; storage errors; 50N00 for a malformed record.
+pub(crate) fn read_contents(
+    how: &mut Reading<'_>,
+    tx: &mut Transaction,
+    values: &[Value],
+    into: &mut ContentsMap,
+) -> Result<(), Error> {
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for v in values {
         elements(v, &mut nodes, &mut edges);
     }
-    if nodes.is_empty() && edges.is_empty() {
-        return Ok(());
-    }
-    let graphs: Vec<Graph> = tx
-        .graph_ids()?
-        .into_iter()
-        .map(|g| tx.graph(g))
-        .collect::<Result<_, _>>()?;
     for id in nodes {
         if into.nodes.contains_key(&id) {
             continue;
         }
-        for g in &graphs {
-            if let Some((labels, props)) = tx.node(g, id)? {
-                allow(tx, g.id)?;
-                let labels = labels
-                    .into_iter()
-                    .map(|t| token_name(engine, t))
-                    .collect::<Result<_, _>>()?;
-                into.nodes.insert(id, (labels, named(engine, props)?));
-                break;
-            }
+        if let Some((labels, props)) = how.find(tx, |tx, g| tx.node(g, id))? {
+            let labels: Vec<Arc<str>> = labels
+                .into_iter()
+                .map(|t| shared_name(how.engine, t))
+                .collect::<Result<_, _>>()?;
+            let props = shared_names(how.engine, props)?;
+            how.charge::<NodeContents>(tx, || {
+                labels.capacity() * size_of::<Arc<str>>() + props_heap(&props)
+            })?;
+            into.nodes.insert(id, (labels, props));
         }
     }
     for id in edges {
         if into.edges.contains_key(&id) {
             continue;
         }
-        for g in &graphs {
-            if let Some(e) = tx.edge(g, id)? {
-                allow(tx, g.id)?;
-                let ty = token_name(engine, e.ty)?;
-                into.edges
-                    .insert(id, (ty, e.src, e.dst, named(engine, e.props)?));
-                break;
-            }
+        if let Some(e) = how.find(tx, |tx, g| tx.edge(g, id))? {
+            let ty = shared_name(how.engine, e.ty)?;
+            let props = shared_names(how.engine, e.props)?;
+            how.charge::<EdgeContents>(tx, || props_heap(&props))?;
+            into.edges.insert(id, (ty, e.src, e.dst, e.directed, props));
         }
     }
     Ok(())
@@ -537,9 +679,47 @@ fn all_objects(tx: &mut Transaction) -> Result<Vec<crate::catalog::Object>, Erro
     Ok(out)
 }
 
-/// Writes the native dump of `scope` (TS-26): every token, the catalog
+/// The tokens that the elements of `g` which the snapshot sees and the
+/// definitions `defs` use.
+///
+/// # Errors
+///
+/// Storage errors; 50N00 for a malformed record.
+fn used_tokens(tx: &mut Transaction, g: &Graph, defs: &[SchemaDef]) -> Result<HashSet<u64>, Error> {
+    let malformed = || crate::api::internal("a malformed record");
+    let mut used: HashSet<u64> = HashSet::new();
+    for d in defs {
+        used.extend(&d.props);
+        // A lookup index is on no name: its 0 is also the first token.
+        if d.kind != SchemaKind::Lookup {
+            used.insert(d.token);
+        }
+    }
+    each_raw(tx, g.nodes, &mut |_, _, v| {
+        record::count_items(v, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    each_raw(tx, g.edges, &mut |_, _, v| {
+        let (head, record) = v.split_at_checked(24).ok_or_else(malformed)?;
+        let ty = u64::from_be_bytes(head[16..].try_into().expect("8 bytes"));
+        used.insert(ty & !UNDIRECTED);
+        record::count_items(record, |t| {
+            used.insert(t);
+        })
+        .map(drop)
+        .ok_or_else(malformed)
+    })?;
+    Ok(used)
+}
+
+/// Writes the native dump of `scope` (TS-26): the tokens, the catalog
 /// objects of a database, the raw records of each graph, then the index
-/// and constraint definitions.
+/// and constraint definitions. The dump of a graph has the tokens that its
+/// elements and definitions use, which takes a read of the graph before
+/// the one that writes the records (FR-IMP-003).
 fn dump(
     engine: &Engine,
     tx: &mut Transaction,
@@ -581,7 +761,6 @@ fn dump(
             DumpScope::Graph
         }
     };
-    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     let mut defs: Vec<SchemaDef> = Vec::new();
     let mut handles = Vec::new();
     for &(did, id) in &graphs {
@@ -592,6 +771,11 @@ fn dump(
             defs.push(d);
         }
     }
+    if let (DumpScope::Graph, [(_, g)]) = (dscope, &handles[..]) {
+        let used = used_tokens(tx, g, &defs)?;
+        catalog.tokens.retain(|(id, _, _)| used.contains(id));
+    }
+    let mut dw = DumpWriter::new(w, dscope, &catalog).map_err(io_error)?;
     for (did, g) in &handles {
         each_raw(tx, g.nodes, &mut |_, k, v| {
             let id = element_of(k).ok_or_else(|| crate::api::internal("a malformed node key"))?;

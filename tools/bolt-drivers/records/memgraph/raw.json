@@ -1,0 +1,6595 @@
+{
+ "auth.hello_routing_context": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.hello_twice": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.hello_with_credentials_5.8": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.hello_without_bolt_agent": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.hello_without_user_agent": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.hello_wrong_credentials_5.0": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.logoff_in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   "silence"
+  ]
+ ],
+ "auth.logoff_logon": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "connection_id": "<text>",
+     "server": "Neo4j/v5.11.0 compatible graph database server - Memgraph"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ]
+ ],
+ "auth.logoff_logon_wrong": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.Security.Unauthenticated",
+     "message": "Authentication failure"
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "auth.logoff_then_run": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "auth.logon_credentials_not_text": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.logon_twice": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "auth.logon_without_scheme": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.logon_wrong": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.reset_before_logon": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.run_before_hello": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "auth.run_before_logon": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "commit.write_discarded": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "i"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "stats": {
+      "labels-added": 1,
+      "labels-removed": 0,
+      "nodes-created": 1,
+      "nodes-deleted": 0,
+      "properties-set": 0,
+      "relationships-created": 0,
+      "relationships-deleted": 0
+     },
+     "type": "w"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  {
+   "stored": [
+    [
+     1
+    ]
+   ]
+  }
+ ],
+ "commit.write_not_pulled": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "stored": [
+    [
+     0
+    ]
+   ]
+  }
+ ],
+ "commit.write_partly_pulled": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "i"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "stored": [
+    [
+     0
+    ]
+   ]
+  }
+ ],
+ "commit.write_with_rows_not_pulled": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "i"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "stored": [
+    [
+     0
+    ]
+   ]
+  }
+ ],
+ "extra.bookmarks_empty": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.bookmarks_int": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.bookmarks_malformed": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.bookmarks_null": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.bookmarks_text": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.db_empty": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You are not authorized on the database \"\"! Please contact your database administrator."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You are not authorized on the database \"\"! Please contact your database administrator."
+    }
+   ]
+  ]
+ },
+ "extra.db_int": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ]
+ },
+ "extra.db_null": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ]
+ },
+ "extra.db_unknown": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You are not authorized on the database \"nosuchdb\"! Please contact your database administrator."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You are not authorized on the database \"nosuchdb\"! Please contact your database administrator."
+    }
+   ]
+  ]
+ },
+ "extra.imp_user": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Trying to impersonate a user that doesn't exist."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Trying to impersonate a user that doesn't exist."
+    }
+   ]
+  ]
+ },
+ "extra.imp_user_empty": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Trying to impersonate a user that doesn't exist."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Trying to impersonate a user that doesn't exist."
+    }
+   ]
+  ]
+ },
+ "extra.imp_user_null": {
+  "BEGIN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Malformed config input."
+    }
+   ]
+  ]
+ },
+ "extra.metadata_list": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.metadata_null": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.mode_int": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.mode_null": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.mode_r": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.mode_w": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.mode_x": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.notifications_disabled_classifications": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.notifications_unknown_severity": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.run_in_transaction_with_fields": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ ],
+ "extra.run_parameters_null": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "extra.run_text_not_text": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "extra.run_without_extra": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "extra.timeout_negative": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.timeout_null": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.timeout_text": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.timeout_zero": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "extra.unknown_field": {
+  "BEGIN": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "PULL of BEGIN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "PULL of RUN": [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  "RUN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  "RUN in BEGIN": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ]
+ },
+ "failed.begin": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.commit": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.discard": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.logoff": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.logon": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.pull": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.rollback": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.route": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.run": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "failed.telemetry": {
+  "pull": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "run": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  },
+  "transaction": {
+   "answer": [
+    [
+     "IGNORED"
+    ]
+   ],
+   "failed": true,
+   "reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ]
+  }
+ },
+ "frame.bytes_after_the_message": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ]
+ ],
+ "frame.half_message_then_close": [
+  [
+   1
+  ]
+ ],
+ "frame.noop_chunks": [
+  [
+   "FAILURE",
+   {
+    "code": "Memgraph.ExecutionException",
+    "message": "Something went wrong while executing the query! Check the server logs for more details."
+   }
+  ]
+ ],
+ "frame.not_a_structure": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "frame.one_byte_chunks": [
+  [
+   "SUCCESS",
+   {
+    "fields": [
+     "x"
+    ]
+   }
+  ]
+ ],
+ "frame.reset_with_a_field": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   "closed"
+  ]
+ ],
+ "handshake.bad_magic": "00 86 b1 7f",
+ "handshake.drivers_offer": "00 00 02 05",
+ "handshake.first_of_two_is_lower": "00 86 b1 7f",
+ "handshake.last_of_four": "00 86 b1 7f",
+ "handshake.manifest_after_a_version": "00 86 b1 7f",
+ "handshake.manifest_unknown_version": "00 86 b1 7f",
+ "handshake.none": "00 86 b1 7f",
+ "handshake.only.3.0": "00 86 b1 7f",
+ "handshake.only.4.0": "00 00 00 04",
+ "handshake.only.4.1": "00 00 01 04",
+ "handshake.only.4.2": "00 86 b1 7f",
+ "handshake.only.4.3": "00 00 03 04",
+ "handshake.only.4.4": "00 00 04 04",
+ "handshake.only.5.0": "00 86 b1 7f",
+ "handshake.only.5.1": "00 86 b1 7f",
+ "handshake.only.5.2": "00 00 02 05",
+ "handshake.only.5.3": "00 86 b1 7f",
+ "handshake.only.5.4": "00 86 b1 7f",
+ "handshake.only.5.5": "00 86 b1 7f",
+ "handshake.only.5.6": "00 86 b1 7f",
+ "handshake.only.5.7": "00 86 b1 7f",
+ "handshake.only.5.8": "00 86 b1 7f",
+ "handshake.only.5.9": "00 86 b1 7f",
+ "handshake.only.6.0": "00 86 b1 7f",
+ "handshake.only.6.1": "00 86 b1 7f",
+ "handshake.only.6.2": "00 86 b1 7f",
+ "handshake.only.7.0": "00 86 b1 7f",
+ "handshake.range_5.5_to_5.5_then_5.0": "00 86 b1 7f",
+ "handshake.range_5.6_to_5.4": "00 86 b1 7f",
+ "handshake.range_5.8_to_5.0": "00 00 02 05",
+ "handshake.range_6.1_to_6.0": "00 86 b1 7f",
+ "handshake.range_beyond_the_highest": "00 86 b1 7f",
+ "lost.in_transaction": {
+  "k": [
+   [
+    1
+   ]
+  ],
+  "lock_free_within_5_s": true
+ },
+ "lost.while_running": {
+  "lock_free_within_19_s": false
+ },
+ "manifest.choice.4.4": "no manifest",
+ "manifest.choice.5.0": "no manifest",
+ "manifest.choice.5.5_not_offered": "no manifest",
+ "manifest.choice.6.1": "no manifest",
+ "manifest.choice.7.0_not_offered": "no manifest",
+ "manifest.choice.long_capability": "no manifest",
+ "manifest.choice.none": "no manifest",
+ "manifest.choice.unknown_capability": "no manifest",
+ "manifest.choice.with_a_range": "no manifest",
+ "manifest.offer": {
+  "answer": "00 86 b1 7f"
+ },
+ "pull.discard": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ]
+ ],
+ "pull.error_mid_stream": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "y"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Invalid types: int and int for '/'."
+    }
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.exact_size": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     2
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     4
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     5
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ]
+ ],
+ "pull.in_parts": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     2
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     4
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     5
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ]
+ ],
+ "pull.minus_two": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Invalid arguments sent: n - Cannot fetch negative number of results!"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.n_null": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     2
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     4
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     5
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.n_text": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     2
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     4
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     5
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.no_map": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "pull.qid": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "pull.qid_finished": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "pull.qid_in_autocommit": "not run: it ends the server's process (exit 134)",
+ "pull.qid_unknown": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Invalid arguments sent: qid - Query with specified ID does not exist!"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.unknown_field": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.without_n": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     2
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     3
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     4
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     5
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "1.3"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "pull.zero": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "reset.autocommit_write_not_pulled": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": []
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  {
+   "stored": [
+    [
+     0
+    ]
+   ]
+  }
+ ],
+ "reset.discards_queued": {
+  "last": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "next": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ]
+ },
+ "reset.in_ready": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ]
+ ],
+ "reset.in_streaming": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     0
+    ]
+   ],
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "has_more": true,
+     "run_id": "<uuid>"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ]
+ ],
+ "reset.in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "stats": {
+      "labels-added": 1,
+      "labels-removed": 0,
+      "nodes-created": 1,
+      "nodes-deleted": 0,
+      "properties-set": 0,
+      "relationships-created": 0,
+      "relationships-deleted": 0
+     },
+     "type": "w"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  {
+   "stored": [
+    [
+     0
+    ]
+   ]
+  },
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "No current transaction to commit."
+    }
+   ]
+  ]
+ ],
+ "reset.while_running": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "c"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "silence"
+   ]
+  ],
+  [
+   [
+    "silence"
+   ]
+  ],
+  {
+   "within_5_s": false
+  },
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+     "message": "Transaction was asked to abort because of transaction timeout."
+    }
+   ]
+  ]
+ ],
+ "reset.while_waiting_for_a_lock": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": []
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.TransientError.MemgraphError.MemgraphError",
+     "message": "Cannot resolve conflicting transactions. Retry this transaction when the conflicting transaction is finished. For more details, visit https://memgraph.com/docs"
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  {
+   "within_5_s": true
+  },
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.address": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.bookmark_malformed": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.database": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.database_null": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.empty": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.imp_user": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.no_extra": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "route.old_form": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "route.unknown_database": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ ],
+ "state.begin_in_streaming": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.begin_in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Nested transactions are not supported."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.commit_after_failure": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+    }
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.commit_in_ready": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "No current transaction to commit."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.commit_in_transaction_streaming": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.discard_in_ready": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.failed_ignores_until_reset": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+    }
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "RECORD",
+    [
+     1
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ]
+  ]
+ ],
+ "state.hello_in_ready": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.logoff_after_failure": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+    }
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  [
+   "silence"
+  ]
+ ],
+ "state.pipelined_after_failure": [
+  [
+   "SUCCESS",
+   {}
+  ],
+  [
+   "FAILURE",
+   {
+    "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+    "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+   }
+  ],
+  [
+   "IGNORED"
+  ],
+  [
+   "IGNORED"
+  ],
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ]
+ ],
+ "state.pull_in_ready": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.pull_in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.response_message": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.rollback_after_failure": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+    }
+   ]
+  ],
+  [
+   [
+    "IGNORED"
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.rollback_in_ready": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "No current transaction to rollback."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.rollback_in_transaction_streaming": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.route_in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "x"
+      ]
+     }
+    ]
+   ],
+   "then_reset": [
+    [
+     "SUCCESS",
+     {}
+    ]
+   ],
+   "then_run": [
+    [
+     "IGNORED"
+    ]
+   ]
+  }
+ ],
+ "state.run_in_streaming": [
+  [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.telemetry_in_transaction": [
+  [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "state.unknown_message": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  {
+   "after_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_reset": [
+    [
+     "closed"
+    ]
+   ],
+   "then_run": [
+    [
+     "closed"
+    ]
+   ]
+  }
+ ],
+ "telemetry.0": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "telemetry.3": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "telemetry.9": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "telemetry.text": [
+  [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ],
+  [
+   [
+    "closed"
+   ]
+  ]
+ ],
+ "value.date": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 44": [
+       0
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.date_far_future": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 44": [
+       -410562
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.date_text": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.date_too_many_fields": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.date_year_minus_1": {
+  "5.8": [
+   [
+    "closed"
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.datetime_nanoseconds_too_many": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 49": [
+       1,
+       0,
+       0
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.datetime_offset_seconds": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 49": [
+       0,
+       0,
+       3600
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.datetime_offset_too_large": {
+  "5.8": [
+   [
+    "closed"
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.datetime_unknown_zone": {
+  "5.8": [
+   [
+    "closed"
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.datetime_zone_utc": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 69": [
+       0,
+       0,
+       "Etc/UTC"
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.datetime_zone_z": {
+  "5.8": [
+   [
+    "closed"
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.duration_max": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 45": [
+       0,
+       -30,
+       -37746,
+       0
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.duration_mixed_signs": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 45": [
+       0,
+       29,
+       37747,
+       0
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.duration_nanoseconds_over": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 45": [
+       0,
+       0,
+       3,
+       0
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.float_nan_payload": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "float": "nan"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.legacy_datetime": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.legacy_datetime_zone": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.list_longer_than_message": "not run: the server allocates the length it reads and is killed at its memory limit",
+ "value.local_time_24h": {
+  "5.8": [
+   [
+    "closed"
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.map_key_int": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.map_key_twice": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.nested_100": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     [
+      [
+       [
+        [
+         [
+          [
+           [
+            [
+             [
+              [
+               [
+                [
+                 [
+                  [
+                   [
+                    [
+                     [
+                      [
+                       [
+                        [
+                         [
+                          [
+                           [
+                            [
+                             [
+                              [
+                               [
+                                [
+                                 [
+                                  [
+                                   [
+                                    [
+                                     [
+                                      [
+                                       [
+                                        [
+                                         [
+                                          [
+                                           [
+                                            [
+                                             [
+                                              [
+                                               [
+                                                [
+                                                 [
+                                                  [
+                                                   [
+                                                    [
+                                                     [
+                                                      [
+                                                       [
+                                                        [
+                                                         [
+                                                          [
+                                                           [
+                                                            [
+                                                             [
+                                                              [
+                                                               [
+                                                                [
+                                                                 [
+                                                                  [
+                                                                   [
+                                                                    [
+                                                                     [
+                                                                      [
+                                                                       [
+                                                                        [
+                                                                         [
+                                                                          [
+                                                                           [
+                                                                            [
+                                                                             [
+                                                                              [
+                                                                               [
+                                                                                [
+                                                                                 [
+                                                                                  [
+                                                                                   [
+                                                                                    [
+                                                                                     [
+                                                                                      [
+                                                                                       [
+                                                                                        [
+                                                                                         [
+                                                                                          [
+                                                                                           [
+                                                                                            [
+                                                                                             [
+                                                                                              [
+                                                                                               [
+                                                                                                [
+                                                                                                 [
+                                                                                                  [
+                                                                                                   [
+                                                                                                    [
+                                                                                                     [
+                                                                                                      [
+                                                                                                       [
+                                                                                                        [
+                                                                                                         1
+                                                                                                        ]
+                                                                                                       ]
+                                                                                                      ]
+                                                                                                     ]
+                                                                                                    ]
+                                                                                                   ]
+                                                                                                  ]
+                                                                                                 ]
+                                                                                                ]
+                                                                                               ]
+                                                                                              ]
+                                                                                             ]
+                                                                                            ]
+                                                                                           ]
+                                                                                          ]
+                                                                                         ]
+                                                                                        ]
+                                                                                       ]
+                                                                                      ]
+                                                                                     ]
+                                                                                    ]
+                                                                                   ]
+                                                                                  ]
+                                                                                 ]
+                                                                                ]
+                                                                               ]
+                                                                              ]
+                                                                             ]
+                                                                            ]
+                                                                           ]
+                                                                          ]
+                                                                         ]
+                                                                        ]
+                                                                       ]
+                                                                      ]
+                                                                     ]
+                                                                    ]
+                                                                   ]
+                                                                  ]
+                                                                 ]
+                                                                ]
+                                                               ]
+                                                              ]
+                                                             ]
+                                                            ]
+                                                           ]
+                                                          ]
+                                                         ]
+                                                        ]
+                                                       ]
+                                                      ]
+                                                     ]
+                                                    ]
+                                                   ]
+                                                  ]
+                                                 ]
+                                                ]
+                                               ]
+                                              ]
+                                             ]
+                                            ]
+                                           ]
+                                          ]
+                                         ]
+                                        ]
+                                       ]
+                                      ]
+                                     ]
+                                    ]
+                                   ]
+                                  ]
+                                 ]
+                                ]
+                               ]
+                              ]
+                             ]
+                            ]
+                           ]
+                          ]
+                         ]
+                        ]
+                       ]
+                      ]
+                     ]
+                    ]
+                   ]
+                  ]
+                 ]
+                ]
+               ]
+              ]
+             ]
+            ]
+           ]
+          ]
+         ]
+        ]
+       ]
+      ]
+     ]
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.node_as_parameter": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.point_3d_with_2d_srid": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.point_longitude_181": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 58": [
+       4326,
+       {
+        "float": "181.0"
+       },
+       {
+        "float": "0.0"
+       }
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.point_nan": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "structure 58": [
+       7203,
+       {
+        "float": "nan"
+       },
+       {
+        "float": "0.0"
+       }
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.point_unknown_srid": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.string_longer_than_message": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.string_marker_reserved": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.string_not_utf8": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "not UTF-8": "fffe"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.string_surrogate": {
+  "5.8": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "v"
+     ]
+    }
+   ],
+   [
+    "RECORD",
+    [
+     {
+      "not UTF-8": "eda080"
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "graph_free": true,
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "type": "rw"
+    }
+   ],
+   [
+    "SUCCESS",
+    {}
+   ]
+  ]
+ },
+ "value.time_offset_seconds": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.unknown_structure": {
+  "5.8": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ],
+   [
+    "closed"
+   ]
+  ]
+ },
+ "value.unsupported_type": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "value.uuid": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "value.vector_empty": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "value.vector_int8": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "value.vector_unknown_type": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "value.vector_wrong_length": {
+  "5.8": "no such version",
+  "6.0": "no such version",
+  "6.1": "no such version"
+ },
+ "version.5.0.messages": {
+  "version_refused": "none"
+ },
+ "version.5.0.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.1.messages": {
+  "version_refused": "none"
+ },
+ "version.5.1.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.2.messages": {
+  "logoff": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "route": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "You cannot fetch routing table from an instance which is not part of a cluster."
+    }
+   ]
+  ],
+  "telemetry": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ExecutionException",
+     "message": "Something went wrong while executing the query! Check the server logs for more details."
+    }
+   ]
+  ],
+  "uuid_literal": "not in the dialect",
+  "vector_literal": "not in the dialect"
+ },
+ "version.5.2.session": {
+  "begin": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "commit": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "failure": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "x"
+     ]
+    }
+   ],
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Invalid types: int and int for '/'."
+    }
+   ]
+  ],
+  "failure_syntax": [
+   [
+    "FAILURE",
+    {
+     "code": "Memgraph.ClientError.MemgraphError.MemgraphError",
+     "message": "Error on line 1 position 1. The underlying parsing error is mismatched input 'RETRUN' expecting {ADD, ALTER, ANALYZE, CALL, CHECK, CLEAR, DATA, DEMOTE, DENY, DISABLE, DROP, DUMP, EDGE, ENABLE, FORCE, FOREACH, FREE, GRANT, LOAD, LOCK, RECOVER, REGISTER, RELOAD, RENAME, RESET, RESUME, REVOKE, START, STOP, STORAGE, STRONG, SUSPEND, TERMINATE, UNLOCK, UNSET, UNREGISTER, UPDATE, USE, USING, WEAK, YIELD, CREATE, DELETE, DETACH, EXPLAIN, L_SKIP, LIMIT, MATCH, MERGE, OPTIONAL, ORDER, PROFILE, REMOVE, RETURN, SET, SHOW, UNWIND, WITH}"
+    }
+   ]
+  ],
+  "goodbye": [
+   [
+    "IGNORED"
+   ]
+  ],
+  "ignored": [
+   [
+    "IGNORED"
+   ]
+  ],
+  "login": [
+   [
+    [
+     "SUCCESS",
+     {
+      "connection_id": "<text>",
+      "server": "Neo4j/v5.11.0 compatible graph database server - Memgraph"
+     }
+    ]
+   ],
+   [
+    [
+     "SUCCESS",
+     {
+      "connection_id": "<text>",
+      "server": "Neo4j/v5.11.0 compatible graph database server - Memgraph"
+     }
+    ]
+   ]
+  ],
+  "notification": [
+   [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "i"
+      ]
+     }
+    ]
+   ],
+   [
+    [
+     "SUCCESS",
+     {
+      "cost_estimate": {
+       "float": "<unstable>"
+      },
+      "db": "memgraph",
+      "has_more": false,
+      "notifications": [
+       {
+        "code": "PlanHinting",
+        "description": "",
+        "severity": "INFO",
+        "title": "Sequential scan will be used on symbol `n` although there is a filter on labels :NoSuchLabel. Consider creating a label index."
+       }
+      ],
+      "number_of_hops": 0,
+      "parsing_time": {
+       "float": "<unstable>"
+      },
+      "plan_execution_time": {
+       "float": "<unstable>"
+      },
+      "planning_time": {
+       "float": "<unstable>"
+      },
+      "run_id": "<uuid>",
+      "type": "r"
+     }
+    ]
+   ]
+  ],
+  "path": [
+   [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "p",
+       "a",
+       "r",
+       "b"
+      ],
+      "qid": 1
+     }
+    ]
+   ],
+   [
+    [
+     "RECORD",
+     [
+      {
+       "structure 50": [
+        [
+         {
+          "structure 4E": [
+           "<int>",
+           [
+            "N",
+            "M"
+           ],
+           {
+            "i": 1,
+            "l": [
+             1,
+             2
+            ],
+            "s": "a"
+           },
+           "<element_id>"
+          ]
+         },
+         {
+          "structure 4E": [
+           "<int>",
+           [
+            "N"
+           ],
+           {
+            "i": 2
+           },
+           "<element_id>"
+          ]
+         }
+        ],
+        [
+         {
+          "structure 72": [
+           "<int>",
+           "R",
+           {
+            "w": 2
+           },
+           "<element_id>"
+          ]
+         }
+        ],
+        [
+         1,
+         1
+        ]
+       ]
+      },
+      {
+       "structure 4E": [
+        "<int>",
+        [
+         "N",
+         "M"
+        ],
+        {
+         "i": 1,
+         "l": [
+          1,
+          2
+         ],
+         "s": "a"
+        },
+        "<element_id>"
+       ]
+      },
+      {
+       "structure 52": [
+        "<int>",
+        "<int>",
+        "<int>",
+        "R",
+        {
+         "w": 2
+        },
+        "<element_id>",
+        "<element_id>",
+        "<element_id>"
+       ]
+      },
+      {
+       "structure 4E": [
+        "<int>",
+        [
+         "N"
+        ],
+        {
+         "i": 2
+        },
+        "<element_id>"
+       ]
+      }
+     ]
+    ],
+    [
+     "SUCCESS",
+     {
+      "cost_estimate": {
+       "float": "<unstable>"
+      },
+      "db": "memgraph",
+      "has_more": false,
+      "notifications": [
+       {
+        "code": "PlanHinting",
+        "description": "",
+        "severity": "INFO",
+        "title": "Sequential scan will be used on symbol `a` although there is a filter on labels :N. Consider creating a label index."
+       }
+      ],
+      "number_of_hops": 1,
+      "parsing_time": {
+       "float": "<unstable>"
+      },
+      "plan_execution_time": {
+       "float": "<unstable>"
+      },
+      "planning_time": {
+       "float": "<unstable>"
+      },
+      "run_id": "<uuid>",
+      "type": "r"
+     }
+    ]
+   ]
+  ],
+  "pull": [
+   [
+    "RECORD",
+    [
+     {
+      "structure 4E": [
+       "<int>",
+       [
+        "N",
+        "M"
+       ],
+       {
+        "i": 1,
+        "l": [
+         1,
+         2
+        ],
+        "s": "a"
+       },
+       "<element_id>"
+      ]
+     },
+     {
+      "structure 52": [
+       "<int>",
+       "<int>",
+       "<int>",
+       "R",
+       {
+        "w": 2
+       },
+       "<element_id>",
+       "<element_id>",
+       "<element_id>"
+      ]
+     },
+     {
+      "structure 4E": [
+       "<int>",
+       [
+        "N"
+       ],
+       {
+        "i": 2
+       },
+       "<element_id>"
+      ]
+     }
+    ]
+   ],
+   [
+    "SUCCESS",
+    {
+     "cost_estimate": {
+      "float": "0.0"
+     },
+     "db": "memgraph",
+     "has_more": false,
+     "number_of_hops": 0,
+     "parsing_time": {
+      "float": "<unstable>"
+     },
+     "plan_execution_time": {
+      "float": "<unstable>"
+     },
+     "planning_time": {
+      "float": "<unstable>"
+     },
+     "run_id": "<uuid>",
+     "stats": {
+      "labels-added": 3,
+      "labels-removed": 0,
+      "nodes-created": 2,
+      "nodes-deleted": 0,
+      "properties-set": 0,
+      "relationships-created": 1,
+      "relationships-deleted": 0
+     },
+     "type": "rw"
+    }
+   ]
+  ],
+  "reset": [
+   [
+    "SUCCESS",
+    {}
+   ]
+  ],
+  "run": [
+   [
+    "SUCCESS",
+    {
+     "fields": [
+      "n",
+      "r",
+      "m"
+     ],
+     "qid": 0
+    }
+   ]
+  ],
+  "temporal": [
+   [
+    [
+     "SUCCESS",
+     {
+      "fields": [
+       "d",
+       "lt",
+       "zt",
+       "ldt",
+       "zdt",
+       "zdn",
+       "du"
+      ]
+     }
+    ]
+   ],
+   [
+    [
+     "RECORD",
+     [
+      {
+       "structure 44": [
+        19782
+       ]
+      },
+      {
+       "structure 74": [
+        3723000000000
+       ]
+      },
+      null,
+      {
+       "structure 64": [
+        1709168523,
+        0
+       ]
+      },
+      {
+       "structure 49": [
+        1709164923,
+        0,
+        3600
+       ]
+      },
+      {
+       "structure 69": [
+        1719792123,
+        0,
+        "Europe/Lisbon"
+       ]
+      },
+      {
+       "structure 45": [
+        0,
+        428,
+        14706,
+        0
+       ]
+      }
+     ]
+    ],
+    [
+     "SUCCESS",
+     {
+      "cost_estimate": {
+       "float": "0.0"
+      },
+      "db": "memgraph",
+      "has_more": false,
+      "number_of_hops": 0,
+      "parsing_time": {
+       "float": "<unstable>"
+      },
+      "plan_execution_time": {
+       "float": "<unstable>"
+      },
+      "planning_time": {
+       "float": "<unstable>"
+      },
+      "run_id": "<uuid>",
+      "type": "rw"
+     }
+    ]
+   ]
+  ],
+  "write": [
+   [
+    [
+     "SUCCESS",
+     {
+      "fields": []
+     }
+    ]
+   ],
+   [
+    [
+     "SUCCESS",
+     {
+      "cost_estimate": {
+       "float": "0.0"
+      },
+      "db": "memgraph",
+      "has_more": false,
+      "number_of_hops": 0,
+      "parsing_time": {
+       "float": "<unstable>"
+      },
+      "plan_execution_time": {
+       "float": "<unstable>"
+      },
+      "planning_time": {
+       "float": "<unstable>"
+      },
+      "run_id": "<uuid>",
+      "stats": {
+       "labels-added": 1,
+       "labels-removed": 0,
+       "nodes-created": 1,
+       "nodes-deleted": 0,
+       "properties-set": 0,
+       "relationships-created": 0,
+       "relationships-deleted": 0
+      },
+      "type": "w"
+     }
+    ]
+   ]
+  ]
+ },
+ "version.5.3.messages": {
+  "version_refused": "none"
+ },
+ "version.5.3.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.4.messages": {
+  "version_refused": "none"
+ },
+ "version.5.4.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.6.messages": {
+  "version_refused": "none"
+ },
+ "version.5.6.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.7.messages": {
+  "version_refused": "none"
+ },
+ "version.5.7.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.5.8.messages": {
+  "version_refused": "none"
+ },
+ "version.5.8.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.6.0.messages": {
+  "version_refused": "none"
+ },
+ "version.6.0.session": {
+  "version_refused": "00 86 b1 7f"
+ },
+ "version.6.1.messages": {
+  "version_refused": "none"
+ },
+ "version.6.1.session": {
+  "version_refused": "00 86 b1 7f"
+ }
+}

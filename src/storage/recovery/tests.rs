@@ -707,7 +707,15 @@ fn redo_alone(
     .unwrap();
     let mut applied = 0;
     let info = allocation_counter::measure(|| {
-        applied = super::redo(&scanned, &pool, &data, &mut Default::default(), &mut None).unwrap();
+        applied = super::redo(
+            &scanned,
+            &pool,
+            &data,
+            &c.uuid,
+            &mut Default::default(),
+            &mut None,
+        )
+        .unwrap();
     });
     (pool, data, scanned, applied, info)
 }
@@ -718,136 +726,162 @@ lpg_test! {
     /// under random freeze horizons, change pages through every record kind.
     /// Pass 2 of recovery, run alone on the files after a drop, rebuilds every
     /// page the WAL names byte for byte as the live pool held it (the checksum
-    /// field aside, which is set only on write).
+    /// field aside, which is set only on write). So it does with a WAL whose
+    /// every change dropped the frozen stamps of its leaf, as the versions
+    /// before rmp #500 wrote it. A WAL of this version holds at least one
+    /// rewrite of a full leaf without its frozen stamps.
     fn redo_rebuilds_every_page_a_workload_changed_byte_for_byte(ctx) {
-        use crate::storage::btree::Write;
-        use crate::storage::wal::record;
-        use rand::RngExt;
-        let dir = ctx.temp_dir().to_path_buf();
-        let d = dir.as_path();
-        let cap = 64 << 20;
-        let e = Engine::create_tuned(
-            d,
-            crate::test_support::no_flush(),
-            cap,
-            crate::test_support::OWNER,
-            sink(),
-            crate::tx::tests::tuning(),
-        )
-        .unwrap();
-        let tree = e.create_trees(1).unwrap()[0];
-        let keys: Vec<Vec<u8>> = (0..600u32)
-            .map(|i| format!("k{i:05}").into_bytes())
-            .collect();
-        let big = vec![9u8; 5000];
-        // Stamped entries, so that later freeze horizons rewrite their leaves.
-        let load: Vec<Write<'_>> = keys
-            .iter()
-            .map(|k| Write {
-                tree,
-                key: k,
-                value: Some(&k[..]),
-                stamp: 1,
-            })
-            .collect();
-        let commit = |batch: &[Write<'_>], freeze: u64| {
-            e.commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
-                st.set_freeze_horizon(freeze);
-                let r = store.apply_batch(st, Some(wal), batch, 0);
-                st.set_freeze_horizon(0);
-                r
-            })
-            .unwrap()
-            .commit_ts
-        };
-        commit(&load, 0);
-        let redo = e.checkpoint().unwrap().redo;
-        let mut rng = ctx.stream("batches");
-        let values: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; i * 7]).collect();
-        let mut ts = 2;
-        for _ in 0..60 {
-            let mut batch = Vec::new();
-            // Each key at most once per batch, as a transaction's write set.
-            let mut used = std::collections::BTreeSet::new();
-            for _ in 0..rng.random_range(1..40) {
-                let i = rng.random_range(0..keys.len());
-                if !used.insert(i) {
-                    continue;
-                }
-                let k = &keys[i];
-                let w = match rng.random_range(0..10) {
-                    0..=3 => Write {
-                        tree,
-                        key: k,
-                        value: Some(&values[rng.random_range(0..values.len())]),
-                        stamp: 0,
-                    },
-                    4..=5 => Write {
-                        tree,
-                        key: k,
-                        value: Some(&values[rng.random_range(0..values.len())]),
-                        stamp: ts,
-                    },
-                    6 => Write {
-                        tree,
-                        key: k,
-                        value: Some(&big),
-                        stamp: 0,
-                    },
-                    7 => Write {
-                        tree,
-                        key: k,
-                        value: None,
-                        stamp: 0,
-                    },
-                    _ => Write {
-                        tree,
-                        key: k,
-                        value: None,
-                        stamp: ts,
-                    },
-                };
-                batch.push(w);
+        use crate::storage::btree::{SPARED, with_eager_freeze};
+        SPARED.with(|c| c.set(0));
+        redo_rebuilds(ctx, "kept");
+        let spared = SPARED.with(std::cell::Cell::get);
+        assert!(spared > 0, "no full leaf was rewritten in place");
+        with_eager_freeze(true, || redo_rebuilds(ctx, "dropped"));
+    }
+}
+
+/// One database of `redo_rebuilds_every_page_a_workload_changed_byte_for_byte`.
+fn redo_rebuilds(ctx: &mut crate::test_support::TestContext, what: &str) {
+    use crate::storage::btree::Write;
+    use crate::storage::wal::record;
+    use rand::RngExt;
+    let dir = ctx.temp_dir().join(what);
+    std::fs::create_dir(&dir).unwrap();
+    let d = dir.as_path();
+    let cap = 64 << 20;
+    let e = Engine::create_tuned(
+        d,
+        crate::test_support::no_flush(),
+        cap,
+        crate::test_support::OWNER,
+        sink(),
+        crate::tx::tests::tuning(),
+    )
+    .unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    let keys: Vec<Vec<u8>> = (0..600u32)
+        .map(|i| format!("k{i:05}").into_bytes())
+        .collect();
+    let big = vec![9u8; 5000];
+    // Stamped entries, so that later freeze horizons rewrite their leaves.
+    let load: Vec<Write<'_>> = keys
+        .iter()
+        .map(|k| Write {
+            tree,
+            key: k,
+            value: Some(&k[..]),
+            stamp: 1,
+        })
+        .collect();
+    let commit = |batch: &[Write<'_>], freeze: u64| {
+        e.commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
+            st.set_freeze_horizon(freeze);
+            let r = store.apply_batch(st, Some(wal), batch, 0);
+            st.set_freeze_horizon(0);
+            r
+        })
+        .unwrap()
+        .commit_ts
+    };
+    commit(&load, 0);
+    let redo = e.checkpoint().unwrap().redo;
+    let mut rng = ctx.stream("batches");
+    let values: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; i * 7]).collect();
+    let mut ts = 2;
+    for _ in 0..60 {
+        let mut batch = Vec::new();
+        // Each key at most once per batch, as a transaction's write set.
+        let mut used = std::collections::BTreeSet::new();
+        for _ in 0..rng.random_range(1..40) {
+            let i = rng.random_range(0..keys.len());
+            if !used.insert(i) {
+                continue;
             }
-            let freeze = if rng.random_bool(0.5) {
-                0
-            } else {
-                rng.random_range(1..ts)
+            let k = &keys[i];
+            let w = match rng.random_range(0..10) {
+                0..=3 => Write {
+                    tree,
+                    key: k,
+                    value: Some(&values[rng.random_range(0..values.len())]),
+                    stamp: 0,
+                },
+                4..=5 => Write {
+                    tree,
+                    key: k,
+                    value: Some(&values[rng.random_range(0..values.len())]),
+                    stamp: ts,
+                },
+                6 => Write {
+                    tree,
+                    key: k,
+                    value: Some(&big),
+                    stamp: 0,
+                },
+                7 => Write {
+                    tree,
+                    key: k,
+                    value: None,
+                    stamp: 0,
+                },
+                _ => Write {
+                    tree,
+                    key: k,
+                    value: None,
+                    stamp: ts,
+                },
             };
-            ts = commit(&batch, freeze) + 1;
+            batch.push(w);
         }
-        let mut scan = DurableScan::new(d, 1, redo);
-        scan.advance();
-        let mut kinds: Vec<u8> = scan.groups.iter().flat_map(|g| g.kinds.clone()).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        for k in [
-            record::FPI,
-            record::LEAF_PUT,
-            record::LEAF_DEL,
-            record::LEAF_STAMP,
-            record::HDR_SET,
-        ] {
-            assert!(kinds.contains(&k), "no record of kind {k} in {kinds:?}");
-        }
-        let mut pages: Vec<u64> = scan.groups.iter().flat_map(|g| g.pages.clone()).collect();
-        pages.sort_unstable();
-        pages.dedup();
-        let live: Vec<Vec<u8>> = pages
-            .iter()
-            .map(|&p| {
-                let (pin, _) = e.pool().resident(p).expect("a changed page stays resident");
-                pin.read().unwrap().to_vec()
-            })
-            .collect();
-        drop(e);
-        let (pool, _data, scanned, applied, _) = redo_alone(d, cap);
-        assert_eq!(scanned.redo_point, redo);
-        assert!(applied > 0);
-        for (&p, want) in pages.iter().zip(&live) {
-            let got = pool.fetch(p).unwrap().read().unwrap().to_vec();
-            assert!(got[4..] == want[4..], "page {p} differs after redo");
-        }
+        let freeze = if rng.random_bool(0.5) {
+            0
+        } else {
+            rng.random_range(1..ts)
+        };
+        ts = commit(&batch, freeze) + 1;
+    }
+    // Small commits at the end of the tree, each with every earlier stamp
+    // frozen, fill a leaf that its stamps then leave no room.
+    for i in 0..500u32 {
+        let k = format!("z{i:05}").into_bytes();
+        let put = Write {
+            tree,
+            key: &k,
+            value: Some(&values[3]),
+            stamp: ts,
+        };
+        ts = commit(&[put], ts - 1) + 1;
+    }
+    let mut scan = DurableScan::new(d, 1, redo);
+    scan.advance();
+    let mut kinds: Vec<u8> = scan.groups.iter().flat_map(|g| g.kinds.clone()).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    for k in [
+        record::FPI,
+        record::LEAF_PUT,
+        record::LEAF_DEL,
+        record::LEAF_STAMP,
+        record::HDR_SET,
+    ] {
+        assert!(kinds.contains(&k), "no record of kind {k} in {kinds:?}");
+    }
+    let mut pages: Vec<u64> = scan.groups.iter().flat_map(|g| g.pages.clone()).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let live: Vec<Vec<u8>> = pages
+        .iter()
+        .map(|&p| {
+            let (pin, _) = e.pool().resident(p).expect("a changed page stays resident");
+            pin.read().unwrap().to_vec()
+        })
+        .collect();
+    drop(e);
+    let (pool, _data, scanned, applied, _) = redo_alone(d, cap);
+    assert_eq!(scanned.redo_point, redo);
+    assert!(applied > 0);
+    for (&p, want) in pages.iter().zip(&live) {
+        let got = pool.fetch(p).unwrap().read().unwrap().to_vec();
+        assert!(got[4..] == want[4..], "{what}: page {p} differs after redo");
     }
 }
 

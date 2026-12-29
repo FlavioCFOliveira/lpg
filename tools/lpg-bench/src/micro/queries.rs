@@ -20,12 +20,10 @@
 //!   (<https://github.com/ldbc/ldbc_snb_interactive_v1_impls>,
 //!   `cypher/queries/interactive-short-{1..7}.cypher`, Copyright 2020-2025
 //!   Linked Data Benchmark Council, Apache-2.0, see lpg's
-//!   `LICENSE-APACHE`), rewritten in the approved GQL subset over a small
-//!   SNB-shaped graph. The changes, each forced by an unsupported feature:
-//!   every edge pattern points right, `<-[ ]-` and `-[ ]-` being G043, so
-//!   `KNOWS` is stored in both directions; `LIMIT` (GQ13) is dropped;
-//!   `-[:REPLY_OF*0..]->` (G035) is dropped, so IS2 and IS6 take Posts,
-//!   whose root post is themselves; `CASE r WHEN null …` becomes
+//!   `LICENSE-APACHE`), in GQL over a small SNB-shaped graph. The texts are
+//!   those of `src/suites/ldbc_snb/`. Two forms differ from the reference:
+//!   `KNOWS` is stored in both directions, as the datasets' converter does,
+//!   and followed to the right; `CASE r WHEN null …` becomes
 //!   `r IS NOT NULL`. Expected results come from a reference evaluation
 //!   over the graph's own data.
 //!
@@ -112,19 +110,34 @@ fn int(n: u64) -> Value {
 // ---------------------------------------------------------------------
 // Layout workloads.
 
-const NODES: u64 = 200;
+pub(crate) const NODES: u64 = 200;
 const EDGES: u64 = 1_000;
 const SEED: u64 = 20_261_011;
 const ZIPF_ALPHA: f64 = 0.8;
 
 /// The generator's edges `(src, dst, type)`.
-fn layout_edges() -> Vec<(u64, u64, u32)> {
+pub(crate) fn layout_edges() -> Vec<(u64, u64, u32)> {
     let mut s = Sampler::new(NODES, ZIPF_ALPHA, SEED);
     (0..EDGES).map(|_| s.edge(4)).collect()
 }
 
+/// The out-degree of every node, the hub (highest out-degree, lowest id on
+/// ties) and a node of out-degree 1, as M-LAYOUT's degree-weighted and
+/// uniform starts; `None` when no node has out-degree 1.
+pub(crate) fn layout_starts(edges: &[(u64, u64, u32)]) -> Option<(Vec<u64>, u64, u64)> {
+    let mut degree = vec![0u64; usize::try_from(NODES).unwrap_or(0)];
+    for e in edges {
+        degree[usize::try_from(e.0).unwrap_or(0)] += 1;
+    }
+    let hub = (0..NODES)
+        .max_by_key(|n| (degree[*n as usize], std::cmp::Reverse(*n)))
+        .unwrap_or(0);
+    let low = (0..NODES).find(|n| degree[*n as usize] == 1)?;
+    Some((degree, hub, low))
+}
+
 /// End nodes of the trails of `len` edges from `start` (no edge twice).
-fn trail_ends(edges: &[(u64, u64, u32)], start: u64, len: usize) -> BTreeSet<u64> {
+pub(crate) fn trail_ends(edges: &[(u64, u64, u32)], start: u64, len: usize) -> BTreeSet<u64> {
     fn walk(
         edges: &[(u64, u64, u32)],
         at: u64,
@@ -162,11 +175,12 @@ fn layout_insert(edges: &[(u64, u64, u32)]) -> String {
     format!("INSERT {}", items.join(", "))
 }
 
-const L1: &str = "MATCH (a:N {id: $s})-[]->(b) RETURN COUNT(*) AS c";
-const L2: &str = "MATCH (a:N {id: $s})-[:T2]->(b) RETURN COUNT(*) AS c";
-const L3: &str = "MATCH (a:N {id: $s})-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
-const L4: &str = "MATCH (a:N {id: $s})-[]->()-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
-const L5: &str = "MATCH (a:N {id: $s}), (b:N {id: $t}) INSERT (a)-[:T0]->(b)";
+pub(crate) const L1: &str = "MATCH (a:N {id: $s})-[]->(b) RETURN COUNT(*) AS c";
+pub(crate) const L2: &str = "MATCH (a:N {id: $s})-[:T2]->(b) RETURN COUNT(*) AS c";
+pub(crate) const L3: &str = "MATCH (a:N {id: $s})-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
+pub(crate) const L4: &str =
+    "MATCH (a:N {id: $s})-[]->()-[]->()-[]->(c) RETURN COUNT(DISTINCT c) AS c";
+pub(crate) const L5: &str = "MATCH (a:N {id: $s}), (b:N {id: $t}) INSERT (a)-[:T0]->(b)";
 
 // ---------------------------------------------------------------------
 // LDBC SNB Interactive short reads.
@@ -370,6 +384,14 @@ fn message(id: i64) -> &'static Message {
         .expect("the reference data names its messages")
 }
 
+/// The post that message `m` is or, through its replies, answers.
+fn root(mut m: &'static Message) -> &'static Message {
+    while let Some(r) = m.reply_of {
+        m = message(r);
+    }
+    m
+}
+
 fn knows(a: i64, b: i64) -> Option<i64> {
     KNOWS
         .iter()
@@ -383,6 +405,140 @@ fn date(text: &str) -> Result<Value, TaskError> {
     text.parse::<jiff::civil::Date>()
         .map(Value::Date)
         .map_err(|e| wrong(format!("reference date {text}: {e}")))
+}
+
+/// A statement of an area of `algs/gql/`: the area, GQL text, parameters,
+/// reference rows (rmp #599).
+pub(super) type AreaStatement = (&'static str, String, Parameters, Vec<Vec<Value>>);
+
+/// One statement for each area of `algs/gql/`, over the SNB-shaped graph,
+/// that uses several of the area's features. That of `catalog` returns no
+/// rows and has no plan.
+pub(super) fn area_statements() -> Vec<AreaStatement> {
+    let ids: std::collections::BTreeSet<i64> = PERSONS.iter().map(|p| p.id).collect();
+    // The shortest walk of 1 to 3 edges from person 1 to each person.
+    let mut lengths = std::collections::BTreeMap::new();
+    let mut front = std::collections::BTreeSet::from([1i64]);
+    for len in 1..=3i64 {
+        front = ids
+            .iter()
+            .copied()
+            .filter(|b| front.iter().any(|a| knows(*a, *b).is_some()))
+            .collect();
+        for b in &front {
+            lengths.entry(*b).or_insert(len);
+        }
+    }
+    let messages = |p: i64| MESSAGES.iter().filter(move |m| m.creator == p);
+    let mut creators: Vec<(i64, i64, i64)> = ids
+        .iter()
+        .filter_map(|p| {
+            let last = messages(*p).map(|m| m.created).max()?;
+            let n = i64::try_from(messages(*p).count()).unwrap_or(i64::MAX);
+            Some((*p, n, last))
+        })
+        .collect();
+    creators.sort_by_key(|(p, n, _)| (std::cmp::Reverse(*n), *p));
+    let friends: Vec<Vec<Value>> = ids
+        .iter()
+        .filter_map(|p| {
+            let n = ids
+                .iter()
+                .filter(|f| knows(*p, **f).is_some() && messages(**f).any(|m| m.post))
+                .count();
+            (n > 0).then(|| vec![Value::Int(*p), int(n as u64)])
+        })
+        .collect();
+    let names = ids.iter().map(|p| {
+        let p = person(*p);
+        let full = format!("{} {}", p.first.to_uppercase(), p.last);
+        let cut: String = full.chars().take(10).collect();
+        vec![Value::Int(p.id), s(&cut), Value::Int(p.id % 2)]
+    });
+    let types = ids
+        .iter()
+        .map(|p| vec![Value::Int(*p), Value::Int(3 * p), s(person(*p).birthday)]);
+    let lets: String = (1..=16)
+        .map(|i| format!(" LET v{i} = v{} + {i}", i - 1))
+        .collect();
+    let any: Vec<String> = ids.iter().map(|p| format!("p.id = {p}")).collect();
+    vec![
+        (
+            "paths",
+            "MATCH p = ANY SHORTEST (a:Person {id: $personId})-[:KNOWS]->{1,3}(b:Person)\n\
+             RETURN b.id AS id, PATH_LENGTH(p) AS len ORDER BY id"
+                .to_owned(),
+            param(&[("personId", Value::Int(1))]),
+            lengths
+                .into_iter()
+                .map(|(b, len)| vec![Value::Int(b), Value::Int(len)])
+                .collect(),
+        ),
+        (
+            "aggregation",
+            "MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) LET id = p.id\n\
+             RETURN id, count(*) AS n, max(m.creationDate) AS last\n\
+             GROUP BY id ORDER BY count(*) DESC, id LIMIT 10"
+                .to_owned(),
+            Parameters::new(),
+            creators
+                .into_iter()
+                .take(10)
+                .map(|(p, n, last)| vec![Value::Int(p), Value::Int(n), Value::Int(last)])
+                .collect(),
+        ),
+        (
+            "composition",
+            "MATCH (p:Person)\n\
+             OPTIONAL MATCH (p)-[:KNOWS]->(f:Person)\n\
+             WHERE EXISTS { MATCH (f)<-[:HAS_CREATOR]-(:Post) }\n\
+             RETURN p, count(f) AS n\n\
+             NEXT FILTER WHERE n > 0 RETURN p.id AS id, n ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            friends,
+        ),
+        (
+            "expressions",
+            "MATCH (p:Person)\n\
+             LET full = UPPER(p.firstName) || ' ' || p.lastName\n\
+             RETURN p.id AS id, CASE WHEN CHAR_LENGTH(full) > 10 THEN LEFT(full, 10) \
+             ELSE full END AS name, MOD(p.id, 2) AS parity ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            names.collect(),
+        ),
+        (
+            "types",
+            "MATCH (p:Person) WHERE p.birthday IS TYPED DATE NOT NULL\n\
+             RETURN p.id AS id, CAST(CAST(p.id AS DECIMAL(20, 2)) * 3 AS INT64) AS triple, \
+             CAST(p.birthday AS STRING) AS born ORDER BY id"
+                .to_owned(),
+            Parameters::new(),
+            types.collect(),
+        ),
+        (
+            "frontend",
+            format!(
+                "MATCH (p:Person) WHERE {} LET v0 = p.id{lets}\n\
+                 RETURN v16 AS v /* the last of the chain */ ORDER BY v",
+                any.join(" OR ")
+            ),
+            Parameters::new(),
+            // 1 + 2 + ... + 16.
+            ids.iter().map(|p| vec![Value::Int(p + 136)]).collect(),
+        ),
+        (
+            "catalog",
+            "CREATE PROPERTY GRAPH IF NOT EXISTS micro_typed {\n\
+             NODE TYPE P (:P {k :: INT64 NOT NULL, name :: STRING}),\n\
+             NODE TYPE Q (:Q {k :: INT64}),\n\
+             DIRECTED EDGE TYPE K (:P)-[:K {w :: FLOAT64}]->(:Q) }"
+                .to_owned(),
+            Parameters::new(),
+            Vec::new(),
+        ),
+    ]
 }
 
 /// A short read: id, GQL text, parameters, reference rows.
@@ -411,31 +567,32 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
             Value::Int(p.created),
         ]],
     ));
-    // IS2: recent messages (posts) of a person.
-    let mut posts: Vec<&Message> = MESSAGES
-        .iter()
-        .filter(|m| m.post && m.creator == 1)
-        .collect();
-    posts.sort_by_key(|m| (std::cmp::Reverse(m.created), m.id));
-    let author = person(1);
+    // IS2: recent messages of a person, each with the post it goes back to.
+    let mut recent: Vec<&'static Message> = MESSAGES.iter().filter(|m| m.creator == 2).collect();
+    recent.sort_by_key(|m| (std::cmp::Reverse(m.created), m.id));
     out.push((
         "IS2",
-        "MATCH (message:Post)-[:HAS_CREATOR]->(person:Person {id: $personId})\n\
-         RETURN message.id AS messageId,\n\
-         COALESCE(message.imageFile, message.content) AS messageContent,\n\
-         message.creationDate AS messageCreationDate, message.id AS postId,\n\
-         person.id AS personId, person.firstName AS personFirstName,\n\
-         person.lastName AS personLastName\n\
+        "MATCH (:Person {id: $personId})<-[:HAS_CREATOR]-(message)\n\
+         RETURN message, message.id AS messageId, message.creationDate AS messageCreationDate\n\
+         ORDER BY messageCreationDate DESC, messageId ASC\n\
+         LIMIT 10\n\
+         NEXT\n\
+         MATCH (message)-[:REPLY_OF]->{0,}(post:Post), (post)-[:HAS_CREATOR]->(person)\n\
+         RETURN messageId, COALESCE(message.imageFile, message.content) AS messageContent,\n\
+         messageCreationDate, post.id AS postId, person.id AS personId,\n\
+         person.firstName AS personFirstName, person.lastName AS personLastName\n\
          ORDER BY messageCreationDate DESC, messageId ASC",
-        param(&[("personId", Value::Int(1))]),
-        posts
+        param(&[("personId", Value::Int(2))]),
+        recent
             .iter()
             .map(|m| {
+                let post = root(m);
+                let author = person(post.creator);
                 vec![
                     Value::Int(m.id),
                     opt(m.image.or(m.content)),
                     Value::Int(m.created),
-                    Value::Int(m.id),
+                    Value::Int(post.id),
                     Value::Int(author.id),
                     s(author.first),
                     s(author.last),
@@ -483,19 +640,19 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
         param(&[("messageId", Value::Int(202))]),
         vec![vec![Value::Int(c.id), s(c.first), s(c.last)]],
     ));
-    // IS6: forum of a message (a post).
+    // IS6: forum of a message, here a reply to a reply.
     let (fid, title, moderator, _) = FORUMS
         .iter()
-        .find(|f| f.3.contains(&102))
-        .expect("a forum holds post 102");
+        .find(|f| f.3.contains(&root(message(202)).id))
+        .expect("a forum holds the post of message 202");
     let mo = person(*moderator);
     out.push((
         "IS6",
-        "MATCH (f:Forum)-[:CONTAINER_OF]->(p:Post {id: $messageId}),\n\
-         (f)-[:HAS_MODERATOR]->(moderator:Person)\n\
+        "MATCH (m:Message {id: $messageId})-[:REPLY_OF]->{0,}(p:Post)\n\
+         <-[:CONTAINER_OF]-(f:Forum)-[:HAS_MODERATOR]->(moderator:Person)\n\
          RETURN f.id AS forumId, f.title AS forumTitle, moderator.id AS moderatorId,\n\
          moderator.firstName AS moderatorFirstName, moderator.lastName AS moderatorLastName",
-        param(&[("messageId", Value::Int(102))]),
+        param(&[("messageId", Value::Int(202))]),
         vec![vec![
             Value::Int(*fid),
             s(title),
@@ -513,8 +670,7 @@ pub(super) fn short_reads() -> Result<Vec<ShortRead>, TaskError> {
     replies.sort_by_key(|r| (std::cmp::Reverse(r.created), r.creator));
     out.push((
         "IS7",
-        "MATCH (c:Comment)-[:REPLY_OF]->(m:Message {id: $messageId}),\n\
-         (c)-[:HAS_CREATOR]->(p:Person)\n\
+        "MATCH (m:Message {id: $messageId})<-[:REPLY_OF]-(c:Comment)-[:HAS_CREATOR]->(p:Person)\n\
          OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]->(p)\n\
          RETURN c.id AS commentId, c.content AS commentContent,\n\
          c.creationDate AS commentCreationDate, p.id AS replyAuthorId,\n\
@@ -639,18 +795,8 @@ impl Bench for QueryBench {
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let (db, sess) = open(cx)?;
         let edges = layout_edges();
-        let mut degree = vec![0u64; usize::try_from(NODES).unwrap_or(0)];
-        for e in &edges {
-            degree[usize::try_from(e.0).unwrap_or(0)] += 1;
-        }
-        // The hub (highest out-degree, lowest id on ties) and a node of
-        // out-degree 1, as M-LAYOUT's degree-weighted and uniform starts.
-        let hub = (0..NODES)
-            .max_by_key(|n| (degree[*n as usize], std::cmp::Reverse(*n)))
-            .unwrap_or(0);
-        let low = (0..NODES)
-            .find(|n| degree[*n as usize] == 1)
-            .ok_or_else(|| wrong("no node of out-degree 1"))?;
+        let (degree, hub, low) =
+            layout_starts(&edges).ok_or_else(|| wrong("no node of out-degree 1"))?;
         let check = cx.run.block_on(async {
             match self.kind {
                 Kind::Layout | Kind::LayoutInsert => {

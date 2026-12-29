@@ -6,7 +6,10 @@
 //! checked against the ANTLR oracle: `differential.rs`
 //! (`test_texts_match_the_oracle_labels`) collects them from this file.
 
-use super::{MAX_DEPTH, STACK_BUDGET, parse_program};
+use super::{
+    LexError, MAX_DEPTH, Parser, Reason, STACK_BUDGET, Status, parse_program, parse_request,
+    reread_budget, stack_address, tokenize,
+};
 use crate::error::{Error, Position};
 use crate::query::ast::{
     AmbientLinearQueryStatement, BinaryOp, CatalogModifyingStatement, CompositeQueryExpr,
@@ -17,6 +20,7 @@ use crate::query::ast::{
     SessionSetParameterKind, SimpleQueryStatement, Statement, UnaryFunction, UnaryOp,
 };
 use crate::query::span::{Span, Spanned};
+use crate::sync::Arc;
 
 /// The program `text`, which must parse.
 fn parse(text: &str) -> Program {
@@ -189,10 +193,6 @@ fn deep_texts(n: usize) -> Vec<(&'static str, String)> {
             format!("MATCH {}(a){} RETURN a", "(".repeat(n), ")".repeat(n)),
         ),
         (
-            "UNION chain",
-            format!("RETURN 1{}", " UNION RETURN 1".repeat(n)),
-        ),
-        (
             "list",
             format!("RETURN {}1{}", "[".repeat(n), "]".repeat(n)),
         ),
@@ -314,6 +314,8 @@ fn texts_within_the_limits_parse() {
         format!("MATCH (a){} RETURN a", "-(a)".repeat(10_000)),
         format!("RETURN [{}1]", "1, ".repeat(10_000)),
         format!("RETURN 1{}", " NEXT RETURN 1".repeat(10_000)),
+        // The binder bounds a chain of set operators (rmp #552).
+        format!("RETURN 1{}", " UNION RETURN 1".repeat(100_000)),
     ];
     for text in flat {
         parse_program(&text).expect("a flat repetition is not nesting");
@@ -321,6 +323,123 @@ fn texts_within_the_limits_parse() {
     // A chain of 200 operators, under MAX_DEPTH, parses.
     const { assert!(MAX_DEPTH > 200) };
     parse_program(&format!("RETURN a{}", " OR a".repeat(200))).expect("200 operators");
+}
+
+/// A text with any number of places where the parser first takes the wrong
+/// reading parses (rmp #620): each construct corrects its own.
+#[test]
+fn a_text_of_many_wrong_first_readings_parses() {
+    let list = |item: &str, n| format!("RETURN [{}]", vec![item; n].join(", "));
+    let elements = |item: &str, n| {
+        let items = vec![item; n].join(", ");
+        format!("CREATE GRAPH TYPE /s/t {{ {items} }}")
+    };
+    let text = |kind: usize, n: usize| match kind {
+        // `<` after a type.
+        0 => list("1 IS TYPED ANY < TRUE", n),
+        1 => list("1 IS TYPED ANY < NULL > TRUE", n),
+        2 => list("[1 IS TYPED LIST < TRUE]", n),
+        // An open element type, and not a closed one with a label.
+        3 => list("x IS TYPED NODE IS TRUE", n),
+        // `label` as the name of the type.
+        4 => elements("NODE label LABEL Person", n),
+        // A variable, and not the keyword before a path.
+        5 => list("graph / x IS NULL", n),
+        6 => vec!["RETURN 1 IS TYPED ANY < TRUE AS x"; n].join(" NEXT "),
+        7 => format!(
+            "RETURN CASE {} END",
+            "WHEN 1 IS TYPED ANY < TRUE THEN 1 ".repeat(n)
+        ),
+        // Several in one expression.
+        _ => list("1 IS TYPED ANY < TRUE AND 1 IS TYPED ANY < TRUE", n),
+    };
+    for kind in 0..=8 {
+        let one = text(kind, 1);
+        let tokens = tokenize(&one, None).expect("tokens");
+        let mut p = Parser::new(&one, &tokens, stack_address(), None);
+        p.settled.budget = 0;
+        assert!(p.gql_program().is_err(), "no wrong reading: {one}");
+        for n in [1, 257, 4_096] {
+            if let Err(e) = parse_program(&text(kind, n)) {
+                panic!("{n} times: {one}: {e}");
+            }
+        }
+    }
+}
+
+/// A text whose error no other reading corrects is read again a bounded
+/// number of times, however many decisions it holds.
+#[test]
+fn a_text_of_many_decisions_and_an_error_is_refused() {
+    for text in hostile_texts(4 << 10) {
+        let e = syntax_error(&text);
+        assert_eq!(e.code(), "42001");
+    }
+}
+
+/// A text of up to 4 096 tokens can be read again as a whole 256 times, and
+/// a long one a few times.
+#[test]
+fn the_tokens_read_again_are_bounded() {
+    for (tokens, times) in [(1, 1 << 20), (4_096, 256), (65_536, 16), (1 << 20, 8)] {
+        assert_eq!(reread_budget(tokens) / tokens, times);
+    }
+}
+
+/// rmp #628: a stop ends the reading of the tokens and the parse, each on its
+/// own. A short text is not worth a look at the status.
+#[test]
+fn a_stopped_request_ends_the_parse() {
+    let status = Status::new(Arc::default());
+    status.stop(Reason::Cancelled);
+    let mut texts = hostile_texts(64 << 10);
+    // Without an error.
+    texts.push(format!("RETURN [{}1] AS x", "GRAPH /a/b, ".repeat(5_000)));
+    texts.push("MATCH (a) RETURN a.b AS x NEXT ".repeat(2_000) + "RETURN x");
+    for text in &texts {
+        let e = parse_request(text, Some(&status)).expect_err("it is stopped");
+        assert_eq!(e.code(), "25N14", "{}", &text[..60]);
+        // The parser alone, unless it ends at the first item.
+        if text.contains("/b 1") {
+            continue;
+        }
+        let tokens = tokenize(text, None).expect("tokens");
+        let mut p = Parser::new(text, &tokens, stack_address(), Some(&status));
+        assert!(p.gql_program().is_err());
+        assert_eq!(p.error().code(), "25N14", "{}", &text[..60]);
+    }
+    let comments = "/**/".repeat(5_000);
+    assert_eq!(
+        tokenize(&comments, Some(&status)),
+        Err(LexError::Stopped(Reason::Cancelled))
+    );
+    parse_request("RETURN 1 AS x", Some(&status)).expect("it is short");
+}
+
+/// Texts of about `bytes` bytes that are full of decisions, all useless.
+fn hostile_texts(bytes: usize) -> Vec<String> {
+    let fill = |item: &str| item.repeat(bytes / item.len());
+    vec![
+        // The error is after all of them.
+        format!("RETURN [{}1] ]", fill("GRAPH /a/b, ")),
+        format!("RETURN [{}1] ]", fill("1 IS TYPED ANY < TRUE, ")),
+        format!("{}CREATE", fill("CREATE GRAPH /s/g /s/t ")),
+        // The error is in the construct that holds them.
+        format!("RETURN [{}1 1]", fill("1 IS TYPED ANY < TRUE, ")),
+        format!("RETURN [{}1 1]", fill("GRAPH /a/b, ")),
+        // One in each item.
+        format!("RETURN [{}1]", fill("GRAPH /a/b 1, ")),
+        // Constructs in constructs.
+        fill(&format!(
+            "RETURN {}GRAPH /a/b 1 ",
+            "[GRAPH /a/b, ".repeat(60)
+        )),
+        fill(&format!(
+            "RETURN {}GRAPH /a/b{} 1 NEXT ",
+            "[GRAPH /a/b, ".repeat(60),
+            "]".repeat(60)
+        )),
+    ]
 }
 
 // ---- Spans ----------------------------------------------------------------
@@ -616,6 +735,40 @@ fn graph_pattern_takes_the_where_clause() {
     assert!(table.0.pattern.0.where_clause.is_some());
 }
 
+/// `CREATE GRAPH TYPE t AS COPY OF …` creates a graph type, although `TYPE` can
+/// be the name of a graph (rmp #588).
+#[test]
+fn a_copied_graph_type_is_not_a_graph_named_type() {
+    let creates_type = |text: &str| {
+        let Statement::Catalog(list) = statement(text).0 else {
+            panic!("not catalog-modifying: {text}");
+        };
+        matches!(list[0].0, CatalogModifyingStatement::CreateGraphType(_))
+    };
+    for text in [
+        "CREATE GRAPH TYPE t AS COPY OF u",
+        "CREATE PROPERTY GRAPH TYPE t AS COPY OF /s/u",
+        "CREATE OR REPLACE GRAPH TYPE /s/t AS COPY OF u",
+        "CREATE GRAPH TYPE IF NOT EXISTS t AS COPY OF u",
+        "CREATE GRAPH TYPE t AS COPY OF 'urn:t'",
+        "CREATE GRAPH TYPE t COPY OF 'urn:t'",
+        "CREATE GRAPH TYPE t LIKE g",
+        "CREATE GRAPH TYPE t {(:A)}",
+    ] {
+        assert!(creates_type(text), "{text}");
+    }
+    for text in [
+        "CREATE GRAPH TYPE :: t AS COPY OF g",
+        "CREATE GRAPH TYPE ANY AS COPY OF g",
+        "CREATE GRAPH TYPE LIKE g AS COPY OF g",
+        "CREATE GRAPH \"TYPE\" t AS COPY OF g",
+        "CREATE GRAPH TYPE {(:A)}",
+        "CREATE GRAPH g t AS COPY OF g",
+    ] {
+        assert!(!creates_type(text), "{text}");
+    }
+}
+
 /// The direction of the third element type of a `CREATE GRAPH TYPE`.
 fn third_edge_direction(s: Statement) -> EdgeDirection {
     let Statement::Catalog(list) = s else {
@@ -745,11 +898,6 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "Relative { up: 1, path: SchemaPath { directories: [(\"d\")], name: (\"e\") } \
              })), objects: [] })), name: (\"f\")",
     );
-    ast_contains(
-        "VALUE v = TABLE / d / e FINISH",
-        "Binary { op: (Div), left: (BindingTable((Reference(Object(CatalogObjectRef { \
-             parent: Some((ParentRef { schema: Some((Root)), objects: [] })), name: (\"d\")",
-    );
     // valueType: inside ANY < >, a union member may itself be a
     // union; a list's NOT NULL belongs to the list.
     ast_contains(
@@ -777,4 +925,77 @@ fn ambiguous_decisions_found_by_generation_take_the_lowest_alternative() {
         "RETURN CASE w WHEN 1 THEN 2 END",
         "Case(Simple { operand: (Variable(\"w\"))",
     );
+}
+
+/// A path takes as many names as it can where a `/` could also start
+/// something else (rmp #543), and the error of a text with such a path is
+/// at the token that is wrong.
+#[test]
+fn the_longest_path_is_a_name() {
+    for text in [
+        "RETURN GRAPH /public/g AS g",
+        "RETURN GRAPH /a/b/s/g AS g",
+        "CREATE GRAPH /public/g ANY",
+    ] {
+        let tree = format!("{:?}", parse(text));
+        assert!(
+            !tree.contains("Root") && !tree.contains("Div"),
+            "{text}: {tree}"
+        );
+    }
+    // Not the lowest alternative, table `d` of the root divided by `e`.
+    ast_contains(
+        "VALUE v = TABLE / d / e FINISH",
+        "init: (BindingTable((Reference(Object(CatalogObjectRef { parent: Some((ParentRef { \
+             schema: Some((Absolute(SchemaPath { directories: [], name: (\"d\") }))), \
+             objects: [] })), name: (\"e\")",
+    );
+    // Shorter ones where only they parse.
+    for text in ["CREATE GRAPH /s/g /s/t", "RETURN GRAPH /s/g / 2 AS x"] {
+        let _ = parse(text);
+    }
+    // SAME is a reserved word.
+    let text = "CREATE GRAPH /public/g ANY NEXT RETURN 1 AS same";
+    let e = syntax_error(text);
+    let at = e.position().expect("a position");
+    assert_eq!(at.offset, text.find("same").unwrap(), "{e}");
+}
+
+/// rmp #544: what the ISO BNF accepts and `GQL.g4` does not: `NO BINDINGS`,
+/// `TEMP` before an element variable and `GROUP` before a list type. The
+/// same words are still names where one is allowed. The texts are in a
+/// table, not in the calls, since the oracle of `GQL.g4` has no label for
+/// them.
+#[test]
+fn constructs_that_only_the_iso_bnf_accepts() {
+    for (text, expected) in [
+        ("MATCH (n) RETURN NO BINDINGS", "NoBindings"),
+        (
+            "MATCH (n) YIELD NO BINDINGS FINISH",
+            "yield_clause: Some(([]))",
+        ),
+        (
+            "MATCH (TEMP a)-[TEMP e]->(b) FINISH",
+            "temporary: [\"a\", \"e\"]",
+        ),
+        ("MATCH (temp) RETURN temp", "temporary: []"),
+        ("MATCH (temp:A) RETURN temp", "temporary: []"),
+        ("MATCH (TEMP temp) FINISH", "temporary: [\"temp\"]"),
+        (
+            "RETURN 1 IS TYPED GROUP LIST<INT>",
+            "List { element: Some((",
+        ),
+        ("RETURN 1 IS TYPED INT GROUP ARRAY", "name: Array"),
+    ] {
+        ast_contains(text, expected);
+    }
+    for text in [
+        "MATCH (n) RETURN NO BINDINGS, n",
+        "MATCH (n) RETURN DISTINCT NO BINDINGS",
+        "MATCH (TEMP TEMP a) FINISH",
+        "RETURN 1 IS TYPED GROUP INT",
+        "RETURN 1 AS a NEXT YIELD NO BINDINGS RETURN 1 AS b",
+    ] {
+        assert!(parse_program(text).is_err(), "{text}");
+    }
 }

@@ -1,0 +1,37 @@
+/*
+ * LDBC SNB Business Intelligence query 16 (BI16: Fake news detection) in lpg
+ * GQL (rmp #515, #600).
+ * Source: https://github.com/ldbc/ldbc_snb_bi @ 47dd38b,
+ * neo4j/queries/bi-16.cypher. Copyright [2020-]2026 Linked Data Benchmark
+ * Council, Apache License 2.0 (LICENSE.txt); translated to GQL and changed as
+ * noted.
+ * STATUS: translated with a rewrite
+ * * `[r IN results WHERE r.letter = 'A' | r.messageCount][0]` is a list
+ *   comprehension and a subscript, which GQL does not have: the count of each
+ *   letter is a conditional SUM, and `size(results) = 2` is a count of the
+ *   rows of a person, one per letter.
+ * * `date(x)` is `CAST(x AS DATE)`.
+ * Rules of every translation: GQL has no `IN` predicate on lists, so
+ * membership is an EXISTS over FOR; `WITH … MATCH` is `RETURN … NEXT MATCH`
+ * (GQ20); a pattern as a predicate is EXISTS; the names of the result columns
+ * are GQL identifiers.
+ */
+FOR param IN [{letter: 'A', tag: $tagA, `day`: $dateA}, {letter: 'B', tag: $tagB, `day`: $dateB}]
+CALL (param) {
+  MATCH (person1:Person)<-[:HAS_CREATOR]-(message1:Message)-[:HAS_TAG]->(tag:Tag {name: param.tag})
+  WHERE CAST(message1.creationDate AS DATE) = CAST(param.`day` AS DATE)
+  OPTIONAL MATCH (person1)-[:KNOWS]-(person2:Person)<-[:HAS_CREATOR]-(message2:Message)-[:HAS_TAG]->(tag)
+    WHERE CAST(message2.creationDate AS DATE) = CAST(param.`day` AS DATE)
+  RETURN person1, COUNT(DISTINCT message1) AS cm, COUNT(DISTINCT person2) AS cp2
+  NEXT
+  FILTER cp2 <= $maxKnowsLimit
+  RETURN person1, cm
+}
+RETURN person1, COUNT(*) AS results,
+       SUM(CASE param.letter WHEN 'A' THEN cm ELSE 0 END) AS messageCountA,
+       SUM(CASE param.letter WHEN 'B' THEN cm ELSE 0 END) AS messageCountB
+NEXT
+FILTER results = 2
+RETURN person1.id AS person1Id, messageCountA, messageCountB
+ORDER BY messageCountA + messageCountB DESC, person1.id ASC
+LIMIT 20

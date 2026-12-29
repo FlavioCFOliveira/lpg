@@ -20,10 +20,12 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 use tokio::runtime::Runtime;
 
-use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, Truth};
+use super::ast::{Agg, Clause, Cmp, Expr, Page, Query, Return, Select, SetItem, SetOp, Truth};
 use super::eval::{Cell, Env, Fault, Graph, Reference};
 use super::r#gen::{Gen, Statement};
-use super::run::{Lpg, Rows, TOO_MANY_WALKS, UNFINISHED, Verdict};
+use super::path::Rules;
+use super::path_eval::group_variables;
+use super::run::{Lpg, Rows, UNFINISHED, Verdict, class_of, refused, unfinished};
 use super::value::{group, total};
 use crate::types::Value;
 
@@ -46,9 +48,19 @@ pub(crate) enum Relation {
     Dqe,
     /// An equivalent form of `p` keeps the same rows.
     Eet,
+    /// `UNION ALL` of the three parts is all the rows (rmp #594).
+    TlpUnion,
+    /// All the rows `EXCEPT ALL` and `INTERSECT ALL` those where `p` is TRUE
+    /// are the other rows and those.
+    SetSplit,
+    /// A statement inside `CALL { … }` has the rows that it has alone.
+    Called,
+    /// A simplified path pattern has the rows of the full one that it stands
+    /// for.
+    Simplified,
 }
 
-pub(crate) const RELATIONS: [Relation; 8] = [
+pub(crate) const RELATIONS: [Relation; 12] = [
     Relation::TlpWhere,
     Relation::TlpDistinct,
     Relation::TlpAggregate,
@@ -57,19 +69,23 @@ pub(crate) const RELATIONS: [Relation; 8] = [
     Relation::Pqs,
     Relation::Dqe,
     Relation::Eet,
+    Relation::TlpUnion,
+    Relation::SetSplit,
+    Relation::Called,
+    Relation::Simplified,
 ];
 
 /// The statement that carries a pattern, a predicate and the variables.
 pub(crate) fn subject(rng: &mut ChaCha8Rng) -> Statement {
     loop {
         let (pattern, p, scope) = Gen::pattern_and_predicate(rng);
-        let Clause::Match { paths, .. } = &pattern else {
+        let Clause::Match { rules, paths, .. } = &pattern else {
             unreachable!()
         };
         // Which paths these return is open, so two runs may differ.
         let open = paths.iter().any(|p| {
             matches!(
-                p.select,
+                rules.prefix(p).select,
                 Some(Select::Any(_) | Select::AnyShortest | Select::Shortest(_))
             )
         });
@@ -94,6 +110,7 @@ fn result(items: Vec<(Expr, String)>) -> Clause {
     Clause::Return(Return {
         distinct: false,
         items,
+        group: None,
         having: None,
         select: false,
         page: Page::default(),
@@ -201,18 +218,24 @@ type Got = Result<Rows, Verdict>;
 impl Case<'_> {
     fn run(&self, clauses: Vec<Clause>) -> Got {
         let q = Query { clauses };
-        self.lpg.run(self.rt, &q).map_err(|(code, text)| {
-            if code == UNFINISHED {
-                return Verdict::Skipped(TOO_MANY_WALKS);
+        self.lpg.run(self.rt, &q).map_err(|e| {
+            if e.code == UNFINISHED {
+                return unfinished(&e);
             }
-            wrong(&format!("error {code}"), format!("{text}\n  in: {q:?}"))
+            wrong(
+                &format!("error {}", class_of(&e.text)),
+                format!("{}\n  in: {q:?}", e.text),
+            )
         })
     }
 
     /// `MATCH … WHERE p RETURN items`.
     fn filtered(&self, p: &Expr, items: Vec<(Expr, String)>, distinct: bool) -> Got {
         let Clause::Match {
-            optional, paths, ..
+            optional,
+            rules,
+            paths,
+            ..
         } = self.pattern
         else {
             unreachable!()
@@ -224,11 +247,20 @@ impl Case<'_> {
         self.run(vec![
             Clause::Match {
                 optional: *optional,
+                rules: rules.clone(),
                 paths: paths.clone(),
                 cond: Some(p.clone()),
             },
             r,
         ])
+    }
+
+    /// `MATCH … [FILTER p] RETURN` of the variables.
+    fn body(&self, p: Option<Expr>) -> Vec<Clause> {
+        let mut out = vec![self.pattern.clone()];
+        out.extend(p.map(Clause::Filter));
+        out.push(result(self.items.to_vec()));
+        out
     }
 
     fn all(&self, items: Vec<(Expr, String)>, distinct: bool) -> Got {
@@ -371,6 +403,9 @@ impl Case<'_> {
                     clauses: vec![self.pattern.clone(), result(items.clone())],
                 };
                 let rows = match Reference::new(g.clone()).run(&every) {
+                    Ok(a) if !a.faults.is_empty() => {
+                        return Err(wrong("the pattern fails", format!("{:?}", a.faults)));
+                    }
                     Ok(a) => a.rows,
                     Err(Fault::Skip(why)) => return Ok(Verdict::Skipped(why)),
                     Err(e) => return Err(wrong("the pattern fails", format!("{e:?}"))),
@@ -444,16 +479,96 @@ impl Case<'_> {
                 ])?)?;
                 Ok(Verdict::Rows)
             }
+            Relation::TlpUnion => {
+                let mut clauses = Vec::new();
+                for p in parts(self.p) {
+                    if !clauses.is_empty() {
+                        clauses.push(Clause::Op(SetOp::Union(true)));
+                    }
+                    clauses.extend(self.body(Some(p)));
+                }
+                let split = self.run(clauses)?;
+                Ok(differ(
+                    "the union of the parts is not the rows",
+                    &self.all(items, false)?,
+                    &split,
+                ))
+            }
+            Relation::SetSplit => {
+                let [yes, no, unknown] = parts(self.p);
+                let combined = |op| {
+                    let mut clauses = self.body(None);
+                    clauses.push(Clause::Op(op));
+                    clauses.extend(self.body(Some(yes.clone())));
+                    self.run(clauses)
+                };
+                let kept = combined(SetOp::Intersect(true))?;
+                let want = self.filtered(&yes, items.clone(), false)?;
+                let v = differ("INTERSECT ALL is not the part", &want, &kept);
+                if !matches!(v, Verdict::Rows) {
+                    return Ok(v);
+                }
+                let left = combined(SetOp::Except(true))?;
+                let mut want = self.filtered(&no, items.clone(), false)?;
+                want.extend(self.filtered(&unknown, items, false)?);
+                Ok(differ("EXCEPT ALL is not the other parts", &want, &left))
+            }
+            Relation::Called => {
+                let want = self.run(self.body(Some(self.p.clone())))?;
+                let names = (items.iter())
+                    .map(|(_, n)| (Expr::Var(n.clone()), n.clone()))
+                    .collect();
+                let got = self.run(vec![
+                    Clause::Call {
+                        optional: false,
+                        scope: Some(vec![]),
+                        body: Box::new(Query {
+                            clauses: self.body(Some(self.p.clone())),
+                        }),
+                    },
+                    result(names),
+                ])?;
+                Ok(differ("a called statement differs", &want, &got))
+            }
+            Relation::Simplified => {
+                let mut full = self.pattern.clone();
+                let Clause::Match { paths, .. } = &mut full else {
+                    unreachable!()
+                };
+                let mut changed = false;
+                for rich in paths.iter_mut().filter_map(|p| p.rich.as_mut()) {
+                    let to = rich.1.full();
+                    changed |= to != rich.1;
+                    rich.1 = to;
+                }
+                if !changed {
+                    return Ok(Verdict::Skipped("no simplified pattern"));
+                }
+                let got = self.run(vec![full, result(items.clone())])?;
+                Ok(differ(
+                    "a simplified pattern differs from the full one",
+                    &self.all(items, false)?,
+                    &got,
+                ))
+            }
         }
+    }
+
+    /// Whether `v` holds one node or edge of a match. An aggregate of a
+    /// group variable is horizontal, and `SET` refuses one.
+    fn is_element(&self, v: &str) -> bool {
+        let Clause::Match { paths, .. } = self.pattern else {
+            unreachable!()
+        };
+        (v.starts_with('n') || v.starts_with('e')) && !group_variables(paths).iter().any(|g| g == v)
     }
 
     /// A property of the first element, else the variable itself.
     fn scalar(&self, pick: usize) -> Expr {
         let props = ["uid", "s", "d", "i", "f", "t"];
         let e = &self.items[pick % self.items.len()].0;
-        let element = |v: &str| v.starts_with('n') || v.starts_with('e');
         match e {
-            Expr::Var(v) if element(v) => {
+            Expr::Var(v) if self.is_element(v) => {
                 Expr::Prop(Box::new(e.clone()), props[pick % props.len()].to_owned())
             }
             _ => Expr::Lit(Value::Int(1), false),
@@ -462,7 +577,7 @@ impl Case<'_> {
 
     fn affected(&self, g: &Graph) -> Result<Verdict, Verdict> {
         let node = self.items.iter().find_map(|(e, _)| match e {
-            Expr::Var(v) if v.starts_with('n') => Some(v.clone()),
+            Expr::Var(v) if v.starts_with('n') && self.is_element(v) => Some(v.clone()),
             _ => None,
         });
         let Some(v) = node else {
@@ -473,6 +588,7 @@ impl Case<'_> {
         let want = bag(&read);
         let every = || Clause::Match {
             optional: false,
+            rules: Rules::default(),
             paths: vec![super::ast::Path {
                 var: None,
                 select: None,
@@ -481,6 +597,7 @@ impl Case<'_> {
                     ..Default::default()
                 },
                 steps: vec![],
+                rich: None,
             }],
             cond: None,
         };
@@ -567,8 +684,17 @@ pub(crate) fn holds(
         return Verdict::Skipped("another shape");
     }
     // The evaluator gives up on a statement that is too large, also for lpg.
-    if let Err(Fault::Skip(why)) = Reference::new(g.clone()).run(&s.query) {
-        return Verdict::Skipped(why);
+    match Reference::new(g.clone()).run(&s.query) {
+        Err(Fault::Skip(why)) => return Verdict::Skipped(why),
+        // The relations are between the rows of statements that do not fail.
+        Ok(answer) if !answer.faults.is_empty() => {
+            return Verdict::Skipped("a predicate that fails");
+        }
+        _ => {}
+    }
+    // Every variant keeps the pattern, so GQL refuses it too.
+    if let Some(v) = refused(s, || lpg.run(rt, &s.query)) {
+        return v;
     }
     let case = Case {
         rt,

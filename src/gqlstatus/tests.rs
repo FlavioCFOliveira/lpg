@@ -266,6 +266,11 @@ fn every_iso_class_and_subclass_is_present_once_with_its_category() {
         let status = GqlStatus::from_code(&row.code).expect("constructible");
         assert!(status.is_iso());
         assert_eq!(status.code(), row.code);
+        let text = match &row.subclass {
+            Some(s) => format!("{}: {s}", row.class),
+            None => row.class.clone(),
+        };
+        assert_eq!(status.description(), text, "{}", row.code);
     }
     // Self-closing classes do not take the next class's subclasses (the
     // regression zu pins): 08007 and 40003 keep their classes.
@@ -280,7 +285,12 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     let mut seen = std::collections::BTreeSet::new();
     for &c in neo4j::CONDITIONS {
         assert_eq!(c.code.len(), 5);
-        assert_eq!(&c.code[2..3], "N", "{} is a Neo4j code", c.code);
+        // `N`, or `I` as in 42I06.
+        assert!(
+            matches!(&c.code[2..3], "N" | "I"),
+            "{} is a Neo4j code",
+            c.code
+        );
         assert!(seen.insert(c.code), "{} listed once", c.code);
         assert!(iso_conditions().iter().all(|i| i.code != c.code));
         let status = GqlStatus::from_code(c.code).expect("constructible");
@@ -295,11 +305,11 @@ fn neo4j_codes_are_distinct_from_iso_and_well_formed() {
     // The constants and the table agree.
     assert_eq!(codes::C25N11.code(), "25N11");
     assert_eq!(codes::C50N05.code(), "50N05");
-    assert_eq!(codes::C51N26.code(), "51N26");
+    assert_eq!(codes::C51N66.code(), "51N66");
     assert_eq!(codes::C42001.code(), "42001");
     assert_eq!(
         codes::C42001.description(),
-        "syntax error or access rule violation, invalid syntax"
+        "syntax error or access rule violation: invalid syntax"
     );
     assert_eq!(codes::C00000.severity(), Severity::Success);
     assert_eq!(codes::C02000.severity(), Severity::NoData);
@@ -313,12 +323,12 @@ fn a_status_shows_its_code_class_and_description() {
         ("22012".to_owned(), "GqlStatus(22012)".to_owned())
     );
     assert_eq!(s.class(), "22");
-    assert_eq!(s.description(), "data exception, division by zero");
+    assert_eq!(s.description(), "data exception: division by zero");
     // A class row has no subclass: its description is the class name.
     assert_eq!(codes::C22000.description(), "data exception");
     assert_eq!(codes::C50N05.class(), "50");
     assert_eq!(
         codes::C50N05.description(),
-        "general processing exception, deadlock detected"
+        "general processing exception: deadlock detected"
     );
 }

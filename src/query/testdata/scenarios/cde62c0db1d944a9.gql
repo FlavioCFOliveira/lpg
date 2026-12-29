@@ -1,0 +1,1 @@
+MATCH (a:Person {name: 'Ada'}), (b:Person {name: 'Linus'}) INSERT (a)<-[:KNOWS {since: 2021}]-(b)

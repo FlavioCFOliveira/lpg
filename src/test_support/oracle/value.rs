@@ -11,9 +11,11 @@ use std::cmp::Ordering;
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use num_bigint::BigInt;
 
-use super::ast::{Cmp, Form, Fun, Op};
-use crate::types::{IsoDuration, Value, ZonedDateTime, ZonedTime};
+use super::ast::{Cmp, Form, Fun, Math, Op, Side};
+use crate::types::numeric::{Num, Numeric};
+use crate::types::{Decimal, IsoDuration, Value, ZonedDateTime, ZonedTime};
 
 /// Why the reference has no rows to compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,8 @@ fn date_range() -> Fault {
 
 thread_local! {
     static NEO4J: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Under [`as_neo4j_by_row`].
+    static BY_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why Neo4j's answer is not determined, once a comparison met such a
     /// case.
     static NEO4J_OPEN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
@@ -61,6 +65,31 @@ pub(crate) fn as_neo4j<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
         return Err(Fault::Skip(why));
     }
     r
+}
+
+/// [`as_neo4j`] for a plan without an `Eager` between the items of a `SET`:
+/// each row carries out all of them before the next row (rmp #664).
+pub(crate) fn as_neo4j_by_row<T>(f: impl FnOnce() -> Eval<T>) -> Eval<T> {
+    BY_ROW.set(true);
+    let r = as_neo4j(f);
+    BY_ROW.set(false);
+    r
+}
+
+/// Whether [`as_neo4j_by_row`] runs.
+pub(super) fn by_row() -> bool {
+    BY_ROW.get()
+}
+
+/// Neo4j does not compute the columns of an `EXISTS` (observed), so an error
+/// of one is not an error of its statement.
+pub(crate) const COLUMNS: &str = "a failing column of an EXISTS";
+
+/// Under [`as_neo4j`]: Neo4j's answer is not determined, for the reason `why`.
+pub(super) fn open_in_neo4j(why: &'static str) {
+    if neo4j() {
+        NEO4J_OPEN.set(Some(why));
+    }
 }
 
 pub(crate) fn neo4j() -> bool {
@@ -94,6 +123,154 @@ fn int_float(i: i64, f: f64) -> Option<Ordering> {
     )
 }
 
+/// The exact value of a finite number, as a numerator and a denominator above
+/// zero.
+pub(super) fn ratio(v: &Value) -> Option<(BigInt, BigInt)> {
+    let scaled = |sig: BigInt, exp: i64| {
+        let power = BigInt::from(1) << exp.unsigned_abs();
+        if exp < 0 {
+            (sig, power)
+        } else {
+            (sig * power, BigInt::from(1))
+        }
+    };
+    Some(match v {
+        Value::Int(i) => ((*i).into(), 1.into()),
+        Value::Float(f) if f.is_finite() => {
+            // IEEE 754 binary64: 52 bits of fraction, 11 of exponent.
+            let bits = f.to_bits();
+            let fraction = (bits & ((1 << 52) - 1)) as i64;
+            let field = (bits >> 52 & 0x7ff) as i64;
+            let sig = if field == 0 {
+                fraction
+            } else {
+                fraction | 1 << 52
+            };
+            let sig = if f.is_sign_negative() { -sig } else { sig };
+            scaled(sig.into(), field.max(1) - 1075)
+        }
+        Value::Numeric(n) => match &n.0 {
+            Num::Int(i) => (i.clone(), 1.into()),
+            Num::Decimal(d) => {
+                let ten = BigInt::from(10);
+                (d.unscaled().into(), ten.pow(u32::from(d.scale())))
+            }
+            Num::Float(w) => {
+                let sig = BigInt::from(w.sig().clone());
+                scaled(if w.is_negative() { -sig } else { sig }, w.exp())
+            }
+        },
+        _ => return None,
+    })
+}
+
+pub(super) fn is_integer(v: &Value) -> bool {
+    match v {
+        Value::Int(_) => true,
+        Value::Numeric(n) => matches!(n.0, Num::Int(_)),
+        _ => false,
+    }
+}
+
+pub(super) fn is_decimal(v: &Value) -> bool {
+    matches!(v, Value::Numeric(n) if matches!(n.0, Num::Decimal(_)))
+}
+
+/// The integer `n`, if INT256 or UINT256 holds it.
+pub(super) fn integer(n: BigInt) -> Option<Value> {
+    if let Ok(i) = i64::try_from(&n) {
+        return Some(Value::Int(i));
+    }
+    let two = |bits: u32| BigInt::from(1) << bits;
+    (-two(255) <= n && n < two(256)).then(|| Value::Numeric(Box::new(Numeric(Num::Int(n)))))
+}
+
+/// The decimal `n × 10^-scale`, if it has at most 38 digits.
+pub(super) fn decimal(n: &BigInt, scale: u32) -> Option<Value> {
+    let scale = u16::try_from(scale).ok()?;
+    Decimal::new(i128::try_from(n).ok()?, scale).map(Value::from)
+}
+
+/// A decimal in digits, with its scale.
+pub(super) fn digits(v: &Value) -> Option<String> {
+    let Value::Numeric(n) = v else { return None };
+    let Num::Decimal(d) = &n.0 else { return None };
+    let scale = usize::from(d.scale());
+    let all = format!("{:0>1$}", d.unscaled().unsigned_abs(), scale + 1);
+    let (whole, part) = all.split_at(all.len() - scale);
+    let sign = if d.unscaled() < 0 { "-" } else { "" };
+    let point = if scale > 0 { "." } else { "" };
+    Some(format!("{sign}{whole}{point}{part}"))
+}
+
+/// The FLOAT64 nearest to `n / d`, for `d` a power of ten: Rust reads a
+/// decimal text with one rounding.
+pub(super) fn from_ratio(n: &BigInt, d: &BigInt) -> f64 {
+    let zeros = d.magnitude().to_string().len() - 1;
+    format!("{n}e-{zeros}").parse().expect("a decimal text")
+}
+
+/// Whether `v` is an exact number beyond INT64 or a decimal.
+fn is_wide(v: &Value) -> bool {
+    matches!(v, Value::Numeric(_)) && (is_integer(v) || is_decimal(v))
+}
+
+/// The FLOAT64 nearest to the exact number `v`.
+fn nearest_float(v: &Value) -> Value {
+    let (n, d) = ratio(v).expect("an exact number");
+    Value::Float(from_ratio(&n, &d))
+}
+
+/// `a op b` where one is an exact number beyond INT64 or a decimal.
+fn exact(op: Op, a: &Value, b: &Value) -> Option<Eval<Value>> {
+    let wide = |v: &Value| matches!(v, Value::Numeric(_));
+    if !wide(a) && !wide(b) {
+        return None;
+    }
+    let known = |v: &Value| is_integer(v) || is_decimal(v);
+    if let (Value::Float(_), y) | (y, Value::Float(_)) = (a, b) {
+        if !known(y) {
+            return None;
+        }
+        let near = |v: &Value| match v {
+            Value::Float(f) => Value::Float(*f),
+            v => nearest_float(v),
+        };
+        return Some(arithmetic(op, &near(a), &near(b)));
+    }
+    if !known(a) || !known(b) {
+        return None;
+    }
+    let scale = |v: &Value| match v {
+        Value::Numeric(n) => match &n.0 {
+            Num::Decimal(d) => u32::from(d.scale()),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let ((n, d), (m, e)) = (ratio(a)?, ratio(b)?);
+    if op == Op::Div && m == BigInt::ZERO {
+        return Some(Err(DIVISION));
+    }
+    let (n, d) = match op {
+        Op::Add => (n * &e + m * &d, d * e),
+        Op::Sub => (n * &e - m * &d, d * e),
+        Op::Mul => (n * m, d * e),
+        Op::Div if m < BigInt::ZERO => (-n * e, -(d * m)),
+        Op::Div => (n * e, d * m),
+    };
+    if !is_decimal(a) && !is_decimal(b) {
+        return Some(integer(n / d).ok_or(OVERFLOW));
+    }
+    let scale = match op {
+        Op::Add | Op::Sub => scale(a).max(scale(b)),
+        Op::Mul => scale(a) + scale(b),
+        Op::Div => (scale(a).max(scale(b)) + 6).min(38),
+    };
+    let n = super::typed::nearest(&(n * BigInt::from(10).pow(scale)), &d);
+    Some(decimal(&n, scale).ok_or(OVERFLOW))
+}
+
 /// The exact order of two numbers; `None` with a NaN.
 pub(crate) fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
     Some(match (a, b) {
@@ -101,6 +278,21 @@ pub(crate) fn numbers(a: &Value, b: &Value) -> Option<Option<Ordering>> {
         (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
         (Value::Int(x), Value::Float(y)) => int_float(*x, *y),
         (Value::Float(x), Value::Int(y)) => int_float(*y, *x).map(Ordering::reverse),
+        (Value::Numeric(_), Value::Float(x)) | (Value::Float(x), Value::Numeric(_))
+            if x.is_nan() =>
+        {
+            None
+        }
+        // An infinity is beyond every other number.
+        (Value::Numeric(_), Value::Float(x)) if x.is_infinite() => 0.0f64.partial_cmp(x),
+        (Value::Float(x), Value::Numeric(_)) if x.is_infinite() => x.partial_cmp(&0.0),
+        (Value::Numeric(_), Value::Int(_) | Value::Float(_) | Value::Numeric(_))
+        | (Value::Int(_) | Value::Float(_), Value::Numeric(_)) => {
+            let (Some((n, d)), Some((m, e))) = (ratio(a), ratio(b)) else {
+                unreachable!("a number without an exact value");
+            };
+            Some((n * e).cmp(&(m * d)))
+        }
         _ => return None,
     })
 }
@@ -123,8 +315,10 @@ pub(crate) fn group(v: &Value) -> u8 {
         Value::String(_) => 12,
         Value::Bytes(_) => 13,
         Value::Bool(_) => 14,
-        Value::Int(_) | Value::Float(_) => 15,
-        Value::Null => 16,
+        Value::Int(_) | Value::Float(_) | Value::Numeric(_) => 15,
+        Value::Graph(_) => 16,
+        Value::Table(_) => 17,
+        Value::Null => 18,
     }
 }
 
@@ -226,7 +420,10 @@ pub(crate) fn not_distinct<'a>(pairs: impl IntoIterator<Item = (&'a Value, &'a V
 pub(crate) fn total(a: &Value, b: &Value) -> Ordering {
     let nan = |v: &Value| matches!(v, Value::Float(f) if f.is_nan());
     match (a, b) {
-        (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => numbers(a, b)
+        (
+            Value::Int(_) | Value::Float(_) | Value::Numeric(_),
+            Value::Int(_) | Value::Float(_) | Value::Numeric(_),
+        ) => numbers(a, b)
             .unwrap()
             .unwrap_or_else(|| nan(a).cmp(&nan(b))),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
@@ -267,8 +464,23 @@ pub(crate) fn total(a: &Value, b: &Value) -> Ordering {
             .map(|(p, q)| total(p, q))
             .find(|o| o.is_ne())
             .unwrap_or_else(|| x.len().cmp(&y.len())),
+        // The number of fields, their names, then their values.
+        (Value::Record(_), Value::Record(_)) => {
+            let (x, y) = (fields(a), fields(b));
+            let names = |r: &[(String, Value)]| r.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+            let own = (x.len().cmp(&y.len())).then_with(|| names(&x).cmp(&names(&y)));
+            (x.iter().zip(&y)).fold(own, |o, (p, q)| o.then_with(|| total(&p.1, &q.1)))
+        }
         _ => group(a).cmp(&group(b)),
     }
+}
+
+/// The fields of a record, by name.
+fn fields(v: &Value) -> Vec<(String, Value)> {
+    let Value::Record(r) = v else { return vec![] };
+    let mut out: Vec<(String, Value)> = r.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 fn zoned_time_key(t: &ZonedTime) -> (i64, i32) {
@@ -295,6 +507,17 @@ pub(crate) fn equal(a: &Value, b: &Value) -> Option<bool> {
                 }
             }
             out
+        }
+        (Value::Record(_), Value::Record(_)) => {
+            let (x, y) = (fields(a), fields(b));
+            if x.iter().map(|f| &f.0).ne(y.iter().map(|f| &f.0)) {
+                return Some(false);
+            }
+            let parts: Vec<_> = x.iter().zip(&y).map(|(p, q)| equal(&p.1, &q.1)).collect();
+            if parts.contains(&Some(false)) {
+                return Some(false);
+            }
+            (!parts.contains(&None)).then_some(true)
         }
         _ if neo4j() && repeated_local_time(a, b) => {
             NEO4J_OPEN.set(Some(REPEATED));
@@ -402,17 +625,20 @@ pub(crate) fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| same(p, q))
         }
         (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-        (Value::Record(_), _) | (_, Value::Record(_)) => unreachable!("records are not generated"),
+        (Value::Record(_), Value::Record(_)) => {
+            let (x, y) = (fields(a), fields(b));
+            x.len() == y.len()
+                && x.iter()
+                    .zip(&y)
+                    .all(|(p, q)| p.0 == q.0 && same(&p.1, &q.1))
+        }
+        // The scale of a decimal is part of it.
+        (Value::Numeric(_), _) | (_, Value::Numeric(_)) => {
+            is_decimal(a) == is_decimal(b)
+                && digits(a) == digits(b)
+                && matches!((ratio(a), ratio(b)), (Some(x), Some(y)) if x == y)
+        }
         _ => group(a) == group(b) && total(a, b).is_eq(),
-    }
-}
-
-pub(crate) fn finite(f: f64) -> Eval<Value> {
-    // IA010: an infinite or NaN result is an error in lpg.
-    if f.is_finite() || neo4j() {
-        Ok(Value::Float(f))
-    } else {
-        Err(OVERFLOW)
     }
 }
 
@@ -453,7 +679,10 @@ fn parts(d: &IsoDuration) -> [i128; 4] {
 /// A duration of fractional components: the fraction of each goes to the
 /// next smaller unit, and each is cut toward zero.
 pub(crate) fn from_fractions(c: [f64; 4]) -> Eval<Value> {
-    if c.iter().any(|x| !x.is_finite()) {
+    // Neo4j takes a NaN for 0, and it passes to the smaller units; the range
+    // check below refuses an infinity (`DurationValue.approximate`, studied
+    // only).
+    if c.iter().any(|x| !x.is_finite()) && !neo4j() {
         return Err(DURATION_RANGE);
     }
     // Through nanoseconds: the order of the operations decides the last
@@ -467,12 +696,12 @@ pub(crate) fn from_fractions(c: [f64; 4]) -> Eval<Value> {
             return Err(DURATION_RANGE);
         }
     }
-    duration(
-        c[0].trunc() as i128,
-        days.trunc() as i128,
-        seconds.trunc() as i128,
-        nanos.trunc() as i128,
-    )
+    // 2^63 stands for the largest INT64, which a float rounds to it.
+    let whole = |x: f64| match x.trunc() {
+        9_223_372_036_854_775_808.0 => i128::from(i64::MAX),
+        x => x as i128,
+    };
+    duration(whole(c[0]), whole(days), whole(seconds), whole(nanos))
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`, public
@@ -525,7 +754,7 @@ fn add_days(d: Date, days: i64) -> Eval<Date> {
     let (y, m, d) = civil_from_days(
         epoch_day(d)
             .checked_add(days)
-            .filter(|x| x.abs() < 10_000_000)
+            .filter(|x| x.unsigned_abs() < 10_000_000)
             .ok_or_else(date_range)?,
     );
     date_of(y, m, d)
@@ -585,6 +814,17 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
     }))
 }
 
+fn instant(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Date(_)
+            | Value::LocalDateTime(_)
+            | Value::LocalTime(_)
+            | Value::ZonedTime(_)
+            | Value::ZonedDateTime(_)
+    )
+}
+
 /// A temporal instant plus a duration (TS-21, "Temporal value ±
 /// duration"); `None` when `v` is no instant.
 ///
@@ -592,8 +832,18 @@ fn rezoned(z: &ZonedDateTime, new: jiff::Zoned) -> Value {
 /// and −999 999 999 ns that `d - PT23H59M59.999999999S` adds holds no whole
 /// day (observed on Neo4j 2026.09.0).
 fn plus(v: &Value, d: &IsoDuration, sign: i64) -> Option<Eval<Value>> {
-    let [months, days, seconds, nanos] =
-        [d.months(), d.days(), d.seconds(), d.nanos().into()].map(|x| x * sign);
+    let (Some(months), Some(days)) = (d.months().checked_mul(sign), d.days().checked_mul(sign))
+    else {
+        return instant(v).then_some(Err(DURATION_RANGE));
+    };
+    let nanos = i64::from(d.nanos());
+    // The nanoseconds count up from the seconds: with some, the negation of
+    // the least number of seconds is in range (rmp #651).
+    let (seconds, nanos) = match d.seconds().checked_mul(sign) {
+        Some(s) => (s, nanos * sign),
+        None if nanos > 0 => (i64::MAX, BILLION - nanos),
+        None => return instant(v).then_some(Err(DURATION_RANGE)),
+    };
     let dated = |x: Date| add_months(x, months).and_then(|x| add_days(x, days));
     Some(match v {
         Value::Date(x) => dated(*x)
@@ -657,14 +907,21 @@ pub(crate) fn arithmetic(op: Op, a: &Value, b: &Value) -> Eval<Value> {
         .map(Value::Int)
         .ok_or(OVERFLOW);
     }
+    if let Some(r) = exact(op, a, b) {
+        return r;
+    }
     if let (Some(x), Some(y)) = (as_float(a), as_float(b)) {
-        return finite(match op {
+        // Neo4j fails for an integer 0, but not when both are literals.
+        if op == Op::Div && y == 0.0 && matches!(b, Value::Int(_)) && neo4j() {
+            return Err(Fault::Skip("a float divided by the integer 0"));
+        }
+        // IEEE 754 (GA01): only an exact division by zero fails.
+        return Ok(Value::Float(match op {
             Op::Add => x + y,
             Op::Sub => x - y,
             Op::Mul => x * y,
-            Op::Div if y == 0.0 && !neo4j() => return Err(DIVISION),
             Op::Div => x / y,
-        });
+        }));
     }
     match (op, a, b) {
         (Op::Add | Op::Sub, Value::Duration(x), Value::Duration(y)) => {
@@ -687,6 +944,12 @@ pub(crate) fn arithmetic(op: Op, a: &Value, b: &Value) -> Eval<Value> {
             let p = parts(d);
             duration(p[0] * k, p[1] * k, p[2] * k, p[3] * k)
         }
+        // A factor or divisor beyond INT64, or a decimal, counts as the
+        // FLOAT64 nearest to it.
+        (Op::Mul | Op::Div, Value::Duration(_), k) if is_wide(k) => {
+            arithmetic(op, a, &nearest_float(k))
+        }
+        (Op::Mul, k, Value::Duration(_)) if is_wide(k) => arithmetic(op, &nearest_float(k), b),
         (Op::Mul, Value::Duration(d), Value::Float(k))
         | (Op::Mul, Value::Float(k), Value::Duration(d)) => {
             from_fractions(parts(d).map(|p| p as f64 * k))
@@ -705,6 +968,13 @@ pub(crate) fn negate(v: &Value) -> Eval<Value> {
     match v {
         Value::Null => Ok(Value::Null),
         Value::Int(i) => i.checked_neg().map(Value::Int).ok_or(OVERFLOW),
+        v if is_integer(v) => integer(-ratio(v).ok_or(TYPE)?.0).ok_or(OVERFLOW),
+        Value::Numeric(n) => match &n.0 {
+            Num::Decimal(d) => {
+                decimal(&-BigInt::from(d.unscaled()), d.scale().into()).ok_or(OVERFLOW)
+            }
+            _ => Err(Fault::Skip("a wide float")),
+        },
         // Neo4j computes `0 - f`, which has no negative zero.
         Value::Float(f) if neo4j() => Ok(Value::Float(0.0 - f)),
         Value::Float(f) => Ok(Value::Float(-f)),
@@ -887,7 +1157,9 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             let Value::Int(n) = xs[1] else {
                 return Err(TYPE);
             };
-            let Ok(n) = usize::try_from(n) else {
+            // Neo4j's length is a Java `int`.
+            let Some(n) = (usize::try_from(n).ok()).filter(|n| !neo4j() || *n <= i32::MAX as usize)
+            else {
                 return Err(Fault::Code("22011"));
             };
             let n = n.min(s.len());
@@ -909,6 +1181,14 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             }
             _ => return Err(TYPE),
         },
+        Fun::PathCardinality => match &xs[0] {
+            Value::Path(p) => count(p.len()),
+            _ => return Err(TYPE),
+        },
+        Fun::Fields => match &xs[0] {
+            Value::Record(r) => count(r.len()),
+            _ => return Err(TYPE),
+        },
         Fun::PathLength => match &xs[0] {
             Value::Path(p) => count(p.len() / 2),
             _ => return Err(TYPE),
@@ -928,6 +1208,40 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             ),
             _ => return Err(TYPE),
         },
+        Fun::Xor => match (&xs[0], &xs[1]) {
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
+            _ => return Err(TYPE),
+        },
+        Fun::Math(m) => return math(m, xs),
+        Fun::TrimOne(side) => match xs {
+            [Value::Bytes(c), Value::Bytes(s)] => match **c {
+                [c] => Value::Bytes(trimmed(s, side, |x| *x == c).to_vec().into()),
+                _ => return Err(Fault::Code("22027")),
+            },
+            [Value::Bytes(s)] => Value::Bytes(trimmed(s, side, |x| *x == 0).to_vec().into()),
+            _ => {
+                let c: Vec<char> = match xs {
+                    [_] => vec![' '],
+                    _ => text(&xs[0])?.unwrap().chars().collect(),
+                };
+                let s: Vec<char> = text(&xs[xs.len() - 1])?.unwrap().chars().collect();
+                if c.len() != 1 {
+                    return Err(Fault::Code("22027"));
+                }
+                string(trimmed(&s, side, |x| *x == c[0]).iter().collect())
+            }
+        },
+        Fun::TrimSet(side) => {
+            let s: Vec<char> = text(&xs[0])?.unwrap().chars().collect();
+            let set = xs.get(1).map_or(Ok(Some(" ")), text)?.unwrap();
+            string(trimmed(&s, side, |x| set.contains(*x)).iter().collect())
+        }
+        Fun::Directed(_)
+        | Fun::SourceOf(_)
+        | Fun::DestinationOf(_)
+        | Fun::AllDifferent
+        | Fun::Same
+        | Fun::SameId => return Err(Fault::Skip("a predicate of elements without a graph")),
         Fun::AbsDuration => match &xs[0] {
             Value::Duration(d) if duration_key(d).0 < 0 => return negate(&xs[0]),
             Value::Duration(_) => xs[0].clone(),
@@ -937,6 +1251,88 @@ pub(crate) fn call(f: Fun, xs: &[Value]) -> Eval<Value> {
             return span(f, &xs[0], &xs[1]);
         }
     })
+}
+
+/// `s` without the elements at its ends that `takes` accepts.
+fn trimmed<T>(mut s: &[T], side: Side, takes: impl Fn(&T) -> bool) -> &[T] {
+    while let Some((first, rest)) = s.split_first().filter(|_| side != Side::Trailing) {
+        if !takes(first) {
+            break;
+        }
+        s = rest;
+    }
+    while let Some((last, rest)) = s.split_last().filter(|_| side != Side::Leading) {
+        if !takes(last) {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
+/// A numeric function of numbers. `ABS`, `MOD`, `FLOOR` and `CEIL` of an
+/// integer are exact, as in ISO/IEC 9075-2 6.30; the others are of FLOAT64
+/// (ID069). `SQRT(x)` is `POWER(x, 0.5)` there. Infinity and NaN are results
+/// (GA01), but not of an argument that a function excludes.
+fn math(m: Math, xs: &[Value]) -> Eval<Value> {
+    match (m, &xs[0], xs.get(1)) {
+        (Math::Abs, Value::Int(x), _) => return x.checked_abs().map(Value::Int).ok_or(OVERFLOW),
+        (Math::Floor | Math::Ceil, x @ Value::Int(_), _) => return Ok(x.clone()),
+        (Math::Mod, Value::Int(_), Some(Value::Int(0))) => return Err(DIVISION),
+        (Math::Mod, Value::Int(x), Some(Value::Int(y))) => {
+            return Ok(Value::Int(x.checked_rem(*y).unwrap_or(0)));
+        }
+        _ => {}
+    }
+    let x = as_float(&xs[0]).ok_or(TYPE)?;
+    let y = xs.get(1).map_or(Some(0.0), as_float).ok_or(TYPE)?;
+    let logarithm = |x: f64| match x <= 0.0 {
+        true => Err(Fault::Code("2201E")),
+        false => Ok(x.ln()),
+    };
+    let power = |x: f64, y: f64| {
+        if x == 0.0 && y < 0.0 || x < 0.0 && y.is_finite() && y.fract() != 0.0 {
+            return Err(Fault::Code("2201F"));
+        }
+        Ok(x.powf(y))
+    };
+    Ok(Value::Float(match m {
+        Math::Abs => x.abs(),
+        Math::Mod => x % y,
+        Math::Floor => x.floor(),
+        Math::Ceil => x.ceil(),
+        Math::Sqrt if x < 0.0 => return Err(Fault::Code("2201F")),
+        Math::Sqrt => x.sqrt(),
+        Math::Power => power(x, y)?,
+        Math::Exp => x.exp(),
+        Math::Ln => logarithm(x)?,
+        Math::Log10 => {
+            logarithm(x)?;
+            x.log10()
+        }
+        // The base first.
+        Math::Log => {
+            let (base, ln) = (logarithm(x)?, logarithm(y)?);
+            // Exact to the last digit where there is a function for it.
+            match x {
+                2.0 => y.log2(),
+                10.0 => y.log10(),
+                _ => ln / base,
+            }
+        }
+        Math::Sin => x.sin(),
+        Math::Cos => x.cos(),
+        Math::Tan => x.tan(),
+        Math::Cot => x.cos() / x.sin(),
+        Math::Sinh => x.sinh(),
+        Math::Cosh => x.cosh(),
+        Math::Tanh => x.tanh(),
+        Math::Asin => x.asin(),
+        Math::Acos => x.acos(),
+        Math::Atan => x.atan(),
+        Math::Degrees => x.to_degrees(),
+        Math::Radians => x.to_radians(),
+    }))
 }
 
 /// The duration from `a` to `b` of the function `f` (TS-21).

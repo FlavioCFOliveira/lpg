@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Graph, IN, corrupt, decode_adj};
+use super::{Graph, UND, corrupt, decode_adj};
 use crate::storage::btree::{Store, Tree};
 use crate::storage::error::{Error, Result};
 use crate::tx::Transaction;
@@ -69,7 +69,7 @@ pub(crate) fn key(node: u64, dir: u8, ty: u64) -> [u8; DEGREE_KEY_LEN] {
 
 /// The `(node, dir, ty)` of degree key `k`; `None` if malformed.
 pub(crate) fn decode_key(k: &[u8]) -> Option<(u64, u8, u64)> {
-    if k.len() != DEGREE_KEY_LEN || k[8] > IN {
+    if k.len() != DEGREE_KEY_LEN || k[8] > UND {
         return None;
     }
     let node = u64::from_be_bytes(k[0..8].try_into().ok()?);

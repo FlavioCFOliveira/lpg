@@ -1,7 +1,7 @@
 ---
 title: Functional specification
 status: draft
-last-reviewed: 2026-12-20
+last-reviewed: 2026-12-25
 related:
   - ../../README.md
 ---
@@ -37,7 +37,7 @@ This folder is the functional specification of the `lpg` crate. It states what t
 
 External facts in this folder were checked on 2026-09-24 against these sources. Neo4j pages marked "current" were at version 2026.09 on that date.
 
-- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version: Bolt 6.0).
+- [S1] Neo4j, Bolt Protocol, "Bolt protocol and Neo4j compatibility": <https://neo4j.com/docs/bolt/current/bolt-compatibility/> (latest documented version, read 2026-12-24: Bolt 6.1).
 - [S2] Neo4j, Bolt Protocol, "Messages": <https://neo4j.com/docs/bolt/current/bolt/message/> (LOGON added in 5.1; TELEMETRY added in 5.4; FAILURE carries `gql_status` from 5.7, with `code` renamed `neo4j_code`).
 - [S3] Neo4j, Bolt Protocol, "Structure semantics": <https://neo4j.com/docs/bolt/current/bolt/structure-semantics/> (`UnsupportedType` introduced in Bolt 6.0).
 - [S4] opengql/grammar: <https://github.com/opengql/grammar> (Apache-2.0; an ANTLR grammar for GQL, which the repository states ISO standardised in April 2024). On 2026-10-02 the project's reference is commit `16ea71bd320ad07fd2c46a3066afbaef7d226922` (2025-06-17), file `GQL.g4`.
@@ -120,5 +120,21 @@ These sources were checked on 2026-12-20:
 
 - [S64] Neo4j Graph Data Science Library Manual 2026.11, "Native projection": <https://neo4j.com/docs/graph-data-science/current/management-ops/graph-creation/graph-project/> (configuration of `gds.graph.project`: `readConcurrency`, Integer, default 4, optional, "The number of concurrent threads used for creating the graph").
 - [S65] Neo4j Operations Manual, "DBMS EXECUTE privileges": <https://neo4j.com/docs/operations-manual/current/authentication-authorization/dbms-administration/dbms-execute-privileges/>, read 2026-12-22 (`EXECUTE PROCEDURE` and `EXECUTE USER DEFINED FUNCTION`; the latter "does not apply to built-in functions, which are always executable").
+
+These sources were checked on 2026-12-24:
+
+- [S66] ISO catalogue page of ISO/IEC 39075:2024/Cor 1:2026: <https://www.iso.org/standard/93701.html> (it refused the automated request with HTTP 403; not read).
+- [S67] Institute for Standardization of Serbia (ISS), record of the ISO project 93701: <https://iss.rs/en/project/show/iso:proj:93701> (ISO/IEC 39075:2024/Cor 1:2026, stage 60.60, published 2026-07-31, ISO/IEC JTC 1/SC 32; a project ISO/IEC CD 39075 revises it).
+- [S68] European Standards, catalogue entry of ISO/IEC 39075:2024/Cor 1:2026: <https://www.en-standard.eu/iso-iec-39075-2024-cor1-2026-information-technology-database-languages-gql-technical-corrigendum-1/> (released 2026-07-31, 21 pages; no description of the changes).
+
+These sources were checked on 2026-12-25:
+
+- [S69] iTeh Standards, public preview of ISO/IEC 39075:2024/Cor 1:2026: <https://cdn.standards.iteh.ai/samples/iso/iso-iec-39075-2024-cor-1-2026/6a6c9d35b3044e9baee0b19c5727627d/iso-iec-39075-2024-cor-1-2026.pdf> (7 pages: the title pages and the changes from 4.2.5.1 to the heading of 4.13.2.7).
+- [S70] gql-proof: <https://github.com/hydra-db/gql-proof> at commit `9ec35c3` (no licence: read, not copied). A generator of conformance queries whose authors processed the standard and Cor 1; `reference.md`, "cor 1", and `research/audit/audit.jsonl` describe the changes.
+- [S71] Microsoft, "GQL Standard Conformance for Graph in Microsoft Fabric": <https://learn.microsoft.com/en-us/fabric/graph/gql-conformance> (updated 2026-09-29; "Subclause 24.2 requires" GC00, "Automatic graph population", or GC04; it does not name Cor 1).
+
+These sources were checked on 2026-12-26:
+
+- [S72] GQL parsers and engines compared for Cor 1, each at the commit given. Apache-2.0, or Apache-2.0 beside MIT, except the last: minigu <https://github.com/TuGraph-family/minigu> `fc2ccf5`; grafeo <https://github.com/GrafeoDB/grafeo> `37e1a60`; leaph <https://github.com/perforate-org/leaph> `45baf18`, the parser of gleaph <https://github.com/perforate-org/gleaph> `682326d`; zu <https://github.com/tamnd/zu> `a821319`; selene-db <https://github.com/jscott3201/selene-db> `19b39d1` (read in an earlier copy: the repository was no longer public); graphglot <https://github.com/averdeny/graphglot> `dbdc680`; GraphLite <https://github.com/GraphLite-AI/GraphLite> `a370a1c`; GoogleSQL <https://github.com/google/googlesql> `0a80a3b`; gql-compat [S55] `9de1991`; Neo4j <https://github.com/neo4j/neo4j> `60ecacb5` (GPL: read, not copied).
 
 The ISO/IEC 39075:2024 text is not available to the project. The authority for GQL syntax is opengql/grammar [S4] ([NFR-VER-002](non-functional-requirements.md#verification)). The ISO electronic inserts [S45], consulted on 2026-10-02, are a supplementary source for the GQLSTATUS conditions, the feature identifiers and the implementation-defined items cited in this folder. What still depends on the standard's Syntax Rules, General Rules and Conformance Rules, or on ISO/IEC 39075:2024/Cor 1:2026, is listed in [OQ-005](open-questions.md#oq-005) (user decision 2026-10-02).

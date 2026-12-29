@@ -49,28 +49,38 @@ impl Parser<'_> {
     /// `graphPatternBindingTable: graphPattern graphPatternYieldClause?`.
     ///
     /// `graphPatternYieldItemList: graphPatternYieldItem (COMMA …)*`: a
-    /// comma continues the list unless what follows starts the next
-    /// `selectGraphMatch` (`graphExpression matchStatement`), whose
-    /// graph may be a lone name before `MATCH`/`OPTIONAL`, or a path.
-    pub(super) fn graph_pattern_binding_table(&mut self) -> PResult<GraphPatternBindingTable> {
+    /// comma continues the list unless the pattern is `listed` in a `SELECT`
+    /// and what follows starts the next `selectGraphMatch`
+    /// (`graphExpression matchStatement`), whose graph may be a lone name
+    /// before `MATCH`/`OPTIONAL`, or a path.
+    pub(super) fn graph_pattern_binding_table(
+        &mut self,
+        listed: bool,
+    ) -> PResult<GraphPatternBindingTable> {
         let start = self.start();
         let g = self.graph_pattern()?;
         let pattern = self.spanned(start, g);
-        let mut yield_clause = Vec::new();
+        let mut yield_clause = None;
         if self.eat_kw(K::Yield) {
-            loop {
-                yield_clause.push(self.regular_identifier()?);
-                let more = self.peek() == T::Comma
+            let start = self.start();
+            let mut names = Vec::new();
+            // ISO BNF `<graph pattern yield item list>`: NO BINDINGS, which
+            // `GQL.g4` lacks.
+            let mut more = !self.eat_no_bindings();
+            while more {
+                names.push(self.regular_identifier()?);
+                more = self.peek() == T::Comma
                     && Self::is_regular_identifier(self.peek_nth(1))
-                    && !matches!(
-                        self.peek_nth(2),
-                        T::Keyword(K::Match | K::Optional) | T::Period | T::Solidus
-                    );
-                if !more {
-                    break;
+                    && !(listed
+                        && matches!(
+                            self.peek_nth(2),
+                            T::Keyword(K::Match | K::Optional) | T::Period | T::Solidus
+                        ));
+                if more {
+                    self.bump();
                 }
-                self.bump();
             }
+            yield_clause = Some(self.spanned(start, names));
         }
         Ok(GraphPatternBindingTable {
             pattern,
@@ -82,6 +92,23 @@ impl Parser<'_> {
     /// graphPatternWhereClause?`. The `WHERE` belongs to the graph
     /// pattern (TS-19 ambiguity `graphPattern`, alternative 1).
     pub(super) fn graph_pattern(&mut self) -> PResult<GraphPattern> {
+        let outer = std::mem::take(&mut self.temporary);
+        let r = self.graph_pattern_parts();
+        let temporary = std::mem::replace(&mut self.temporary, outer);
+        Ok(GraphPattern { temporary, ..r? })
+    }
+
+    /// Consumes `NO BINDINGS`, if it comes next. Both words are
+    /// non-reserved; nothing else can follow a name `NO` with another name.
+    pub(super) fn eat_no_bindings(&mut self) -> bool {
+        let at = self.peek() == T::Keyword(K::No) && self.peek_nth(1) == T::Keyword(K::Bindings);
+        if at {
+            self.pos += 2;
+        }
+        at
+    }
+
+    fn graph_pattern_parts(&mut self) -> PResult<GraphPattern> {
         let _guard = self.nest()?;
         let match_mode = self.match_mode()?;
         let patterns = self.path_pattern_list()?;
@@ -103,6 +130,7 @@ impl Parser<'_> {
             patterns,
             keep,
             where_clause,
+            temporary: Vec::new(),
         })
     }
 
@@ -266,7 +294,9 @@ impl Parser<'_> {
         };
         let mode = self.opt_path_mode();
         self.path_or_paths();
-        if self.eat_kw(K::Group) || self.eat_kw(K::Groups) {
+        // After `KEEP` in a `SELECT`, `GROUP BY` may follow the prefix.
+        let by = self.at_kw(K::Group) && self.peek_nth(1) == T::Keyword(K::By);
+        if !by && (self.eat_kw(K::Group) || self.eat_kw(K::Groups)) {
             return Ok(PathSearch::CountedShortestGroup { number, mode });
         }
         match number {
@@ -426,10 +456,19 @@ impl Parser<'_> {
     }
 
     /// `elementPatternFiller: elementVariableDeclaration?
-    /// isLabelExpression? elementPatternPredicate?`.
+    /// isLabelExpression? elementPatternPredicate?`. `TEMP` before the
+    /// variable is of the ISO BNF only (`<element variable declaration>`); it
+    /// is non-reserved, and a name when no other name follows it.
     fn element_pattern_filler(&mut self) -> PResult<ElementPatternFiller> {
         let variable = if self.at_regular_identifier() {
-            Some(self.regular_identifier()?)
+            let v = self.regular_identifier()?;
+            if v.0.eq_ignore_ascii_case("TEMP") && Self::is_regular_identifier(self.peek()) {
+                let v = self.regular_identifier()?;
+                self.temporary.push(v.0.clone());
+                Some(v)
+            } else {
+                Some(v)
+            }
         } else {
             None
         };

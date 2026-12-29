@@ -75,6 +75,7 @@ pub fn bind(cx: &mut ReadContext<'_>, parsed: &Parsed) -> Result<Bound, Error> {
         &parsed.ast,
         &mut *cx.tx,
         &cx.st.session,
+        &Default::default(),
     )?))
 }
 

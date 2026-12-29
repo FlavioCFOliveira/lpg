@@ -210,7 +210,7 @@ struct Probe {
 
 impl ReadProcedure for Probe {
     fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
-        let g = cx.st.graphs[cx.graph];
+        let g = cx.st.graph(cx.graph)?;
         let frames = |mem: &Mem<'_>| {
             mem.tx.engine().core().pool.buffer_frames() * crate::storage::page::PAGE_SIZE as u64
         };
@@ -350,6 +350,124 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
         "rmp #219: the projection built on 16 workers differs"
     );
     p
+}
+
+/// The second column of `gql`, whose first is a node's identifier, in node
+/// order.
+async fn by_node(s: &Session, gql: &str) -> Vec<Value> {
+    let mut rows = rows(s, gql, Parameters::new())
+        .await
+        .unwrap_or_else(|e| panic!("{gql}: {e}"));
+    rows.sort_by_key(|r| match r[0] {
+        Value::Int(id) => id,
+        ref v => panic!("{gql}: {v:?} is no identifier"),
+    });
+    rows.into_iter().map(|mut r| r.swap_remove(1)).collect()
+}
+
+/// Whether two results are equal: integers exactly, floats up to the rounding
+/// of sums whose terms come in another order.
+fn close(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|v| match v {
+            (Value::Float(x), Value::Float(y)) => (x - y).abs() <= 1e-12 * x.abs().max(y.abs()),
+            (x, y) => crate::types::lexical::bit_eq(x, y),
+        })
+}
+
+/// rmp #580: the disk projection of a graph of directed and undirected edges,
+/// self-loops and parallel edges among them, holds the arrays of the oracle in
+/// each orientation, on 1 and 16 workers. An algorithm sees in an undirected
+/// edge what it sees in two opposite directed edges in `NATURAL` and `REVERSE`,
+/// and in one directed edge in `UNDIRECTED`.
+#[test]
+fn an_undirected_edge_projects_as_two_opposite_ones_or_as_one() {
+    use rand::{RngExt, SeedableRng};
+    current(async {
+        for seed in 0..6u64 {
+            let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+            let n = r.random_range(2..14usize);
+            // (a, b, type, directed), `cap` the position.
+            let edges: Vec<(usize, usize, &str, bool)> = (0..r.random_range(1..40))
+                .map(|_| {
+                    let a = r.random_range(0..n);
+                    let b = if r.random_bool(0.2) {
+                        a
+                    } else {
+                        r.random_range(0..n)
+                    };
+                    (a, b, if r.random() { "R" } else { "T" }, r.random_bool(0.4))
+                })
+                .collect();
+            let (_d, db, s) = new_db(CAP).await;
+            // `twofold`: each undirected edge as two directed ones, a self-loop as
+            // one; `single`: as one from its lower end.
+            exec(&s, "CREATE GRAPH /public/twofold ANY").await;
+            exec(&s, "CREATE GRAPH /public/single ANY").await;
+            for graph in ["lpg", "twofold", "single"] {
+                let nodes: Vec<String> = (0..n).map(|i| format!("(n{i}:A {{uid: {i}}})")).collect();
+                let mut parts = nodes;
+                for (i, &(a, b, t, directed)) in edges.iter().enumerate() {
+                    let (low, high) = (a.min(b), a.max(b));
+                    let arrow = |a: usize, b: usize| format!("(n{a})-[:{t} {{cap: {i}}}]->(n{b})");
+                    match graph {
+                        _ if directed => parts.push(arrow(a, b)),
+                        "lpg" => parts.push(format!("(n{a})~[:{t} {{cap: {i}}}]~(n{b})")),
+                        "twofold" if a != b => parts.extend([arrow(a, b), arrow(b, a)]),
+                        _ => parts.push(arrow(low, high)),
+                    }
+                }
+                exec(
+                    &s,
+                    &format!("USE /public/{graph} INSERT {}", parts.join(", ")),
+                )
+                .await;
+            }
+            for types in [None, Some(vec!["T".to_owned()])] {
+                let spec = Spec {
+                    types,
+                    edge_props: vec!["cap".into()],
+                    edge_types: true,
+                    ..Spec::default()
+                };
+                for o in [
+                    Orientation::Natural,
+                    Orientation::Reverse,
+                    Orientation::Undirected,
+                ] {
+                    project(&db, &s, spec.clone(), o).await;
+                }
+            }
+            for (o, like) in [
+                ("NATURAL", "twofold"),
+                ("REVERSE", "twofold"),
+                ("UNDIRECTED", "single"),
+            ] {
+                for (call, yields) in [
+                    ("gds.pageRank.stream", "score"),
+                    ("gds.degree.stream", "score"),
+                    ("gds.wcc.stream", "componentId"),
+                    ("gds.triangleCount.stream", "triangleCount"),
+                ] {
+                    if call == "gds.triangleCount.stream" && o != "UNDIRECTED" {
+                        continue;
+                    }
+                    let of = |graph: &str| {
+                        format!(
+                            "USE /public/{graph} CALL {call}({{orientation: '{o}'}}) \
+                             YIELD nodeId, {yields} RETURN nodeId, {yields} AS v"
+                        )
+                    };
+                    let (got, want) = (by_node(&s, &of("lpg")).await, by_node(&s, &of(like)).await);
+                    assert_eq!(got.len(), n);
+                    assert!(
+                        close(&got, &want),
+                        "seed {seed}: {call} {o}: {got:?}, {want:?}: {edges:?}"
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// rmp #63: a multigraph projection keeps every parallel edge; its
@@ -1821,6 +1939,7 @@ fn rare_label_graph() -> crate::test_support::generator::OracleGraph {
                 }
             };
             GenEdge {
+                directed: true,
                 src,
                 dst,
                 ty: if r.random_bool(0.5) { "R" } else { "X" }.to_owned(),

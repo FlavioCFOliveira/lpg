@@ -41,27 +41,32 @@
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 //! [TS-18]: ../../../../docs/technical-spec/catalog-and-indexes.md
 
+pub(crate) mod frame;
 pub(crate) mod join;
 pub(crate) mod path;
+pub(crate) mod product;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use path::{BOTH, RepeatOp};
+pub(crate) use path::RepeatOp;
+pub(crate) use product::{Inst, ProductOp};
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::aggregate::AggKind;
 use super::bound::{
-    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
-    StatementKind,
+    CatalogOp, Combination, Dirs, GraphTypeSource, InsertPattern, PEdge, Part, PathExpr, Pattern,
+    Project, Query, RemoveItem, Selector, SetItem, SlotNames, StatementKind, VarKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State};
-use crate::storage::graph::{IN, OUT};
+use crate::storage::graph::{IN, OUT, UND};
+use crate::sync::Arc;
 use crate::tx::Transaction;
 use crate::types::Value;
 
@@ -83,6 +88,9 @@ pub(crate) enum Op {
     /// The argument row: the outer row under an `Apply`, or one row of
     /// NULLs at the top.
     Argument,
+    /// Evaluates the binding variable definitions of a procedure body, in
+    /// order, once for each run of the body, and returns its rows (GP17).
+    Define(Arc<[(Slot, Expr)]>),
     /// Every node of a graph.
     AllNodesScan { graph: usize, slot: Slot },
     /// The nodes of a label, through a label lookup index.
@@ -101,14 +109,14 @@ pub(crate) enum Op {
         props: Vec<u64>,
         seek: Seek,
     },
-    /// An expansion: from a bound node over its adjacency in one
-    /// direction, of one type or any; `into` checks a bound target.
+    /// An expansion: from a bound node over its adjacency in the
+    /// directions `dirs`, of one type or any; `into` checks a bound target.
     Expand {
         graph: usize,
         from: Slot,
         edge: Slot,
         to: Slot,
-        dir: u8,
+        dirs: Dirs,
         ty: Option<u64>,
         into: bool,
         bound_edge: bool,
@@ -117,6 +125,8 @@ pub(crate) enum Op {
     /// input, the second and third the plans of one iteration of its body
     /// from the entry node and from the exit node.
     Repeat(Box<RepeatOp>),
+    /// A path pattern run by the path matcher ([`product`]).
+    Product(Box<ProductOp>),
     /// The selection of a selective path pattern (rmp #200): over rows
     /// sorted by end nodes and path length, the rows of each pair of end
     /// nodes that `selector` keeps.
@@ -160,7 +170,33 @@ pub(crate) enum Op {
     },
     /// `FOR slot IN source` (rmp #172): for each input row, one row per
     /// element of the list `source`, with the element in `slot`.
-    Unwind { slot: Slot, source: Expr },
+    /// `position`: the slot of its position, and that of the first one.
+    Unwind {
+        slot: Slot,
+        source: Expr,
+        position: Option<(Slot, i64)>,
+    },
+    /// Reads its whole input before it returns a row: between a part that
+    /// reads and one that writes once per row (Neo4j's `Eager`).
+    Eager,
+    /// The rows of table `.0`, which the [`Op::Combine`] above fills.
+    Table(usize),
+    /// The rows of its operands combined from the left, with the columns of
+    /// each copied into the result's.
+    Combine {
+        /// The operator between the operands. The equal rows of a
+        /// `UNION DISTINCT` are removed by a [`Op::Distinct`] above.
+        op: Combination,
+        /// Per operand, which are the first inputs, the slots of its columns.
+        operands: Vec<Vec<Slot>>,
+        /// Per operand, the names of its variables ([`Part::Combine`]).
+        names: Vec<SlotNames>,
+        /// The slots of the result's columns.
+        columns: Vec<Slot>,
+        /// The last input fills this table first, which the operands read
+        /// ([`Op::Table`]).
+        table: Option<usize>,
+    },
     /// `OFFSET` and `LIMIT` (rmp #164): skips `offset` rows, returns at
     /// most `limit` rows and then stops pulling its input, unless
     /// `exhaustive`: its input holds a write, which it reads to the end so
@@ -215,14 +251,17 @@ pub(crate) struct Node {
 }
 
 /// A planned statement: its root, the subplans of its `EXISTS` and value
-/// query subqueries, and the frame width.
+/// query subqueries, and the columns of its rows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     /// The root.
     pub(crate) root: Node,
     /// The `EXISTS` and value query subplans, by index.
     pub(crate) subs: Vec<Node>,
-    /// The number of slots.
+    /// The column of each slot in the rows, which several may share
+    /// ([`frame`]). The plan itself keeps the slots.
+    pub(crate) columns: Vec<Slot>,
+    /// The number of columns of a row.
     pub(crate) width: usize,
     /// The names of the slots, for plan descriptions.
     pub(crate) names: Vec<Box<str>>,
@@ -232,6 +271,8 @@ pub(crate) struct Plan {
     /// Its levels, at most [`MAX_PLAN_DEPTH`], each subplan counted under
     /// the operator that evaluates it.
     pub(crate) levels: usize,
+    /// The paths of the late graphs ([`Query::late`]).
+    pub(crate) late: Vec<crate::query::bound::Path>,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -492,6 +533,9 @@ struct Planner<'q> {
     params: &'q [Value],
     /// The parameters whose values the planner read ([`Planner::known`]).
     sniffed: RefCell<Vec<usize>>,
+    /// The tables of [`Op::Table`] given so far, one numbering for the
+    /// statement.
+    tables: std::cell::Cell<usize>,
     /// The engine, for the status of the request ([`Planner::check`]).
     engine: &'q crate::storage::engine::Engine,
 }
@@ -505,6 +549,78 @@ struct Planner<'q> {
 pub(crate) struct PlanDeps {
     pub(crate) params: Vec<usize>,
     pub(crate) stats: Vec<(Consult, f64)>,
+}
+
+/// The slots that the parts planned so far bind, and the labels known for
+/// the nodes in them (rmp #669): those that the patterns and filters before
+/// required, whatever part wrote them. A copy of the variable, as `RETURN …
+/// NEXT` makes, keeps them.
+///
+/// The labels are an input of the estimates only
+/// ([`Planner::edge_probability`]); no predicate is added or dropped because
+/// of them. The variable of an `OPTIONAL MATCH` can be NULL, and an earlier
+/// part of the statement can have changed the labels of the node.
+///
+/// Kuzu keeps the labels of a node with its expression, so that every part of
+/// a query estimates with them (R-KUZU @ `89f0263`
+/// `src/planner/join_order/cardinality_estimator.cpp`, `nodeIDName2dom`;
+/// studied, nothing copied).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Bound {
+    slots: BTreeSet<Slot>,
+    labels: BTreeMap<Slot, BTreeSet<u64>>,
+}
+
+impl Bound {
+    /// Whether `s` is bound.
+    fn contains(&self, s: &Slot) -> bool {
+        self.slots.contains(s)
+    }
+
+    /// Binds `s`; whether it was not bound.
+    fn insert(&mut self, s: Slot) -> bool {
+        self.slots.insert(s)
+    }
+
+    /// Binds every slot of `slots`.
+    fn extend(&mut self, slots: impl IntoIterator<Item = Slot>) {
+        self.slots.extend(slots);
+    }
+
+    /// Records that the node in `s` has `labels`.
+    fn label(&mut self, s: Slot, labels: impl IntoIterator<Item = u64>) {
+        let mut labels = labels.into_iter().peekable();
+        if labels.peek().is_some() {
+            self.labels.entry(s).or_default().extend(labels);
+        }
+    }
+
+    /// Records the labels that the condition `e` requires.
+    fn filtered(&mut self, e: &Expr) {
+        match e {
+            Expr::And(a, b) => {
+                self.filtered(a);
+                self.filtered(b);
+            }
+            Expr::Labels(x, t) => {
+                if let Expr::Slot(s) = **x {
+                    self.label(s, t.required().into_iter().flatten());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records the labels of the variables that `items` copy.
+    fn copied(&mut self, items: &[(Slot, Expr)]) {
+        for (to, e) in items {
+            if let Expr::Slot(from) = e
+                && let Some(l) = self.labels.get(from).cloned()
+            {
+                self.label(*to, l);
+            }
+        }
+    }
 }
 
 /// The labels a pattern requires of `slot`.
@@ -531,7 +647,7 @@ fn visited(n: usize) {
 /// Test hooks of the planner.
 #[cfg(test)]
 pub(crate) mod spy {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         /// Predicates the planner examined: per node pattern, per readiness
@@ -542,6 +658,9 @@ pub(crate) mod spy {
         /// The check, counted by [`CHECKS`], before which the planner stops
         /// its own request.
         pub(crate) static STOP_AT: Cell<Option<u64>> = const { Cell::new(None) };
+        /// The pattern components ordered, with their orders (rmp #669).
+        pub(crate) static ORDERED: RefCell<Vec<(super::join::Graph, super::join::Order)>> =
+            const { RefCell::new(Vec::new()) };
     }
 }
 
@@ -570,7 +689,7 @@ struct Preds {
 }
 
 impl Preds {
-    fn new(all: &[Expr], bound: &BTreeSet<Slot>) -> Preds {
+    fn new(all: &[Expr], bound: &Bound) -> Preds {
         let mut by_slot: std::collections::HashMap<Slot, Vec<Expr>> =
             std::collections::HashMap::new();
         let mut readers: std::collections::HashMap<Slot, Vec<usize>> =
@@ -722,7 +841,7 @@ fn prop_cmp(p: &Expr, slot: Slot) -> Option<(u64, CmpOp, &Expr)> {
 impl Planner<'_> {
     /// Whether `e` can be evaluated before the pattern binds anything:
     /// it reads only `bound` slots and no subquery.
-    fn independent(e: &Expr, bound: &BTreeSet<Slot>) -> bool {
+    fn independent(e: &Expr, bound: &Bound) -> bool {
         !e.has_subquery() && e.slots().iter().all(|s| bound.contains(s))
     }
 
@@ -741,7 +860,7 @@ impl Planner<'_> {
 
     /// The cheapest access to the unbound node `slot` of graph `g` (module
     /// documentation), with its estimate.
-    fn access(&self, g: usize, slot: Slot, preds: &[Expr], bound: &BTreeSet<Slot>) -> Node {
+    fn access(&self, g: usize, slot: Slot, preds: &[Expr], bound: &Bound) -> Node {
         let labels: Vec<u64> = required_labels(preds, slot).into_iter().flatten().collect();
         let absent_label = required_labels(preds, slot).iter().any(Option::is_none);
         let label_est = labels
@@ -924,7 +1043,14 @@ impl Planner<'_> {
     /// every property of an ONLINE range index with a distinct-key count
     /// takes the index's group size as the base instead of its default
     /// selectivity, as the seek of [`Planner::access`] does (rmp #143).
-    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr]) -> f64 {
+    ///
+    /// A slot in `bound` has one value per input row, so a predicate may
+    /// read it as it reads a parameter: `{id: x}` with `x` from a `FOR` or
+    /// an earlier `MATCH` is a seek, as `access` plans it (rmp #527).
+    /// PostgreSQL sizes such a scan with the join clauses its outer rows
+    /// give a value (`get_baserel_parampathinfo`, R-PG @ `0fd30e2`
+    /// `src/backend/optimizer/util/relnode.c`).
+    fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr], bound: &Bound) -> f64 {
         let labels = required_labels(preds, slot);
         if labels.iter().any(Option::is_none) {
             return 0.0;
@@ -935,13 +1061,13 @@ impl Planner<'_> {
             .map(|&l| self.est.nodes(g, l))
             .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
             .unwrap_or_else(|| self.est.all_nodes(g));
-        // Comparisons of the node's properties with values that read no
-        // slot: the equalities an index seek could take.
+        // Comparisons of the node's properties with values known before the
+        // node: the equalities an index seek could take.
         visited(2 * preds.len());
         let cmps: Vec<(u64, CmpOp, &Expr)> = preds
             .iter()
             .filter_map(|p| prop_cmp(p, slot))
-            .filter(|(_, _, e)| e.slots().is_empty() && !e.has_subquery())
+            .filter(|(_, _, e)| Self::independent(e, bound))
             .collect();
         let mut keyed: Vec<u64> = Vec::new();
         if let Some((rows, props)) = self.indexed_group(g, &labels, &cmps) {
@@ -954,13 +1080,12 @@ impl Planner<'_> {
             }
             if let Some((k, CmpOp::Eq, e)) = prop_cmp(p, slot)
                 && keyed.contains(&k)
-                && e.slots().is_empty()
-                && !e.has_subquery()
+                && Self::independent(e, bound)
             {
                 // Counted by the group size.
                 continue;
             }
-            if p.slots() == [slot] {
+            if p.slots().iter().all(|s| *s == slot || bound.contains(s)) {
                 n *= match p {
                     Expr::Cmp(CmpOp::Eq, ..) => EQ_SELECTIVITY,
                     _ => OTHER_SELECTIVITY,
@@ -971,8 +1096,18 @@ impl Planner<'_> {
     }
 
     /// `p(e)`: edges of its type between labelled endpoints over the
-    /// product of the endpoint counts.
-    fn edge_probability(&self, g: usize, e: &PEdge, pattern: &Pattern, preds: &Preds) -> f64 {
+    /// product of the endpoint counts. An endpoint counts with the rarest of
+    /// the labels that this pattern requires of it and of those known from
+    /// the parts before ([`Bound`]), so that writing a known label again
+    /// changes no estimate.
+    fn edge_probability(
+        &self,
+        g: usize,
+        e: &PEdge,
+        pattern: &Pattern,
+        preds: &Preds,
+        bound: &Bound,
+    ) -> f64 {
         if let Some(rep) = &e.rep {
             return self.rep_probability(g, rep);
         }
@@ -983,21 +1118,34 @@ impl Planner<'_> {
         };
         let label_of = |n: usize| {
             let slot = pattern.nodes[n].slot;
-            required_labels(preds.of(slot), slot)
+            let mut labels = bound.labels.get(&slot).cloned().unwrap_or_default();
+            labels.extend(required_labels(preds.of(slot), slot).into_iter().flatten());
+            if labels.len() < 2 {
+                return labels.pop_first();
+            }
+            labels
                 .into_iter()
-                .flatten()
-                .next()
+                .map(|l| (self.est.nodes(g, l), l))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, l)| l)
         };
         let (ls, ld) = (label_of(e.src), label_of(e.dst));
-        let count = match (ls, ld) {
-            (Some(l), _) => self.est.edges(g, Some(l), ty, OUT),
-            (None, Some(l)) => self.est.edges(g, Some(l), ty, IN),
-            (None, None) => self.est.edges(g, None, ty, OUT),
-        };
+        let mut count = 0.0;
+        if e.dirs.directed() > 0 {
+            // An edge of either direction joins the pair either way.
+            count += f64::from(e.dirs.directed())
+                * match (ls, ld) {
+                    (Some(l), _) => self.est.edges(g, Some(l), ty, OUT),
+                    (None, Some(l)) => self.est.edges(g, Some(l), ty, IN),
+                    (None, None) => self.est.edges(g, None, ty, OUT),
+                };
+        }
+        if e.dirs.has(UND) {
+            count += self.est.edges(g, ls.or(ld), ty, UND);
+        }
         let n = |l: Option<u64>| l.map_or_else(|| self.est.all_nodes(g), |l| self.est.nodes(g, l));
         let denom = (n(ls) * n(ld)).max(1.0);
-        // An edge of either direction joins the pair either way.
-        count / denom * if e.both { 2.0 } else { 1.0 }
+        count / denom
     }
 
     /// Plans a `MATCH` over `input`; `bound` holds the slots the input
@@ -1011,7 +1159,7 @@ impl Planner<'_> {
         input: Node,
         g: usize,
         p: &Pattern,
-        bound: &mut BTreeSet<Slot>,
+        bound: &mut Bound,
     ) -> Result<Node, Error> {
         // The slots bound before the pattern: what a quantified step's
         // body may read besides its own.
@@ -1070,7 +1218,10 @@ impl Planner<'_> {
                         if bound.contains(&p.nodes[v].slot) {
                             1.0
                         } else {
-                            self.node_estimate(g, p.nodes[v].slot, preds.of(p.nodes[v].slot))
+                            {
+                                let slot = p.nodes[v].slot;
+                                self.node_estimate(g, slot, preds.of(slot), bound)
+                            }
                         }
                     })
                     .collect(),
@@ -1085,13 +1236,15 @@ impl Planner<'_> {
                         (
                             local(pe.src),
                             local(pe.dst),
-                            self.edge_probability(g, pe, p, &preds),
+                            self.edge_probability(g, pe, p, &preds, bound),
                         )
                     })
                     .collect(),
             };
             let order = join::order(&jg)
                 .ok_or_else(|| super::expr::internal("a pattern component without a plan"))?;
+            #[cfg(test)]
+            spy::ORDERED.with_borrow_mut(|o| o.push((jg.clone(), order.clone())));
             let start = members[order.start];
             let start_slot = p.nodes[start].slot;
             if !bound.contains(&start_slot) {
@@ -1121,7 +1274,10 @@ impl Planner<'_> {
             // next expansion that binds a node and at the end of the
             // component. Filters commute with the checks: they read only
             // slots bound before, so the rows are the same; a filter after
-            // a check evaluates a subset of the rows.
+            // a check evaluates a subset of the rows. They do not wait for a
+            // quantified step, which can read records and whose predicates
+            // can fail: a node that a filter drops must not fail the
+            // statement (rmp #526).
             let mut pending: Vec<Expr> = Vec::new();
             let place = |cur: Node, ready: Vec<Expr>, pending: &mut Vec<Expr>| -> Node {
                 let (free, reads): (Vec<Expr>, Vec<Expr>) =
@@ -1134,14 +1290,13 @@ impl Planner<'_> {
             for step in &order.steps {
                 let pe = &p.edges[edges[step.edge]];
                 let from = members[step.from];
-                let (dir, to) = if from == pe.src {
-                    (OUT, pe.dst)
+                let (dirs, to) = if from == pe.src {
+                    (pe.dirs, pe.dst)
                 } else {
-                    (IN, pe.src)
+                    (pe.dirs.flipped(), pe.src)
                 };
-                let dir = if pe.both { BOTH } else { dir };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
-                if !(step.into || bound.contains(&to_slot)) {
+                if pe.rep.is_some() || !(step.into || bound.contains(&to_slot)) {
                     cur = filter(cur, std::mem::take(&mut pending));
                 }
                 let est = cur.est
@@ -1160,6 +1315,12 @@ impl Planner<'_> {
                         from == pe.src,
                         &outer,
                         est,
+                        // A shortest path is chosen among all of them.
+                        if rep.shortest.is_none() {
+                            distinct_from(&p.predicates, pe.slot, bound)
+                        } else {
+                            Vec::new()
+                        },
                     )?;
                     newly.extend(rep.groups.iter().map(|(_, s)| *s));
                 } else {
@@ -1169,7 +1330,7 @@ impl Planner<'_> {
                             from: from_slot,
                             edge: pe.slot,
                             to: to_slot,
-                            dir,
+                            dirs,
                             ty: pe.ty.flatten(),
                             into,
                             bound_edge: bound.contains(&pe.slot),
@@ -1196,6 +1357,10 @@ impl Planner<'_> {
         for n in &p.nodes {
             bound.insert(n.slot);
         }
+        for n in &p.nodes {
+            let labels = required_labels(preds.of(n.slot), n.slot);
+            bound.label(n.slot, labels.into_iter().flatten());
+        }
         // Path values (rmp #201), once their parts are bound.
         cur = Self::path_values(cur, &p.paths, bound, Some(&mut preds));
         // Predicates with subqueries, last.
@@ -1212,15 +1377,16 @@ impl Planner<'_> {
     /// # Errors
     ///
     /// [`too_complex`].
-    fn parts(
-        &self,
-        mut cur: Node,
-        parts: &[Part],
-        bound: &mut BTreeSet<Slot>,
-    ) -> Result<Node, Error> {
+    fn parts(&self, mut cur: Node, parts: &[Part], bound: &mut Bound) -> Result<Node, Error> {
         let mut i = 0;
-        while i < parts.len() {
-            let part = &parts[i];
+        // Items computed above the part before `parts[.0]` (`after_page`).
+        let mut late: Option<(usize, Vec<(Slot, Expr)>)> = None;
+        loop {
+            if let Some((_, items)) = late.take_if(|(at, _)| *at == i) {
+                let est = cur.est;
+                cur = over(Op::Project(items), cur, est);
+            }
+            let Some(part) = parts.get(i) else { break };
             i += 1;
             self.check()?;
             cur = match part {
@@ -1237,7 +1403,7 @@ impl Planner<'_> {
                     let mut inner = bound.clone();
                     let right =
                         self.pattern(leaf(Op::Argument, 1.0), *graph, pattern, &mut inner)?;
-                    let nulls: Vec<Slot> = inner.difference(bound).copied().collect();
+                    let nulls: Vec<Slot> = inner.slots.difference(&bound.slots).copied().collect();
                     *bound = inner;
                     let est = cur.est * right.est.max(1.0);
                     let op = Op::Apply {
@@ -1246,13 +1412,24 @@ impl Planner<'_> {
                     };
                     Node::new(op, vec![cur, right], est)
                 }
+                Part::Define(items) => {
+                    let est = cur.est;
+                    over(Op::Define(items.as_slice().into()), cur, est)
+                }
                 Part::Filter(e) => {
+                    bound.filtered(e);
                     let est = cur.est * OTHER_SELECTIVITY;
                     let mut n = filter(cur, vec![e.clone()]);
                     n.est = est;
                     n
                 }
-                Part::Project(pr) => self.project(cur, pr, bound),
+                Part::Project(pr) => {
+                    let (n, now, items) = self.after_page(pr, &parts[i..], writes(&cur));
+                    if !items.is_empty() {
+                        late = Some((i + n, items));
+                    }
+                    self.project(cur, &now, bound)
+                }
                 Part::Sort(keys) => match parts.get(i) {
                     Some(Part::Page {
                         offset,
@@ -1277,8 +1454,13 @@ impl Planner<'_> {
                         over(Op::Sort(keys.clone()), cur, est)
                     }
                 },
-                Part::For { alias, source } => {
+                Part::For {
+                    alias,
+                    source,
+                    position,
+                } => {
                     bound.insert(*alias);
+                    bound.extend(position.map(|(s, _)| s));
                     // Rows per input row: the list's length when it is
                     // known at plan time, else 10 (Neo4j's default for
                     // `UNWIND` of an unknown list, Cypher Manual
@@ -1293,6 +1475,7 @@ impl Planner<'_> {
                         Op::Unwind {
                             slot: *alias,
                             source: source.clone(),
+                            position: *position,
                         },
                         cur,
                         est,
@@ -1311,9 +1494,25 @@ impl Planner<'_> {
                         est,
                     )
                 }
+                Part::Nested {
+                    optional,
+                    parts,
+                    nulls,
+                } => self.nested(cur, *optional, parts, nulls, bound)?,
+                Part::Combine {
+                    op,
+                    operands,
+                    names,
+                    columns,
+                } => {
+                    let mut n = self.combine(cur, *op, operands, columns, bound)?;
+                    name_operands(&mut n, names);
+                    n
+                }
                 Part::Insert { graph, pattern } => {
                     for n in &pattern.nodes {
                         bound.insert(n.slot);
+                        bound.label(n.slot, n.labels.iter().filter_map(|l| l.token));
                     }
                     for e in &pattern.edges {
                         bound.insert(e.slot);
@@ -1366,6 +1565,10 @@ impl Planner<'_> {
                         est,
                     )
                 }
+                Part::Catalog(ops) => {
+                    let est = cur.est;
+                    over(Op::Catalog(ops.clone()), cur, est)
+                }
                 Part::Call {
                     routine,
                     args,
@@ -1389,6 +1592,123 @@ impl Planner<'_> {
             .bounded()?;
         }
         Ok(cur)
+    }
+
+    /// Plans `parts` once per row of `cur` ([`Part::Nested`]).
+    ///
+    /// When they write, every row of `cur` is read before the first write and
+    /// every write happens before the first row is returned, as for the write
+    /// operators (TS-20): neither the clauses before nor those after see a
+    /// part of the writes.
+    #[inline(never)]
+    fn nested(
+        &self,
+        cur: Node,
+        optional: bool,
+        parts: &[Part],
+        nulls: &[Slot],
+        bound: &mut Bound,
+    ) -> Result<Node, Error> {
+        let right = self.parts(leaf(Op::Argument, 1.0), parts, bound)?;
+        let eager = writes(&right) && !matches!(cur.op, Op::Argument);
+        let rows = cur.est;
+        let cur = if eager {
+            over(Op::Eager, cur, rows)
+        } else {
+            cur
+        };
+        let per = if optional {
+            right.est.max(1.0)
+        } else {
+            right.est
+        };
+        let est = rows * per;
+        let op = Op::Apply {
+            optional,
+            nulls: nulls.to_vec(),
+        };
+        let n = Node::new(op, vec![cur, right], est);
+        Ok(if eager { over(Op::Eager, n, est) } else { n })
+    }
+
+    /// Plans a composite query ([`Part::Combine`]) as one operator. Its
+    /// operands read the same rows: the argument row, or a table that holds the
+    /// rows of `cur`.
+    ///
+    /// The equal rows of a `UNION DISTINCT` are removed above it, by a
+    /// `Distinct` as Neo4j plans it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the operands; [`too_complex`] for more than
+    /// [`MAX_PLAN_DEPTH`] of them, as each adds slots to every row.
+    #[inline(never)]
+    fn combine(
+        &self,
+        cur: Node,
+        op: Combination,
+        operands: &[(Vec<Part>, Vec<Slot>)],
+        columns: &[Slot],
+        bound: &mut Bound,
+    ) -> Result<Node, Error> {
+        if operands.len() > MAX_PLAN_DEPTH {
+            return Err(too_complex());
+        }
+        let (input, start) = match cur.op {
+            Op::Argument | Op::Table(_) => (None, cur),
+            _ => {
+                let t = self.tables.get();
+                self.tables.set(t + 1);
+                let est = cur.est;
+                (Some((t, cur)), leaf(Op::Table(t), est))
+            }
+        };
+        let mut inputs = Vec::with_capacity(operands.len() + 1);
+        let mut est = 0.0f64;
+        // The labels that a column has in every operand.
+        let mut labels: Vec<BTreeSet<u64>> = Vec::new();
+        for (i, (parts, from)) in operands.iter().enumerate() {
+            self.check()?;
+            let mut inner = bound.clone();
+            let n = self.parts(start.clone(), parts, &mut inner)?;
+            let known = |s: &Slot| inner.labels.get(s).cloned().unwrap_or_default();
+            if i == 0 {
+                labels = from.iter().map(known).collect();
+            } else {
+                for (all, s) in labels.iter_mut().zip(from) {
+                    let own = known(s);
+                    all.retain(|l| own.contains(l));
+                }
+            }
+            est = match op {
+                _ if i == 0 => n.est,
+                Combination::Union(_) => est + n.est,
+                Combination::Otherwise => est.max(n.est),
+                Combination::Except(_) => est,
+                Combination::Intersect(_) => est.min(n.est),
+            };
+            inputs.push(n);
+        }
+        let table = input.map(|(t, n)| {
+            inputs.push(n);
+            t
+        });
+        let combine = Op::Combine {
+            op,
+            operands: operands.iter().map(|(_, s)| s.clone()).collect(),
+            names: Vec::new(),
+            columns: columns.to_vec(),
+            table,
+        };
+        let mut node = Node::new(combine, inputs, est);
+        if op == Combination::Union(false) {
+            node = over(Op::Distinct(columns.to_vec()), node, est);
+        }
+        bound.extend(columns.iter().copied());
+        for (s, l) in columns.iter().zip(labels) {
+            bound.label(*s, l);
+        }
+        node.bounded()
     }
 
     /// The status check of the planner, at every clause and every pattern
@@ -1422,9 +1742,75 @@ impl Planner<'_> {
         count(limit).map_or(skipped, |l| skipped.min(l))
     }
 
-    fn project(&self, cur: Node, pr: &Project, bound: &mut BTreeSet<Slot>) -> Node {
+    /// Splits the projection `pr`, before the parts `rest`, around the `ORDER
+    /// BY` and the page that follow it: the parts they take, `pr` without the
+    /// items that are computed after them, and those items (rmp #523; TS-20
+    /// Errors of a row). They are the items that can fail and that no sort key
+    /// reads. A row outside the page is not in the result, so its items must
+    /// not fail the statement; the rows of a sort without a page come before
+    /// the first that fails. Neo4j 2026.09.0 computes them there (observed),
+    /// and PostgreSQL its volatile ones and, with a `LIMIT`, the expensive
+    /// ones (R-PG @ `9d8a5ab` `src/backend/optimizer/plan/planner.c`
+    /// `make_sort_input_target`;
+    /// studied, nothing copied). `DISTINCT` compares every item, so it moves
+    /// none. `written`: the rows come from a write, which can have deleted the
+    /// element of a property.
+    fn after_page<'p>(
+        &self,
+        pr: &'p Project,
+        rest: &[Part],
+        written: bool,
+    ) -> (usize, Cow<'p, Project>, Vec<(Slot, Expr)>) {
+        let (n, keys): (usize, &[(Expr, bool)]) = match rest {
+            [Part::Sort(k), Part::Page { .. }, ..] => (2, k),
+            [Part::Sort(k), ..] => (1, k),
+            [Part::Page { .. }, ..] => (1, &[]),
+            _ => (0, &[]),
+        };
+        if n == 0 || pr.distinct {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        // A subquery of a sort key may read any item.
+        if keys.iter().any(|(e, _)| e.has_subquery()) {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let keys: Vec<Slot> = keys.iter().flat_map(|(e, _)| e.slots()).collect();
+        let late = |(s, e): &(Slot, Expr)| {
+            let sure = match e {
+                Expr::Lit(_) | Expr::Param(_) | Expr::Slot(_) | Expr::SessionUser => true,
+                Expr::Prop(x, _) => {
+                    let element = |s: Slot| self.q.slots[s].kind != VarKind::Value;
+                    !written && matches!(**x, Expr::Slot(s) if element(s))
+                }
+                _ => false,
+            };
+            !sure && !keys.contains(s)
+        };
+        let grouped = !pr.aggregates.is_empty() || pr.having.is_some();
+        let from = if grouped { &pr.post } else { &pr.items };
+        if !from.iter().any(late) {
+            return (0, Cow::Borrowed(pr), Vec::new());
+        }
+        let mut now = pr.clone();
+        let from = if grouped {
+            &mut now.post
+        } else {
+            &mut now.items
+        };
+        let (items, kept) = std::mem::take(from).into_iter().partition(late);
+        *from = kept;
+        (n, Cow::Owned(now), items)
+    }
+
+    fn project(&self, cur: Node, pr: &Project, bound: &mut Bound) -> Node {
         bound.extend(pr.output.iter().copied());
+        bound.copied(&pr.items);
+        bound.copied(&pr.post);
         let mut node = if pr.aggregates.is_empty() && pr.having.is_none() {
+            if pr.items.is_empty() {
+                // Every item is computed after the page (`after_page`).
+                return cur;
+            }
             let est = cur.est;
             over(Op::Project(pr.items.clone()), cur, est)
         } else {
@@ -1458,12 +1844,14 @@ impl Planner<'_> {
 /// many levels ([`MAX_PLAN_DEPTH`]).
 #[cfg(feature = "bench")]
 pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<Plan, Error> {
-    Ok(plan_with_deps(q, tx, params)?.0)
+    let names = q.slots.iter().map(|s| s.name.clone()).collect();
+    Ok(plan_with_deps(q, names, tx, params)?.0)
 }
 
 /// Plans the bound query `q` in `tx`; `params` are the statement's
-/// parameter values (read only to choose a point index or an estimate).
-/// Returns the plan with what it depends on ([`PlanDeps`]).
+/// parameter values (read only to choose a point index or an estimate), and
+/// `names` the names of its slots, which only the plan keeps. Returns the plan
+/// with what it depends on ([`PlanDeps`]).
 ///
 /// # Errors
 ///
@@ -1471,6 +1859,7 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
 /// many levels ([`MAX_PLAN_DEPTH`]).
 pub(crate) fn plan_with_deps(
     q: &Query,
+    names: Vec<Box<str>>,
     tx: &mut Transaction,
     params: &[Value],
 ) -> Result<(Plan, PlanDeps), Error> {
@@ -1489,38 +1878,46 @@ pub(crate) fn plan_with_deps(
         },
         params,
         sniffed: RefCell::new(Vec::new()),
+        tables: std::cell::Cell::new(0),
         engine: tx.engine(),
     };
-    let mut bound = BTreeSet::new();
+    let mut bound = Bound::default();
     let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound)?;
     let est = body.est;
     let root = over(Op::Produce(q.columns.clone()), body, est);
     let mut subs = Vec::new();
     for sub in &p.q.subqueries {
         // The outer slots are bound in the subquery's argument row.
-        let mut b: BTreeSet<Slot> = (0..q.slots.len())
-            .filter(|s| !sub_declares(sub, *s))
-            .collect();
+        let mut b = Bound {
+            slots: (0..q.slots.len())
+                .filter(|s| !sub_declares(sub, *s))
+                .collect(),
+            labels: bound.labels.clone(),
+        };
         subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b)?);
     }
     let levels = levels(&root, 1, &subs, &mut vec![None; subs.len()])?;
     let mut sniffed = p.sniffed.take();
+    sniffed.extend(&q.fixed);
     sniffed.sort_unstable();
     sniffed.dedup();
     let deps = PlanDeps {
         params: sniffed,
         stats: p.est.consulted.take(),
     };
+    let (columns, width) = frame::columns(&root, &subs, q.slots.len());
     Ok((
         Plan {
             root,
             subs,
-            width: q.slots.len(),
-            names: q.slots.iter().map(|s| s.name.clone()).collect(),
+            columns,
+            width,
+            names,
             once: (0..q.subqueries.len())
                 .map(|i| uncorrelated(q, i))
                 .collect(),
             levels,
+            late: q.late.clone(),
         },
         deps,
     ))
@@ -1577,7 +1974,8 @@ fn levels(
 /// it also keeps a subquery with volatile functions out of such sharing
 /// (`subselect.c:968`, `contain_volatile_functions`).
 fn uncorrelated(q: &Query, i: usize) -> bool {
-    q.kind == StatementKind::Read && free_slots(q, i, 0).is_some_and(|f| f.is_empty())
+    q.kind == StatementKind::Read
+        && free_slots(q, i, 0).is_some_and(|f| f.iter().all(|s| q.constants.contains(s)))
 }
 
 /// The slots subquery `i` reads before binding them itself (its argument
@@ -1588,6 +1986,14 @@ fn uncorrelated(q: &Query, i: usize) -> bool {
 /// slot ([`sub_declares`] over that prefix), so a projection that returns
 /// an outer slot unchanged reads it.
 fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
+    if depth > q.subqueries.len() {
+        return None;
+    }
+    free_of(q, q.subqueries.get(i)?, depth)
+}
+
+/// The slots `parts` read before binding them ([`free_slots`]).
+fn free_of(q: &Query, parts: &[Part], depth: usize) -> Option<Vec<Slot>> {
     /// The slots and subqueries a part's expressions read; `late` reads
     /// see the part's own bindings.
     #[derive(Default)]
@@ -1598,9 +2004,13 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
     }
     impl Reads {
         fn expr(&mut self, e: &Expr, late: bool) {
+            let own = e.lets();
             e.walk(&mut |x| match x {
-                Expr::Slot(s) => self.slots.push((*s, late)),
-                Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
+                Expr::Slot(s) if own.contains(s) => {}
+                Expr::Slot(s) | Expr::Const(s) => self.slots.push((*s, late)),
+                Expr::Exists(j) | Expr::ValueQuery(j, _) | Expr::TableQuery(j, _) => {
+                    self.subs.push((*j, late));
+                }
                 Expr::Call(f, args) if !super::functions::deterministic(*f, args) => {
                     self.pure = false;
                 }
@@ -1631,21 +2041,30 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
             }
             for sp in &p.searches {
                 self.pattern(&sp.pattern);
+                if let Some(p) = &sp.product {
+                    p.expr.walk(&mut |e| {
+                        for c in e.checks() {
+                            self.expr(&c.expr, true);
+                        }
+                        // A variable an earlier part bound is a join.
+                        if let PathExpr::Node { slot: Some(s), .. }
+                        | PathExpr::Edge { slot: Some(s), .. } = e
+                        {
+                            self.slots.push((*s, true));
+                        }
+                    });
+                }
                 match &sp.selector {
                     Selector::Any(x) | Selector::Shortest(x) | Selector::ShortestGroups(x) => {
                         self.expr(x, true);
                     }
-                    Selector::AllShortest | Selector::AnyShortest => {}
+                    Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
                 }
                 self.slots.push((sp.ends.0, true));
                 self.slots.push((sp.ends.1, true));
             }
         }
     }
-    if depth > q.subqueries.len() {
-        return None;
-    }
-    let parts = q.subqueries.get(i)?;
     let mut free = Vec::new();
     for (at, part) in parts.iter().enumerate() {
         let mut r = Reads {
@@ -1654,6 +2073,8 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
         };
         match part {
             Part::Match { pattern, .. } => r.pattern(pattern),
+            // A definition may read the ones before it.
+            Part::Define(items) => items.iter().for_each(|(_, x)| r.expr(x, true)),
             Part::Filter(x) => r.expr(x, false),
             Part::Project(pr) => {
                 for (_, x) in &pr.items {
@@ -1680,10 +2101,28 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
                     r.expr(x, false);
                 }
             }
+            Part::Nested { parts, .. } => {
+                for s in free_of(q, parts, depth)? {
+                    r.slots.push((s, false));
+                }
+            }
+            Part::Combine { operands, .. } => {
+                for (parts, columns) in operands {
+                    for s in free_of(q, parts, depth)? {
+                        r.slots.push((s, false));
+                    }
+                    for s in columns {
+                        if !sub_declares(parts, *s) {
+                            r.slots.push((*s, false));
+                        }
+                    }
+                }
+            }
             Part::Insert { .. }
             | Part::Set { .. }
             | Part::Remove { .. }
             | Part::Delete { .. }
+            | Part::Catalog(_)
             | Part::Call { .. } => return None,
         }
         if !r.pure {
@@ -1729,10 +2168,39 @@ fn writes(n: &Node) -> bool {
 fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     parts.iter().any(|p| match p {
         Part::Match { pattern, .. } => pattern_declares(pattern, slot),
-        Part::Project(pr) => pr.output.contains(&slot) || pr.aggregates.iter().any(|a| a.0 == slot),
-        Part::For { alias, .. } => *alias == slot,
+        Part::Define(items) => items.iter().any(|(s, _)| *s == slot),
+        // A grouping may hold keys that are not columns.
+        Part::Project(pr) => {
+            pr.output.contains(&slot)
+                || pr.aggregates.iter().any(|a| a.0 == slot)
+                || pr.items.iter().chain(&pr.post).any(|i| i.0 == slot)
+        }
+        Part::For {
+            alias, position, ..
+        } => *alias == slot || position.is_some_and(|(s, _)| s == slot),
+        Part::Call { yields, .. } => yields.iter().any(|(_, s)| *s == slot),
+        Part::Nested { parts, .. } => sub_declares(parts, slot),
+        Part::Combine {
+            operands, columns, ..
+        } => columns.contains(&slot) || operands.iter().any(|(p, _)| sub_declares(p, slot)),
         _ => false,
     })
+}
+
+/// The slots of `bound` whose edges `preds` keep apart from those of the walk
+/// `walk` ([`Func::EdgesDisjoint`]).
+fn distinct_from(preds: &[Expr], walk: Slot, bound: &Bound) -> Vec<Slot> {
+    let other = |e: &Expr| match e {
+        Expr::Call(super::functions::Func::EdgesDisjoint, args) => match args[..] {
+            [Expr::Slot(a), Expr::Slot(b)] if b == walk => Some(a),
+            [Expr::Slot(a), Expr::Slot(b)] if a == walk => Some(b),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out: Vec<Slot> = preds.iter().filter_map(other).collect();
+    out.retain(|s| *s != walk && bound.contains(s));
+    out
 }
 
 /// Whether a pattern declares `slot`: a node or edge it does not join, a
@@ -1747,9 +2215,32 @@ fn pattern_declares(p: &Pattern, slot: Slot) -> bool {
                 })
         })
         || p.paths.iter().any(|(s, _)| *s == slot)
-        || p.searches
-            .iter()
-            .any(|sp| sp.path == slot || pattern_declares(&sp.pattern, slot))
+        || p.searches.iter().any(|sp| {
+            sp.path == slot
+                || pattern_declares(&sp.pattern, slot)
+                || sp.product.as_ref().is_some_and(|p| p.declares(slot))
+        })
+}
+
+impl Plan {
+    /// The URIs of the external object references (GH01) of the plan's
+    /// catalog-modifying statements.
+    pub(crate) fn external_types(&self) -> impl Iterator<Item = &str> {
+        let mut out = Vec::new();
+        let mut nodes = vec![&self.root];
+        while let Some(n) = nodes.pop() {
+            nodes.extend(n.children.iter().rev());
+            let Op::Catalog(ops) = &n.op else { continue };
+            out.extend(ops.iter().filter_map(|op| match op {
+                CatalogOp::CreateGraphType {
+                    source: GraphTypeSource::External(uri),
+                    ..
+                } => Some(&**uri),
+                _ => None,
+            }));
+        }
+        out.into_iter()
+    }
 }
 
 /// A plan for catalog-modifying statements.
@@ -1763,9 +2254,11 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         levels: root.depth,
         root,
         subs: Vec::new(),
+        columns: Vec::new(),
         width: 0,
         names: Vec::new(),
         once: Vec::new(),
+        late: Vec::new(),
     }
 }
 
@@ -1931,24 +2424,28 @@ impl Plan {
             next += count(s);
         }
         let mut at = 0;
-        self.describe_node(&self.root, &mut at, &mut starts, measured)
+        let mut names = self.names.clone();
+        self.describe_node(&self.root, &mut names, &mut at, &mut starts, measured)
     }
 
     fn describe_node(
         &self,
         n: &Node,
+        names: &mut Vec<Box<str>>,
         at: &mut usize,
         starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
     ) -> Description {
-        let mut d = describe(n, &self.names);
+        let mut d = describe(n, names);
         d.profile = measured.map(|m| m.ops.get(*at).copied().unwrap_or_default());
         *at += 1;
         d.children.reserve_exact(n.children.len());
-        for c in &n.children {
-            d.children.push(self.describe_node(c, at, starts, measured));
+        for (i, c) in n.children.iter().enumerate() {
+            rename(n, i, names);
+            d.children
+                .push(self.describe_node(c, names, at, starts, measured));
         }
-        self.describe_subs(n, &mut d, starts, measured);
+        self.describe_subs(n, names, &mut d, starts, measured);
         d
     }
 
@@ -1959,6 +2456,7 @@ impl Plan {
     fn describe_subs(
         &self,
         n: &Node,
+        names: &mut Vec<Box<str>>,
         d: &mut Description,
         starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
@@ -1975,14 +2473,14 @@ impl Plan {
                 identifiers: Vec::new(),
                 estimated_rows: sub.est,
                 profile: measured.map(|m| m.subs.get(i).copied().unwrap_or_default()),
-                children: vec![self.describe_node(sub, &mut sub_at, starts, measured)],
+                children: vec![self.describe_node(sub, names, &mut sub_at, starts, measured)],
             });
         }
     }
 }
 
 /// Calls `f` on every expression of `op`.
-fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
+fn op_exprs<'a>(op: &'a Op, f: &mut dyn FnMut(&'a Expr)) {
     match op {
         Op::IndexSeek { seek, .. } => match seek {
             Seek::Eq(es) => es.iter().for_each(&mut *f),
@@ -1993,9 +2491,11 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
         Op::Unwind { source: e, .. } => f(e),
         Op::Select { selector, .. } => match selector {
             Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
-            Selector::AllShortest | Selector::AnyShortest => {}
+            Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
         },
+        Op::Product(p) => p.exprs(f),
         Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Define(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
             aggs,
@@ -2043,6 +2543,87 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
         | Op::Expand { .. }
         | Op::Repeat(_)
         | Op::Apply { .. }
+        | Op::Eager
+        | Op::Table(_)
+        | Op::Combine { .. }
+        | Op::Distinct(_)
+        | Op::Remove { .. }
+        | Op::Catalog(_)
+        | Op::Produce(_) => {}
+    }
+}
+
+/// [`op_exprs`], to change them.
+fn op_exprs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Expr)) {
+    match op {
+        Op::IndexSeek { seek, .. } => match seek {
+            Seek::Eq(es) => es.iter_mut().for_each(&mut *f),
+            Seek::Range(lo, hi) => lo.iter_mut().chain(hi).for_each(&mut *f),
+            Seek::Point(e) => f(e),
+        },
+        Op::Filter(es) => es.iter_mut().for_each(&mut *f),
+        Op::Unwind { source: e, .. } => f(e),
+        Op::Select { selector, .. } => match selector {
+            Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
+            Selector::All | Selector::AllShortest | Selector::AnyShortest => {}
+        },
+        Op::Product(p) => p.exprs_mut(f),
+        Op::Project(items) => items.iter_mut().for_each(|(_, e)| f(e)),
+        Op::Define(items) => {
+            let mut own = items.to_vec();
+            own.iter_mut().for_each(|(_, e)| f(e));
+            *items = own.into();
+        }
+        Op::Aggregate {
+            keys,
+            aggs,
+            post,
+            having,
+        } => {
+            keys.iter_mut().chain(post).for_each(|(_, e)| f(e));
+            aggs.iter_mut().for_each(|(_, _, _, e)| f(e));
+            having.iter_mut().for_each(&mut *f);
+        }
+        Op::Sort(keys) => keys.iter_mut().for_each(|(e, _)| f(e)),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            ..
+        } => {
+            keys.iter_mut().for_each(|(e, _)| f(e));
+            offset.iter_mut().for_each(&mut *f);
+            f(limit);
+        }
+        Op::Limit { offset, limit, .. } => offset.iter_mut().chain(limit).for_each(&mut *f),
+        Op::Insert { pattern, .. } => {
+            for n in &mut pattern.nodes {
+                n.props.iter_mut().for_each(|(_, e)| f(e));
+            }
+            for e in &mut pattern.edges {
+                e.props.iter_mut().for_each(|(_, x)| f(x));
+            }
+        }
+        Op::Set { items, .. } => {
+            for i in items {
+                match i {
+                    SetItem::Prop(_, _, e) => f(e),
+                    SetItem::All(_, ps) => ps.iter_mut().for_each(|(_, e)| f(e)),
+                    SetItem::Label(..) => {}
+                }
+            }
+        }
+        Op::Delete { items, .. } => items.iter_mut().for_each(&mut *f),
+        Op::ProcedureCall { args, .. } => args.iter_mut().for_each(&mut *f),
+        Op::Argument
+        | Op::AllNodesScan { .. }
+        | Op::LabelScan { .. }
+        | Op::Expand { .. }
+        | Op::Repeat(_)
+        | Op::Apply { .. }
+        | Op::Eager
+        | Op::Table(_)
+        | Op::Combine { .. }
         | Op::Distinct(_)
         | Op::Remove { .. }
         | Op::Catalog(_)
@@ -2052,7 +2633,7 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
 
 /// The subplans the expressions of `op` evaluate, by index, ascending,
 /// each with its kind: `Exists` or `Value` (a value query expression).
-fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
+pub(crate) fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
     let mut out = std::collections::BTreeMap::new();
     op_exprs(op, &mut |e| {
         e.walk(&mut |x| match x {
@@ -2062,16 +2643,56 @@ fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
             Expr::ValueQuery(i, _) => {
                 out.insert(*i, "Value");
             }
+            Expr::TableQuery(i, _) => {
+                out.insert(*i, "Table");
+            }
             _ => {}
         });
     });
     out.into_iter().collect()
 }
 
+/// Gives the composite query that `n` ends in the names of the variables of its
+/// operands.
+fn name_operands(n: &mut Node, operands: &[SlotNames]) {
+    match &mut n.op {
+        Op::Combine { names, .. } => *names = operands.to_vec(),
+        // The rows of a `UNION DISTINCT`.
+        _ => n
+            .children
+            .iter_mut()
+            .for_each(|c| name_operands(c, operands)),
+    }
+}
+
+/// Sets in `names` those of the variables of input `i` of `n`, when it is an
+/// operand of a composite query. No operator above the operand, or beside it,
+/// names a slot of it.
+fn rename(n: &Node, i: usize, names: &mut [Box<str>]) {
+    if let Op::Combine { names: own, .. } = &n.op
+        && let Some((first, own)) = own.get(i)
+        && let Some(names) = names.get_mut(*first..*first + own.len())
+    {
+        names.clone_from_slice(own);
+    }
+}
+
 fn name_of(names: &[Box<str>], s: Slot) -> String {
     names
         .get(s)
         .map_or_else(|| format!("${s}"), |n| n.to_string())
+}
+
+/// The name of an operator of a composite query (TS-20 "Operator names").
+fn combination_name(op: Combination) -> &'static str {
+    match op {
+        Combination::Union(_) => "Union",
+        Combination::Otherwise => "Otherwise",
+        Combination::Except(false) => "Except",
+        Combination::Except(true) => "ExceptAll",
+        Combination::Intersect(false) => "Intersect",
+        Combination::Intersect(true) => "IntersectAll",
+    }
 }
 
 /// The operator name of `op` (TS-20 "Operator names").
@@ -2094,6 +2715,8 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
         Op::Repeat(_) => "Repeat(Trail)",
         Op::Select { .. } => "PathSelection",
+        Op::Product(p) if p.again => "PathCheck",
+        Op::Product(_) => "PathMatch",
         Op::Filter(_) => "Filter",
         Op::Apply {
             optional: false, ..
@@ -2105,6 +2728,10 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Sort(_) => "Sort",
         Op::Top { .. } => "Top",
         Op::Unwind { .. } => "Unwind",
+        Op::Eager => "Eager",
+        Op::Define(_) => "Define",
+        Op::Table(_) => "Table",
+        Op::Combine { op, .. } => combination_name(*op),
         Op::Limit { limit: None, .. } => "Skip",
         Op::Limit {
             exhaustive: true, ..
@@ -2188,7 +2815,7 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
             from,
             edge,
             to,
-            dir,
+            dirs,
             ty,
             ..
         } => (
@@ -2197,9 +2824,10 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 slot(from),
                 slot(edge),
                 ty.map_or(String::new(), |t| format!(":type#{t}")),
-                match *dir {
-                    OUT => ">",
-                    IN => "<",
+                match *dirs {
+                    Dirs::RIGHT => ">",
+                    Dirs::LEFT => "<",
+                    Dirs::UNDIRECTED => "~",
                     _ => "",
                 },
                 slot(to)
@@ -2222,6 +2850,22 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 }
             ),
             vec![slot(&r.from), slot(&r.walk), slot(&r.to)],
+        ),
+        Op::Product(p) => (
+            format!(
+                "({})-[{}]-{}({}) {:?}{}, {} instructions",
+                slot(&p.from),
+                slot(&p.path),
+                if p.forward { ">" } else { "<" },
+                slot(&p.to),
+                p.selector,
+                p.modes
+                    .iter()
+                    .map(|m| format!(" {m:?}"))
+                    .collect::<String>(),
+                p.code.len()
+            ),
+            vec![slot(&p.from), slot(&p.path), slot(&p.to)],
         ),
         Op::Select {
             selector,
@@ -2283,7 +2927,18 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
         Op::Limit { offset, limit, .. } => {
             (page_details(offset.as_ref(), limit.as_ref()), Vec::new())
         }
-        Op::Unwind { slot: s, source } => (format!("{source:?} AS {}", slot(s)), vec![slot(s)]),
+        Op::Unwind {
+            slot: s,
+            source,
+            position,
+        } => (
+            format!("{source:?} AS {}", slot(s)),
+            std::iter::once(s)
+                .chain(position.iter().map(|(p, _)| p))
+                .map(slot)
+                .collect(),
+        ),
+        Op::Combine { columns, .. } => (String::new(), columns.iter().map(slot).collect()),
         Op::Insert { pattern, .. } => (
             format!(
                 "{} nodes, {} edges",

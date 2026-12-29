@@ -1,0 +1,3 @@
+INSERT (u1:Peer {name: 'north'}),
+       (u2:Peer {name: 'south'}),
+       (u1)~[:FRIEND]~(u2)

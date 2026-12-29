@@ -1,0 +1,3 @@
+MATCH (p:Person {name: 'Ada'})
+SET p = {name: 'Ada Lovelace'}
+RETURN p.name AS name, p.age AS age

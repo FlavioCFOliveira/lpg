@@ -14,8 +14,11 @@
 //!   I/O errors, then a crash, a reopen, the integrity check and the
 //!   durability oracle.
 //!
-//! The instantiations are in `tests.rs`.
+//! The instantiations are in `tests.rs`. `conditions.rs` holds the conditions of
+//! ISO/IEC 39075, each with the statement that raises it (rmp #593).
 
+#[cfg(test)]
+mod conditions;
 pub(crate) mod format;
 pub(crate) mod io_errors;
 pub(crate) mod storage;

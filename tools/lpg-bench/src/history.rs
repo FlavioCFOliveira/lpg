@@ -1251,7 +1251,7 @@ fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
                         "  vs previous: {} p {} {}",
                         c.pct_text(),
                         c.p_text(),
-                        c.verdict()
+                        c.verdict(t.metric)
                     );
                     if pr.alg_hash != r.alg_hash {
                         l.push_str("  [algorithm text changed]");
@@ -1732,7 +1732,7 @@ pub fn check(all: &[Record], alg: Option<&str>) -> String {
                     if c.significant {
                         significant.push(format!(
                             "{}: {task} {} {} -> {} {} (p {})",
-                            c.verdict(),
+                            c.verdict(m),
                             m.name(),
                             moments_text(m, x),
                             moments_text(m, y),
